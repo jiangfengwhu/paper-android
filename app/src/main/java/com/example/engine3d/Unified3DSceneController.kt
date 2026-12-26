@@ -26,7 +26,7 @@ data class SceneHudSnapshot(
     val focusedJournalId: String? = null,
     val currentPageIndex: Int = 0,
     val openProgress: Float = 0f,
-    val gridFanBlend: Float = 1f, // 1f = Grid, 0f = Accordion Spread
+    val gridFanBlend: Float = 0f, // 1f = Grid, 0f = Accordion Spread
     val canvasZoomProgress: Float = 0f,
     val isMultiSelectMode: Boolean = false,
     val selectedPageIds: Set<String> = emptySet(),
@@ -81,7 +81,7 @@ class Unified3DSceneController(
         private set
     val shelfScroll = SpringScalar(0f, stiffness = 210f, damping = 26f)
     val bookOpenSpring = SpringScalar(0f, stiffness = 62f, damping = 16.5f) // 0 = Shelf, 1 = Open (smooth weighted 3-stage open/close)
-    val gridFanSpring = SpringScalar(1f, stiffness = 128f, damping = 22.8f)  // 1 = Grid, 0 = Accordion Spread
+    val gridFanSpring = SpringScalar(0f, stiffness = 128f, damping = 22.8f)  // 1 = Grid, 0 = Accordion Spread
     val fanPageSpring = SpringScalar(0f, stiffness = 185f, damping = 25.5f)  // Continuous page index in Accordion mode
     val gridScrollSpring = SpringScalar(0f, stiffness = 210f, damping = 27f) // World Y offset in Grid mode
     val canvasZoomSpring = SpringScalar(0f, stiffness = 185f, damping = 27.5f) // Critically damped: 0 = Pages, 1 = Exact Full-Screen Canvas
@@ -230,7 +230,7 @@ class Unified3DSceneController(
         onRequestFrame()
     }
 
-    fun openJournal(journalId: String, preferGrid: Boolean = true) {
+    fun openJournal(journalId: String, preferGrid: Boolean = false) {
         synchronized(lock) {
             val idx = journals.indexOfFirst { it.id == journalId }
             if (idx >= 0) {
@@ -584,6 +584,38 @@ class Unified3DSceneController(
         val centerY: Float
     )
 
+    /**
+     * Exact world-space pose of one half-page panel in the continuous Z-Fold (Concertina / 奏折) strip.
+     * - Left half-panel connects outer mountain hinge `V_{2i}` to center valley hinge `V_{2i+1}`.
+     * - Right half-panel connects center valley hinge `V_{2i+1}` to outer mountain hinge `V_{2i+2}`.
+     * - Adjacent spreads `i` and `i+1` share the exact same outer mountain hinge `V_{2i+2} == V_{2(i+1)}`.
+     */
+    data class ZFoldPanelPose(
+        val spreadIndex: Int,
+        val isRightHalf: Boolean,
+        val valleyX: Float,
+        val valleyZ: Float,
+        val mountainX: Float,
+        val mountainZ: Float,
+        val centerX: Float,
+        val centerZ: Float,
+        val angleDeg: Float,
+        val rotYDeg: Float,
+        val foldFactor: Float,
+        val stackDepth: Float
+    )
+
+    data class ZFoldChainLayout(
+        val leafW: Float,
+        val leafH: Float,
+        val centerY: Float,
+        val panels: List<ZFoldPanelPose>,
+        val activeSpreadMinX: Float,
+        val activeSpreadMaxX: Float,
+        val chainMinX: Float,
+        val chainMaxX: Float
+    )
+
     fun visibleWorldSizeAtZ0(): Pair<Float, Float> {
         val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
         val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
@@ -700,11 +732,185 @@ class Unified3DSceneController(
     }
 
     /**
-     * Horizontal step per wing layer in Concertina Flip-Book mode, shared by renderer and raycaster.
-     * Wider stepped wings in Landscape echo iOS Paper's unmistakable bellows silhouette.
+     * Horizontal advance per folded pleat in the Z-Fold concertina bellows stack,
+     * derived directly from the exact folded panel angles `(alphaFrontDeg, alphaBackDeg)`.
      */
-    fun computeFanWingStepX(leafW: Float): Float =
-        leafW * (if (isLandscapeViewport()) 0.132f else 0.114f)
+    fun computeFanWingStepX(leafW: Float): Float {
+        val (frontDeg, backDeg) = zFoldPleatAnglesDeg()
+        val frontRad = Math.toRadians(frontDeg.toDouble())
+        val backRad = Math.toRadians(backDeg.toDouble())
+        val stepRatio = (kotlin.math.cos(frontRad) + kotlin.math.cos(backRad)).toFloat()
+        return leafW * stepRatio
+    }
+
+    private fun zFoldPleatAnglesDeg(): Pair<Float, Float> =
+        if (isLandscapeViewport()) {
+            Z_FOLD_LANDSCAPE_FRONT_DEG to Z_FOLD_LANDSCAPE_BACK_DEG
+        } else {
+            Z_FOLD_PORTRAIT_FRONT_DEG to Z_FOLD_PORTRAIT_BACK_DEG
+        }
+
+    /**
+     * Computes the exact, mathematically continuous Z-Fold (Concertina / 奏折) geometry for all spreads
+     * at continuous `fanPos`. Every spread `i` has an internal valley fold (`V_{2i+1}`) and shares an
+     * outer mountain hinge (`V_{2i+2}`) identically with spread `i+1` (zero gaps, zero 180° leaf flips).
+     */
+    fun computeZFoldChainLayout(fanPos: Float = fanPageSpring.value): ZFoldChainLayout {
+        val fm = computeFanSpreadMetrics()
+        val count = pages.size
+        if (count == 0) {
+            return ZFoldChainLayout(
+                leafW = fm.leafW,
+                leafH = fm.spreadH,
+                centerY = fm.centerY,
+                panels = emptyList(),
+                activeSpreadMinX = -fm.leafW,
+                activeSpreadMaxX = fm.leafW,
+                chainMinX = -fm.leafW,
+                chainMaxX = fm.leafW
+            )
+        }
+
+        val leafW = fm.leafW
+        val clampedPos = fanPos.coerceIn(0f, (count - 1).toFloat())
+        val baseIdx = floor(clampedPos).toInt().coerceIn(0, count - 1)
+        val nextIdx = (baseIdx + 1).coerceAtMost(count - 1)
+        val frac = (clampedPos - baseIdx).coerceIn(0f, 1f)
+
+        val (frontDeg, backDeg) = zFoldPleatAnglesDeg()
+        val openDeg = Z_FOLD_OPEN_DEG
+
+        val vertX = FloatArray(count * 2 + 1)
+        val vertZ = FloatArray(count * 2 + 1)
+        val phiLeftDegArr = FloatArray(count)
+        val phiRightDegArr = FloatArray(count)
+        val foldFactorArr = FloatArray(count)
+        val stackDepthArr = FloatArray(count)
+
+        vertX[0] = 0f
+        vertZ[0] = 0f
+
+        for (i in 0 until count) {
+            val d = i - clampedPos
+            val absD = abs(d)
+            val foldT = Math3D.smoothStep(0f, 1f, absD.coerceIn(0f, 1f))
+            val phiL: Float
+            val phiR: Float
+            when {
+                d > 0f -> {
+                    // Right side: unfolds smoothly from right bellows stack as d -> 0
+                    phiL = -Math3D.lerp(openDeg, backDeg, foldT)
+                    phiR = +Math3D.lerp(openDeg, frontDeg, foldT)
+                }
+                d < 0f -> {
+                    // Left side: folds smoothly into left bellows stack as d -> -1
+                    phiL = -Math3D.lerp(openDeg, frontDeg, foldT)
+                    phiR = +Math3D.lerp(openDeg, backDeg, foldT)
+                }
+                else -> {
+                    phiL = -openDeg
+                    phiR = +openDeg
+                }
+            }
+            phiLeftDegArr[i] = phiL
+            phiRightDegArr[i] = phiR
+            foldFactorArr[i] = foldT
+            stackDepthArr[i] = (absD - 0.0f).coerceAtLeast(0f)
+
+            val radL = Math.toRadians(phiL.toDouble())
+            val radR = Math.toRadians(phiR.toDouble())
+
+            val v0 = i * 2
+            val v1 = v0 + 1
+            val v2 = v0 + 2
+            vertX[v1] = vertX[v0] + leafW * kotlin.math.cos(radL).toFloat()
+            vertZ[v1] = vertZ[v0] + leafW * kotlin.math.sin(radL).toFloat()
+            vertX[v2] = vertX[v1] + leafW * kotlin.math.cos(radR).toFloat()
+            vertZ[v2] = vertZ[v1] + leafW * kotlin.math.sin(radR).toFloat()
+        }
+
+        // Smoothly anchor the interpolated active valley focus to (fanCenterX, zAnchor)
+        val fanCenterX = computeFanSpreadCenterX(clampedPos)
+        val openValleyZ = -leafW * kotlin.math.sin(Math.toRadians(openDeg.toDouble())).toFloat()
+        val midArcSin = kotlin.math.sin(frac * PI.toFloat()).coerceIn(0f, 1f)
+        // Subtle backward valley recess during mid-transition lets the central mountain ridge protrude naturally toward +Z
+        val zAnchor = openValleyZ - leafW * 0.34f * midArcSin
+
+        val focusLocalX = Math3D.lerp(vertX[baseIdx * 2 + 1], vertX[nextIdx * 2 + 1], frac)
+        val focusLocalZ = Math3D.lerp(vertZ[baseIdx * 2 + 1], vertZ[nextIdx * 2 + 1], frac)
+        val shiftX = fanCenterX - focusLocalX
+        val shiftZ = zAnchor - focusLocalZ
+
+        val panels = ArrayList<ZFoldPanelPose>(count * 2)
+        for (i in 0 until count) {
+            val v0 = i * 2
+            val v1 = v0 + 1
+            val v2 = v0 + 2
+            val leftMountX = vertX[v0] + shiftX
+            val leftMountZ = vertZ[v0] + shiftZ
+            val valleyX = vertX[v1] + shiftX
+            val valleyZ = vertZ[v1] + shiftZ
+            val rightMountX = vertX[v2] + shiftX
+            val rightMountZ = vertZ[v2] + shiftZ
+
+            val phiL = phiLeftDegArr[i]
+            val phiR = phiRightDegArr[i]
+            val foldF = foldFactorArr[i]
+            val stackD = stackDepthArr[i]
+
+            panels.add(
+                ZFoldPanelPose(
+                    spreadIndex = i,
+                    isRightHalf = false,
+                    valleyX = valleyX,
+                    valleyZ = valleyZ,
+                    mountainX = leftMountX,
+                    mountainZ = leftMountZ,
+                    centerX = (leftMountX + valleyX) * 0.5f,
+                    centerZ = (leftMountZ + valleyZ) * 0.5f,
+                    angleDeg = phiL,
+                    rotYDeg = -phiL,
+                    foldFactor = foldF,
+                    stackDepth = stackD
+                )
+            )
+            panels.add(
+                ZFoldPanelPose(
+                    spreadIndex = i,
+                    isRightHalf = true,
+                    valleyX = valleyX,
+                    valleyZ = valleyZ,
+                    mountainX = rightMountX,
+                    mountainZ = rightMountZ,
+                    centerX = (valleyX + rightMountX) * 0.5f,
+                    centerZ = (valleyZ + rightMountZ) * 0.5f,
+                    angleDeg = phiR,
+                    rotYDeg = -phiR,
+                    foldFactor = foldF,
+                    stackDepth = stackD
+                )
+            )
+        }
+
+        val nearestIdx = clampedPos.roundToInt().coerceIn(0, count - 1)
+        val activeMinX = vertX[nearestIdx * 2] + shiftX
+        val activeMaxX = vertX[nearestIdx * 2 + 2] + shiftX
+        val visStart = (nearestIdx - 6).coerceAtLeast(0)
+        val visEnd = (nearestIdx + 6).coerceAtMost(count - 1)
+        val chainMinX = vertX[visStart * 2] + shiftX
+        val chainMaxX = vertX[visEnd * 2 + 2] + shiftX
+
+        return ZFoldChainLayout(
+            leafW = leafW,
+            leafH = fm.spreadH,
+            centerY = fm.centerY,
+            panels = panels,
+            activeSpreadMinX = activeMinX,
+            activeSpreadMaxX = activeMaxX,
+            chainMinX = chainMinX,
+            chainMaxX = chainMaxX
+        )
+    }
 
     /**
      * Strictly unique, non-colliding Z depth for every card during Grid <-> Concertina morph.
@@ -832,16 +1038,17 @@ class Unified3DSceneController(
                 )
             }
 
-            val fm = computeFanSpreadMetrics()
-            val fanCenterX = computeFanSpreadCenterX(fanPageSpring.value)
+            val zLayout = computeZFoldChainLayout(fanPageSpring.value)
             val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
             val curId = pages.getOrNull(curIdx)?.id
             fanSpreadObb = if (curId != null) {
+                val activeCenterX = (zLayout.activeSpreadMinX + zLayout.activeSpreadMaxX) * 0.5f
+                val activeHalfW = ((zLayout.activeSpreadMaxX - zLayout.activeSpreadMinX) * 0.5f).coerceAtLeast(zLayout.leafW * 0.45f)
                 Obb3D(
                     id = curId,
                     index = curIdx,
-                    center = Float3(fanCenterX, fm.centerY, 0.05f),
-                    halfExtents = Float3(fm.spreadW * 0.52f, fm.spreadH * 0.52f, 0.35f)
+                    center = Float3(activeCenterX, zLayout.centerY, 0.05f),
+                    halfExtents = Float3(activeHalfW * 1.02f, zLayout.leafH * 0.52f, 0.45f)
                 )
             } else null
         }
@@ -868,7 +1075,7 @@ class Unified3DSceneController(
                         val hit = pickClosest(ray, shelfObbList) ?: return
                         val focusedIdx = shelfScroll.target.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
                         if (hit.index == focusedIdx) {
-                            openJournal(hit.id, preferGrid = true)
+                            openJournal(hit.id, preferGrid = false)
                         } else {
                             shelfScroll.target = hit.index.toFloat()
                         }
@@ -892,19 +1099,21 @@ class Unified3DSceneController(
                     if (Math3D.rayIntersectsBox(ray, box) != null) {
                         zoomIntoPage(box.id)
                     } else if (pages.size > 1 && abs(ray.dir.z) > 1e-5f) {
-                        // Tapping the fanned left or right accordion wings smoothly flips to the adjacent page
-                        val fm = computeFanSpreadMetrics()
-                        val fanCenterX = computeFanSpreadCenterX(fanPageSpring.value)
+                        // Tapping the folded left or right Z-fold bellows smoothly glides to the adjacent spread
+                        val zLayout = computeZFoldChainLayout(fanPageSpring.value)
                         val tPlane = -ray.origin.z / ray.dir.z
                         if (tPlane > 0f) {
                             val wx = ray.origin.x + ray.dir.x * tPlane
                             val wy = ray.origin.y + ray.dir.y * tPlane
-                            val relX = wx - fanCenterX
-                            if (abs(wy - fm.centerY) <= fm.spreadH * 0.56f && abs(relX) <= fm.spreadW * 1.15f) {
+                            val wingPad = zLayout.leafW * 0.35f
+                            if (abs(wy - zLayout.centerY) <= zLayout.leafH * 0.56f &&
+                                wx >= zLayout.chainMinX - wingPad &&
+                                wx <= zLayout.chainMaxX + wingPad
+                            ) {
                                 val curIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
                                 val nextIdx = when {
-                                    relX < -fm.spreadW * 0.50f -> (curIdx - 1).coerceAtLeast(0)
-                                    relX > fm.spreadW * 0.50f -> (curIdx + 1).coerceAtMost(pages.lastIndex)
+                                    wx < zLayout.activeSpreadMinX -> (curIdx - 1).coerceAtLeast(0)
+                                    wx > zLayout.activeSpreadMaxX -> (curIdx + 1).coerceAtMost(pages.lastIndex)
                                     else -> curIdx
                                 }
                                 if (nextIdx != curIdx) {
@@ -1084,12 +1293,10 @@ class Unified3DSceneController(
                 SceneMode.FAN_SPREAD -> {
                     val fm = computeFanSpreadMetrics()
                     val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
-                    // 1:1 Direct absolute finger-position mapping across the spread width!
-                    // Moving finger from right edge to left edge maps cleanly 0 -> 1 (0° -> 180°),
-                    // and reversing finger direction immediately uncurls the page back 1:1!
-                    val spreadSpanPx = (fm.spreadW / visW.coerceAtLeast(0.1f)) * viewportW * 0.85f
-                    val totalDeltaPages = (-(curScreenX - dragStartScreenX) / spreadSpanPx.coerceAtLeast(120f))
-                        .coerceIn(-1.02f, 1.02f)
+                    // 1:1 Direct horizontal Z-fold strip tracking: dragging left folds spread i into left bellows
+                    // while smoothly unfolding spread i+1 from right bellows (supports continuous multi-spread glide).
+                    val spreadSpanPx = (fm.spreadW / visW.coerceAtLeast(0.1f)) * viewportW * 0.82f
+                    val totalDeltaPages = -(curScreenX - dragStartScreenX) / spreadSpanPx.coerceAtLeast(120f)
                     val next = (dragStartFanPos + totalDeltaPages).coerceIn(0f, maxPage)
                     val stepDelta = next - fanPageSpring.value
                     smoothedDragOmega = smoothedDragOmega * 0.65f + (stepDelta * 55f) * 0.35f
@@ -1183,7 +1390,7 @@ class Unified3DSceneController(
                     if (delta > 0f) {
                         val p = (pinchStartOpen + delta * 1.1f).coerceIn(0f, 1f)
                         bookOpenSpring.snapTo(p)
-                        gridFanSpring.snapTo(1f)
+                        gridFanSpring.snapTo(0f)
                         activeJournalId = focusedJournal()?.id
                     }
                 }
@@ -1227,7 +1434,7 @@ class Unified3DSceneController(
                 SceneMode.SHELF -> {
                     val jId = focusedJournal()?.id
                     if (bookOpenSpring.value > 0.34f && jId != null) {
-                        openJournal(jId, preferGrid = true)
+                        openJournal(jId, preferGrid = false)
                     } else {
                         launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
                     }
@@ -1336,5 +1543,10 @@ class Unified3DSceneController(
     companion object {
         const val BOOK_OPEN_DURATION_SEC: Float = 0.76f
         const val BOOK_CLOSE_DURATION_SEC: Float = 0.72f
+        const val Z_FOLD_OPEN_DEG: Float = 2.8f
+        const val Z_FOLD_LANDSCAPE_FRONT_DEG: Float = 71.0f
+        const val Z_FOLD_LANDSCAPE_BACK_DEG: Float = 100.5f
+        const val Z_FOLD_PORTRAIT_FRONT_DEG: Float = 73.5f
+        const val Z_FOLD_PORTRAIT_BACK_DEG: Float = 100.0f
     }
 }
