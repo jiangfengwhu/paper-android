@@ -388,10 +388,10 @@ class Paper3DTextureView(
         }
 
         // 3. Render Open Pages in Unified 3D Space with ZERO dual-renderer crossfade flash!
-        //    - Pure Interactive 3D Arched Fan Book activates seamlessly at exact 0px alignment (openP >= 0.985 && gridFan <= 0.008)
-        //    - Otherwise ONE single set of unified 3D page entities morphs continuously across Book-Dealing [0.44..1.0] <-> Grid <-> Arched Fan!
+        //    - Pure Interactive 3D Stepped Concertina Fan activates seamlessly at exact 0px alignment (openP >= 0.985 && gridFan <= 0.008)
+        //    - Otherwise ONE single set of unified 3D page entities morphs continuously across Book-Dealing [0.44..1.0] <-> Grid <-> Stepped Fan!
         if (openP >= 0.985f && gridFan <= 0.008f) {
-            drawArchedFanBook(alpha = 1f)
+            drawSteppedFanBook(alpha = 1f)
         } else if (openP >= 0.44f) {
             drawUnifiedMorphingPages(openP, gridFan)
         }
@@ -775,8 +775,8 @@ class Paper3DTextureView(
         val bookOriginH = bookH * 0.96f
 
         val dealMaster = ((openP - 0.44f) / 0.56f).coerceIn(0f, 1f)
-        val archLayout = controller.computeArchedFanLayout(controller.fanPageSpring.value)
-        val fanCenterX = controller.computeFanSpreadCenterX(controller.fanPageSpring.value)
+        val fanLayout = controller.computeSteppedFanLayout(controller.fanPageSpring.value)
+        val fanCenterX = fanLayout.fanCenterX
 
         class MorphCardItem(
             val index: Int,
@@ -810,10 +810,10 @@ class Paper3DTextureView(
             // Frustum cull far offscreen grid cards only when settled in pure Grid
             if (!isDragCard && gridFan > 0.98f && openP > 0.98f && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) continue
 
-            // --- A. Compute exact 3D Arched Fan target pose for spread `i` (1:1 aligned with drawArchedFanBook!) ---
+            // --- A. Compute exact 3D Stepped Concertina Fan target pose for spread `i` (1:1 aligned with drawSteppedFanBook!) ---
             val deltaFromFocus = i - focusIdx
-            val leftLeaf = archLayout.leaves.getOrNull(i)
-            val rightLeaf = archLayout.leaves.getOrNull(i + 1)
+            val leftLeaf = fanLayout.leaves.getOrNull(i)
+            val rightLeaf = fanLayout.leaves.getOrNull(i + 1)
             val fanTargetX: Float
             val fanTargetY: Float = fm.centerY
             val fanTargetZ: Float
@@ -838,8 +838,8 @@ class Paper3DTextureView(
                 deltaFromFocus in -6..-1 && leftLeaf != null -> {
                     fanTargetX = leftLeaf.centerX
                     fanTargetZ = leftLeaf.centerZ
-                    fanTargetW = fm.leafW
-                    fanTargetH = fm.spreadH
+                    fanTargetW = fm.leafW * leftLeaf.scale
+                    fanTargetH = fm.spreadH * leftLeaf.scale
                     fanTargetRotY = 180f - leftLeaf.thetaDeg
                     fanTargetAlpha = 1f
                     fanUvRect = LEFT_HALF_UV
@@ -848,16 +848,16 @@ class Paper3DTextureView(
                 deltaFromFocus in 1..6 && rightLeaf != null -> {
                     fanTargetX = rightLeaf.centerX
                     fanTargetZ = rightLeaf.centerZ
-                    fanTargetW = fm.leafW
-                    fanTargetH = fm.spreadH
-                    fanTargetRotY = -rightLeaf.thetaDeg
+                    fanTargetW = fm.leafW * rightLeaf.scale
+                    fanTargetH = fm.spreadH * rightLeaf.scale
+                    fanTargetRotY = rightLeaf.rotYDeg
                     fanTargetAlpha = 1f
                     fanUvRect = RIGHT_HALF_UV
                     fanLeftRound = 0.0f
                 }
                 else -> {
                     fanTargetX = fanCenterX
-                    fanTargetZ = archLayout.deskZ - 0.16f - (abs(deltaFromFocus).coerceAtMost(8) * 0.025f)
+                    fanTargetZ = fanLayout.deskZ - 0.16f - (abs(deltaFromFocus).coerceAtMost(8) * 0.025f)
                     fanTargetW = fm.spreadW * 0.62f
                     fanTargetH = fm.spreadH * 0.62f
                     fanTargetRotY = 0f
@@ -1081,21 +1081,22 @@ class Paper3DTextureView(
     }
 
     /**
-     * Renders Paper's True 3D Arched Fan Book:
-     * - First leaf (`k = 0`) rests flat on the left desk (`theta ≈ 179.5°`) and last leaf (`k = N`) rests
-     *   flat on the right desk (`theta ≈ 0.5°`); all leaves form a monotonic 3D arch toward `+Z`.
-     * - The focused spread opens to a wide angle (`~153°–179°`) while non-focused wings cascade smoothly
-     *   outward and downward to the desk with crisp thick cardstock side rims and subtle contact shadows.
-     * - Flipping transfers the large opening angle continuously to the adjacent spread as the turning leaf
-     *   sweeps smoothly through the 3D arch (`90°` at midpoint) without lifting the first/last leaves off the desk.
+     * Renders original iOS Paper's True 3D Stepped Concertina Fan Book:
+     * - Active spread is centered facing the camera with a natural shallow V-fold (~165° interior angle)
+     *   and soft central spine gutter shadow (zero rigid 1px line).
+     * - Left & right wings face mostly toward the camera (gentle 5.5°..14° outward yaw), stepping horizontally
+     *   (`dx`), receding in depth (`-Z`), and tapering gently in scale so each rounded cardstock leaf exposes
+     *   ~10%–14% of its artwork with soft inter-card contact shadows.
+     * - Flipping pivots the turning leaf smoothly around the central spine (7.5° -> 90° -> 172.5°), revealing
+     *   its back face past 90° while both wing groups glide continuously by 1 step with zero jump or Z-fighting.
      * - Exact edge-to-edge Canvas entry zoom morphing cleanly to full screen with zero overshoot!
      */
-    private fun drawArchedFanBook(alpha: Float) {
+    private fun drawSteppedFanBook(alpha: Float) {
         val pages = controller.pages
         if (pages.isEmpty() || alpha <= 0.01f) return
 
         val fanPos = controller.fanPageSpring.value.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
-        val layout = controller.computeArchedFanLayout(fanPos)
+        val layout = controller.computeSteppedFanLayout(fanPos)
         if (layout.leaves.isEmpty()) return
 
         val baseIdx = floor(fanPos).toInt().coerceIn(0, pages.lastIndex)
@@ -1109,16 +1110,16 @@ class Paper3DTextureView(
         val leafW = layout.leafW
         val leafH = layout.leafH
         val cy = layout.centerY
-        val cardDepth = 0.022f
+        val cardDepth = 0.016f
 
-        // 1. Soft Studio Desk Shadow grounded beneath the entire arched book silhouette
+        // 1. Soft Studio Desk Shadow grounded beneath the entire stepped fan book silhouette
         if (bgFade > 0.01f) {
             val shadowCenterX = (layout.bookMinX + layout.bookMaxX) * 0.5f
-            val shadowW = ((layout.bookMaxX - layout.bookMinX) * 1.05f).coerceAtLeast(leafW * 2.10f)
+            val shadowW = ((layout.bookMaxX - layout.bookMinX) * 1.04f).coerceAtLeast(leafW * 2.08f)
             drawSoftShadow(
                 cx = shadowCenterX,
                 cy = cy - 0.11f,
-                cz = layout.deskZ - 0.16f,
+                cz = layout.deskZ - 0.18f,
                 w = shadowW,
                 h = leafH * 0.99f,
                 alpha = 0.36f * alpha * bgFade,
@@ -1164,19 +1165,13 @@ class Paper3DTextureView(
             return
         }
 
-        // Enable back-face culling + depth buffer so every watertight 3D arched leaf composes cleanly!
+        // Enable back-face culling + depth buffer so every watertight 3D leaf composes cleanly!
         GLES30.glEnable(GLES30.GL_CULL_FACE)
         GLES30.glCullFace(GLES30.GL_BACK)
 
-        fun gutterStrengthForGap(gapDeg: Float): Float {
-            // Wide focused spread (~153°..179°) gets gentle natural gutter AO; narrow wing gaps (~3°..15°) deepen crease AO
-            val closedFactor = (1f - ((gapDeg - 8f) / 145f).coerceIn(0f, 1f))
-            return Math3D.lerp(0.38f, 1.06f, closedFactor)
-        }
-
-        fun drawArchedLeaf(leaf: Unified3DSceneController.ArchedFanLeafPose) {
+        fun drawSteppedLeaf(leaf: Unified3DSceneController.SteppedFanLeafPose) {
             val s = leaf.stackDepth
-            val edgeFade = if (s > 5.8f) (1f - (s - 5.8f) / 1.2f).coerceIn(0f, 1f) else 1f
+            val edgeFade = if (s > 5.8f) (1f - (s - 5.8f) / 1.0f).coerceIn(0f, 1f) else 1f
             val finalA = alpha * edgeFade
             if (finalA <= 0.01f) return
 
@@ -1186,20 +1181,27 @@ class Paper3DTextureView(
             val frontTex = if (frontPage != null) lodTextures.getPageTexture(frontPage, requestHighRes = highRes) else lodTextures.whiteFallbackTex
             val backTex = if (backPage != null) lodTextures.getPageTexture(backPage, requestHighRes = highRes) else lodTextures.whiteFallbackTex
 
-            val stackShade = (1f - (s - 0.5f).coerceAtLeast(0f) * 0.026f).coerceIn(0.78f, 1f)
-            val wingShadowStrength = Math3D.smoothStep(0.30f, 1.05f, s) * 0.88f
+            val stackShade = (1f - s * 0.024f).coerceIn(0.82f, 1f)
+            // Soft inter-card contact shadow on stepped wing cards so each overlapping rounded edge reads crisply
+            val wingShadowStrength = Math3D.smoothStep(0.35f, 1.0f, s) * 0.82f
+            // Soft gutter crease shadow on active spread & turning leaf (gentle, never a harsh 1px line)
+            val activeGutter = if (leaf.isTurningLeaf) {
+                0.38f + 0.16f * sin(Math.toRadians(leaf.thetaDeg.toDouble())).toFloat().coerceIn(0f, 1f)
+            } else {
+                Math3D.lerp(0.42f, 0.22f, (s / 2.0f).coerceIn(0f, 1f))
+            }
 
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, leaf.hingeX, cy, leaf.hingeZ)
             if (abs(leaf.rotYDeg) > 0.01f) {
                 Matrix.rotateM(modelMatrix, 0, leaf.rotYDeg, 0f, 1f, 0f)
             }
-            Matrix.scaleM(modelMatrix, 0, leafW, leafH, cardDepth)
+            Matrix.scaleM(modelMatrix, 0, leafW * leaf.scale, leafH * leaf.scale, cardDepth)
 
             if (finalA < 0.99f) GLES30.glDepthMask(false)
 
-            // 1. Front face (visible when theta < 90°: Spread k-1 Right Page, or warm cream outer backing for leaf 0)
-            val frontGutter = if (frontPage != null) gutterStrengthForGap(leaf.frontGapDeg) else 0.25f
+            // 1. Front face (visible on right side / < 90°: Spread k-1 Right Page)
+            val frontGutter = if (frontPage != null) activeGutter else 0.20f
             val frontTintR = if (frontPage != null) stackShade else stackShade * 0.96f
             val frontTintG = if (frontPage != null) stackShade else stackShade * 0.95f
             val frontTintB = if (frontPage != null) stackShade else stackShade * 0.93f
@@ -1220,8 +1222,8 @@ class Paper3DTextureView(
                 wingShadow = wingShadowStrength
             )
 
-            // 2. Back face (visible when theta > 90°: Spread k Left Page, or warm cream outer backing for leaf N)
-            val backGutter = if (backPage != null) gutterStrengthForGap(leaf.backGapDeg) else 0.25f
+            // 2. Back face (visible on left side / > 90°: Spread k Left Page)
+            val backGutter = if (backPage != null) activeGutter else 0.20f
             val backTintR = if (backPage != null) stackShade else stackShade * 0.96f
             val backTintG = if (backPage != null) stackShade else stackShade * 0.95f
             val backTintB = if (backPage != null) stackShade else stackShade * 0.93f
@@ -1242,8 +1244,8 @@ class Paper3DTextureView(
                 wingShadow = wingShadowStrength
             )
 
-            // 3. Solid 3D thick white cardstock side rim (crisp bright edge separating every arched wing & turning leaf!)
-            val rimBright = (0.99f - s * 0.014f).coerceIn(0.86f, 0.99f)
+            // 3. Crisp 3D rounded cardstock outer rim separating every stepped wing card & turning leaf
+            val rimBright = (0.99f - s * 0.015f).coerceIn(0.86f, 0.99f)
             drawStudioMesh(
                 meshDraw = { rightThickCard.drawSideRim() },
                 frontTex = lodTextures.whiteFallbackTex,
@@ -1263,26 +1265,26 @@ class Paper3DTextureView(
             if (finalA < 0.99f) GLES30.glDepthMask(true)
         }
 
-        // Draw outer arched wing leaves from bottom (desk) upward first, then the active focused/turning leaves on top
+        // Draw outer stepped wing leaves from back-to-front first, then active/adjacent leaves, then turning leaf last
         val leafCount = layout.leaves.size
         val minVisLeaf = (baseIdx - 7).coerceAtLeast(0)
         val maxVisLeaf = (nextIdx + 8).coerceAtMost(leafCount - 1)
 
         for (k in minVisLeaf until baseIdx) {
-            drawArchedLeaf(layout.leaves[k])
+            drawSteppedLeaf(layout.leaves[k])
         }
         for (k in maxVisLeaf downTo (nextIdx + 2).coerceAtMost(leafCount - 1)) {
             if (k > nextIdx + 1) {
-                drawArchedLeaf(layout.leaves[k])
+                drawSteppedLeaf(layout.leaves[k])
             }
         }
-        // Active spread leaves & turning leaf
-        drawArchedLeaf(layout.leaves[baseIdx])
+        // Active spread leaves & turning leaf on top
+        drawSteppedLeaf(layout.leaves[baseIdx])
         if (nextIdx + 1 < leafCount && nextIdx != baseIdx) {
-            drawArchedLeaf(layout.leaves[nextIdx + 1])
+            drawSteppedLeaf(layout.leaves[nextIdx + 1])
         }
         if (baseIdx + 1 < leafCount) {
-            drawArchedLeaf(layout.leaves[baseIdx + 1])
+            drawSteppedLeaf(layout.leaves[baseIdx + 1])
         }
 
         GLES30.glDisable(GLES30.GL_CULL_FACE)

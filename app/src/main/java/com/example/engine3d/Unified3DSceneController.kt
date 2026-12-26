@@ -585,38 +585,44 @@ class Unified3DSceneController(
     )
 
     /**
-     * Exact world-space pose of one rigid cardstock leaf `k` in the 3D Arched Fan Book.
-     * For `N` spreads (`pages.size == N`), there are `N + 1` leaves (`leafIndex = 0..N`):
-     * - Leaf 0 rests flat on the left desk (`thetaDeg ≈ 179.5°`); its back face displays Spread 0 Left.
-     * - Leaf N rests flat on the right desk (`thetaDeg ≈ 0.5°`); its front face displays Spread N-1 Right.
-     * - Interior leaf `k` (`1..N-1`) carries Spread `k-1` Right on its front face and Spread `k` Left on its back face.
-     * - All leaf angles decrease strictly monotonically (`theta_0 > theta_1 > ... > theta_N`), arching toward `+Z`.
+     * Exact world-space pose of one rigid cardstock leaf `k` in the 3D Stepped Concertina Fan Book
+     * (faithful to original iOS Paper):
+     * - For `N` spreads (`pages.size == N`), there are `N + 1` leaves (`leafIndex = 0..N`).
+     * - Active spread (`u = k - (fanPos + 0.5f)` in `[-0.5, +0.5]`): centered, facing the camera with a
+     *   symmetric shallow V-fold (`165°` interior angle, `±7.5°` per half).
+     * - Turning leaf (`u` in `(-0.5, +0.5)`): pivots smoothly around the central spine (`7.5° -> 90° -> 172.5°`),
+     *   revealing the next spread's left page on its back face past `90°`.
+     * - Left & right wings (`|u| > 0.5`): face mostly toward the camera with a gentle outward tilt (`5.5°..14°`),
+     *   stepping outward horizontally (`dx`), receding in depth (`-Z`), and tapering gently in scale so each
+     *   rounded card exposes `~10%–14%` of its width.
      */
-    data class ArchedFanLeafPose(
+    data class SteppedFanLeafPose(
         val leafIndex: Int,
         val thetaDeg: Float,
         val rotYDeg: Float,
+        val outwardYawDeg: Float,
         val hingeX: Float,
         val hingeZ: Float,
         val tipX: Float,
         val tipZ: Float,
         val centerX: Float,
         val centerZ: Float,
+        val scale: Float,
         val stackDepth: Float,
+        val wingSide: Int,
         val frontSpreadIndex: Int,
         val backSpreadIndex: Int,
-        val frontGapDeg: Float,
-        val backGapDeg: Float,
         val isTurningLeaf: Boolean
     )
 
-    data class ArchedFanLayout(
+    data class SteppedFanLayout(
         val leafW: Float,
         val leafH: Float,
         val centerY: Float,
         val deskZ: Float,
-        val leaves: List<ArchedFanLeafPose>,
-        val gapAnglesDeg: FloatArray,
+        val fanCenterX: Float,
+        val activeInteriorAngleDeg: Float,
+        val leaves: List<SteppedFanLeafPose>,
         val activeSpreadMinX: Float,
         val activeSpreadMaxX: Float,
         val bookMinX: Float,
@@ -724,10 +730,10 @@ class Unified3DSceneController(
         val centerY = (topSafeY + bottomSafeY) * 0.5f
 
         val aspect = if (isLandscape) 1.46f else 1.40f
-        // Reserve generous horizontal breathing room for the 6-layer stepped accordion wing stack while keeping
-        // the Landscape concertina spread commanding & full-bleed inside the safe band!
-        val maxW = if (isLandscape) visW * 0.60f else visW * 0.66f
-        val maxH = if (isLandscape) safeH * 0.96f else safeH * 0.78f
+        // Reserve generous horizontal breathing room for the 6-layer stepped concertina wing stack while keeping
+        // the Landscape spread commanding inside the safe band with headroom for the 90° turning leaf!
+        val maxW = if (isLandscape) visW * 0.58f else visW * 0.65f
+        val maxH = if (isLandscape) safeH * 0.92f else safeH * 0.78f
         val spreadW = min(maxW, maxH * aspect)
         val spreadH = spreadW / aspect
         return FanSpreadMetrics(
@@ -739,39 +745,66 @@ class Unified3DSceneController(
     }
 
     /**
-     * Horizontal advance per stepped wing layer in the 3D Arched Fan Book spine bed.
+     * Horizontal advance per stepped wing layer in the 3D Stepped Concertina Fan.
      */
     fun computeFanWingStepX(leafW: Float): Float {
         val ratio = if (isLandscapeViewport()) {
-            ARCH_WING_STEP_LANDSCAPE_RATIO
+            FAN_WING_STEP_LANDSCAPE_RATIO
         } else {
-            ARCH_WING_STEP_PORTRAIT_RATIO
+            FAN_WING_STEP_PORTRAIT_RATIO
         }
         return leafW * ratio
     }
 
+    private fun computeWingHingeOffsetX(wingDepth: Float, wingStepX: Float): Float {
+        // Keep hinge pinned at the central spine for wingDepth <= 0.5 so the outgoing left leaf (frac <= 0.5)
+        // and incoming right leaf (frac >= 0.5) always meet the turning leaf airtight with zero spine crack.
+        if (wingDepth <= 0.5f) return 0f
+        if (wingDepth < 1.0f) {
+            return wingStepX * Math3D.smoothStep(0.5f, 1.0f, wingDepth)
+        }
+        val d = wingDepth.coerceAtMost(7.2f)
+        val extra = d - 1.0f
+        return wingStepX * (d - 0.018f * extra * extra)
+    }
+
+    private fun computeWingScale(wingDepth: Float): Float {
+        val d = wingDepth.coerceIn(0f, 7.2f)
+        return (1f - d * FAN_WING_SCALE_DECAY).coerceAtLeast(0.86f)
+    }
+
+    private fun computeRightWingThetaDeg(wingDepth: Float): Float {
+        // Transitions smoothly from +FAN_ACTIVE_HALF_V_DEG (shallow inward V at d=0)
+        // to -FAN_WING_MIN_OUTWARD_YAW_DEG (at d=1) and gently to -FAN_WING_MAX_OUTWARD_YAW_DEG (at d=6).
+        if (wingDepth <= 0f) return FAN_ACTIVE_HALF_V_DEG
+        if (wingDepth <= 1f) {
+            return Math3D.lerp(
+                FAN_ACTIVE_HALF_V_DEG,
+                -FAN_WING_MIN_OUTWARD_YAW_DEG,
+                Math3D.smoothStep(0f, 1f, wingDepth)
+            )
+        }
+        val outerT = ((wingDepth - 1f) / 5.0f).coerceIn(0f, 1f)
+        return Math3D.lerp(-FAN_WING_MIN_OUTWARD_YAW_DEG, -FAN_WING_MAX_OUTWARD_YAW_DEG, outerT)
+    }
+
     /**
-     * Computes the exact, mathematically continuous 3D Arched Fan Book layout for all `N + 1` leaves
-     * at continuous `fanPos` in `[0, N - 1]`:
-     * - First leaf (`k = 0`) is always flat on the left desk (`theta ≈ 179.5°`).
-     * - Last leaf (`k = N`) is always flat on the right desk (`theta ≈ 0.5°`).
-     * - Every inter-leaf gap `g` has opening angle `gapAnglesDeg[g] = baseWingGap + focusWeight(g, fanPos) * focusExtra`,
-     *   summing identically to `ARCH_MAX_THETA_DEG - ARCH_MIN_THETA_DEG`.
-     * - At integer `fanPos = i`, the focused spread `i` opens wide (`~153°–179°`) while non-focused wings
-     *   cascade cleanly down to the desk; sliding `fanPos` from `i` to `i + 1` smoothly transfers the large
-     *   opening angle from spread `i` to spread `i + 1` with leaf `i + 1` sweeping through the 3D arch (`~90°` at midpoint).
+     * Computes the exact, mathematically continuous iOS Paper Stepped Concertina Fan layout for all `N + 1` leaves
+     * at continuous `fanPos` in `[0, N - 1]`.
      */
-    fun computeArchedFanLayout(fanPos: Float = fanPageSpring.value): ArchedFanLayout {
+    fun computeSteppedFanLayout(fanPos: Float = fanPageSpring.value): SteppedFanLayout {
         val fm = computeFanSpreadMetrics()
         val count = pages.size
+        val interiorAngle = 180f - 2f * FAN_ACTIVE_HALF_V_DEG
         if (count == 0) {
-            return ArchedFanLayout(
+            return SteppedFanLayout(
                 leafW = fm.leafW,
                 leafH = fm.spreadH,
                 centerY = fm.centerY,
                 deskZ = 0f,
+                fanCenterX = 0f,
+                activeInteriorAngleDeg = interiorAngle,
                 leaves = emptyList(),
-                gapAnglesDeg = FloatArray(0),
                 activeSpreadMinX = -fm.leafW,
                 activeSpreadMaxX = fm.leafW,
                 bookMinX = -fm.leafW,
@@ -784,93 +817,92 @@ class Unified3DSceneController(
         val baseIdx = floor(clampedPos).toInt().coerceIn(0, count - 1)
         val nextIdx = (baseIdx + 1).coerceAtMost(count - 1)
         val frac = (clampedPos - baseIdx).coerceIn(0f, 1f)
-
-        val totalSpanDeg = ARCH_MAX_THETA_DEG - ARCH_MIN_THETA_DEG
-        val baseWingGapDeg = if (count <= 1) {
-            0f
-        } else {
-            min(ARCH_BASE_WING_GAP_DEG, ARCH_MAX_TOTAL_WING_DEG / (count - 1).toFloat())
-        }
-        val focusExtraDeg = (totalSpanDeg - count * baseWingGapDeg).coerceAtLeast(0f)
-
-        // Distribute the large opening angle across the active spread(s) so sum(gapAnglesDeg) == totalSpanDeg exactly.
-        val gapAnglesDeg = FloatArray(count) { baseWingGapDeg }
-        if (baseIdx == nextIdx) {
-            gapAnglesDeg[baseIdx] += focusExtraDeg
-        } else {
-            gapAnglesDeg[baseIdx] += focusExtraDeg * (1f - frac)
-            gapAnglesDeg[nextIdx] += focusExtraDeg * frac
-        }
-
         val leafCount = count + 1
-        val thetaArr = FloatArray(leafCount)
-        thetaArr[0] = ARCH_MAX_THETA_DEG
-        var runningTheta = ARCH_MAX_THETA_DEG
-        for (g in 0 until count) {
-            runningTheta -= gapAnglesDeg[g]
-            thetaArr[g + 1] = runningTheta
-        }
-        // Pin final leaf identically to right desk plane to avoid floating-point drift
-        thetaArr[leafCount - 1] = ARCH_MIN_THETA_DEG
 
         val fanCenterX = computeFanSpreadCenterX(clampedPos)
         val wingStepX = computeFanWingStepX(leafW)
-        val stackStepZ = ARCH_WING_STEP_Z
+        val wingStepZ = leafW * FAN_WING_STEP_Z_RATIO
         val activeMidLeaf = clampedPos + 0.5f
-        // Gentle backward recess at mid-turn (0 at integer rest) keeps the 90° turning leaf dramatically 3D without clipping top/bottom HUD
-        val midTurnRecessZ = -leafW * 0.28f * kotlin.math.sin(frac * PI.toFloat()).coerceIn(0f, 1f)
+        // Gentle backward recess at mid-turn keeps the 90° turning leaf dramatically 3D without clipping HUDs
+        val turnArc = kotlin.math.sin(frac * PI.toFloat()).coerceIn(0f, 1f)
+        val midTurnRecessZ = -leafW * 0.40f * turnArc
 
-        fun wingExtentX(depth: Float): Float {
-            val d = depth.coerceIn(0f, 7.2f)
-            return wingStepX * 1.12f * (d - 0.042f * d * d)
-        }
-
-        val leaves = ArrayList<ArchedFanLeafPose>(leafCount)
+        val leaves = ArrayList<SteppedFanLeafPose>(leafCount)
         var minHingeZ = midTurnRecessZ
+
         for (k in 0 until leafCount) {
-            val thetaDeg = thetaArr[k]
-            val thetaRad = Math.toRadians(thetaDeg.toDouble())
-            val signedFromMid = k.toFloat() - activeMidLeaf
-            val wingDepth = (abs(signedFromMid) - 0.5f).coerceAtLeast(0f)
-            // Keep both focused leaves AND the active turning leaf airtight at fanCenterX (zero dark spine crack at frac=0.5!)
-            val hingeSpreadDepth = (abs(signedFromMid) - 1.0f).coerceAtLeast(0f)
-            val sideSign = when {
-                signedFromMid < -0.001f -> -1f
-                signedFromMid > 0.001f -> 1f
-                else -> 0f
+            val u = k.toFloat() - activeMidLeaf
+            val wingDepth: Float
+            val wingSide: Int
+            val hingeX: Float
+            val hingeZ: Float
+            val scale: Float
+            val thetaDeg: Float
+            val outwardYawDeg: Float
+            val isTurning = baseIdx != nextIdx && k == baseIdx + 1 && frac > 0.002f && frac < 0.998f
+
+            when {
+                u >= -0.5f && u <= 0.5f -> {
+                    wingDepth = 0f
+                    wingSide = 0
+                    hingeX = fanCenterX
+                    // Subtle +0.004f forward clearance on turning leaf guarantees zero spine Z-fighting at frac ≈ 0 or 1
+                    hingeZ = midTurnRecessZ + (if (isTurning) 0.004f * turnArc else 0f)
+                    scale = 1f
+                    val tTurn = (0.5f - u).coerceIn(0f, 1f)
+                    thetaDeg = Math3D.lerp(FAN_ACTIVE_HALF_V_DEG, 180f - FAN_ACTIVE_HALF_V_DEG, tTurn)
+                    outwardYawDeg = 0f
+                }
+                u > 0.5f -> {
+                    wingDepth = u - 0.5f
+                    wingSide = 1
+                    hingeX = fanCenterX + computeWingHingeOffsetX(wingDepth, wingStepX)
+                    hingeZ = midTurnRecessZ - wingDepth.coerceAtMost(7.5f) * wingStepZ
+                    scale = computeWingScale(wingDepth)
+                    thetaDeg = computeRightWingThetaDeg(wingDepth)
+                    outwardYawDeg = (-thetaDeg).coerceAtLeast(0f)
+                }
+                else -> {
+                    wingDepth = -u - 0.5f
+                    wingSide = -1
+                    hingeX = fanCenterX - computeWingHingeOffsetX(wingDepth, wingStepX)
+                    hingeZ = midTurnRecessZ - wingDepth.coerceAtMost(7.5f) * wingStepZ
+                    scale = computeWingScale(wingDepth)
+                    val rightTheta = computeRightWingThetaDeg(wingDepth)
+                    thetaDeg = 180f - rightTheta
+                    outwardYawDeg = (-rightTheta).coerceAtLeast(0f)
+                }
             }
 
-            val hingeX = fanCenterX + sideSign * wingExtentX(hingeSpreadDepth)
-            val hingeZ = midTurnRecessZ - wingDepth.coerceAtMost(7.5f) * stackStepZ
             if (hingeZ < minHingeZ) minHingeZ = hingeZ
 
-            val dx = (leafW * kotlin.math.cos(thetaRad)).toFloat()
-            val dz = (leafW * kotlin.math.sin(thetaRad)).toFloat()
+            val scaledLeafW = leafW * scale
+            val thetaRad = Math.toRadians(thetaDeg.toDouble())
+            val dx = (scaledLeafW * kotlin.math.cos(thetaRad)).toFloat()
+            val dz = (scaledLeafW * kotlin.math.sin(thetaRad)).toFloat()
             val tipX = hingeX + dx
             val tipZ = hingeZ + dz
 
             val frontSpreadIdx = if (k > 0) k - 1 else -1
             val backSpreadIdx = if (k < count) k else -1
-            val frontGap = if (k > 0) gapAnglesDeg[k - 1] else 0f
-            val backGap = if (k < count) gapAnglesDeg[k] else 0f
-            val isTurning = baseIdx != nextIdx && k == baseIdx + 1 && frac > 0.002f && frac < 0.998f
 
             leaves.add(
-                ArchedFanLeafPose(
+                SteppedFanLeafPose(
                     leafIndex = k,
                     thetaDeg = thetaDeg,
                     rotYDeg = -thetaDeg,
+                    outwardYawDeg = outwardYawDeg,
                     hingeX = hingeX,
                     hingeZ = hingeZ,
                     tipX = tipX,
                     tipZ = tipZ,
                     centerX = hingeX + dx * 0.5f,
                     centerZ = hingeZ + dz * 0.5f,
+                    scale = scale,
                     stackDepth = wingDepth,
+                    wingSide = wingSide,
                     frontSpreadIndex = frontSpreadIdx,
                     backSpreadIndex = backSpreadIdx,
-                    frontGapDeg = frontGap,
-                    backGapDeg = backGap,
                     isTurningLeaf = isTurning
                 )
             )
@@ -892,13 +924,14 @@ class Unified3DSceneController(
             bookMaxX = max(bookMaxX, max(l.hingeX, l.tipX))
         }
 
-        return ArchedFanLayout(
+        return SteppedFanLayout(
             leafW = leafW,
             leafH = fm.spreadH,
             centerY = fm.centerY,
             deskZ = minHingeZ,
+            fanCenterX = fanCenterX,
+            activeInteriorAngleDeg = interiorAngle,
             leaves = leaves,
-            gapAnglesDeg = gapAnglesDeg,
             activeSpreadMinX = activeMinX,
             activeSpreadMaxX = activeMaxX,
             bookMinX = bookMinX,
@@ -1032,19 +1065,19 @@ class Unified3DSceneController(
                 )
             }
 
-            val archLayout = computeArchedFanLayout(fanPageSpring.value)
+            val fanLayout = computeSteppedFanLayout(fanPageSpring.value)
             val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
             val curId = pages.getOrNull(curIdx)?.id
-            fanSpreadObb = if (curId != null && archLayout.leaves.size > curIdx + 1) {
-                val activeCenterX = (archLayout.activeSpreadMinX + archLayout.activeSpreadMaxX) * 0.5f
-                val activeHalfW = ((archLayout.activeSpreadMaxX - archLayout.activeSpreadMinX) * 0.5f)
-                    .coerceAtLeast(archLayout.leafW * 0.45f)
-                val activeZ = (archLayout.leaves[curIdx].centerZ + archLayout.leaves[curIdx + 1].centerZ) * 0.5f
+            fanSpreadObb = if (curId != null && fanLayout.leaves.size > curIdx + 1) {
+                val activeCenterX = (fanLayout.activeSpreadMinX + fanLayout.activeSpreadMaxX) * 0.5f
+                val activeHalfW = ((fanLayout.activeSpreadMaxX - fanLayout.activeSpreadMinX) * 0.5f)
+                    .coerceAtLeast(fanLayout.leafW * 0.45f)
+                val activeZ = (fanLayout.leaves[curIdx].centerZ + fanLayout.leaves[curIdx + 1].centerZ) * 0.5f
                 Obb3D(
                     id = curId,
                     index = curIdx,
-                    center = Float3(activeCenterX, archLayout.centerY, activeZ),
-                    halfExtents = Float3(activeHalfW * 1.02f, archLayout.leafH * 0.52f, 0.55f)
+                    center = Float3(activeCenterX, fanLayout.centerY, activeZ),
+                    halfExtents = Float3(activeHalfW * 1.02f, fanLayout.leafH * 0.52f, 0.55f)
                 )
             } else null
         }
@@ -1095,21 +1128,21 @@ class Unified3DSceneController(
                     if (Math3D.rayIntersectsBox(ray, box) != null) {
                         zoomIntoPage(box.id)
                     } else if (pages.size > 1 && abs(ray.dir.z) > 1e-5f) {
-                        // Tapping the arched left or right wing stack smoothly flips to the adjacent spread
-                        val archLayout = computeArchedFanLayout(fanPageSpring.value)
+                        // Tapping the stepped left or right wing stack smoothly flips to the adjacent spread
+                        val fanLayout = computeSteppedFanLayout(fanPageSpring.value)
                         val tPlane = -ray.origin.z / ray.dir.z
                         if (tPlane > 0f) {
                             val wx = ray.origin.x + ray.dir.x * tPlane
                             val wy = ray.origin.y + ray.dir.y * tPlane
-                            val wingPad = archLayout.leafW * 0.38f
-                            if (abs(wy - archLayout.centerY) <= archLayout.leafH * 0.56f &&
-                                wx >= archLayout.bookMinX - wingPad &&
-                                wx <= archLayout.bookMaxX + wingPad
+                            val wingPad = fanLayout.leafW * 0.38f
+                            if (abs(wy - fanLayout.centerY) <= fanLayout.leafH * 0.56f &&
+                                wx >= fanLayout.bookMinX - wingPad &&
+                                wx <= fanLayout.bookMaxX + wingPad
                             ) {
                                 val curIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
                                 val nextIdx = when {
-                                    wx < archLayout.activeSpreadMinX -> (curIdx - 1).coerceAtLeast(0)
-                                    wx > archLayout.activeSpreadMaxX -> (curIdx + 1).coerceAtMost(pages.lastIndex)
+                                    wx < fanLayout.activeSpreadMinX -> (curIdx - 1).coerceAtLeast(0)
+                                    wx > fanLayout.activeSpreadMaxX -> (curIdx + 1).coerceAtMost(pages.lastIndex)
                                     else -> curIdx
                                 }
                                 if (nextIdx != curIdx) {
@@ -1537,14 +1570,14 @@ class Unified3DSceneController(
     }
 
     companion object {
-        const val BOOK_OPEN_DURATION_SEC: Float = 0.76f
-        const val BOOK_CLOSE_DURATION_SEC: Float = 0.72f
-        const val ARCH_MAX_THETA_DEG: Float = 179.5f
-        const val ARCH_MIN_THETA_DEG: Float = 0.5f
-        const val ARCH_BASE_WING_GAP_DEG: Float = 4.2f
-        const val ARCH_MAX_TOTAL_WING_DEG: Float = 26.0f
-        const val ARCH_WING_STEP_LANDSCAPE_RATIO: Float = 0.135f
-        const val ARCH_WING_STEP_PORTRAIT_RATIO: Float = 0.105f
-        const val ARCH_WING_STEP_Z: Float = 0.030f
+        const val BOOK_OPEN_DURATION_SEC: Float = 0.72f
+        const val BOOK_CLOSE_DURATION_SEC: Float = 0.70f
+        const val FAN_ACTIVE_HALF_V_DEG: Float = 7.5f
+        const val FAN_WING_MIN_OUTWARD_YAW_DEG: Float = 5.5f
+        const val FAN_WING_MAX_OUTWARD_YAW_DEG: Float = 14.0f
+        const val FAN_WING_STEP_LANDSCAPE_RATIO: Float = 0.152f
+        const val FAN_WING_STEP_PORTRAIT_RATIO: Float = 0.118f
+        const val FAN_WING_STEP_Z_RATIO: Float = 0.105f
+        const val FAN_WING_SCALE_DECAY: Float = 0.013f
     }
 }
