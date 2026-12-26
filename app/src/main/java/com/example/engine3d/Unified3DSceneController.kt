@@ -80,8 +80,8 @@ class Unified3DSceneController(
     var mode: SceneMode = SceneMode.SHELF
         private set
     val shelfScroll = SpringScalar(0f, stiffness = 210f, damping = 26f)
-    val bookOpenSpring = SpringScalar(0f, stiffness = 104f, damping = 20.5f) // 0 = Shelf, 1 = Open (3-stage Stand-up -> Cover Open -> Card Deal)
-    val gridFanSpring = SpringScalar(1f, stiffness = 138f, damping = 23.2f)  // 1 = Grid, 0 = Accordion Spread
+    val bookOpenSpring = SpringScalar(0f, stiffness = 62f, damping = 16.5f) // 0 = Shelf, 1 = Open (smooth weighted 3-stage open/close)
+    val gridFanSpring = SpringScalar(1f, stiffness = 128f, damping = 22.8f)  // 1 = Grid, 0 = Accordion Spread
     val fanPageSpring = SpringScalar(0f, stiffness = 185f, damping = 25.5f)  // Continuous page index in Accordion mode
     val gridScrollSpring = SpringScalar(0f, stiffness = 210f, damping = 27f) // World Y offset in Grid mode
     val canvasZoomSpring = SpringScalar(0f, stiffness = 185f, damping = 27.5f) // Critically damped: 0 = Pages, 1 = Exact Full-Screen Canvas
@@ -130,6 +130,11 @@ class Unified3DSceneController(
     private var accordionFlipTarget = 0f
     private var accordionFlipElapsed = 0f
     private var accordionFlipDuration = 0.44f
+    private var bookOpenAnimActive = false
+    private var bookOpenAnimStart = 0f
+    private var bookOpenAnimTarget = 0f
+    private var bookOpenAnimElapsed = 0f
+    private var bookOpenAnimDuration = BOOK_OPEN_DURATION_SEC
     private var isPinching = false
     private var pinchStartMode: SceneMode = SceneMode.SHELF
     private var pinchStartOpen = 0f
@@ -241,7 +246,7 @@ class Unified3DSceneController(
             fanPageSpring.snapTo(0f)
             mode = if (preferGrid) SceneMode.GRID else SceneMode.FAN_SPREAD
             gridFanSpring.snapTo(if (preferGrid) 1f else 0f)
-            bookOpenSpring.target = 1f
+            launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
             emitHudIfChanged(force = true)
         }
         onJournalOpened(journalId)
@@ -256,11 +261,29 @@ class Unified3DSceneController(
             canvasAlignedNotified = false
             canvasZoomSpring.target = 0f
             mode = SceneMode.SHELF
-            bookOpenSpring.target = 0f
+            launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
             emitHudIfChanged(force = true)
         }
         onReturnedToShelf()
         onRequestFrame()
+    }
+
+    private fun launchBookOpenTransition(target: Float, baseDurationSec: Float) {
+        val clampedTarget = target.coerceIn(0f, 1f)
+        val start = bookOpenSpring.value.coerceIn(0f, 1f)
+        val dist = abs(clampedTarget - start)
+        if (dist < 0.002f) {
+            bookOpenAnimActive = false
+            bookOpenSpring.snapTo(clampedTarget)
+            return
+        }
+        bookOpenAnimStart = start
+        bookOpenAnimTarget = clampedTarget
+        bookOpenAnimElapsed = 0f
+        // Full shelf <-> open transition runs 0.72s..0.76s; partial pinch release scales proportionally
+        bookOpenAnimDuration = (baseDurationSec * (0.42f + 0.58f * dist)).coerceIn(0.30f, baseDurationSec)
+        bookOpenAnimActive = true
+        bookOpenSpring.target = clampedTarget
     }
 
     fun toggleGridAndFanMode() {
@@ -329,6 +352,7 @@ class Unified3DSceneController(
                 fanPageSpring.target = pIdx.toFloat()
             }
             mode = SceneMode.CANVAS_HANDOFF
+            bookOpenAnimActive = false
             bookOpenSpring.target = 1f
             canvasZoomSpring.target = 1f
             emitHudIfChanged(force = true)
@@ -345,6 +369,7 @@ class Unified3DSceneController(
             if (pageId != null) zoomingPageId = pageId
             canvasAlignedNotified = false
             mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
+            bookOpenAnimActive = false
             bookOpenSpring.snapTo(1f)
             canvasZoomSpring.snapTo(1f)
             canvasZoomSpring.target = 0f
@@ -368,7 +393,7 @@ class Unified3DSceneController(
         synchronized(lock) {
             if (!isDragging && !isPinching) {
                 keepAnimating = shelfScroll.step(dtSec) or keepAnimating
-                keepAnimating = bookOpenSpring.step(dtSec) or keepAnimating
+                keepAnimating = stepBookOpenTransitionLocked(dtSec) or keepAnimating
                 keepAnimating = gridFanSpring.step(dtSec) or keepAnimating
                 if (accordionFlipActive) {
                     accordionFlipElapsed += dtSec
@@ -394,7 +419,7 @@ class Unified3DSceneController(
             } else {
                 // While pinching/dragging, still smoothly run non-driven springs
                 if (!isPinching) {
-                    keepAnimating = bookOpenSpring.step(dtSec) or keepAnimating
+                    keepAnimating = stepBookOpenTransitionLocked(dtSec) or keepAnimating
                     keepAnimating = gridFanSpring.step(dtSec) or keepAnimating
                     keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
                     keepAnimating = touchCurlBiasY.step(dtSec) or keepAnimating
@@ -472,6 +497,27 @@ class Unified3DSceneController(
         }
 
         return keepAnimating || isDragging || isPinching || draggingPageId != null
+    }
+
+    private fun stepBookOpenTransitionLocked(dtSec: Float): Boolean {
+        if (!bookOpenAnimActive) {
+            return bookOpenSpring.step(dtSec)
+        }
+        val clampedDt = dtSec.coerceIn(0f, 0.032f)
+        bookOpenAnimElapsed += clampedDt
+        val rawT = (bookOpenAnimElapsed / bookOpenAnimDuration.coerceAtLeast(0.08f)).coerceIn(0f, 1f)
+        val easedT = Math3D.bookOpenCurve(rawT)
+        val prevVal = bookOpenSpring.value
+        val nextVal = Math3D.lerp(bookOpenAnimStart, bookOpenAnimTarget, easedT)
+        bookOpenSpring.value = nextVal
+        bookOpenSpring.target = bookOpenAnimTarget
+        bookOpenSpring.velocity = if (clampedDt > 0.0005f) (nextVal - prevVal) / clampedDt else 0f
+        if (rawT >= 1f) {
+            bookOpenAnimActive = false
+            bookOpenSpring.snapTo(bookOpenAnimTarget)
+            return false
+        }
+        return true
     }
 
     fun getGridReorderOffset(pageId: String): Pair<Float, Float> {
@@ -623,22 +669,26 @@ class Unified3DSceneController(
         return GridCardSlot(index = index, cx = cx, cy = cy, cz = 0f, w = cardW, h = cardH)
     }
 
+    fun isLandscapeViewport(): Boolean = viewportW.toFloat() > viewportH.coerceAtLeast(1).toFloat() * 1.05f
+
     /**
      * Computes exact Accordion / Concertina Dual-Page Spread size & center strictly inside the unobstructed
-     * safe area between top HUD and bottom dock — guaranteeing ZERO overlap in Landscape or Portrait!
+     * safe area between top HUD and bottom dock — guaranteeing ZERO overlap in Landscape or Portrait
+     * while filling the Landscape viewport boldly like iOS Paper!
      */
     fun computeFanSpreadMetrics(): FanSpreadMetrics {
         val (visW, visH) = visibleWorldSizeAtZ0()
-        val isLandscape = visW > visH * 1.05f
+        val isLandscape = isLandscapeViewport()
         val topSafeY = visH * (0.5f - safeTopRatio)
         val bottomSafeY = visH * (-0.5f + safeBottomRatio)
         val safeH = (topSafeY - bottomSafeY).coerceAtLeast(visH * 0.42f)
         val centerY = (topSafeY + bottomSafeY) * 0.5f
 
-        val aspect = 1.42f
-        // Reserve balanced horizontal space on left & right for the 6-layer accordion wing stack without edge clipping
-        val maxW = if (isLandscape) visW * 0.62f else visW * 0.68f
-        val maxH = if (isLandscape) safeH * 0.88f else safeH * 0.76f
+        val aspect = if (isLandscape) 1.46f else 1.40f
+        // Reserve generous horizontal breathing room for the 6-layer stepped accordion wing stack while keeping
+        // the Landscape concertina spread commanding & full-bleed inside the safe band!
+        val maxW = if (isLandscape) visW * 0.60f else visW * 0.66f
+        val maxH = if (isLandscape) safeH * 0.96f else safeH * 0.78f
         val spreadW = min(maxW, maxH * aspect)
         val spreadH = spreadW / aspect
         return FanSpreadMetrics(
@@ -651,8 +701,51 @@ class Unified3DSceneController(
 
     /**
      * Horizontal step per wing layer in Concertina Flip-Book mode, shared by renderer and raycaster.
+     * Wider stepped wings in Landscape echo iOS Paper's unmistakable bellows silhouette.
      */
-    fun computeFanWingStepX(leafW: Float): Float = leafW * 0.094f
+    fun computeFanWingStepX(leafW: Float): Float =
+        leafW * (if (isLandscapeViewport()) 0.132f else 0.114f)
+
+    /**
+     * Strictly unique, non-colliding Z depth for every card during Grid <-> Concertina morph.
+     * Focused card (delta == 0) always glides highest; alternating right/left wings receive strictly
+     * distinct Z planes so crossing cards in Landscape 4-column Grid never clip diagonally!
+     */
+    fun computeGridFanLayerZ(
+        deltaFromFocus: Int,
+        fanTargetZ: Float,
+        gridZ: Float,
+        gfEase: Float
+    ): Float {
+        val layerRank = if (deltaFromFocus == 0) {
+            0
+        } else {
+            val d = abs(deltaFromFocus).coerceAtMost(10)
+            d * 2 - (if (deltaFromFocus > 0) 1 else 0)
+        }
+        val ctrlZ = if (deltaFromFocus == 0) {
+            max(fanTargetZ, gridZ) + 0.44f
+        } else {
+            max(fanTargetZ, gridZ) + (0.34f - layerRank * 0.036f)
+        }
+        return Math3D.quadBezier(fanTargetZ, ctrlZ, gridZ, gfEase)
+    }
+
+    /**
+     * Strictly monotonic Z depth for sequential Card Dealing during Shelf <-> Grid/Book transition.
+     * Guarantees earlier cards always travel cleanly above later cards with zero Z-plane collision.
+     */
+    fun computeDealLayerZ(
+        index: Int,
+        bookOriginZ: Float,
+        targetZ: Float,
+        dealPosT: Float
+    ): Float {
+        val stackRank = index.coerceAtMost(16)
+        val stackZ = bookOriginZ - stackRank * 0.028f
+        val ctrlZ = max(stackZ, targetZ) + (0.48f - stackRank * 0.030f)
+        return Math3D.quadBezier(stackZ, ctrlZ, targetZ, dealPosT)
+    }
 
     /**
      * Computes a smooth horizontal centering offset so the entire concertina silhouette
@@ -667,9 +760,9 @@ class Unified3DSceneController(
         val leftWings = min(clampedPos, 6f)
         val rightWings = min((pages.lastIndex - clampedPos).coerceAtLeast(0f), 6f)
         // Mild perspective taper matches the rendered wing stack extent
-        fun wingExtent(count: Float): Float = wingStepX * (count - 0.042f * count * count)
+        fun wingExtent(count: Float): Float = wingStepX * (count - 0.044f * count * count)
         val rawShift = (wingExtent(leftWings) - wingExtent(rightWings)) * 0.48f
-        return rawShift.coerceIn(-fm.leafW * 0.42f, fm.leafW * 0.42f)
+        return rawShift.coerceIn(-fm.leafW * 0.48f, fm.leafW * 0.48f)
     }
 
     internal fun computeMaxGridScroll(): Float {
@@ -807,7 +900,7 @@ class Unified3DSceneController(
                             val wx = ray.origin.x + ray.dir.x * tPlane
                             val wy = ray.origin.y + ray.dir.y * tPlane
                             val relX = wx - fanCenterX
-                            if (abs(wy - fm.centerY) <= fm.spreadH * 0.55f && abs(relX) <= fm.spreadW * 1.05f) {
+                            if (abs(wy - fm.centerY) <= fm.spreadH * 0.56f && abs(relX) <= fm.spreadW * 1.15f) {
                                 val curIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
                                 val nextIdx = when {
                                     relX < -fm.spreadW * 0.50f -> (curIdx - 1).coerceAtLeast(0)
@@ -1061,6 +1154,7 @@ class Unified3DSceneController(
         synchronized(lock) {
             isPinching = true
             isDragging = false
+            bookOpenAnimActive = false
             pinchStartMode = mode
             pinchStartOpen = bookOpenSpring.value
             pinchStartGridFan = gridFanSpring.value
@@ -1135,7 +1229,7 @@ class Unified3DSceneController(
                     if (bookOpenSpring.value > 0.34f && jId != null) {
                         openJournal(jId, preferGrid = true)
                     } else {
-                        bookOpenSpring.target = 0f
+                        launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
                     }
                 }
                 SceneMode.GRID -> {
@@ -1143,7 +1237,7 @@ class Unified3DSceneController(
                         bookOpenSpring.value < 0.66f -> backToShelf()
                         canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
                         else -> {
-                            bookOpenSpring.target = 1f
+                            launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
                             canvasZoomSpring.target = 0f
                         }
                     }
@@ -1237,5 +1331,10 @@ class Unified3DSceneController(
             lastEmittedHud = snap
             onHudSnapshotChanged(snap)
         }
+    }
+
+    companion object {
+        const val BOOK_OPEN_DURATION_SEC: Float = 0.76f
+        const val BOOK_CLOSE_DURATION_SEC: Float = 0.72f
     }
 }

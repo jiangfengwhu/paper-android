@@ -859,7 +859,7 @@ fun PagesHudOverlay(
         }
     }
 
-    val openFade = ((hud.openProgress - 0.30f) / 0.70f).coerceIn(0f, 1f)
+    val openFade = ((hud.openProgress - 0.42f) / 0.52f).coerceIn(0f, 1f)
     val zoomFade = (1f - hud.canvasZoomProgress * 2.2f).coerceIn(0f, 1f)
     val rawChromeAlpha = openFade * zoomFade
     val chromeAlpha by animateFloatAsState(
@@ -876,13 +876,23 @@ fun PagesHudOverlay(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         // Collapse top title & page count into ONE single inline bar in Landscape OR Accordion mode!
-        // This guarantees zero overlap with the 3D accordion pages in any orientation.
-        val isCompactHeader = maxWidth > maxHeight || maxHeight < 540.dp || !isGridMode
+        // In Landscape Accordion mode, keep vertical HUD margins compact so the concertina fills the viewport boldly without overlapping buttons.
+        val isLandscape = maxWidth > maxHeight
+        val isCompactHeader = isLandscape || maxHeight < 540.dp || !isGridMode
         val viewportH = maxHeight.value.coerceAtLeast(320f)
-        val headerHeightDp = if (isCompactHeader) 62f else 118f
-        val dockHeightDp = if (isMultiSelectMode && isGridMode) 144f else if (isCompactHeader) 80f else 104f
-        val safeTopRatio = ((statusTopDp.value + headerHeightDp) / viewportH).coerceIn(0.08f, 0.30f)
-        val safeBottomRatio = ((navBottomDp.value + dockHeightDp) / viewportH).coerceIn(0.12f, 0.30f)
+        val headerHeightDp = when {
+            isLandscape && !isGridMode -> 48f
+            isCompactHeader -> 58f
+            else -> 118f
+        }
+        val dockHeightDp = when {
+            isMultiSelectMode && isGridMode -> 144f
+            isLandscape && !isGridMode -> 62f
+            isCompactHeader -> 78f
+            else -> 104f
+        }
+        val safeTopRatio = ((statusTopDp.value + headerHeightDp) / viewportH).coerceIn(0.08f, 0.28f)
+        val safeBottomRatio = ((navBottomDp.value + dockHeightDp) / viewportH).coerceIn(0.10f, 0.28f)
 
         val isPagesDominant = hud.openProgress >= 0.5f
         LaunchedEffect(isPagesDominant, safeTopRatio, safeBottomRatio) {

@@ -241,6 +241,12 @@ object Math3D {
     fun accordionFlipCurve(t: Float): Float = cubicBezierEase(t, 0.22f, 0.05f, 0.14f, 1.0f)
 
     /**
+     * Weighted 3D Hardbound Book Open / Close Curve:
+     * Unhurried, tactile start -> poised mid-arc cover swing -> silky damped settle (no abrupt flash).
+     */
+    fun bookOpenCurve(t: Float): Float = cubicBezierEase(t, 0.28f, 0.04f, 0.20f, 1.0f)
+
+    /**
      * Unprojects screen pixel (screenX, screenY) through inverse View-Projection matrix into a world-space Ray3D.
      */
     fun screenPointToRay(
