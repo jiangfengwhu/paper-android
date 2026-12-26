@@ -51,20 +51,51 @@ abstract class InkPaperDatabase : RoomDatabase() {
  */
 object SeedContentFactory {
 
-    const val FEATURED_2025_JOURNAL_ID = "journal_seed_2025"
+    const val SHOWCASE_JOURNAL_ID = ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID
+    const val LEGACY_2025_JOURNAL_ID = "journal_seed_2025"
 
-    fun createVideoShowcaseSeed(moshi: Moshi): Pair<List<JournalEntity>, List<PageEntity>> {
+    /**
+     * Kept for backward compatibility with 3D shelf initial focus (`Unified3DSceneController`
+     * & `SpaceScreen`), pointing directly to the flagship Showcase Journal so first launch
+     * focuses "Paper 灵感画册" without modifying `engine3d/`.
+     */
+    const val FEATURED_2025_JOURNAL_ID = SHOWCASE_JOURNAL_ID
+
+    fun createShowcaseJournalOnly(
+        moshi: Moshi,
+        showcaseAssets: Map<String, ResolvedShowcaseAsset>,
+        sortOrder: Int = 0
+    ): Pair<JournalEntity, List<PageEntity>> {
+        return ShowcaseJournalBuilder.build(
+            moshi = moshi,
+            assets = showcaseAssets,
+            sortOrder = sortOrder
+        )
+    }
+
+    fun createVideoShowcaseSeed(
+        moshi: Moshi,
+        showcaseAssets: Map<String, ResolvedShowcaseAsset> = emptyMap()
+    ): Pair<List<JournalEntity>, List<PageEntity>> {
         val now = System.currentTimeMillis()
         val adapter = moshi.adapter(PageContent::class.java)
 
+        val (showcaseJournal, showcasePages) = ShowcaseJournalBuilder.build(
+            moshi = moshi,
+            assets = showcaseAssets,
+            sortOrder = 0,
+            now = now
+        )
+
         val journals = listOf(
+            showcaseJournal,
             JournalEntity(
                 id = "journal_seed_2021",
                 title = "2021",
                 coverType = "BUILTIN",
                 coverValue = "video_2021_minimal",
                 defaultTemplate = PaperTemplate.PURE_WHITE.name,
-                sortOrder = 0,
+                sortOrder = 1,
                 createdAt = now - 50000,
                 updatedAt = now - 50000
             ),
@@ -74,7 +105,7 @@ object SeedContentFactory {
                 coverType = "BUILTIN",
                 coverValue = "video_2022_tiger",
                 defaultTemplate = PaperTemplate.CREAM_JOURNAL.name,
-                sortOrder = 1,
+                sortOrder = 2,
                 createdAt = now - 40000,
                 updatedAt = now - 40000
             ),
@@ -84,7 +115,7 @@ object SeedContentFactory {
                 coverType = "BUILTIN",
                 coverValue = "video_2023_diary",
                 defaultTemplate = PaperTemplate.DOT_GRID.name,
-                sortOrder = 2,
+                sortOrder = 3,
                 createdAt = now - 30000,
                 updatedAt = now - 30000
             ),
@@ -94,23 +125,24 @@ object SeedContentFactory {
                 coverType = "BUILTIN",
                 coverValue = "video_2024_meadow",
                 defaultTemplate = PaperTemplate.CREAM_JOURNAL.name,
-                sortOrder = 3,
+                sortOrder = 4,
                 createdAt = now - 20000,
                 updatedAt = now - 20000
             ),
             JournalEntity(
-                id = FEATURED_2025_JOURNAL_ID,
+                id = LEGACY_2025_JOURNAL_ID,
                 title = "2025",
                 coverType = "BUILTIN",
                 coverValue = "video_2025_apple",
                 defaultTemplate = PaperTemplate.CREAM_JOURNAL.name,
-                sortOrder = 4,
+                sortOrder = 5,
                 createdAt = now - 10000,
                 updatedAt = now
             )
         )
 
         val pages = mutableListOf<PageEntity>()
+        pages += showcasePages
 
         // 2021 starter page
         pages += PageEntity(
@@ -198,7 +230,7 @@ object SeedContentFactory {
         spreads2025.forEachIndexed { idx, (title, content) ->
             pages += PageEntity(
                 id = "p_2025_${idx + 1}",
-                journalId = FEATURED_2025_JOURNAL_ID,
+                journalId = LEGACY_2025_JOURNAL_ID,
                 pageIndex = idx,
                 title = title,
                 paperTemplate = PaperTemplate.PURE_WHITE.name,

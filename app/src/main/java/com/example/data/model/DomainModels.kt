@@ -157,6 +157,17 @@ data class BuiltInCover(
 object CoverCatalog {
     val builtInCovers: List<BuiltInCover> = listOf(
         BuiltInCover(
+            id = "showcase_atelier",
+            title = "杏花艺术画册",
+            type = CoverArtType.DRAWABLE,
+            primaryColor = Color(0xFF7CB2BE),
+            secondaryColor = Color(0xFF4F8796),
+            accentColor = Color(0xFFF6F2E8),
+            spineColor = Color(0xFF2B4C59),
+            lightText = true,
+            drawableRes = R.drawable.img_cover_showcase_atelier
+        ),
+        BuiltInCover(
             id = "video_2025_apple",
             title = "包豪斯几何",
             type = CoverArtType.VIDEO_2025_APPLE,
