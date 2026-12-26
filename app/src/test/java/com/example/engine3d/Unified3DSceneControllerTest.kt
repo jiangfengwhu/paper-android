@@ -214,4 +214,66 @@ class Unified3DSceneControllerTest {
         settlePhysics(controller)
         assertEquals(SceneMode.GRID, controller.mode)
     }
+
+    @Test
+    fun `grid max scroll provides generous bottom clearance above floating dock`() {
+        val controller = createController()
+        val journals = sampleJournals(3)
+        val manyPages = samplePages("j-0", 14)
+        controller.updateData(
+            newJournals = journals,
+            newPages = manyPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 14)
+        )
+        controller.setSafeAreaRatios(topRatio = 0.16f, bottomRatio = 0.15f)
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        val maxScroll = controller.computeMaxGridScroll()
+        assertTrue("14-page portrait grid must be scrollable", maxScroll > 0f)
+
+        controller.gridScrollSpring.snapTo(maxScroll)
+        val lastCard = controller.computeGridCardSlot(manyPages.lastIndex)
+        val (_, visH) = controller.visibleWorldSizeAtZ0()
+        val dockTopY = visH * (-0.5f + controller.safeBottomRatio)
+        val lastCardBottomY = lastCard.cy - lastCard.h * 0.5f
+
+        assertTrue(
+            "Bottom edge of final grid row ($lastCardBottomY) should clear floating dock ($dockTopY)",
+            lastCardBottomY > dockTopY
+        )
+    }
+
+    @Test
+    fun `concertina flipbook centers silhouette across first middle and last spreads`() {
+        val controller = createController()
+        val journals = sampleJournals(3)
+        val pages14 = samplePages("j-0", 14)
+        controller.updateData(
+            newJournals = journals,
+            newPages = pages14,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 14)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        val firstCenterX = controller.computeFanSpreadCenterX(0f)
+        val midCenterX = controller.computeFanSpreadCenterX(6.5f)
+        val lastCenterX = controller.computeFanSpreadCenterX(13f)
+
+        assertTrue("First spread (right wings only) should shift slightly left to center silhouette", firstCenterX < -0.05f)
+        assertEquals("Symmetric middle spread should center at 0", 0f, midCenterX, 0.005f)
+        assertTrue("Last spread (left wings only) should shift slightly right to center silhouette", lastCenterX > 0.05f)
+        assertEquals("First and last spread shifts should be symmetric", -firstCenterX, lastCenterX, 0.005f)
+
+        // Monotonic non-decreasing shift as fanPos progresses from 0 to lastIndex
+        var prevX = firstCenterX
+        for (p in 1..13) {
+            val curX = controller.computeFanSpreadCenterX(p.toFloat())
+            assertTrue("Center X should increase monotonically at page $p", curX >= prevX - 1e-4f)
+            prevX = curX
+        }
+    }
 }

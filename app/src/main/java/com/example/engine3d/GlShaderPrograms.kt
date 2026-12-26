@@ -39,6 +39,7 @@ class GlShaderPrograms {
     var uTintColor = -1      // multiplicative / fallback tint
     var uFrontUvRect = -1    // vec4(offsetX, offsetY, scaleX, scaleY)
     var uBackUvRect = -1     // vec4(offsetX, offsetY, scaleX, scaleY)
+    var uWingShadow = -1     // 0..1 accordion wing inter-card separation shadow & outer-edge paper highlight
 
     // Soft shadow uniforms
     var uShadowMvp = -1
@@ -67,6 +68,7 @@ class GlShaderPrograms {
         uTintColor = GLES30.glGetUniformLocation(studioProgram, "uTintColor")
         uFrontUvRect = GLES30.glGetUniformLocation(studioProgram, "uFrontUvRect")
         uBackUvRect = GLES30.glGetUniformLocation(studioProgram, "uBackUvRect")
+        uWingShadow = GLES30.glGetUniformLocation(studioProgram, "uWingShadow")
 
         shadowProgram = linkProgram(SHADOW_VERT, SHADOW_FRAG)
         uShadowMvp = GLES30.glGetUniformLocation(shadowProgram, "uMvpMatrix")
@@ -191,6 +193,7 @@ class GlShaderPrograms {
             uniform vec3 uTintColor;
             uniform vec4 uFrontUvRect;
             uniform vec4 uBackUvRect;
+            uniform float uWingShadow;
 
             out vec4 fragColor;
 
@@ -269,25 +272,32 @@ class GlShaderPrograms {
                     N = normalize(N + vec3(weaveX, weaveY, 0.0));
                 }
 
-                // Restrained studio lighting: soft top-left overhead key + gentle opposite fill so curling pages never black out at 90 deg
-                vec3 keyDir = normalize(vec3(-0.18, 0.42, 0.89));
-                vec3 fillDir = normalize(vec3(0.45, 0.18, 0.87));
+                // Studio lighting: directional top-left key + soft opposite fill so standing 3D turning leaves
+                // show authentic sculptural light-to-shadow gradation without ever blacking out at 90 deg
+                vec3 keyDir = normalize(vec3(-0.30, 0.38, 0.87));
+                vec3 fillDir = normalize(vec3(0.48, 0.16, 0.86));
 
-                // Silky wrapped diffuse keeps matte cotton paper luminous across the full 0..180 degree curl
-                float keyWrap = clamp((dot(N, keyDir) + 0.72) / 1.72, 0.0, 1.0);
-                float fillWrap = clamp((dot(N, fillDir) + 0.65) / 1.65, 0.0, 1.0);
+                // Sculpted wrapped diffuse preserves luminous matte cotton paper while modeling V-fold angle
+                float keyWrap = clamp((dot(N, keyDir) + 0.54) / 1.54, 0.0, 1.0);
+                float fillWrap = clamp((dot(N, fillDir) + 0.62) / 1.62, 0.0, 1.0);
 
                 // Warm studio hemisphere ambient floor
-                vec3 hemi = mix(vec3(0.84, 0.84, 0.87), vec3(1.02, 1.01, 0.99), N.y * 0.5 + 0.5);
+                vec3 hemi = mix(vec3(0.83, 0.83, 0.87), vec3(1.03, 1.01, 0.99), N.y * 0.5 + 0.5);
 
-                // Ultra-restrained matte specular (paper roughness ~0.92, cloth ~0.85)
+                // Ultra-restrained matte specular (paper roughness ~0.92, cloth ~0.85, paper fore-edge crisp sheen)
                 vec3 viewDir = normalize(vec3(0.0, 0.0, 1.0));
                 vec3 halfVec = normalize(keyDir + viewDir);
-                float specPower = (uMaterialType == 1) ? 18.0 : 12.0;
-                float specStrength = (uMaterialType == 1) ? 0.055 : 0.025;
+                float specPower = (uMaterialType == 1) ? 18.0 : ((uMaterialType == 2) ? 22.0 : 12.0);
+                float specStrength = (uMaterialType == 1) ? 0.055 : ((uMaterialType == 2) ? 0.085 : 0.025);
                 float spec = pow(max(dot(N, halfVec), 0.0), specPower) * specStrength;
 
-                vec3 lit = albedo * (hemi * 0.58 + vec3(0.32) * keyWrap + vec3(0.14) * fillWrap) + vec3(spec);
+                vec3 lit = albedo * (hemi * 0.50 + vec3(0.39) * keyWrap + vec3(0.15) * fillWrap) + vec3(spec);
+
+                // Subtle warm rim sheen on extruded cream paper edges & accordion cardstock side rims
+                if (uMaterialType == 2) {
+                    float rimFresnel = pow(1.0 - abs(dot(N, viewDir)), 1.6);
+                    lit += vec3(0.075, 0.072, 0.064) * rimFresnel;
+                }
 
                 // Dynamic Spine / Gutter Ambient Occlusion (symmetric V-crease shading along the binding seam)
                 if (uGutterStrength > 0.001) {
@@ -299,13 +309,28 @@ class GlShaderPrograms {
                     } else {
                         gutterDist = abs(vUv.x - 0.5) * 2.0; // Full-spread card: spine at center (vUv.x = 0.5)
                     }
-                    // Two-band crease shadow: tight deep V-fold right at the hinge + broad soft falloff across the inner page
-                    float deepFold = smoothstep(0.0, 0.045, gutterDist);
-                    float softFalloff = smoothstep(0.0, 0.22, gutterDist);
-                    float crease = mix(deepFold, softFalloff, 0.55);
-                    float strength = clamp(uGutterStrength, 0.0, 1.35);
-                    float ao = crease * (0.26 * strength) + (1.0 - 0.26 * strength);
+                    // Two-band V-fold crease shadow: tight deep valley right at the hinge + smooth broad trough
+                    float deepFold = smoothstep(0.0, 0.036, gutterDist);
+                    float softFalloff = smoothstep(0.0, 0.25, gutterDist);
+                    float crease = mix(deepFold, softFalloff, 0.52);
+                    float strength = clamp(uGutterStrength, 0.0, 1.50);
+                    float ao = crease * (0.34 * strength) + (1.0 - 0.34 * strength);
                     lit *= ao;
+                }
+
+                // Concertina Wing Separation Shadow & Outer Cardstock Rim Highlight:
+                // Casts a soft contact shadow from the overlapping card in front onto the exposed strip of each wing,
+                // while adding a crisp warm-white paper edge highlight along the outer perimeter!
+                if (uWingShadow > 0.001) {
+                    // outerDist = 0 at the visible outer edge of the wing, increasing inward toward the overlapping card
+                    float outerDist = (uLeftRoundFactor > 1.5) ? vUv.x : (1.0 - vUv.x);
+                    // Exposed strip is roughly outerDist in [0.0..0.14]; shadow deepens inward under the front card
+                    float contactShadow = smoothstep(0.015, 0.145, outerDist);
+                    float wingAo = 1.0 - contactShadow * (0.28 * clamp(uWingShadow, 0.0, 1.2));
+                    lit *= wingAo;
+                    // Crisp subtle paper-edge highlight right along the outer cardstock lip
+                    float edgeHighlight = (1.0 - smoothstep(0.0, 0.022, outerDist)) * clamp(uWingShadow, 0.0, 1.0);
+                    lit = mix(lit, vec3(0.99, 0.985, 0.97), edgeHighlight * 0.32);
                 }
 
                 // Multi-select bright green border highlight (#34C759)

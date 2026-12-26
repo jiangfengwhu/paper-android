@@ -124,31 +124,31 @@ object CoverBitmapFactory {
     fun createPaperBlockEdgeBitmap(size: Int = 256): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        // Warm cream stacked paper base matching reference angled 3D book
-        canvas.drawColor(Color.parseColor("#F6F3EC"))
-        val linePaint = Paint().apply { strokeWidth = 1.3f }
+        // Warm luminous cream-ivory stacked paper base matching reference angled 3D book
+        canvas.drawColor(Color.parseColor("#FAF6EE"))
+        val linePaint = Paint().apply { strokeWidth = 1.4f }
         for (i in 0 until size step 3) {
             linePaint.color = when {
-                i % 18 == 0 -> Color.argb(68, 122, 118, 112)
-                i % 9 == 0 -> Color.argb(40, 146, 142, 136)
-                i % 6 == 0 -> Color.argb(24, 168, 164, 158)
-                else -> Color.argb(14, 184, 180, 174)
+                i % 18 == 0 -> Color.argb(82, 118, 112, 104)
+                i % 9 == 0 -> Color.argb(52, 142, 136, 128)
+                i % 6 == 0 -> Color.argb(30, 164, 158, 150)
+                else -> Color.argb(18, 184, 178, 168)
             }
             canvas.drawLine(i.toFloat(), 0f, i.toFloat(), size.toFloat(), linePaint)
         }
-        // Soft ambient occlusion near the overhanging front & back hardcover boards
+        // Subtle bright highlight band along the middle of the stacked sheets + soft AO near overhanging boards
         val edgeAo = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, size.toFloat(), 0f,
                 intArrayOf(
-                    Color.argb(62, 56, 58, 72),
-                    Color.argb(16, 70, 72, 84),
-                    Color.TRANSPARENT,
-                    Color.TRANSPARENT,
-                    Color.argb(16, 70, 72, 84),
-                    Color.argb(62, 56, 58, 72)
+                    Color.argb(72, 52, 54, 68),
+                    Color.argb(18, 68, 70, 82),
+                    Color.argb(22, 255, 253, 246),
+                    Color.argb(22, 255, 253, 246),
+                    Color.argb(18, 68, 70, 82),
+                    Color.argb(72, 52, 54, 68)
                 ),
-                floatArrayOf(0f, 0.08f, 0.18f, 0.82f, 0.92f, 1f),
+                floatArrayOf(0f, 0.09f, 0.28f, 0.72f, 0.91f, 1f),
                 Shader.TileMode.CLAMP
             )
         }

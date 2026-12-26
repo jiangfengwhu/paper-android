@@ -573,7 +573,7 @@ class Unified3DSceneController(
         val journalId = journals.getOrNull(index)?.id
         val pageCount = if (journalId != null) (journalPageCounts[journalId] ?: 12) else 12
         // Lush realistic hardbound thickness scaled by page count (matches angled 3D book thick cream paper block)
-        val dynamicDepth = 0.22f + (pageCount.coerceIn(2, 32) / 32f) * 0.14f
+        val dynamicDepth = 0.25f + (pageCount.coerceIn(2, 32) / 32f) * 0.16f
 
         // Poised upright iOS Paper shelf stance: adjacent books sit cleanly aligned with subtle depth perspective,
         // while the centered focused journal smoothly lifts forward toward the camera!
@@ -636,8 +636,8 @@ class Unified3DSceneController(
         val centerY = (topSafeY + bottomSafeY) * 0.5f
 
         val aspect = 1.42f
-        // Reserve horizontal space on left & right for the 6-layer accordion wing stack!
-        val maxW = if (isLandscape) visW * 0.64f else visW * 0.72f
+        // Reserve balanced horizontal space on left & right for the 6-layer accordion wing stack without edge clipping
+        val maxW = if (isLandscape) visW * 0.62f else visW * 0.68f
         val maxH = if (isLandscape) safeH * 0.88f else safeH * 0.76f
         val spreadW = min(maxW, maxH * aspect)
         val spreadH = spreadW / aspect
@@ -649,14 +649,42 @@ class Unified3DSceneController(
         )
     }
 
-    private fun computeMaxGridScroll(): Float {
+    /**
+     * Horizontal step per wing layer in Concertina Flip-Book mode, shared by renderer and raycaster.
+     */
+    fun computeFanWingStepX(leafW: Float): Float = leafW * 0.094f
+
+    /**
+     * Computes a smooth horizontal centering offset so the entire concertina silhouette
+     * (active spread + visible left & right wings) stays visually balanced on page 0,
+     * intermediate spreads (offset == 0 when wings are symmetric), and the final page.
+     */
+    fun computeFanSpreadCenterX(fanPos: Float = fanPageSpring.value): Float {
+        if (pages.size <= 1) return 0f
+        val clampedPos = fanPos.coerceIn(0f, (pages.size - 1).toFloat())
+        val fm = computeFanSpreadMetrics()
+        val wingStepX = computeFanWingStepX(fm.leafW)
+        val leftWings = min(clampedPos, 6f)
+        val rightWings = min((pages.lastIndex - clampedPos).coerceAtLeast(0f), 6f)
+        // Mild perspective taper matches the rendered wing stack extent
+        fun wingExtent(count: Float): Float = wingStepX * (count - 0.042f * count * count)
+        val rawShift = (wingExtent(leftWings) - wingExtent(rightWings)) * 0.48f
+        return rawShift.coerceIn(-fm.leafW * 0.42f, fm.leafW * 0.42f)
+    }
+
+    internal fun computeMaxGridScroll(): Float {
         val cols = computeGridColumns()
         val totalRows = ceil(pages.size / cols.toFloat()).toInt().coerceAtLeast(1)
         val (visW, visH) = visibleWorldSizeAtZ0()
         val sample = computeGridCardSlot(0)
         val gap = visW * 0.028f
-        val contentH = totalRows * (sample.h + gap)
-        return max(0f, contentH - visH * 0.56f)
+        val topSafeY = visH * (0.5f - (safeTopRatio + 0.025f))
+        // Reserve generous bottom clearance above the floating white Dock buttons + bottom gradient scrim
+        val bottomSafeY = visH * (-0.5f + (safeBottomRatio + 0.055f))
+        val visibleBandH = (topSafeY - bottomSafeY).coerceAtLeast(sample.h)
+        val contentH = totalRows * sample.h + (totalRows - 1).coerceAtLeast(0) * gap
+        val extraBottomClearance = sample.h * 0.24f + gap
+        return max(0f, contentH + extraBottomClearance - visibleBandH)
     }
 
     private fun clampGridScroll(snap: Boolean) {
@@ -712,13 +740,14 @@ class Unified3DSceneController(
             }
 
             val fm = computeFanSpreadMetrics()
+            val fanCenterX = computeFanSpreadCenterX(fanPageSpring.value)
             val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
             val curId = pages.getOrNull(curIdx)?.id
             fanSpreadObb = if (curId != null) {
                 Obb3D(
                     id = curId,
                     index = curIdx,
-                    center = Float3(0f, fm.centerY, 0.05f),
+                    center = Float3(fanCenterX, fm.centerY, 0.05f),
                     halfExtents = Float3(fm.spreadW * 0.52f, fm.spreadH * 0.52f, 0.35f)
                 )
             } else null
@@ -772,15 +801,17 @@ class Unified3DSceneController(
                     } else if (pages.size > 1 && abs(ray.dir.z) > 1e-5f) {
                         // Tapping the fanned left or right accordion wings smoothly flips to the adjacent page
                         val fm = computeFanSpreadMetrics()
+                        val fanCenterX = computeFanSpreadCenterX(fanPageSpring.value)
                         val tPlane = -ray.origin.z / ray.dir.z
                         if (tPlane > 0f) {
                             val wx = ray.origin.x + ray.dir.x * tPlane
                             val wy = ray.origin.y + ray.dir.y * tPlane
-                            if (abs(wy - fm.centerY) <= fm.spreadH * 0.55f && abs(wx) <= fm.spreadW * 0.98f) {
+                            val relX = wx - fanCenterX
+                            if (abs(wy - fm.centerY) <= fm.spreadH * 0.55f && abs(relX) <= fm.spreadW * 1.05f) {
                                 val curIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
                                 val nextIdx = when {
-                                    wx < -fm.spreadW * 0.50f -> (curIdx - 1).coerceAtLeast(0)
-                                    wx > fm.spreadW * 0.50f -> (curIdx + 1).coerceAtMost(pages.lastIndex)
+                                    relX < -fm.spreadW * 0.50f -> (curIdx - 1).coerceAtLeast(0)
+                                    relX > fm.spreadW * 0.50f -> (curIdx + 1).coerceAtMost(pages.lastIndex)
                                     else -> curIdx
                                 }
                                 if (nextIdx != curIdx) {

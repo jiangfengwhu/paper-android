@@ -100,6 +100,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
@@ -879,7 +880,7 @@ fun PagesHudOverlay(
         val isCompactHeader = maxWidth > maxHeight || maxHeight < 540.dp || !isGridMode
         val viewportH = maxHeight.value.coerceAtLeast(320f)
         val headerHeightDp = if (isCompactHeader) 62f else 118f
-        val dockHeightDp = if (isMultiSelectMode && isGridMode) 128f else if (isCompactHeader) 76f else 88f
+        val dockHeightDp = if (isMultiSelectMode && isGridMode) 144f else if (isCompactHeader) 80f else 104f
         val safeTopRatio = ((statusTopDp.value + headerHeightDp) / viewportH).coerceIn(0.08f, 0.30f)
         val safeBottomRatio = ((navBottomDp.value + dockHeightDp) / viewportH).coerceIn(0.12f, 0.30f)
 
@@ -1037,6 +1038,40 @@ fun PagesHudOverlay(
                     }
                 }
             }
+        }
+
+        // SOFT NATURAL BOTTOM GRADIENT SCRIM IN GRID MODE:
+        // Blends seamlessly with the deep twilight-navy backdrop (#272F46) beneath the 4 white floating Dock buttons
+        // so scrolled page cards never clash awkwardly behind the circular buttons (touch pass-through).
+        val gridScrimAlpha by animateFloatAsState(
+            targetValue = if (isGridMode) 1f else 0f,
+            animationSpec = tween(220),
+            label = "gridBottomScrimAlpha"
+        )
+        val effectiveScrimAlpha = (chromeAlpha * gridScrimAlpha).coerceIn(0f, 1f)
+        if (effectiveScrimAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(
+                        navBottomDp + (
+                            if (isMultiSelectMode) 172.dp
+                            else if (isCompactHeader) 108.dp
+                            else 136.dp
+                            )
+                    )
+                    .graphicsLayer { alpha = effectiveScrimAlpha }
+                    .background(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.32f to Color(0x52272F46),
+                            0.68f to Color(0xC8272F46),
+                            1.0f to Color(0xF0272F46)
+                        )
+                    )
+                    .testTag("grid_bottom_gradient_scrim")
+            )
         }
 
         // BOTTOM FLOATING ACTION DOCK (1:1 DISTINCT BETWEEN GRID AND ACCORDION READING MODE!)
