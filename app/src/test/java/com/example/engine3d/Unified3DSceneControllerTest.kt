@@ -256,7 +256,74 @@ class Unified3DSceneControllerTest {
     }
 
     @Test
-    fun `z-fold concertina chain maintains exact hinge connectivity and continuous fold kinematics`() {
+    fun `arched fan book keeps first and last leaves flat on desk with monotonic arch and large focused gap`() {
+        val controller = createController()
+        controller.setViewport(2400, 1080)
+
+        // Verify across small (1..3) and larger (8, 14) page counts
+        for (pageCount in listOf(1, 2, 3, 8, 14)) {
+            val testPages = samplePages("j-0", pageCount)
+            controller.updateData(
+                newJournals = sampleJournals(3),
+                newPages = testPages,
+                currentJournalId = "j-0",
+                pageCounts = mapOf("j-0" to pageCount)
+            )
+            controller.openJournal("j-0")
+            settlePhysics(controller)
+            assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+            val samplePositions = if (pageCount == 1) {
+                listOf(0f)
+            } else {
+                listOf(0f, 0.25f, 0.5f, 0.75f, 1f, (pageCount - 1) * 0.5f, (pageCount - 1).toFloat())
+                    .map { it.coerceIn(0f, (pageCount - 1).toFloat()) }
+                    .distinct()
+            }
+
+            for (pos in samplePositions) {
+                val layout = controller.computeArchedFanLayout(pos)
+                assertEquals("Should emit N+1 leaves for N=$pageCount spreads", pageCount + 1, layout.leaves.size)
+                assertEquals("Should emit N inter-leaf gaps", pageCount, layout.gapAnglesDeg.size)
+
+                // 1. First leaf flat on left desk (~180°), last leaf flat on right desk (~0°)
+                val firstLeaf = layout.leaves.first()
+                val lastLeaf = layout.leaves.last()
+                assertEquals("First leaf must rest flat on left desk at N=$pageCount pos=$pos", Unified3DSceneController.ARCH_MAX_THETA_DEG, firstLeaf.thetaDeg, 0.05f)
+                assertEquals("Last leaf must rest flat on right desk at N=$pageCount pos=$pos", Unified3DSceneController.ARCH_MIN_THETA_DEG, lastLeaf.thetaDeg, 0.05f)
+
+                // 2. Strictly monotonic leaf angles (zero crossing / zero self-interpenetration) & rigid leaf length
+                for (k in 0 until layout.leaves.size) {
+                    val leaf = layout.leaves[k]
+                    val len = kotlin.math.hypot((leaf.tipX - leaf.hingeX).toDouble(), (leaf.tipZ - leaf.hingeZ).toDouble()).toFloat()
+                    assertEquals("Leaf $k length must equal leafW", layout.leafW, len, 1e-3f)
+                    if (k + 1 < layout.leaves.size) {
+                        val nextLeaf = layout.leaves[k + 1]
+                        val gap = leaf.thetaDeg - nextLeaf.thetaDeg
+                        assertTrue("Leaf angles must strictly decrease (k=$k, gap=$gap) at N=$pageCount pos=$pos", gap > 0.5f)
+                        assertEquals("Gap array must match leaf angle difference", layout.gapAnglesDeg[k], gap, 1e-3f)
+                    }
+                }
+            }
+
+            // 3. At resting integer focus, focused spread opening angle >> non-focused wing gaps
+            val focusIdx = pageCount / 2
+            val restLayout = controller.computeArchedFanLayout(focusIdx.toFloat())
+            val focusedGap = restLayout.gapAnglesDeg[focusIdx]
+            assertTrue("Focused spread gap ($focusedGap°) must be wide (> 140°) for N=$pageCount", focusedGap > 140f)
+            for (g in restLayout.gapAnglesDeg.indices) {
+                if (g != focusIdx) {
+                    assertTrue(
+                        "Non-focused wing gap $g (${restLayout.gapAnglesDeg[g]}°) must stay compact (<= 10°)",
+                        restLayout.gapAnglesDeg[g] in 0.5f..10f
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `arched fan page turn smoothly transfers large opening angle from spread i to i+1 without jumps`() {
         val controller = createController()
         val pages8 = samplePages("j-0", 8)
         controller.updateData(
@@ -268,69 +335,44 @@ class Unified3DSceneControllerTest {
         controller.setViewport(2400, 1080)
         controller.openJournal("j-0")
         settlePhysics(controller)
-        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
 
-        val testPositions = listOf(0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 3.0f, 6.4f, 7.0f)
-        for (pos in testPositions) {
-            val layout = controller.computeZFoldChainLayout(pos)
-            assertEquals("Should emit 2 panels per spread", pages8.size * 2, layout.panels.size)
+        // Smooth transition from spread 3 to spread 4
+        var prevGap3 = Float.POSITIVE_INFINITY
+        var prevGap4 = Float.NEGATIVE_INFINITY
+        var prevTurningTheta = -1f
+        val steps = 20
+        for (step in 0..steps) {
+            val pos = 3f + step.toFloat() / steps
+            val layout = controller.computeArchedFanLayout(pos)
+            val gap3 = layout.gapAnglesDeg[3]
+            val gap4 = layout.gapAnglesDeg[4]
+            val turningLeaf = layout.leaves[4]
 
-            for (i in pages8.indices) {
-                val left = layout.panels[i * 2]
-                val right = layout.panels[i * 2 + 1]
-                assertFalse("Even panel must be left half", left.isRightHalf)
-                assertTrue("Odd panel must be right half", right.isRightHalf)
-
-                // 1. Internal valley hinge continuity inside spread i
-                assertEquals("Valley X must match at pos=$pos spread=$i", left.valleyX, right.valleyX, 1e-4f)
-                assertEquals("Valley Z must match at pos=$pos spread=$i", left.valleyZ, right.valleyZ, 1e-4f)
-
-                // 2. Exact rigid panel width preservation (leafW)
-                val lenL = kotlin.math.hypot((left.valleyX - left.mountainX).toDouble(), (left.valleyZ - left.mountainZ).toDouble()).toFloat()
-                val lenR = kotlin.math.hypot((right.mountainX - right.valleyX).toDouble(), (right.mountainZ - right.valleyZ).toDouble()).toFloat()
-                assertEquals("Left panel length must equal leafW at pos=$pos spread=$i", layout.leafW, lenL, 1e-3f)
-                assertEquals("Right panel length must equal leafW at pos=$pos spread=$i", layout.leafW, lenR, 1e-3f)
-
-                // 3. No 180-degree single-leaf flip anywhere in the strip
-                assertTrue("Panel angle must remain bounded without 180° flip", abs(left.angleDeg) <= 105f && abs(right.angleDeg) <= 105f)
-
-                // 4. Outer mountain hinge continuity between spread i and spread i+1
-                if (i + 1 < pages8.size) {
-                    val nextLeft = layout.panels[(i + 1) * 2]
-                    assertEquals("Mountain hinge X between $i and ${i + 1} must be identical at pos=$pos", right.mountainX, nextLeft.mountainX, 1e-4f)
-                    assertEquals("Mountain hinge Z between $i and ${i + 1} must be identical at pos=$pos", right.mountainZ, nextLeft.mountainZ, 1e-4f)
-                }
+            assertTrue("Outgoing spread 3 gap must shrink monotonically at pos=$pos", gap3 <= prevGap3 + 1e-4f)
+            assertTrue("Incoming spread 4 gap must widen monotonically at pos=$pos", gap4 >= prevGap4 - 1e-4f)
+            assertTrue("Turning leaf 4 theta must increase smoothly from right toward left at pos=$pos", turningLeaf.thetaDeg >= prevTurningTheta - 1e-4f)
+            if (prevTurningTheta >= 0f) {
+                assertTrue(
+                    "Turning leaf angle step must be continuous without jumps (delta=${turningLeaf.thetaDeg - prevTurningTheta})",
+                    abs(turningLeaf.thetaDeg - prevTurningTheta) < 12f
+                )
             }
+
+            // Endpoints remain pinned flat on the desk throughout the entire flip
+            assertEquals(Unified3DSceneController.ARCH_MAX_THETA_DEG, layout.leaves.first().thetaDeg, 0.05f)
+            assertEquals(Unified3DSceneController.ARCH_MIN_THETA_DEG, layout.leaves.last().thetaDeg, 0.05f)
+
+            prevGap3 = gap3
+            prevGap4 = gap4
+            prevTurningTheta = turningLeaf.thetaDeg
         }
 
-        // Verify monotonic folding of outgoing spread 0 and unfolding of incoming spread 1 across [0..1]
-        var prevFold0 = -1f
-        var prevFold1 = 2f
-        for (step in 0..20) {
-            val pos = step / 20f
-            val layout = controller.computeZFoldChainLayout(pos)
-            val fold0 = layout.panels[0].foldFactor
-            val fold1 = layout.panels[2].foldFactor
-            assertTrue("Spread 0 foldFactor must increase monotonically at pos=$pos", fold0 >= prevFold0 - 1e-5f)
-            assertTrue("Spread 1 foldFactor must decrease monotonically at pos=$pos", fold1 <= prevFold1 + 1e-5f)
-            prevFold0 = fold0
-            prevFold1 = fold1
-        }
-        assertEquals("Spread 0 fully folded at pos=1", 1f, prevFold0, 1e-4f)
-        assertEquals("Spread 1 fully unfolded at pos=1", 0f, prevFold1, 1e-4f)
-
-        // At midpoint (pos = 0.5), the shared mountain hinge between spread 0 and spread 1 protrudes forward in +Z
-        val midLayout = controller.computeZFoldChainLayout(0.5f)
-        val spread0Right = midLayout.panels[1]
-        val spread1Left = midLayout.panels[2]
-        assertTrue(
-            "Mid-transition mountain ridge (${spread0Right.mountainZ}) must protrude forward of spread 0 valley (${spread0Right.valleyZ})",
-            spread0Right.mountainZ > spread0Right.valleyZ + midLayout.leafW * 0.40f
-        )
-        assertTrue(
-            "Mid-transition mountain ridge (${spread1Left.mountainZ}) must protrude forward of spread 1 valley (${spread1Left.valleyZ})",
-            spread1Left.mountainZ > spread1Left.valleyZ + midLayout.leafW * 0.40f
-        )
+        // At midpoint (pos = 3.5), outgoing and incoming spreads share the arch equally and turning leaf stands near 90°
+        val midLayout = controller.computeArchedFanLayout(3.5f)
+        assertEquals("Midpoint gaps 3 and 4 should be equal", midLayout.gapAnglesDeg[3], midLayout.gapAnglesDeg[4], 0.05f)
+        val midTurningLeaf = midLayout.leaves[4]
+        assertTrue("Turning leaf at midpoint should stand upright near 90° (actual=${midTurningLeaf.thetaDeg}°)", midTurningLeaf.thetaDeg in 78f..102f)
+        assertTrue("Turning leaf tip should arch strongly forward toward +Z", midTurningLeaf.tipZ > midTurningLeaf.hingeZ + midLayout.leafW * 0.90f)
     }
 
     @Test
