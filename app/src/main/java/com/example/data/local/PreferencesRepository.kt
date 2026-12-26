@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.StylusPreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.studioDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -51,6 +52,7 @@ class PreferencesRepository(private val context: Context) {
         val WEBDAV_PASS = stringPreferencesKey("webdav_pass")
         val LAST_JOURNAL_ID = stringPreferencesKey("last_journal_id")
         val LAST_PAGE_ID = stringPreferencesKey("last_page_id")
+        val SHOWCASE_SEEDED = booleanPreferencesKey("showcase_journal_seeded_v1")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -139,6 +141,16 @@ class PreferencesRepository(private val context: Context) {
         context.studioDataStore.edit { prefs ->
             prefs[Keys.LAST_JOURNAL_ID] = journalId
             prefs[Keys.LAST_PAGE_ID] = pageId
+        }
+    }
+
+    suspend fun isShowcaseJournalSeeded(): Boolean {
+        return context.studioDataStore.data.first()[Keys.SHOWCASE_SEEDED] ?: false
+    }
+
+    suspend fun markShowcaseJournalSeeded() {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SHOWCASE_SEEDED] = true
         }
     }
 }

@@ -94,11 +94,30 @@ class InkPaperRepository(
     suspend fun ensureSeededAndPurgeTrash() = withContext(Dispatchers.IO) {
         val thirtyDaysAgo = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
         dao.purgeExpiredTrash(thirtyDaysAgo)
-        // Ensure the rich video-faithful multi-journal showcase exists on first launch or upgrade
-        if (dao.getJournalById(SeedContentFactory.FEATURED_2025_JOURNAL_ID) == null) {
-            val (seedJournals, seedPages) = SeedContentFactory.createVideoShowcaseSeed(moshi)
+
+        val showcaseAssets = ShowcaseAssetManager.ensureExtracted(context)
+        val totalJournals = dao.countAllJournals()
+        if (totalJournals == 0) {
+            // Fresh install or cleared data: seed full bookshelf with Showcase Journal first
+            val (seedJournals, seedPages) = SeedContentFactory.createVideoShowcaseSeed(moshi, showcaseAssets)
             dao.upsertJournals(seedJournals)
             dao.upsertPages(seedPages)
+            preferences.markShowcaseJournalSeeded()
+        } else if (
+            !preferences.isShowcaseJournalSeeded() &&
+            dao.getJournalById(SeedContentFactory.SHOWCASE_JOURNAL_ID) == null
+        ) {
+            // Smooth upgrade path: prepend Showcase Journal once without disturbing existing user journals
+            val existing = dao.getAllJournalsOnce()
+            val minOrder = existing.minOfOrNull { it.sortOrder } ?: 0
+            val (showcaseJournal, showcasePages) = SeedContentFactory.createShowcaseJournalOnly(
+                moshi = moshi,
+                showcaseAssets = showcaseAssets,
+                sortOrder = minOrder - 1
+            )
+            dao.upsertJournal(showcaseJournal)
+            dao.upsertPages(showcasePages)
+            preferences.markShowcaseJournalSeeded()
         }
     }
 
