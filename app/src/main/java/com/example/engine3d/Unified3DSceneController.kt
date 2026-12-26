@@ -562,24 +562,24 @@ class Unified3DSceneController(
         val offset = index - shelfScroll.value
         val focusAmount = (1f - abs(offset)).coerceIn(0f, 1f)
         val focusEase = Math3D.smoothStep(0f, 1f, focusAmount)
-        val scale = Math3D.lerp(0.86f, 1.10f, focusEase)
+        val scale = Math3D.lerp(0.87f, 1.12f, focusEase)
 
         // Vertically center the shelf row cleanly inside the unobstructed safe band between top & bottom HUDs
         val topSafeY = visH * (0.5f - safeTopRatio)
         val bottomSafeY = visH * (-0.5f + safeBottomRatio)
         val safeCenterY = (topSafeY + bottomSafeY) * 0.5f
-        val bottomY = safeCenterY - (bookH * 1.04f) * 0.5f - (1f - focusEase) * 0.08f
+        val bottomY = safeCenterY - (bookH * 1.04f) * 0.5f - (1f - focusEase) * 0.06f
 
         val journalId = journals.getOrNull(index)?.id
         val pageCount = if (journalId != null) (journalPageCounts[journalId] ?: 12) else 12
-        // Lush realistic hardbound thickness scaled by page count (matches Screenshot 1 thick paper stack!)
-        val dynamicDepth = 0.21f + (pageCount.coerceIn(2, 32) / 32f) * 0.14f
+        // Lush realistic hardbound thickness scaled by page count (matches angled 3D book thick cream paper block)
+        val dynamicDepth = 0.22f + (pageCount.coerceIn(2, 32) / 32f) * 0.14f
 
-        // Desk perspective pose: unfocused books rest gently tilted back on the studio desk with subtle lateral
-        // perspective yaw, while the focused book lifts forward and turns cleanly upright toward the camera!
-        val z = Math3D.lerp(-0.22f, 0.24f, focusEase)
-        val pitchXDeg = Math3D.lerp(-18f, 0f, focusEase)
-        val yawYDeg = (-offset.coerceIn(-2.2f, 2.2f) * 14f) * (1f - focusEase)
+        // Poised upright iOS Paper shelf stance: adjacent books sit cleanly aligned with subtle depth perspective,
+        // while the centered focused journal smoothly lifts forward toward the camera!
+        val z = Math3D.lerp(-0.20f, 0.28f, focusEase)
+        val pitchXDeg = Math3D.lerp(-5.5f, 0f, focusEase)
+        val yawYDeg = (-offset.coerceIn(-2.2f, 2.2f) * 6.5f) * (1f - focusEase)
 
         return ShelfBookSlot(
             index = index,
@@ -684,13 +684,13 @@ class Unified3DSceneController(
                     )
                 )
                 if (i == focusedIdx && s.focusAmount > 0.55f && bookOpenSpring.value < 0.12f) {
-                    val badgeHitHalf = max(sw * 0.135f, 0.18f)
+                    val badgeHitHalf = max(sw * 0.125f, 0.17f)
                     focusedCoverBadgeObb = Obb3D(
                         id = journals[i].id,
                         index = i,
                         center = Float3(
-                            s.centerX + sw * 0.355f,
-                            s.bottomY + sh * 0.875f,
+                            s.centerX + sw * 0.362f,
+                            s.bottomY + sh * 0.892f,
                             s.z + s.depth * s.scale * 0.52f
                         ),
                         halfExtents = Float3(badgeHitHalf, badgeHitHalf, 0.20f)
@@ -769,6 +769,27 @@ class Unified3DSceneController(
                     val box = fanSpreadObb ?: return
                     if (Math3D.rayIntersectsBox(ray, box) != null) {
                         zoomIntoPage(box.id)
+                    } else if (pages.size > 1 && abs(ray.dir.z) > 1e-5f) {
+                        // Tapping the fanned left or right accordion wings smoothly flips to the adjacent page
+                        val fm = computeFanSpreadMetrics()
+                        val tPlane = -ray.origin.z / ray.dir.z
+                        if (tPlane > 0f) {
+                            val wx = ray.origin.x + ray.dir.x * tPlane
+                            val wy = ray.origin.y + ray.dir.y * tPlane
+                            if (abs(wy - fm.centerY) <= fm.spreadH * 0.55f && abs(wx) <= fm.spreadW * 0.98f) {
+                                val curIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
+                                val nextIdx = when {
+                                    wx < -fm.spreadW * 0.50f -> (curIdx - 1).coerceAtLeast(0)
+                                    wx > fm.spreadW * 0.50f -> (curIdx + 1).coerceAtMost(pages.lastIndex)
+                                    else -> curIdx
+                                }
+                                if (nextIdx != curIdx) {
+                                    launchAccordionFlipTo(nextIdx.toFloat(), initialSpeed = 0f)
+                                    onHapticTick()
+                                    emitHudIfChanged(force = true)
+                                }
+                            }
+                        }
                     }
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
@@ -1160,8 +1181,8 @@ class Unified3DSceneController(
             val slot = computeShelfSlot(jIdx)
             val sw = slot.width * slot.scale
             val sh = slot.height * slot.scale
-            val cornerWx = slot.centerX + sw * 0.37f
-            val cornerWy = slot.bottomY + sh * 0.90f
+            val cornerWx = slot.centerX + sw * 0.362f
+            val cornerWy = slot.bottomY + sh * 0.892f
             val cornerWz = slot.z + slot.depth * slot.scale * 0.52f
             val projected = projectWorldToScreenNorm(cornerWx, cornerWy, cornerWz)
             badgeNx = (projected.first * 200f).roundToInt() / 200f

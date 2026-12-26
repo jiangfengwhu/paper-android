@@ -299,8 +299,12 @@ class GlShaderPrograms {
                     } else {
                         gutterDist = abs(vUv.x - 0.5) * 2.0; // Full-spread card: spine at center (vUv.x = 0.5)
                     }
-                    float ao = smoothstep(0.0, 0.16, gutterDist) * (0.22 * uGutterStrength)
-                        + (1.0 - 0.22 * uGutterStrength);
+                    // Two-band crease shadow: tight deep V-fold right at the hinge + broad soft falloff across the inner page
+                    float deepFold = smoothstep(0.0, 0.045, gutterDist);
+                    float softFalloff = smoothstep(0.0, 0.22, gutterDist);
+                    float crease = mix(deepFold, softFalloff, 0.55);
+                    float strength = clamp(uGutterStrength, 0.0, 1.35);
+                    float ao = crease * (0.26 * strength) + (1.0 - 0.26 * strength);
                     lit *= ao;
                 }
 

@@ -44,6 +44,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -53,7 +54,6 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.IosShare
-import androidx.compose.material.icons.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.TextFields
@@ -120,6 +120,9 @@ import com.example.ui.space.StudioSettingsSheet
 import com.example.ui.space.WhiteActionCircleButton
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkMuted
+import com.example.ui.theme.PaperPagesBackdropBot
+import com.example.ui.theme.PaperPagesBackdropMid
+import com.example.ui.theme.PaperPagesBackdropTop
 import com.example.ui.theme.PlusJakartaSansFont
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
@@ -242,7 +245,7 @@ fun PagesOverviewScreen(
                 if (transparentBackground) Modifier
                 else Modifier.background(
                     Brush.verticalGradient(
-                        colors = listOf(Color(0xFF3B425B), Color(0xFF32384E), Color(0xFF2B3145))
+                        colors = listOf(PaperPagesBackdropTop, PaperPagesBackdropMid, PaperPagesBackdropBot)
                     )
                 )
             )
@@ -384,7 +387,7 @@ fun PagesOverviewScreen(
                         modifier = Modifier.testTag("pages_back_to_space_button")
                     ) {
                         FrostedTopCircle(
-                            icon = Icons.Outlined.LibraryBooks,
+                            icon = Icons.AutoMirrored.Outlined.LibraryBooks,
                             contentDescription = "返回书架"
                         )
                     }
@@ -556,7 +559,7 @@ fun PagesOverviewScreen(
                 // 1:1 Video Grid Mode Bottom 4 Pure-White Circular Buttons (00:04 / 00:16 / 00:26):
                 // [◌ Multi-select]  [🖼 Import Photo Page]  [T New Text Note Page]  [+ New Blank Page]
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     WhiteActionCircleButton(
@@ -600,7 +603,7 @@ fun PagesOverviewScreen(
                 // 1:1 Video Concertina Reading Mode Bottom 4 Pure-White Circular Buttons (00:13):
                 // [•••]  [↑]  [❐]  [+]
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box {
