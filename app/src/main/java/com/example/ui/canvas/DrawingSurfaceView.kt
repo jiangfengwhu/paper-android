@@ -1,5 +1,6 @@
 package com.example.ui.canvas
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -15,6 +16,7 @@ import android.os.Looper
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.EraserSoftness
@@ -58,6 +60,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
+    var onViewportTransformingChanged: ((Boolean) -> Unit)? = null
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
@@ -86,6 +89,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var viewScale: Float = 1.0f
     private var offsetX: Float = 0f
     private var offsetY: Float = 0f
+    private var springBackAnimator: ValueAnimator? = null
+    private var hasTriggeredPinchExitHaptic = false
+    private val sheetClipPath = Path()
+    private val sheetRect = RectF()
+    private val shadowRect = RectF()
+    private val pinchBackdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val pinchShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
 
     // Live Wet-Ink stroke state
     private val activePoints = mutableListOf<StrokePoint>()
@@ -225,11 +239,34 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     fun resetViewport() {
+        springBackAnimator?.cancel()
+        springBackAnimator = null
         viewScale = 1f
         offsetX = 0f
         offsetY = 0f
+        hasTriggeredPinchExitHaptic = false
         onViewportChanged?.invoke(viewScale, offsetX, offsetY)
         invalidate()
+    }
+
+    private fun animateViewportBackToIdentity() {
+        springBackAnimator?.cancel()
+        val startScale = viewScale
+        val startOffsetX = offsetX
+        val startOffsetY = offsetY
+        springBackAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 240L
+            interpolator = DecelerateInterpolator(2.0f)
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                viewScale = startScale + (1f - startScale) * t
+                offsetX = startOffsetX + (0f - startOffsetX) * t
+                offsetY = startOffsetY + (0f - startOffsetY) * t
+                onViewportChanged?.invoke(viewScale, offsetX, offsetY)
+                invalidate()
+            }
+            start()
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -247,6 +284,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(smartShapeRunnable)
+        springBackAnimator?.cancel()
+        springBackAnimator = null
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
@@ -291,12 +330,41 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (width <= 0 || height <= 0) return
         rebuildDryInkIfNeeded()
 
+        val wF = width.toFloat()
+        val hF = height.toFloat()
+        val isPinchingOut = viewScale < 0.995f
+        val pinchProgress = if (isPinchingOut) {
+            ((1f - viewScale) / 0.38f).coerceIn(0f, 1f)
+        } else 0f
+
+        if (isPinchingOut) {
+            // Subtle dark studio backdrop behind the shrinking paper sheet
+            val backdropAlpha = (pinchProgress * 210f).toInt().coerceIn(0, 210)
+            pinchBackdropPaint.color = Color.argb(backdropAlpha, 26, 27, 31)
+            canvas.drawRect(0f, 0f, wF, hF, pinchBackdropPaint)
+        }
+
         canvas.save()
         canvas.translate(offsetX, offsetY)
         canvas.scale(viewScale, viewScale)
 
-        val wF = width.toFloat()
-        val hF = height.toFloat()
+        if (isPinchingOut) {
+            val density = resources.displayMetrics.density
+            val cornerRadius = 18f * density * pinchProgress
+            // Soft layered elevation shadow under the lifted paper sheet
+            for (i in 3 downTo 1) {
+                val spread = i * 6f * density * pinchProgress
+                val yShift = i * 4f * density * pinchProgress
+                val alpha = ((4 - i) * 18 * pinchProgress).toInt().coerceIn(0, 64)
+                pinchShadowPaint.color = Color.argb(alpha, 0, 0, 0)
+                shadowRect.set(-spread, -spread + yShift, wF + spread, hF + spread + yShift)
+                canvas.drawRoundRect(shadowRect, cornerRadius + spread * 0.5f, cornerRadius + spread * 0.5f, pinchShadowPaint)
+            }
+            sheetRect.set(0f, 0f, wF, hF)
+            sheetClipPath.reset()
+            sheetClipPath.addRoundRect(sheetRect, cornerRadius, cornerRadius, Path.Direction.CW)
+            canvas.clipPath(sheetClipPath)
+        }
 
         // Layer 1: Tactile paper sheet & template
         PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
@@ -467,11 +535,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                springBackAnimator?.cancel()
+                springBackAnimator = null
                 maxPointersInGesture = 1
                 gestureStartTime = event.eventTime
                 gestureMoved = false
                 isRewinding = false
                 isMultiTouchTransforming = false
+                hasTriggeredPinchExitHaptic = false
                 cumulativeRewindAngle = 0f
                 smartShapeApplied = false
                 smartShapePoints = null
@@ -516,6 +587,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 if (pointerCount == 2) {
                     isMultiTouchTransforming = true
+                    onViewportTransformingChanged?.invoke(true)
                     prevSpan = getTwoFingerSpan(event)
                     prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
                     prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
@@ -583,6 +655,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             offsetY = focusY - (focusY - offsetY) * actualFactor + (focusY - prevFocusY)
                             viewScale = nextScale
                             clampOffsets()
+                            // Tactile haptic detent when crossing the pinch-to-close threshold
+                            if (viewScale < 0.72f && !hasTriggeredPinchExitHaptic) {
+                                hasTriggeredPinchExitHaptic = true
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            } else if (viewScale > 0.76f && hasTriggeredPinchExitHaptic) {
+                                hasTriggeredPinchExitHaptic = false
+                            }
                             onViewportChanged?.invoke(viewScale, offsetX, offsetY)
                             invalidate()
                         }
@@ -683,12 +762,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 if (isMultiTouchTransforming && viewScale < 0.72f) {
-                    resetViewport()
                     resetGestureFlags()
                     onPinchExitRequested?.invoke()
                     return true
                 } else if (viewScale < 1.0f) {
-                    resetViewport()
+                    animateViewportBackToIdentity()
                 }
 
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
@@ -736,10 +814,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun resetGestureFlags() {
+        if (isMultiTouchTransforming) {
+            onViewportTransformingChanged?.invoke(false)
+        }
         isMultiTouchTransforming = false
         isRewinding = false
         maxPointersInGesture = 0
         cumulativeRewindAngle = 0f
+        hasTriggeredPinchExitHaptic = false
     }
 
     private fun scheduleSmartShapeCheck() {

@@ -75,6 +75,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -172,6 +173,7 @@ fun CanvasScreen(
     var viewScale by remember { mutableFloatStateOf(1f) }
     var viewOffsetX by remember { mutableFloatStateOf(0f) }
     var viewOffsetY by remember { mutableFloatStateOf(0f) }
+    var isViewportTransforming by remember { mutableStateOf(false) }
 
     LaunchedEffect(toolState.smartShapeBanner) {
         if (toolState.smartShapeBanner != null) {
@@ -186,11 +188,19 @@ fun CanvasScreen(
         if (uri != null) onAddCollagePhoto(uri)
     }
 
-    // 1:1 Paper behavior: ALL top chrome dissolves completely to 0% alpha the instant pen touches paper!
+    // 1:1 Paper behavior: top corner chrome dissolves gently when drawing, zooming, or pinching to close
+    val shouldHideChrome = toolState.isDrawingActive || isViewportTransforming || viewScale < 0.98f
     val topBarAlpha by animateFloatAsState(
-        targetValue = if (toolState.isDrawingActive) 0f else 1f,
-        animationSpec = tween(durationMillis = 140),
+        targetValue = if (shouldHideChrome) 0f else 1f,
+        animationSpec = tween(durationMillis = if (shouldHideChrome) 140 else 220),
         label = "paperChromeDissolve"
+    )
+    // Smoothly retract tool tray while pinching out to return to Pages
+    val pinchOutProgress = ((1f - viewScale) / 0.28f).coerceIn(0f, 1f)
+    val trayPinchAlpha by animateFloatAsState(
+        targetValue = (1f - pinchOutProgress * 1.15f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 120),
+        label = "trayPinchFade"
     )
 
     BoxWithConstraints(
@@ -233,6 +243,9 @@ fun CanvasScreen(
                         viewScale = sc
                         viewOffsetX = ox
                         viewOffsetY = oy
+                    }
+                    this.onViewportTransformingChanged = { transforming ->
+                        isViewportTransforming = transforming
                     }
                 }
             },
@@ -296,6 +309,11 @@ fun CanvasScreen(
             0.587f * android.graphics.Color.green(basePaperInt) +
             0.114f * android.graphics.Color.blue(basePaperInt)) / 255f
         val chromeTint = if (paperLuma < 0.62f) Color.White else InkCharcoal
+        val chromePillBg = if (paperLuma < 0.62f) {
+            Color.Black.copy(alpha = 0.14f)
+        } else {
+            Color(0xFF1F1C19).copy(alpha = 0.05f)
+        }
 
         // 1:1 Video Ultra-Minimal Canvas Top Bar (00:29–00:43):
         // ONLY crisp `×` on top-left and minimal `↶ ↷` Undo/Redo on top-right!
@@ -303,46 +321,62 @@ fun CanvasScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp)
                 .alpha(topBarAlpha),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             IconButton(
                 onClick = onBackToPages,
-                modifier = Modifier.testTag("canvas_back_button")
+                enabled = !shouldHideChrome,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(chromePillBg)
+                    .testTag("canvas_back_button")
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "关闭画布返回内页概览",
-                    tint = chromeTint.copy(alpha = 0.78f),
-                    modifier = Modifier.size(22.dp)
+                    tint = chromeTint.copy(alpha = 0.80f),
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 IconButton(
                     onClick = onUndo,
-                    enabled = canUndo,
-                    modifier = Modifier.testTag("canvas_undo_button")
+                    enabled = canUndo && !shouldHideChrome,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canUndo) chromePillBg else Color.Transparent)
+                        .testTag("canvas_undo_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Undo,
                         contentDescription = "撤销",
-                        tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.26f),
-                        modifier = Modifier.size(21.dp)
+                        tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.24f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 IconButton(
                     onClick = onRedo,
-                    enabled = canRedo,
-                    modifier = Modifier.testTag("canvas_redo_button")
+                    enabled = canRedo && !shouldHideChrome,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canRedo) chromePillBg else Color.Transparent)
+                        .testTag("canvas_redo_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Redo,
                         contentDescription = "重做",
-                        tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.26f),
-                        modifier = Modifier.size(21.dp)
+                        tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.24f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -493,7 +527,12 @@ fun CanvasScreen(
             onApplyTemplate = onApplyTemplate,
             onToggleGrain = onToggleGrain,
             onSetPageTint = onSetPageBackgroundTint,
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .graphicsLayer {
+                    alpha = trayPinchAlpha
+                    translationY = pinchOutProgress * 48f
+                }
         )
     }
 
