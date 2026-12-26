@@ -489,22 +489,38 @@ class Paper3DTextureView(
             val finalPitchX = slot.pitchXDeg * (1f - standUpT) + standPitchDeg
             val finalYawY = slot.yawYDeg * (1f - standUpT) + standYawDeg
 
-            // 1. Unclipped Soft Angled Studio Cast Shadow underneath BookRoot (deepens & softens on focus lift)
+            // 1. Layered Soft Studio Cast Shadows underneath BookRoot (richer grounded elevation for focused book)
             GLES30.glDisable(GLES30.GL_CULL_FACE)
-            val shadowSoft = 0.24f + 0.07f * slot.focusAmount + 0.04f * standUpT
-            val shadowOffsetX = 0.055f + 0.045f * slot.focusAmount + 0.04f * standUpT
-            val shadowOffsetY = -0.075f - 0.075f * slot.focusAmount - 0.055f * standUpT
+            val shadowSoft = 0.25f + 0.10f * slot.focusAmount + 0.04f * standUpT
+            val shadowOffsetX = 0.062f + 0.055f * slot.focusAmount + 0.04f * standUpT
+            val shadowOffsetY = -0.082f - 0.105f * slot.focusAmount - 0.055f * standUpT
+            // Primary broad ambient studio drop shadow
             drawSoftShadow(
                 cx = rootX + shadowOffsetX - (w * 0.48f) * coverOpenT,
                 cy = rootY + shadowOffsetY,
-                cz = rootZ - thickness * 0.65f - 0.16f - 0.06f * slot.focusAmount,
-                w = w * (1.03f + 0.96f * coverOpenT),
-                h = h * 1.01f,
-                alpha = (0.28f + 0.17f * slot.focusAmount) * bookAlpha,
+                cz = rootZ - thickness * 0.65f - 0.17f - 0.07f * slot.focusAmount,
+                w = w * (1.04f + 0.96f * coverOpenT),
+                h = h * (1.02f + 0.02f * slot.focusAmount),
+                alpha = (0.31f + 0.23f * slot.focusAmount) * bookAlpha,
                 softness = shadowSoft,
                 rotXDeg = finalPitchX * 0.6f,
                 rotYDeg = finalYawY * 0.6f
             )
+            // Secondary closer grounding shadow directly beneath bottom-right edge (deepens tactile floating depth)
+            if (coverOpenT < 0.35f) {
+                val closeShadowAlpha = (0.14f + 0.12f * slot.focusAmount) * bookAlpha * (1f - coverOpenT / 0.35f)
+                drawSoftShadow(
+                    cx = rootX + shadowOffsetX * 0.55f,
+                    cy = rootY + shadowOffsetY * 0.58f,
+                    cz = rootZ - thickness * 0.56f - 0.08f,
+                    w = w * 0.97f,
+                    h = h * 0.97f,
+                    alpha = closeShadowAlpha,
+                    softness = 0.17f + 0.05f * slot.focusAmount,
+                    rotXDeg = finalPitchX * 0.75f,
+                    rotYDeg = finalYawY * 0.75f
+                )
+            }
             GLES30.glEnable(GLES30.GL_CULL_FACE)
 
             // Build unified BookRoot rigid transform (shared by BackCover, PaperBlock, SpineWall, FrontCover, & 3D Badge!)
@@ -565,10 +581,12 @@ class Paper3DTextureView(
                 tintR = 0.90f, tintG = 0.89f, tintB = 0.87f
             )
 
-            // 3. Recessed Thick White PaperBlock (inset cleanly inside overhanging hardbound boards, lush page lines!)
+            // 3. Recessed Thick Cream PaperBlock (prominent layered cream fore-edge, smooth height match on open)
+            val paperBlockWScale = Math3D.lerp(0.978f, 0.988f, coverOpenT)
+            val paperBlockHScale = Math3D.lerp(0.976f, 0.992f, coverOpenT)
             Matrix.setIdentityM(localMatrix, 0)
             Matrix.translateM(localMatrix, 0, localSpineX + 0.004f, 0f, 0f)
-            Matrix.scaleM(localMatrix, 0, w * 0.952f, h * 0.956f, paperDepth)
+            Matrix.scaleM(localMatrix, 0, w * paperBlockWScale, h * paperBlockHScale, paperDepth)
             Matrix.multiplyMM(modelMatrix, 0, bookRootMatrix, 0, localMatrix, 0)
             drawStudioMesh(
                 meshDraw = { paperBlockMesh.drawSideRim() },
@@ -583,7 +601,7 @@ class Paper3DTextureView(
                 leftRound = 0f,
                 selectedBorder = 0f,
                 alpha = bookAlpha,
-                tintR = 0.98f, tintG = 0.975f, tintB = 0.96f
+                tintR = 0.995f, tintG = 0.988f, tintB = 0.970f
             )
             // Top surface of PaperBlock reveals Page 0 Right-Half continuously throughout Stage 2 cover opening!
             drawStudioMesh(
@@ -666,13 +684,13 @@ class Paper3DTextureView(
                 useBackTex = false,
                 frontUvRect = FULL_UV,
                 backUvRect = FULL_UV,
-                materialType = 1,
+                materialType = 2,
                 gutterStrength = 0f,
                 cornerRadius = 0f,
                 leftRound = 0f,
                 selectedBorder = 0f,
                 alpha = bookAlpha,
-                tintR = 0.94f, tintG = 0.93f, tintB = 0.91f
+                tintR = 0.975f, tintG = 0.965f, tintB = 0.945f
             )
 
             // 6. Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform
@@ -751,31 +769,34 @@ class Paper3DTextureView(
         val bookOriginH = bookH * 0.97f
 
         val dealMaster = ((openP - 0.56f) / 0.44f).coerceIn(0f, 1f)
+        val fanCenterX = controller.computeFanSpreadCenterX(controller.fanPageSpring.value)
+        val wingStepX = controller.computeFanWingStepX(fm.leafW)
 
-        // Clean back-to-front draw order: dragged card & zoomed card ALWAYS draw last on top!
-        val drawOrder = ArrayList<Int>(pages.size)
-        for (i in pages.indices) drawOrder.add(i)
-        drawOrder.sortWith { a, b ->
-            val aDrag = if (pages[a].id == dragId) 1 else 0
-            val bDrag = if (pages[b].id == dragId) 1 else 0
-            if (aDrag != bDrag) return@sortWith aDrag - bDrag
+        class MorphCardItem(
+            val index: Int,
+            val page: com.example.data.local.PageEntity,
+            val isDragCard: Boolean,
+            val isZoomTarget: Boolean,
+            val deltaFromFocus: Int,
+            val cx: Float,
+            val cy: Float,
+            val cz: Float,
+            val cw: Float,
+            val ch: Float,
+            val rotXDeg: Float,
+            val rotYDeg: Float,
+            val rotZDeg: Float,
+            val finalAlpha: Float,
+            val gfEase: Float,
+            val uvRect: FloatArray,
+            val cardLeftRound: Float,
+            val requestHighRes: Boolean,
+            val sortKey: Float
+        )
 
-            val aZoom = if (pages[a].id == zoomId && zoomP > 0.001f) 1 else 0
-            val bZoom = if (pages[b].id == zoomId && zoomP > 0.001f) 1 else 0
-            if (aZoom != bZoom) return@sortWith aZoom - bZoom
+        val items = ArrayList<MorphCardItem>(pages.size)
 
-            if (openP < 0.98f) {
-                b - a
-            } else {
-                val da = abs(a - focusIdx)
-                val db = abs(b - focusIdx)
-                db - da
-            }
-        }
-
-        val wingStepX = fm.leafW * 0.088f
-
-        for (i in drawOrder) {
+        for (i in pages.indices) {
             val page = pages[i]
             val gridSlot = controller.computeGridCardSlot(i)
             val isDragCard = page.id == dragId
@@ -783,7 +804,7 @@ class Paper3DTextureView(
             // Frustum cull far offscreen grid cards only when settled in pure Grid
             if (!isDragCard && gridFan > 0.98f && openP > 0.98f && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) continue
 
-            // --- A. Compute exact Origin-Anchored 6-Layer Accordion target pose for page `i` ---
+            // --- A. Compute exact Centered Origin-Anchored 6-Layer Accordion target pose for page `i` ---
             val deltaFromFocus = i - focusIdx
             val fanTargetX: Float
             val fanTargetY: Float = fm.centerY
@@ -797,7 +818,7 @@ class Paper3DTextureView(
 
             when {
                 deltaFromFocus == 0 -> {
-                    fanTargetX = 0f
+                    fanTargetX = fanCenterX
                     fanTargetZ = -0.002f
                     fanTargetW = fm.spreadW
                     fanTargetH = fm.spreadH
@@ -808,12 +829,14 @@ class Paper3DTextureView(
                 }
                 deltaFromFocus in -6..-1 -> {
                     val k = -deltaFromFocus
-                    val wingW = fm.leafW * (1f - k * 0.012f)
-                    val wingH = fm.spreadH * (1f - k * 0.015f)
-                    val wingAngleDeg = -(2.6f + k * 1.15f)
+                    val ks = k.toFloat()
+                    val wingW = fm.leafW * (1f - ks * 0.016f)
+                    val wingH = fm.spreadH * (1f - ks * 0.022f)
+                    val wingAngleDeg = -(5.4f + ks * 2.15f)
                     val rad = Math.toRadians(wingAngleDeg.toDouble())
-                    val spineX = -k * wingStepX
-                    val spineZ = -0.044f - (k - 1) * 0.038f
+                    val taperedStep = ks - 0.042f * ks * ks
+                    val spineX = fanCenterX - taperedStep * wingStepX
+                    val spineZ = -0.062f - (ks - 1f) * 0.056f
                     fanTargetX = spineX - wingW * 0.5f * cos(rad).toFloat()
                     fanTargetZ = spineZ - (-wingW * 0.5f) * sin(rad).toFloat()
                     fanTargetW = wingW
@@ -825,12 +848,14 @@ class Paper3DTextureView(
                 }
                 deltaFromFocus in 1..6 -> {
                     val k = deltaFromFocus
-                    val wingW = fm.leafW * (1f - k * 0.012f)
-                    val wingH = fm.spreadH * (1f - k * 0.015f)
-                    val wingAngleDeg = +(2.6f + k * 1.15f)
+                    val ks = k.toFloat()
+                    val wingW = fm.leafW * (1f - ks * 0.016f)
+                    val wingH = fm.spreadH * (1f - ks * 0.022f)
+                    val wingAngleDeg = +(5.4f + ks * 2.15f)
                     val rad = Math.toRadians(wingAngleDeg.toDouble())
-                    val spineX = +k * wingStepX
-                    val spineZ = -0.044f - (k - 1) * 0.038f
+                    val taperedStep = ks - 0.042f * ks * ks
+                    val spineX = fanCenterX + taperedStep * wingStepX
+                    val spineZ = -0.062f - (ks - 1f) * 0.056f
                     fanTargetX = spineX + wingW * 0.5f * cos(rad).toFloat()
                     fanTargetZ = spineZ - (+wingW * 0.5f) * sin(rad).toFloat()
                     fanTargetW = wingW
@@ -841,8 +866,8 @@ class Paper3DTextureView(
                     fanLeftRound = 0.0f
                 }
                 else -> {
-                    fanTargetX = 0f
-                    fanTargetZ = -0.36f - (abs(deltaFromFocus).coerceAtMost(8) * 0.01f)
+                    fanTargetX = fanCenterX
+                    fanTargetZ = -0.46f - (abs(deltaFromFocus).coerceAtMost(8) * 0.02f)
                     fanTargetW = fm.spreadW * 0.62f
                     fanTargetH = fm.spreadH * 0.62f
                     fanTargetRotY = 0f
@@ -857,9 +882,10 @@ class Paper3DTextureView(
             val slotCx = gridSlot.cx + reorderOx
             val slotCy = gridSlot.cy + reorderOy
 
-            // --- B. Curved 3D Quadratic Bezier Morph: Grid <-> Accordion Spread ---
-            val gfStagger = (abs(deltaFromFocus).coerceAtMost(6)) * 0.024f
-            val rawGf = ((gridFan - gfStagger) / 0.82f).coerceIn(0f, 1f)
+            // --- B. Curved 3D Quadratic Bezier Morph: Grid <-> Accordion Spread (strict monotonic Z layers!) ---
+            val distAbs = abs(deltaFromFocus).coerceAtMost(6)
+            val gfStagger = distAbs * 0.022f
+            val rawGf = ((gridFan - gfStagger) / 0.84f).coerceIn(0f, 1f)
             val gfEase = Math3D.easeInOutCubic(rawGf)
             val gfArcEnv = sin(gfEase * PI.toFloat())
 
@@ -868,13 +894,13 @@ class Paper3DTextureView(
             val gfCtrlZ: Float
             if (deltaFromFocus == 0) {
                 gfCtrlX = (fanTargetX + slotCx) * 0.5f
-                gfCtrlY = (fanTargetY + slotCy) * 0.5f + 0.16f
-                gfCtrlZ = maxOf(fanTargetZ, gridSlot.cz) + 0.52f
+                gfCtrlY = (fanTargetY + slotCy) * 0.5f + 0.14f
+                gfCtrlZ = maxOf(fanTargetZ, gridSlot.cz) + 0.38f
             } else {
                 val wingSign = if (deltaFromFocus < 0) -1f else 1f
-                gfCtrlX = (fanTargetX + slotCx) * 0.5f + wingSign * 0.44f
-                gfCtrlY = (fanTargetY + slotCy) * 0.5f + (if (slotCy >= fanTargetY) 0.22f else -0.18f)
-                gfCtrlZ = maxOf(fanTargetZ, gridSlot.cz) + 0.28f
+                gfCtrlX = (fanTargetX + slotCx) * 0.5f + wingSign * 0.36f
+                gfCtrlY = (fanTargetY + slotCy) * 0.5f + (if (slotCy >= fanTargetY) 0.18f else -0.14f)
+                gfCtrlZ = maxOf(fanTargetZ, gridSlot.cz) + (0.20f - distAbs * 0.028f)
             }
 
             val targetX = Math3D.quadBezier(fanTargetX, gfCtrlX, slotCx, gfEase)
@@ -883,31 +909,33 @@ class Paper3DTextureView(
             val targetW = Math3D.lerp(fanTargetW, gridSlot.w, gfEase)
             val targetH = Math3D.lerp(fanTargetH, gridSlot.h, gfEase)
             val targetRotY = Math3D.lerp(fanTargetRotY, 0f, gfEase)
-            val gfPitchX = gfArcEnv * (if (deltaFromFocus == 0) -6.5f else -4.5f)
-            val gfRollZ = gfArcEnv * (if (deltaFromFocus == 0) 0f else (if (deltaFromFocus < 0) -6f else 6f))
-            val targetAlpha = Math3D.lerp(fanTargetAlpha, 1f, Math3D.smoothStep(0.06f, 0.45f, gridFan))
+            val gfPitchX = gfArcEnv * (if (deltaFromFocus == 0) -4.2f else -2.8f)
+            val gfRollZ = gfArcEnv * (if (deltaFromFocus == 0) 0f else (if (deltaFromFocus < 0) -3.5f else 3.5f))
+            val targetAlpha = Math3D.lerp(fanTargetAlpha, 1f, Math3D.smoothStep(0.08f, 0.48f, gridFan))
 
             // --- C. Curved 3D Quadratic Bezier Card-Dealing from Open Book [0.56..1.00] -> Grid ---
-            val cardDelay = (i.coerceAtMost(10)) * 0.034f
-            val rawDeal = ((dealMaster - cardDelay) / 0.60f).coerceIn(0f, 1f)
+            // Monotonic Z-layering + per-card rawDeal alpha fade completely eliminates Z-fighting and stationary bottom-slab flashes!
+            val cardDelay = (i.coerceAtMost(10)) * 0.032f
+            val rawDeal = ((dealMaster - cardDelay) / 0.62f).coerceIn(0f, 1f)
             val dealPosT = Math3D.easeOutCubic(rawDeal)
             val dealSizeT = Math3D.easeOutQuint(rawDeal)
             val dealArcEnv = sin(rawDeal * PI.toFloat())
-            val stackZ = bookOriginZ - (i.coerceAtMost(12) * 0.008f)
+            val stackRank = i.coerceAtMost(14)
+            val stackZ = bookOriginZ - stackRank * 0.018f
 
             val dealSideDir = if (targetX >= 0f) 1f else -1f
-            val dealCtrlX = Math3D.lerp(bookOriginX, targetX, 0.36f) + dealSideDir * (0.34f + (i % 3) * 0.10f)
-            val dealCtrlY = Math3D.lerp(bookOriginY, targetY, 0.62f) + 0.32f
-            val dealCtrlZ = maxOf(stackZ, targetZ) + 0.66f + (i % 3) * 0.12f
+            val dealCtrlX = Math3D.lerp(bookOriginX, targetX, 0.40f) + dealSideDir * (0.26f + (i % 2) * 0.07f)
+            val dealCtrlY = Math3D.lerp(bookOriginY, targetY, 0.60f) + 0.24f
+            val dealCtrlZ = maxOf(stackZ, targetZ) + (0.42f - stackRank * 0.020f)
 
             var cx = Math3D.quadBezier(bookOriginX, dealCtrlX, targetX, dealPosT)
             var cy = Math3D.quadBezier(bookOriginY, dealCtrlY, targetY, dealPosT)
             var cz = Math3D.quadBezier(stackZ, dealCtrlZ, targetZ, dealPosT)
             var cw = Math3D.lerp(bookOriginW, targetW, dealSizeT)
             var ch = Math3D.lerp(bookOriginH, targetH, dealSizeT)
-            var rotYDeg = Math3D.lerp(0f, targetRotY, dealPosT) + dealArcEnv * (if (targetX >= 0f) -13f else 13f)
-            var rotXDeg = gfPitchX + dealArcEnv * -10f
-            var rotZDeg = gfRollZ + dealArcEnv * (if (targetX >= 0f) -5.5f else 5.5f)
+            var rotYDeg = Math3D.lerp(0f, targetRotY, dealPosT) + dealArcEnv * (if (targetX >= 0f) -6.5f else 6.5f)
+            var rotXDeg = gfPitchX + dealArcEnv * -5.5f
+            var rotZDeg = gfRollZ + dealArcEnv * (if (targetX >= 0f) -3.0f else 3.0f)
 
             // --- C2. Active 3D Lifted Drag-and-Drop Card in Grid ---
             if (isDragCard) {
@@ -922,7 +950,8 @@ class Paper3DTextureView(
             }
 
             val isZoomTarget = zoomId == page.id && zoomP > 0.001f
-            val dealAlpha = if (i == 0) 1f else Math3D.smoothStep(0.0f, 0.14f, dealMaster)
+            // Fade non-leading cards cleanly with their own rawDeal progress so un-dealt cards never linger as a white bar!
+            val dealAlpha = if (i == 0) 1f else Math3D.smoothStep(0.0f, 0.22f, rawDeal)
             var finalAlpha = (targetAlpha * dealAlpha).coerceIn(0f, 1f)
 
             // --- D. Exact 1:1 Edge-to-Edge Canvas Entry Zoom (ZERO overshoot / ZERO snap-back!) ---
@@ -943,8 +972,6 @@ class Paper3DTextureView(
             if (finalAlpha <= 0.01f) continue
 
             val requestHighRes = isZoomTarget || isDragCard || deltaFromFocus == 0 || (abs(gridSlot.cy) < visH * 0.45f && pages.size <= 24)
-            val tex = lodTextures.getPageTexture(page, requestHighRes = requestHighRes)
-
             val uvRect = if (gfEase < 0.35f && fanUvRect !== FULL_UV) {
                 val uBlend = Math3D.smoothStep(0.0f, 0.35f, gfEase)
                 floatArrayOf(
@@ -954,48 +981,106 @@ class Paper3DTextureView(
                     1f
                 )
             } else FULL_UV
+            val cardLeftRound = if (gfEase > 0.25f) 1.0f else fanLeftRound
 
-            if (zoomP < 0.85f) {
-                val cardShadowOffsetY = if (isDragCard) (-0.05f - 0.11f * dragLift) else -0.045f
-                val cardShadowZ = if (isDragCard) (cz - 0.22f * dragLift - 0.04f) else (cz - 0.04f)
-                val cardShadowSoft = if (isDragCard) (0.20f + 0.10f * dragLift) else 0.19f
-                val cardShadowAlpha = (if (isDragCard) 0.38f else 0.29f) * finalAlpha * (1f - zoomP)
-                drawSoftShadow(
-                    cx = cx,
-                    cy = cy + cardShadowOffsetY,
-                    cz = cardShadowZ,
-                    w = cw * 0.98f,
-                    h = ch * 0.98f,
-                    alpha = cardShadowAlpha,
-                    softness = cardShadowSoft
-                )
+            // Smooth back-to-front painter's order key (smaller = drawn earlier/behind, larger = drawn later/in front)
+            val orderKey = if (openP < 0.96f) {
+                cz - i * 0.004f
+            } else {
+                cz - abs(deltaFromFocus) * 0.006f
             }
 
-            Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, cx, cy, cz)
-            if (abs(rotYDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
-            if (abs(rotXDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotXDeg, 1f, 0f, 0f)
-            if (abs(rotZDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotZDeg, 0f, 0f, 1f)
-            Matrix.scaleM(modelMatrix, 0, cw, ch, 1f)
-
-            val baseCornerR = Math3D.lerp(0.034f, 0.046f, gfEase)
-            val cornerR = Math3D.lerp(baseCornerR, 0.0f, if (isZoomTarget) zoomEase else 0f)
-            val gutterAO = if (deltaFromFocus == 0) (1f - gfEase) * 0.36f * (1f - zoomEase) else 0f
-            val cardLeftRound = if (gfEase > 0.25f) 1.0f else fanLeftRound
-            drawStudioMesh(
-                meshDraw = { centeredQuad.draw() },
-                frontTex = tex,
-                backTex = tex,
-                useBackTex = false,
-                frontUvRect = uvRect,
-                backUvRect = uvRect,
-                materialType = 0,
-                gutterStrength = gutterAO,
-                cornerRadius = cornerR,
-                leftRound = cardLeftRound,
-                selectedBorder = if (page.id in selectedIds && gridFan > 0.5f && zoomP < 0.05f) 1f else 0f,
-                alpha = finalAlpha
+            items.add(
+                MorphCardItem(
+                    index = i,
+                    page = page,
+                    isDragCard = isDragCard,
+                    isZoomTarget = isZoomTarget,
+                    deltaFromFocus = deltaFromFocus,
+                    cx = cx,
+                    cy = cy,
+                    cz = cz,
+                    cw = cw,
+                    ch = ch,
+                    rotXDeg = rotXDeg,
+                    rotYDeg = rotYDeg,
+                    rotZDeg = rotZDeg,
+                    finalAlpha = finalAlpha,
+                    gfEase = gfEase,
+                    uvRect = uvRect,
+                    cardLeftRound = cardLeftRound,
+                    requestHighRes = requestHighRes,
+                    sortKey = orderKey
+                )
             )
+        }
+
+        // Strict back-to-front painter's sort: dragged card & zoomed card ALWAYS draw last on top!
+        items.sortWith { a, b ->
+            val aDrag = if (a.isDragCard) 1 else 0
+            val bDrag = if (b.isDragCard) 1 else 0
+            if (aDrag != bDrag) return@sortWith aDrag - bDrag
+
+            val aZoom = if (a.isZoomTarget) 1 else 0
+            val bZoom = if (b.isZoomTarget) 1 else 0
+            if (aZoom != bZoom) return@sortWith aZoom - bZoom
+
+            val cmp = a.sortKey.compareTo(b.sortKey)
+            if (cmp != 0) cmp else (b.index - a.index)
+        }
+
+        // Render flat SDF-antialiased morphing cards in strict painter's order with depth test disabled:
+        // guarantees 100% ZERO Z-fighting and ZERO card-through-card clipping during Shelf<->Grid & Grid<->Book transitions!
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        try {
+            for (item in items) {
+                val tex = lodTextures.getPageTexture(item.page, requestHighRes = item.requestHighRes)
+
+                if (zoomP < 0.85f) {
+                    val cardShadowOffsetY = if (item.isDragCard) (-0.05f - 0.11f * dragLift) else -0.045f
+                    val cardShadowZ = if (item.isDragCard) (item.cz - 0.22f * dragLift - 0.04f) else (item.cz - 0.04f)
+                    val cardShadowSoft = if (item.isDragCard) (0.20f + 0.10f * dragLift) else 0.19f
+                    val cardShadowAlpha = (if (item.isDragCard) 0.38f else 0.28f) * item.finalAlpha * (1f - zoomP)
+                    drawSoftShadow(
+                        cx = item.cx,
+                        cy = item.cy + cardShadowOffsetY,
+                        cz = cardShadowZ,
+                        w = item.cw * 0.98f,
+                        h = item.ch * 0.98f,
+                        alpha = cardShadowAlpha,
+                        softness = cardShadowSoft,
+                        rotXDeg = item.rotXDeg * 0.5f,
+                        rotYDeg = item.rotYDeg * 0.5f
+                    )
+                }
+
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, item.cx, item.cy, item.cz)
+                if (abs(item.rotYDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, item.rotYDeg, 0f, 1f, 0f)
+                if (abs(item.rotXDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, item.rotXDeg, 1f, 0f, 0f)
+                if (abs(item.rotZDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, item.rotZDeg, 0f, 0f, 1f)
+                Matrix.scaleM(modelMatrix, 0, item.cw, item.ch, 1f)
+
+                val baseCornerR = Math3D.lerp(0.034f, 0.046f, item.gfEase)
+                val cornerR = Math3D.lerp(baseCornerR, 0.0f, if (item.isZoomTarget) zoomEase else 0f)
+                val gutterAO = if (item.deltaFromFocus == 0) (1f - item.gfEase) * 0.40f * (1f - zoomEase) else 0f
+                drawStudioMesh(
+                    meshDraw = { centeredQuad.draw() },
+                    frontTex = tex,
+                    backTex = tex,
+                    useBackTex = false,
+                    frontUvRect = item.uvRect,
+                    backUvRect = item.uvRect,
+                    materialType = 0,
+                    gutterStrength = gutterAO,
+                    cornerRadius = cornerR,
+                    leftRound = item.cardLeftRound,
+                    selectedBorder = if (item.page.id in selectedIds && gridFan > 0.5f && zoomP < 0.05f) 1f else 0f,
+                    alpha = item.finalAlpha
+                )
+            }
+        } finally {
+            GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         }
     }
 
@@ -1027,19 +1112,20 @@ class Paper3DTextureView(
         val leafW = fm.leafW
         val leafH = fm.spreadH
         val cy = fm.centerY
-        val cardDepth = 0.026f
-        val wingStepX = leafW * 0.088f
+        val fanCenterX = controller.computeFanSpreadCenterX(fanPos)
+        val cardDepth = 0.030f
+        val wingStepX = controller.computeFanWingStepX(leafW)
 
-        // 1. Unclipped Soft Studio Desk Shadow beneath the entire accordion spread
+        // 1. Unclipped Soft Studio Desk Shadow beneath the entire centered accordion spread
         if (bgFade > 0.01f) {
             drawSoftShadow(
-                cx = 0f,
-                cy = cy - 0.12f,
-                cz = -0.38f,
-                w = fm.spreadW * 1.24f,
-                h = leafH * 0.96f,
-                alpha = 0.34f * alpha * bgFade,
-                softness = 0.26f
+                cx = fanCenterX,
+                cy = cy - 0.13f,
+                cz = -0.44f,
+                w = fm.spreadW * 1.28f,
+                h = leafH * 0.98f,
+                alpha = 0.36f * alpha * bgFade,
+                softness = 0.28f
             )
         }
 
@@ -1051,7 +1137,7 @@ class Paper3DTextureView(
         val cascadeT = Math3D.easeInOutCubic(frac)
 
         // Renders a single solid 3D thick-cardstock leaf at continuous accordion slot distance `s >= 0`
-        // (s = 0 -> flush at Z ≈ 0 origin; s = 1..6 -> fanned accordion stack strictly behind Z < 0!)
+        // (s = 0 -> open spread with subtle V-dihedral at Z ≈ 0; s = 1..6 -> 3D stepped concertina wing stack!)
         fun drawAccordionCardAtSlot(
             pageIdx: Int,
             isRight: Boolean,
@@ -1066,25 +1152,28 @@ class Paper3DTextureView(
             if (finalA <= 0.01f) return
 
             val tex = lodTextures.getPageTexture(pages[pageIdx], requestHighRes = s < 1.8f)
-            val w = leafW * (1f - s * 0.012f)
-            val h = leafH * (1f - s * 0.015f)
-            val spineX = if (isRight) (s * wingStepX) else (-s * wingStepX)
+            val w = leafW * (1f - s * 0.016f)
+            val h = leafH * (1f - s * 0.022f)
+            val taperedStep = s - 0.042f * s * s
+            val spineX = fanCenterX + (if (isRight) (taperedStep * wingStepX) else (-taperedStep * wingStepX))
             val spineZ = if (s <= 1f) {
-                Math3D.lerp(-0.002f, -0.044f, Math3D.easeOutCubic(s))
+                Math3D.lerp(-0.002f, -0.062f, Math3D.easeOutCubic(s))
             } else {
-                -0.044f - (s - 1f) * 0.038f
+                -0.062f - (s - 1f) * 0.056f
             }
+            // Subtle open-book V-dihedral (2.4°) at rest -> sculpted 3D fanned micro-arc across wings
             val rotMag = if (s <= 1f) {
-                Math3D.lerp(0f, 3.75f, Math3D.easeInOutCubic(s))
+                Math3D.lerp(2.4f, 7.55f, Math3D.easeInOutCubic(s))
             } else {
-                2.6f + s * 1.15f
+                5.4f + s * 2.15f
             }
             // Right-hand rule: +rotMag tilts right (+X) outer edge BACKWARD into -Z;
             //                  -rotMag tilts left  (-X) outer edge BACKWARD into -Z!
             val rotYDeg = if (isRight) rotMag else -rotMag
 
             // Progressive subtle ambient shading between adjacent accordion cards for tactile depth!
-            val depthShade = (1f - s * 0.028f).coerceIn(0.78f, 1f)
+            val depthShade = (1f - s * 0.032f).coerceIn(0.75f, 1f)
+            val wingShadowStrength = Math3D.smoothStep(0.15f, 0.95f, s) * 0.95f
 
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, spineX, cy, spineZ)
@@ -1097,7 +1186,7 @@ class Paper3DTextureView(
             val uvRect = if (isRight) RIGHT_HALF_UV else LEFT_HALF_UV
             val edgeMode = if (isRight) 0.0f else 2.0f
 
-            // Front artwork face (rounded geometry perimeter, airtight spine!)
+            // Front artwork face (rounded geometry perimeter, airtight spine, inter-card wing shadow!)
             drawStudioMesh(
                 meshDraw = { mesh.drawFrontFace() },
                 frontTex = tex,
@@ -1106,14 +1195,16 @@ class Paper3DTextureView(
                 frontUvRect = uvRect,
                 backUvRect = uvRect,
                 materialType = 0,
-                gutterStrength = (if (s < 0.08f) 0.42f else 0.48f) + extraGutterBoost,
+                gutterStrength = (if (s < 0.08f) 0.46f else 0.52f) + extraGutterBoost,
                 cornerRadius = 0f,
                 leftRound = edgeMode,
                 selectedBorder = 0f,
                 alpha = finalA,
-                tintR = depthShade, tintG = depthShade, tintB = depthShade
+                tintR = depthShade, tintG = depthShade, tintB = depthShade,
+                wingShadow = wingShadowStrength
             )
-            // Solid 3D thick white cardstock side rim (visible around rounded corners & outer accordion edges!)
+            // Solid 3D thick white cardstock side rim (crisp bright rounded edges separating every wing card!)
+            val rimBright = (0.985f - s * 0.018f).coerceIn(0.84f, 0.99f)
             drawStudioMesh(
                 meshDraw = { mesh.drawSideRim() },
                 frontTex = lodTextures.whiteFallbackTex,
@@ -1127,7 +1218,7 @@ class Paper3DTextureView(
                 leftRound = 0f,
                 selectedBorder = 0f,
                 alpha = finalA,
-                tintR = 0.96f * depthShade, tintG = 0.955f * depthShade, tintB = 0.935f * depthShade
+                tintR = rimBright, tintG = rimBright * 0.995f, tintB = rimBright * 0.978f
             )
         }
 
@@ -1164,12 +1255,13 @@ class Paper3DTextureView(
             val activeTex = lodTextures.getPageTexture(pages[activeIdx], requestHighRes = true)
             val activeW = Math3D.lerp(fm.spreadW, fullVisW, zoomEase)
             val activeH = Math3D.lerp(leafH, fullVisH, zoomEase)
+            val activeCx = Math3D.lerp(fanCenterX, 0f, zoomEase)
             val activeCy = Math3D.lerp(cy, 0f, zoomEase)
             val activeZ = Math3D.lerp(0.036f, 0.48f, zoomEase)
             val cornerR = Math3D.lerp(0.044f, 0f, zoomEase)
 
             Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, 0f, activeCy, activeZ)
+            Matrix.translateM(modelMatrix, 0, activeCx, activeCy, activeZ)
             Matrix.scaleM(modelMatrix, 0, activeW, activeH, 1f)
             drawStudioMesh(
                 meshDraw = { centeredQuad.draw() },
@@ -1228,29 +1320,31 @@ class Paper3DTextureView(
             )
 
             // Soft directional cast shadow from the standing 3D turning leaf onto the spread near the spine
-            if (midArcSin > 0.05f) {
+            if (midArcSin > 0.005f) {
                 GLES30.glDisable(GLES30.GL_CULL_FACE)
                 val leanDir = cos(frac * PI.toFloat()) // +1 right, 0 vertical, -1 left
+                val shadowEnv = midArcSin * midArcSin
                 drawSoftShadow(
-                    cx = leanDir * leafW * 0.14f,
+                    cx = fanCenterX + leanDir * leafW * 0.14f,
                     cy = cy - 0.01f,
-                    cz = 0.018f,
-                    w = leafW * (0.18f + 0.16f * midArcSin),
+                    cz = 0.012f,
+                    w = leafW * (0.16f + 0.18f * midArcSin),
                     h = leafH * 0.94f,
-                    alpha = 0.22f * midArcSin * alpha,
+                    alpha = 0.28f * shadowEnv * alpha,
                     softness = 0.34f
                 )
                 GLES30.glEnable(GLES30.GL_CULL_FACE)
             }
 
-            // 4. Rigid Thick-Cardstock Center Turning Panel — strictly origin-anchored at (0, cy, 0) with ZERO Z-height jump!
+            // 4. Rigid Thick-Cardstock Center Turning Panel — anchored at (fanCenterX, cy, 0) with deep V-crease shading!
             val baseTex = lodTextures.getPageTexture(pages[baseIdx], requestHighRes = true)
             val nextTex = lodTextures.getPageTexture(pages[nextIdx], requestHighRes = true)
             val thetaDeg = -(frac * 180f)
-            val turnCardDepth = 0.028f
+            val turnCardDepth = 0.030f
+            val turnGutterStrength = 0.44f + 0.38f * midArcSin
 
             Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, 0f, cy, 0f)
+            Matrix.translateM(modelMatrix, 0, fanCenterX, cy, 0f)
             Matrix.rotateM(modelMatrix, 0, thetaDeg, 0f, 1f, 0f)
             Matrix.scaleM(modelMatrix, 0, leafW, leafH, turnCardDepth)
 
@@ -1263,7 +1357,7 @@ class Paper3DTextureView(
                 frontUvRect = RIGHT_HALF_UV,
                 backUvRect = RIGHT_HALF_UV,
                 materialType = 0,
-                gutterStrength = 0.40f,
+                gutterStrength = turnGutterStrength,
                 cornerRadius = 0f,
                 leftRound = 0.0f,
                 selectedBorder = 0f,
@@ -1278,7 +1372,7 @@ class Paper3DTextureView(
                 frontUvRect = LEFT_HALF_UV,
                 backUvRect = LEFT_HALF_UV,
                 materialType = 0,
-                gutterStrength = 0.40f,
+                gutterStrength = turnGutterStrength,
                 cornerRadius = 0f,
                 leftRound = 2.0f,
                 selectedBorder = 0f,
@@ -1355,7 +1449,8 @@ class Paper3DTextureView(
         alpha: Float,
         tintR: Float = 1f,
         tintG: Float = 1f,
-        tintB: Float = 1f
+        tintB: Float = 1f,
+        wingShadow: Float = 0f
     ) {
         Matrix.multiplyMM(mvpMatrix, 0, controller.viewProjMatrix, 0, modelMatrix, 0)
 
@@ -1372,6 +1467,7 @@ class Paper3DTextureView(
         GLES30.glUniform3f(shaders.uTintColor, tintR, tintG, tintB)
         GLES30.glUniform4fv(shaders.uFrontUvRect, 1, frontUvRect, 0)
         GLES30.glUniform4fv(shaders.uBackUvRect, 1, backUvRect, 0)
+        GLES30.glUniform1f(shaders.uWingShadow, wingShadow)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, frontTex)
