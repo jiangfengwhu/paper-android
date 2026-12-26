@@ -1,0 +1,326 @@
+package com.example.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.local.StudioSettings
+import com.example.data.model.PageContent
+import com.example.data.model.PaperTemplate
+import com.example.engine3d.SceneHudSnapshot
+import com.example.engine3d.SceneMode
+import com.example.ui.pages.PagesOverviewScreen
+import com.example.ui.theme.InkPaperTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
+class PaperStyleSheetTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun sampleJournal() = JournalEntity(
+        id = "journal-1",
+        title = "测试手账",
+        coverType = "BUILTIN",
+        coverValue = "terracotta_linen",
+        defaultTemplate = PaperTemplate.PURE_WHITE.name,
+        sortOrder = 0,
+        createdAt = 1L,
+        updatedAt = 1L
+    )
+
+    private fun samplePage(
+        id: String,
+        index: Int,
+        grainEnabled: Boolean = true,
+        template: PaperTemplate = PaperTemplate.PURE_WHITE
+    ) = PageEntity(
+        id = id,
+        journalId = "journal-1",
+        pageIndex = index,
+        title = "第 ${index + 1} 页",
+        paperTemplate = template.name,
+        paperGrainEnabled = grainEnabled,
+        updatedAt = 1L
+    )
+
+    @Test
+    fun pagesHudOverlay_grainSwitchSyncsWithLivePagesAndWholeJournalWaitsForTemplateClick() {
+        val journal = sampleJournal()
+        var pages by mutableStateOf(
+            listOf(
+                samplePage(id = "page-1", index = 0, grainEnabled = true, template = PaperTemplate.PURE_WHITE),
+                samplePage(id = "page-2", index = 1, grainEnabled = false, template = PaperTemplate.DOT_GRID)
+            )
+        )
+        val grainCalls = mutableListOf<Pair<String, Boolean>>()
+        val templateCalls = mutableListOf<Triple<String, PaperTemplate, Boolean>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.FAN_SPREAD,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 0f
+                    ),
+                    journal = journal,
+                    pages = pages,
+                    allJournals = listOf(journal),
+                    allPages = pages,
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { pageId, tmpl, wholeJournal ->
+                        templateCalls.add(Triple(pageId, tmpl, wholeJournal))
+                    },
+                    onToggleGrain = { pageId, enabled ->
+                        grainCalls.add(pageId to enabled)
+                        pages = pages.map { page ->
+                            if (page.id == pageId) page.copy(paperGrainEnabled = enabled) else page
+                        }
+                    },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        // Open page menu -> open paper style sheet
+        composeRule.onNodeWithTag("pages_more_button").performClick()
+        composeRule.onNodeWithText("彩页底色与纸张底纹").performClick()
+
+        // 1. Grain Switch starts ON, toggling updates Room/pages and Switch immediately reflects OFF
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsDisplayed().assertIsOn()
+        composeRule.onNodeWithTag("paper_style_grain_switch").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("page-1" to false), grainCalls)
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsOff()
+
+        // Toggling back ON also syncs immediately
+        composeRule.onNodeWithTag("paper_style_grain_switch").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("page-1" to false, "page-1" to true), grainCalls)
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsOn()
+
+        // 2. Enabling whole-journal scope Switch must NOT invoke onApplyTemplate before tapping a template card
+        composeRule.onNodeWithTag("paper_style_whole_journal_switch").assertIsOff()
+        composeRule.onNodeWithTag("paper_style_whole_journal_switch").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_whole_journal_switch").assertIsOn()
+        assertTrue(
+            "Expected no onApplyTemplate call when toggling whole-journal scope switch",
+            templateCalls.isEmpty()
+        )
+
+        // 3. Tapping a template card invokes onApplyTemplate once with wholeJournal = true and dismisses sheet
+        composeRule.onNodeWithTag("paper_style_template_${PaperTemplate.DOT_GRID.name}").performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            listOf(Triple("page-1", PaperTemplate.DOT_GRID, true)),
+            templateCalls
+        )
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertDoesNotExist()
+    }
+
+    @Test
+    fun pagesHudOverlay_dismissesSheetGracefullyWhenEditedPageDeleted() {
+        val journal = sampleJournal()
+        var pages by mutableStateOf(
+            listOf(
+                samplePage(id = "page-1", index = 0, grainEnabled = true),
+                samplePage(id = "page-2", index = 1, grainEnabled = false)
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.FAN_SPREAD,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 0f
+                    ),
+                    journal = journal,
+                    pages = pages,
+                    allJournals = listOf(journal),
+                    allPages = pages,
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("pages_more_button").performClick()
+        composeRule.onNodeWithText("彩页底色与纸张底纹").performClick()
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsDisplayed()
+
+        // Delete the currently edited page while sheet is open
+        pages = pages.filterNot { it.id == "page-1" }
+        composeRule.waitForIdle()
+
+        // Sheet closes gracefully without crashing
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertDoesNotExist()
+    }
+
+    @Test
+    fun pagesOverviewScreen_grainSwitchSyncsWithLivePagesAndTemplateAppliesWithScope() {
+        val journal = sampleJournal()
+        var pages by mutableStateOf(
+            listOf(
+                samplePage(id = "page-1", index = 0, grainEnabled = true, template = PaperTemplate.PURE_WHITE),
+                samplePage(id = "page-2", index = 1, grainEnabled = false, template = PaperTemplate.RULED_LINES)
+            )
+        )
+        val grainCalls = mutableListOf<Pair<String, Boolean>>()
+        val templateCalls = mutableListOf<Triple<String, PaperTemplate, Boolean>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesOverviewScreen(
+                    journal = journal,
+                    pages = pages,
+                    allJournals = listOf(journal),
+                    allPages = pages,
+                    settings = StudioSettings(),
+                    openProgress = 1f,
+                    parsePageContent = { PageContent() },
+                    onBackToSpace = {},
+                    onOpenJournal = {},
+                    onOpenPage = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { pageId, tmpl, wholeJournal ->
+                        templateCalls.add(Triple(pageId, tmpl, wholeJournal))
+                    },
+                    onToggleGrain = { pageId, enabled ->
+                        grainCalls.add(pageId to enabled)
+                        pages = pages.map { page ->
+                            if (page.id == pageId) page.copy(paperGrainEnabled = enabled) else page
+                        }
+                    },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        // Switch from Grid mode to Accordion mode so pages_more_button is shown
+        composeRule.onNodeWithTag("pages_toggle_spread_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pages_more_button").performClick()
+        composeRule.onNodeWithText("彩页底色与纸张底纹").performClick()
+
+        // Grain Switch starts ON and syncs to OFF when pages emits updated PageEntity
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsDisplayed().assertIsOn()
+        composeRule.onNodeWithTag("paper_style_grain_switch").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("page-1" to false), grainCalls)
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsOff()
+
+        // Enabling whole-journal scope does not apply template until template card is clicked
+        composeRule.onNodeWithTag("paper_style_whole_journal_switch").performClick()
+        composeRule.waitForIdle()
+        assertTrue(templateCalls.isEmpty())
+
+        composeRule.onNodeWithTag("paper_style_template_${PaperTemplate.SQUARE_GRID.name}").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(Triple("page-1", PaperTemplate.SQUARE_GRID, true)), templateCalls)
+    }
+}
