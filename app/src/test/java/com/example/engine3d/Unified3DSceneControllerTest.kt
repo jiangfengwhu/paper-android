@@ -192,27 +192,145 @@ class Unified3DSceneControllerTest {
     }
 
     @Test
-    fun `pinch out on shelf opens journal and pinch in on fan collapses to grid`() {
+    fun `pinch out on shelf opens journal directly into fan spread and pinch in collapses to grid then shelf`() {
         val controller = createController()
         assertEquals(SceneMode.SHELF, controller.mode)
 
-        // Pinch out on Shelf -> opens focused journal into Grid
+        // Pinch out on Shelf -> opens focused journal directly into Z-Fold FAN_SPREAD
         controller.onPinchBegin(540f, 960f)
         repeat(6) { controller.onPinchScale(1.12f) }
         controller.onPinchEnd()
         settlePhysics(controller)
-        assertEquals(SceneMode.GRID, controller.mode)
-
-        // Switch to Concertina and pinch in -> collapses back to Grid
-        controller.toggleGridAndFanMode()
-        settlePhysics(controller)
         assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.value, 0.01f)
 
+        // Pinch in on Concertina -> collapses into Grid
         controller.onPinchBegin(540f, 960f)
         repeat(6) { controller.onPinchScale(0.88f) }
         controller.onPinchEnd()
         settlePhysics(controller)
         assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals(1f, controller.gridFanSpring.value, 0.01f)
+
+        // Pinch in on Grid -> collapses back to Shelf
+        controller.onPinchBegin(540f, 960f)
+        repeat(6) { controller.onPinchScale(0.88f) }
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+    }
+
+    @Test
+    fun `tapping focused shelf cover opens directly into dual-page fan spread without grid flicker`() {
+        var openedId: String? = null
+        val controller = createController(onOpened = { openedId = it })
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        // Tap center of focused shelf book cover
+        controller.onSingleTap(screenX = 1080f * 0.50f, screenY = 1920f * 0.50f)
+        assertEquals("j-1", openedId)
+        assertEquals("Tapping cover must enter FAN_SPREAD immediately", SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals("gridFanSpring must remain 0f (no Grid jump)", 0f, controller.gridFanSpring.value, 1e-4f)
+
+        // Step through the entire book-open transition and assert zero intermediate GRID flicker
+        val dt = 1f / 60f
+        repeat(80) {
+            controller.stepPhysics(dt)
+            assertEquals("Mode must stay FAN_SPREAD throughout open animation", SceneMode.FAN_SPREAD, controller.mode)
+            assertEquals("gridFanSpring must stay locked at 0f throughout open animation", 0f, controller.gridFanSpring.value, 1e-4f)
+        }
+        assertEquals(1f, controller.bookOpenSpring.value, 1e-3f)
+
+        // Top-left Grid toggle still switches cleanly to GRID, and backToShelf returns to SHELF
+        controller.toggleGridAndFanMode()
+        settlePhysics(controller)
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals(1f, controller.gridFanSpring.value, 0.01f)
+
+        controller.backToShelf()
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(0f, controller.bookOpenSpring.value, 0.01f)
+    }
+
+    @Test
+    fun `z-fold concertina chain maintains exact hinge connectivity and continuous fold kinematics`() {
+        val controller = createController()
+        val pages8 = samplePages("j-0", 8)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages8,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 8)
+        )
+        controller.setViewport(2400, 1080)
+        controller.openJournal("j-0")
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        val testPositions = listOf(0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 3.0f, 6.4f, 7.0f)
+        for (pos in testPositions) {
+            val layout = controller.computeZFoldChainLayout(pos)
+            assertEquals("Should emit 2 panels per spread", pages8.size * 2, layout.panels.size)
+
+            for (i in pages8.indices) {
+                val left = layout.panels[i * 2]
+                val right = layout.panels[i * 2 + 1]
+                assertFalse("Even panel must be left half", left.isRightHalf)
+                assertTrue("Odd panel must be right half", right.isRightHalf)
+
+                // 1. Internal valley hinge continuity inside spread i
+                assertEquals("Valley X must match at pos=$pos spread=$i", left.valleyX, right.valleyX, 1e-4f)
+                assertEquals("Valley Z must match at pos=$pos spread=$i", left.valleyZ, right.valleyZ, 1e-4f)
+
+                // 2. Exact rigid panel width preservation (leafW)
+                val lenL = kotlin.math.hypot((left.valleyX - left.mountainX).toDouble(), (left.valleyZ - left.mountainZ).toDouble()).toFloat()
+                val lenR = kotlin.math.hypot((right.mountainX - right.valleyX).toDouble(), (right.mountainZ - right.valleyZ).toDouble()).toFloat()
+                assertEquals("Left panel length must equal leafW at pos=$pos spread=$i", layout.leafW, lenL, 1e-3f)
+                assertEquals("Right panel length must equal leafW at pos=$pos spread=$i", layout.leafW, lenR, 1e-3f)
+
+                // 3. No 180-degree single-leaf flip anywhere in the strip
+                assertTrue("Panel angle must remain bounded without 180° flip", abs(left.angleDeg) <= 105f && abs(right.angleDeg) <= 105f)
+
+                // 4. Outer mountain hinge continuity between spread i and spread i+1
+                if (i + 1 < pages8.size) {
+                    val nextLeft = layout.panels[(i + 1) * 2]
+                    assertEquals("Mountain hinge X between $i and ${i + 1} must be identical at pos=$pos", right.mountainX, nextLeft.mountainX, 1e-4f)
+                    assertEquals("Mountain hinge Z between $i and ${i + 1} must be identical at pos=$pos", right.mountainZ, nextLeft.mountainZ, 1e-4f)
+                }
+            }
+        }
+
+        // Verify monotonic folding of outgoing spread 0 and unfolding of incoming spread 1 across [0..1]
+        var prevFold0 = -1f
+        var prevFold1 = 2f
+        for (step in 0..20) {
+            val pos = step / 20f
+            val layout = controller.computeZFoldChainLayout(pos)
+            val fold0 = layout.panels[0].foldFactor
+            val fold1 = layout.panels[2].foldFactor
+            assertTrue("Spread 0 foldFactor must increase monotonically at pos=$pos", fold0 >= prevFold0 - 1e-5f)
+            assertTrue("Spread 1 foldFactor must decrease monotonically at pos=$pos", fold1 <= prevFold1 + 1e-5f)
+            prevFold0 = fold0
+            prevFold1 = fold1
+        }
+        assertEquals("Spread 0 fully folded at pos=1", 1f, prevFold0, 1e-4f)
+        assertEquals("Spread 1 fully unfolded at pos=1", 0f, prevFold1, 1e-4f)
+
+        // At midpoint (pos = 0.5), the shared mountain hinge between spread 0 and spread 1 protrudes forward in +Z
+        val midLayout = controller.computeZFoldChainLayout(0.5f)
+        val spread0Right = midLayout.panels[1]
+        val spread1Left = midLayout.panels[2]
+        assertTrue(
+            "Mid-transition mountain ridge (${spread0Right.mountainZ}) must protrude forward of spread 0 valley (${spread0Right.valleyZ})",
+            spread0Right.mountainZ > spread0Right.valleyZ + midLayout.leafW * 0.40f
+        )
+        assertTrue(
+            "Mid-transition mountain ridge (${spread1Left.mountainZ}) must protrude forward of spread 1 valley (${spread1Left.valleyZ})",
+            spread1Left.mountainZ > spread1Left.valleyZ + midLayout.leafW * 0.40f
+        )
     }
 
     @Test

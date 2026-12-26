@@ -190,7 +190,7 @@ private fun InkPaperAppRoot(
             is AppTier.Pages -> {
                 paper3DView.resumeRendering()
                 if (sceneController.mode == SceneMode.SHELF || sceneController.activeJournalId != t.journalId) {
-                    sceneController.openJournal(t.journalId, preferGrid = true)
+                    sceneController.openJournal(t.journalId, preferGrid = false)
                 }
             }
             is AppTier.Space -> {
@@ -303,7 +303,7 @@ private fun InkPaperAppRoot(
                     allPages = allPages,
                     settings = settings,
                     onSelectJournalFromSearch = { jId ->
-                        sceneController.openJournal(jId, preferGrid = true)
+                        sceneController.openJournal(jId, preferGrid = false)
                     },
                     onOpenFocusedJournalGrid = { jId ->
                         sceneController.openJournal(jId, preferGrid = true)
@@ -372,7 +372,7 @@ private fun InkPaperAppRoot(
                     onToggleGridAndFan = { sceneController.toggleGridAndFanMode() },
                     onSetMultiSelect = { sceneController.setMultiSelectEnabled(it) },
                     onScrollToFanPage = { idx -> sceneController.scrollToFanPage(idx) },
-                    onOpenJournal = { jId -> sceneController.openJournal(jId, preferGrid = true) },
+                    onOpenJournal = { jId -> sceneController.openJournal(jId, preferGrid = false) },
                     onOpenPageDirect = { jId, pId ->
                         paper3DView.pauseRendering()
                         viewModel.openPageCanvas(jId, pId)
