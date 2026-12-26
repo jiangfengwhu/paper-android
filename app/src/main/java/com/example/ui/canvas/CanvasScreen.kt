@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -175,6 +176,26 @@ fun CanvasScreen(
     var viewOffsetY by remember { mutableFloatStateOf(0f) }
     var isViewportTransforming by remember { mutableStateOf(false) }
 
+    val drawingSurfaceViewRef = remember { arrayOfNulls<DrawingSurfaceView>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            drawingSurfaceViewRef[0] = null
+        }
+    }
+
+    LaunchedEffect(page?.id) {
+        drawingSurfaceViewRef[0]?.resetViewport()
+        viewScale = 1f
+        viewOffsetX = 0f
+        viewOffsetY = 0f
+        isViewportTransforming = false
+        rewindDialAngleDeg = 0f
+        selectedPhotoId = null
+        editingNote = null
+        showNewNoteDialog = false
+        isEyedropperActive = false
+    }
+
     LaunchedEffect(toolState.smartShapeBanner) {
         if (toolState.smartShapeBanner != null) {
             delay(1500)
@@ -220,6 +241,7 @@ fun CanvasScreen(
                 .testTag("drawing_canvas_surface"),
             factory = { ctx ->
                 DrawingSurfaceView(ctx).apply {
+                    drawingSurfaceViewRef[0] = this
                     this.onStrokeCompleted = { stroke -> onStrokeCompleted(stroke) }
                     this.onUndoRequested = { onUndo() }
                     this.onRedoRequested = { onRedo() }
