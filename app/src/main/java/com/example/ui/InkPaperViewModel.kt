@@ -1,0 +1,884 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.InkPaperDatabase
+import com.example.data.local.InkPaperRepository
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.local.PreferencesRepository
+import com.example.data.local.StudioSettings
+import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
+import com.example.data.model.CollagePhotoItem
+import com.example.data.model.EraserSoftness
+import com.example.data.model.NoteFontStyle
+import com.example.data.model.PageContent
+import com.example.data.model.PaletteCatalog
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StylusPreset
+import com.example.engine.ExportEngine
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.UUID
+
+sealed class AppTier {
+    data object Space : AppTier()
+    data class Pages(val journalId: String) : AppTier()
+    data class Canvas(val journalId: String, val pageId: String) : AppTier()
+}
+
+data class CanvasToolState(
+    val activeTool: BrushTool = BrushTool.FOUNTAIN_PEN,
+    val activeColorArgb: Long = PaletteCatalog.curatedGroups[0].colors[0],
+    val activePaletteIndex: Int = 0, // 0..5 curated, 6 = favorites
+    val eraserSoftness: EraserSoftness = EraserSoftness.SOFT,
+    val trayExpanded: Boolean = true,
+    val spreadModeEnabled: Boolean = false,
+    val isDrawingActive: Boolean = false,
+    val showColorMixer: Boolean = false,
+    val smartShapeBanner: String? = null,
+    val rewindIndicatorDelta: Int = 0, // <0 rewinding, >0 forwarding, 0 hidden
+    val selectedLassoStrokeIds: Set<String> = emptySet()
+)
+
+data class ExportResultEvent(
+    val file: File,
+    val mimeType: String,
+    val label: String
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class InkPaperViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = InkPaperDatabase.getInstance(application)
+    private val preferencesRepository = PreferencesRepository(application)
+    val repository = InkPaperRepository(application, database.dao(), preferencesRepository)
+
+    private val _tier = MutableStateFlow<AppTier>(AppTier.Space)
+    val tier: StateFlow<AppTier> = _tier.asStateFlow()
+
+    val activeJournals: StateFlow<List<JournalEntity>> = repository.activeJournals
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val trashedJournals: StateFlow<List<JournalEntity>> = repository.trashedJournals
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val journalPageCounts: StateFlow<Map<String, Int>> = repository.journalPageCounts
+        .map { list -> list.associate { it.journalId to it.pageCount } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val allPages: StateFlow<List<PageEntity>> = repository.allPages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<StudioSettings> = preferencesRepository.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StudioSettings())
+
+    private val _activeJournalId = MutableStateFlow<String?>(null)
+    val activeJournalPages: StateFlow<List<PageEntity>> = _activeJournalId
+        .flatMapLatest { id ->
+            if (id == null) flowOf(emptyList()) else repository.observePages(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _activePageId = MutableStateFlow<String?>(null)
+    val activePageEntity: StateFlow<PageEntity?> = _activePageId
+        .flatMapLatest { id ->
+            if (id == null) flowOf(null) else repository.observePage(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // In-memory live PageContent for zero-latency drawing & lossless 60-step Undo/Redo
+    private val _livePageContent = MutableStateFlow(PageContent())
+    val livePageContent: StateFlow<PageContent> = _livePageContent.asStateFlow()
+
+    private val _undoStack = MutableStateFlow<List<PageContent>>(emptyList())
+    private val _redoStack = MutableStateFlow<List<PageContent>>(emptyList())
+    val canUndo: StateFlow<Boolean> = MutableStateFlow(false)
+    val canRedo: StateFlow<Boolean> = MutableStateFlow(false)
+
+    private val _toolState = MutableStateFlow(CanvasToolState())
+    val toolState: StateFlow<CanvasToolState> = _toolState.asStateFlow()
+
+    private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val snackbarMessage = _snackbarMessage.asSharedFlow()
+
+    private val _exportEvent = MutableSharedFlow<ExportResultEvent>(extraBufferCapacity = 4)
+    val exportEvent = _exportEvent.asSharedFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val maxHistorySteps = 60
+
+    init {
+        viewModelScope.launch {
+            repository.ensureSeededAndPurgeTrash()
+        }
+    }
+
+    // region Navigation across the 3 minimalist tiers
+
+    fun openJournalPages(journalId: String) {
+        _activeJournalId.value = journalId
+        _tier.value = AppTier.Pages(journalId)
+    }
+
+    fun openPageCanvas(journalId: String, pageId: String) {
+        _activeJournalId.value = journalId
+        _activePageId.value = pageId
+        _tier.value = AppTier.Canvas(journalId, pageId)
+        _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
+        viewModelScope.launch {
+            val page = repository.getPageOnce(pageId)
+            val parsed = page?.let { repository.parsePageContent(it.contentJson) } ?: PageContent()
+            _livePageContent.value = parsed
+            _undoStack.value = emptyList()
+            _redoStack.value = emptyList()
+            updateUndoRedoFlags()
+            preferencesRepository.saveLastLocation(journalId, pageId)
+        }
+    }
+
+    fun backToPages() {
+        val current = _tier.value
+        if (current is AppTier.Canvas) {
+            _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
+            _tier.value = AppTier.Pages(current.journalId)
+        }
+    }
+
+    fun backToSpace() {
+        _tier.value = AppTier.Space
+    }
+
+    fun navigateToAdjacentPage(delta: Int) {
+        val current = _tier.value as? AppTier.Canvas ?: return
+        val pages = activeJournalPages.value
+        val idx = pages.indexOfFirst { it.id == current.pageId }
+        if (idx < 0) return
+        val target = idx + delta
+        if (target in pages.indices) {
+            openPageCanvas(current.journalId, pages[target].id)
+        } else if (delta > 0) {
+            // Seamlessly add a new blank page when flipping past the last page
+            viewModelScope.launch {
+                val created = repository.createPage(current.journalId)
+                openPageCanvas(current.journalId, created.id)
+                _snackbarMessage.tryEmit("已新建第 ${created.pageIndex + 1} 页")
+            }
+        }
+    }
+
+    // endregion
+
+    // region Journal Management (Tier 1)
+
+    fun createJournal(
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate
+    ) {
+        viewModelScope.launch {
+            val created = repository.createJournal(title, coverType, coverValue, template)
+            _snackbarMessage.tryEmit("已创建笔记本《${created.title}》")
+            openJournalPages(created.id)
+        }
+    }
+
+    fun updateJournal(
+        journal: JournalEntity,
+        newTitle: String,
+        newCoverType: String,
+        newCoverValue: String
+    ) {
+        viewModelScope.launch {
+            repository.updateJournalMeta(journal, newTitle, newCoverType, newCoverValue)
+            _snackbarMessage.tryEmit("已更新《$newTitle》")
+        }
+    }
+
+    fun moveJournalOrder(journalId: String, delta: Int) {
+        val current = activeJournals.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == journalId }
+        val target = idx + delta
+        if (idx < 0 || target !in current.indices) return
+        val item = current.removeAt(idx)
+        current.add(target, item)
+        viewModelScope.launch {
+            repository.reorderJournals(current.map { it.id })
+        }
+    }
+
+    fun moveJournalToTrash(journal: JournalEntity) {
+        viewModelScope.launch {
+            repository.softDeleteJournal(journal.id)
+            _snackbarMessage.tryEmit("《${journal.title}》已移入回收站（保留 30 天）")
+        }
+    }
+
+    fun restoreJournalFromTrash(journal: JournalEntity) {
+        viewModelScope.launch {
+            repository.restoreJournal(journal.id)
+            _snackbarMessage.tryEmit("已恢复《${journal.title}》")
+        }
+    }
+
+    fun permanentlyDeleteJournal(journal: JournalEntity) {
+        viewModelScope.launch {
+            repository.permanentlyDeleteJournal(journal.id)
+            _snackbarMessage.tryEmit("已彻底删除《${journal.title}》")
+        }
+    }
+
+    fun importCustomCoverPhoto(uri: Uri, onImported: (String) -> Unit) {
+        viewModelScope.launch {
+            val res = repository.importPickedImage(uri, "covers")
+            if (res != null) {
+                onImported(res.first)
+            } else {
+                _snackbarMessage.tryEmit("封面图片导入失败")
+            }
+        }
+    }
+
+    fun duplicateJournal(journal: JournalEntity) {
+        viewModelScope.launch {
+            val copy = repository.duplicateJournal(journal)
+            _snackbarMessage.tryEmit("已复制笔记本《${copy.title}》")
+        }
+    }
+
+    // endregion
+
+    // region Page Management (Tier 2)
+
+    fun createNewPage(
+        journalId: String,
+        openImmediately: Boolean = false,
+        insertAfterIndex: Int? = null,
+        onCreated: ((PageEntity) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val created = repository.createPage(
+                journalId = journalId,
+                insertAfterIndex = insertAfterIndex
+            )
+            onCreated?.invoke(created)
+            if (openImmediately) {
+                openPageCanvas(journalId, created.id)
+            } else {
+                _snackbarMessage.tryEmit("已新建画页")
+            }
+        }
+    }
+
+    fun createPageWithPhoto(journalId: String, uri: Uri, openImmediately: Boolean = true) {
+        viewModelScope.launch {
+            val imported = repository.importPickedImage(uri, "collage")
+            if (imported == null) {
+                _snackbarMessage.tryEmit("照片导入失败")
+                return@launch
+            }
+            val (path, aspect) = imported
+            val created = repository.createPage(journalId = journalId)
+            val photoItem = CollagePhotoItem(
+                id = "ph_${UUID.randomUUID()}",
+                filePath = path,
+                centerX = 0.5f,
+                centerY = 0.48f,
+                widthNorm = 0.58f,
+                aspectRatio = aspect,
+                rotationDeg = 0f,
+                cropShape = "RECT"
+            )
+            repository.savePageContent(created.id, PageContent(photos = listOf(photoItem)))
+            if (openImmediately) {
+                openPageCanvas(journalId, created.id)
+            } else {
+                _snackbarMessage.tryEmit("已新建照片拼贴画页")
+            }
+        }
+    }
+
+    fun createPageWithNote(
+        journalId: String,
+        text: String,
+        fontStyle: NoteFontStyle,
+        colorArgb: Long,
+        fontSizeSp: Float,
+        backgroundTintArgb: Long,
+        openImmediately: Boolean = true
+    ) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            val created = repository.createPage(journalId = journalId)
+            val noteItem = CanvasTextNote(
+                id = "nt_${UUID.randomUUID()}",
+                text = text,
+                x = 0.14f,
+                y = 0.24f,
+                colorArgb = colorArgb,
+                fontStyle = fontStyle.name,
+                fontSizeSp = fontSizeSp,
+                backgroundTintArgb = backgroundTintArgb
+            )
+            repository.savePageContent(created.id, PageContent(notes = listOf(noteItem)))
+            if (openImmediately) {
+                openPageCanvas(journalId, created.id)
+            } else {
+                _snackbarMessage.tryEmit("已新建文字便签画页")
+            }
+        }
+    }
+
+    fun duplicatePage(page: PageEntity) {
+        viewModelScope.launch {
+            repository.duplicatePage(page)
+            _snackbarMessage.tryEmit("已复制画页")
+        }
+    }
+
+    fun duplicatePages(pages: List<PageEntity>) {
+        if (pages.isEmpty()) return
+        viewModelScope.launch {
+            pages.forEach { repository.duplicatePage(it) }
+            _snackbarMessage.tryEmit("已复制 ${pages.size} 张画页")
+        }
+    }
+
+    fun deletePage(page: PageEntity) {
+        viewModelScope.launch {
+            repository.deletePage(page)
+            _snackbarMessage.tryEmit("已删除画页")
+        }
+    }
+
+    fun deletePages(pages: List<PageEntity>) {
+        if (pages.isEmpty()) return
+        viewModelScope.launch {
+            pages.forEach { repository.deletePage(it) }
+            _snackbarMessage.tryEmit("已删除 ${pages.size} 张画页")
+        }
+    }
+
+    fun reorderPage(journalId: String, pageId: String, delta: Int) {
+        val pages = activeJournalPages.value.toMutableList()
+        val idx = pages.indexOfFirst { it.id == pageId }
+        val target = idx + delta
+        if (idx < 0 || target !in pages.indices) return
+        val moved = pages.removeAt(idx)
+        pages.add(target, moved)
+        viewModelScope.launch {
+            repository.reorderPages(journalId, pages.map { it.id })
+        }
+    }
+
+    fun movePageToIndex(journalId: String, pageId: String, targetIndex: Int) {
+        val source = activeJournalPages.value
+            .takeIf { list -> list.any { it.id == pageId } }
+            ?: allPages.value.filter { it.journalId == journalId }.sortedBy { it.pageIndex }
+        val pages = source.toMutableList()
+        val currentIdx = pages.indexOfFirst { it.id == pageId }
+        if (currentIdx < 0 || pages.size < 2) return
+        val clampedTarget = targetIndex.coerceIn(0, pages.lastIndex)
+        if (currentIdx == clampedTarget) return
+        val moved = pages.removeAt(currentIdx)
+        pages.add(clampedTarget, moved)
+        viewModelScope.launch {
+            repository.reorderPages(journalId, pages.map { it.id })
+        }
+    }
+
+    fun movePageToJournal(page: PageEntity, targetJournal: JournalEntity) {
+        viewModelScope.launch {
+            repository.movePageToJournal(page, targetJournal.id)
+            _snackbarMessage.tryEmit("已移动至《${targetJournal.title}》")
+        }
+    }
+
+    fun movePagesToJournal(pages: List<PageEntity>, targetJournal: JournalEntity) {
+        if (pages.isEmpty()) return
+        viewModelScope.launch {
+            pages.forEach { repository.movePageToJournal(it, targetJournal.id) }
+            _snackbarMessage.tryEmit("已将 ${pages.size} 张画页移动至《${targetJournal.title}》")
+        }
+    }
+
+    fun applyPaperTemplate(pageId: String, template: PaperTemplate, applyToWholeJournal: Boolean) {
+        val journalId = if (applyToWholeJournal) _activeJournalId.value else null
+        viewModelScope.launch {
+            repository.setPageTemplate(pageId, template, journalId)
+            _snackbarMessage.tryEmit(
+                if (applyToWholeJournal) "已为整本应用「${template.label}」"
+                else "已切换为「${template.label}」"
+            )
+        }
+    }
+
+    fun togglePageGrain(pageId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setPageGrain(pageId, enabled)
+        }
+    }
+
+    fun setPageBackgroundTint(pageId: String, tintArgb: Long?) {
+        if (_activePageId.value == pageId) {
+            val current = _livePageContent.value
+            commitContentMutation(current.copy(pageBackgroundArgb = tintArgb))
+        } else {
+            viewModelScope.launch {
+                val page = repository.getPageOnce(pageId) ?: return@launch
+                val content = repository.parsePageContent(page.contentJson)
+                repository.savePageContent(pageId, content.copy(pageBackgroundArgb = tintArgb))
+            }
+        }
+    }
+
+    // endregion
+
+    // region Canvas Tools, Undo/Redo, Collage, Text & Instant Async Persistence (Tier 3)
+
+    private fun commitContentMutation(newContent: PageContent) {
+        val previous = _livePageContent.value
+        val updatedUndo = (_undoStack.value + previous).takeLast(maxHistorySteps)
+        _undoStack.value = updatedUndo
+        _redoStack.value = emptyList()
+        _livePageContent.value = newContent
+        updateUndoRedoFlags()
+
+        val pageId = _activePageId.value ?: return
+        viewModelScope.launch {
+            repository.savePageContent(pageId, newContent)
+        }
+    }
+
+    fun addStroke(stroke: CanvasStroke) {
+        val current = _livePageContent.value
+        commitContentMutation(current.copy(strokes = current.strokes + stroke))
+    }
+
+    fun transformSelectedStrokes(
+        selectedIds: Set<String>,
+        dxNorm: Float,
+        dyNorm: Float,
+        scaleFactor: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float
+    ) {
+        if (selectedIds.isEmpty()) return
+        val cosA = kotlin.math.cos(rotationRad)
+        val sinA = kotlin.math.sin(rotationRad)
+        val current = _livePageContent.value
+        val updated = current.strokes.map { stroke ->
+            if (stroke.id !in selectedIds) stroke
+            else stroke.copy(
+                points = stroke.points.map { p ->
+                    val rx = (p.x - pivotX) * scaleFactor
+                    val ry = (p.y - pivotY) * scaleFactor
+                    val nx = rx * cosA - ry * sinA + pivotX + dxNorm
+                    val ny = rx * sinA + ry * cosA + pivotY + dyNorm
+                    p.copy(x = nx, y = ny)
+                }
+            )
+        }
+        commitContentMutation(current.copy(strokes = updated))
+    }
+
+    fun duplicateSelectedStrokes() {
+        val ids = _toolState.value.selectedLassoStrokeIds
+        if (ids.isEmpty()) return
+        val current = _livePageContent.value
+        val copies = current.strokes
+            .filter { it.id in ids }
+            .map { stroke ->
+                stroke.copy(
+                    id = "s_${UUID.randomUUID()}",
+                    points = stroke.points.map { it.copy(x = (it.x + 0.04f).coerceAtMost(0.98f), y = (it.y + 0.03f).coerceAtMost(0.98f)) }
+                )
+            }
+        commitContentMutation(current.copy(strokes = current.strokes + copies))
+        _toolState.update { it.copy(selectedLassoStrokeIds = copies.map { c -> c.id }.toSet()) }
+        _snackbarMessage.tryEmit("已复制所选笔迹")
+    }
+
+    fun deleteSelectedStrokes() {
+        val ids = _toolState.value.selectedLassoStrokeIds
+        if (ids.isEmpty()) return
+        val current = _livePageContent.value
+        commitContentMutation(current.copy(strokes = current.strokes.filterNot { it.id in ids }))
+        _toolState.update { it.copy(selectedLassoStrokeIds = emptySet()) }
+    }
+
+    fun setLassoSelection(ids: Set<String>) {
+        _toolState.update { it.copy(selectedLassoStrokeIds = ids) }
+    }
+
+    fun undo(): Boolean {
+        val stack = _undoStack.value
+        if (stack.isEmpty()) return false
+        val previous = stack.last()
+        val current = _livePageContent.value
+        _undoStack.value = stack.dropLast(1)
+        _redoStack.value = (_redoStack.value + current).takeLast(maxHistorySteps)
+        _livePageContent.value = previous
+        updateUndoRedoFlags()
+        persistLiveContentAsync(previous)
+        return true
+    }
+
+    fun redo(): Boolean {
+        val stack = _redoStack.value
+        if (stack.isEmpty()) return false
+        val next = stack.last()
+        val current = _livePageContent.value
+        _redoStack.value = stack.dropLast(1)
+        _undoStack.value = (_undoStack.value + current).takeLast(maxHistorySteps)
+        _livePageContent.value = next
+        updateUndoRedoFlags()
+        persistLiveContentAsync(next)
+        return true
+    }
+
+    fun clearPageStrokes() {
+        val current = _livePageContent.value
+        if (current.strokes.isEmpty() && current.photos.isEmpty() && current.notes.isEmpty()) return
+        commitContentMutation(PageContent())
+        _snackbarMessage.tryEmit("已清空画布（双指轻点可撤回）")
+    }
+
+    private fun persistLiveContentAsync(content: PageContent) {
+        val pageId = _activePageId.value ?: return
+        viewModelScope.launch {
+            repository.savePageContent(pageId, content)
+        }
+    }
+
+    private fun updateUndoRedoFlags() {
+        (canUndo as MutableStateFlow).value = _undoStack.value.isNotEmpty()
+        (canRedo as MutableStateFlow).value = _redoStack.value.isNotEmpty()
+    }
+
+    // Collage Photos
+    fun addCollagePhoto(uri: Uri) {
+        viewModelScope.launch {
+            val imported = repository.importPickedImage(uri, "collage")
+            if (imported != null) {
+                val (path, aspect) = imported
+                val item = CollagePhotoItem(
+                    id = "ph_${UUID.randomUUID()}",
+                    filePath = path,
+                    centerX = 0.5f,
+                    centerY = 0.45f,
+                    widthNorm = 0.44f,
+                    aspectRatio = aspect,
+                    rotationDeg = (-4..4).random().toFloat(),
+                    cropShape = "RECT"
+                )
+                val current = _livePageContent.value
+                commitContentMutation(current.copy(photos = current.photos + item))
+                _snackbarMessage.tryEmit("已添加拼贴照片，可双指缩放或拖动")
+            } else {
+                _snackbarMessage.tryEmit("图片导入失败")
+            }
+        }
+    }
+
+    fun updateCollagePhoto(updated: CollagePhotoItem) {
+        val current = _livePageContent.value
+        commitContentMutation(
+            current.copy(photos = current.photos.map { if (it.id == updated.id) updated else it })
+        )
+    }
+
+    fun deleteCollagePhoto(photoId: String) {
+        val current = _livePageContent.value
+        commitContentMutation(
+            current.copy(photos = current.photos.filterNot { it.id == photoId })
+        )
+    }
+
+    // Text Notes
+    fun addOrUpdateTextNote(
+        existingId: String?,
+        text: String,
+        fontStyle: NoteFontStyle,
+        colorArgb: Long,
+        fontSizeSp: Float,
+        backgroundTintArgb: Long
+    ) {
+        if (text.isBlank()) {
+            if (existingId != null) deleteTextNote(existingId)
+            return
+        }
+        val current = _livePageContent.value
+        val updatedNotes = if (existingId == null) {
+            current.notes + CanvasTextNote(
+                id = "nt_${UUID.randomUUID()}",
+                text = text,
+                x = 0.16f,
+                y = 0.28f,
+                colorArgb = colorArgb,
+                fontStyle = fontStyle.name,
+                fontSizeSp = fontSizeSp,
+                backgroundTintArgb = backgroundTintArgb
+            )
+        } else {
+            current.notes.map {
+                if (it.id == existingId) {
+                    it.copy(
+                        text = text,
+                        fontStyle = fontStyle.name,
+                        colorArgb = colorArgb,
+                        fontSizeSp = fontSizeSp,
+                        backgroundTintArgb = backgroundTintArgb
+                    )
+                } else it
+            }
+        }
+        commitContentMutation(current.copy(notes = updatedNotes))
+    }
+
+    fun moveTextNote(noteId: String, newX: Float, newY: Float) {
+        val current = _livePageContent.value
+        commitContentMutation(
+            current.copy(
+                notes = current.notes.map {
+                    if (it.id == noteId) it.copy(x = newX.coerceIn(0.02f, 0.85f), y = newY.coerceIn(0.02f, 0.90f))
+                    else it
+                }
+            )
+        )
+    }
+
+    fun deleteTextNote(noteId: String) {
+        val current = _livePageContent.value
+        commitContentMutation(current.copy(notes = current.notes.filterNot { it.id == noteId }))
+    }
+
+    // Tool Tray & Color State
+    fun selectTool(tool: BrushTool) {
+        _toolState.update { state ->
+            val nextSelection = if (tool != BrushTool.CUT_LASSO) emptySet() else state.selectedLassoStrokeIds
+            state.copy(activeTool = tool, selectedLassoStrokeIds = nextSelection)
+        }
+    }
+
+    fun toggleEraserSoftness() {
+        _toolState.update {
+            val next = if (it.eraserSoftness == EraserSoftness.SOFT) EraserSoftness.HARD else EraserSoftness.SOFT
+            it.copy(eraserSoftness = next)
+        }
+    }
+
+    fun selectColor(argb: Long) {
+        _toolState.update { it.copy(activeColorArgb = argb) }
+    }
+
+    fun selectPaletteGroup(index: Int) {
+        _toolState.update { it.copy(activePaletteIndex = index.coerceIn(0, PaletteCatalog.curatedGroups.size)) }
+    }
+
+    fun setTrayExpanded(expanded: Boolean) {
+        _toolState.update { it.copy(trayExpanded = expanded) }
+    }
+
+    fun toggleSpreadMode() {
+        _toolState.update { it.copy(spreadModeEnabled = !it.spreadModeEnabled) }
+    }
+
+    fun setDrawingActive(active: Boolean) {
+        _toolState.update { it.copy(isDrawingActive = active) }
+    }
+
+    fun setColorMixerVisible(visible: Boolean) {
+        _toolState.update { it.copy(showColorMixer = visible) }
+    }
+
+    fun showSmartShapeFeedback(label: String?) {
+        _toolState.update { it.copy(smartShapeBanner = label) }
+    }
+
+    fun updateRewindIndicator(delta: Int) {
+        _toolState.update { it.copy(rewindIndicatorDelta = delta) }
+    }
+
+    // endregion
+
+    // region Settings & Preferences
+
+    fun setPalmRejection(enabled: Boolean) = viewModelScope.launch {
+        preferencesRepository.setPalmRejection(enabled)
+    }
+
+    fun setRewindGesture(enabled: Boolean) = viewModelScope.launch {
+        preferencesRepository.setRewindGesture(enabled)
+    }
+
+    fun setSmartShape(enabled: Boolean) = viewModelScope.launch {
+        preferencesRepository.setSmartShape(enabled)
+    }
+
+    fun setStylusBarrelEraser(enabled: Boolean) = viewModelScope.launch {
+        preferencesRepository.setStylusBarrelEraser(enabled)
+    }
+
+    fun setStylusPreset(preset: StylusPreset) = viewModelScope.launch {
+        preferencesRepository.setStylusPreset(preset)
+    }
+
+    fun addFavoriteColor(argb: Long) = viewModelScope.launch {
+        preferencesRepository.addFavoriteColor(argb)
+        _snackbarMessage.tryEmit("已收藏到「自定义色卡」")
+    }
+
+    fun saveWebDavConfig(url: String, user: String, pass: String) = viewModelScope.launch {
+        preferencesRepository.saveWebDavConfig(url, user, pass)
+        _snackbarMessage.tryEmit("已保存 WebDAV 配置")
+    }
+
+    // endregion
+
+    // region Exports & Backups (PNG/JPG, PDF, .inkpaper ZIP, WebDAV)
+
+    fun exportCurrentPage(asPng: Boolean, transparentBackground: Boolean) {
+        val page = activePageEntity.value ?: return
+        val content = _livePageContent.value
+        exportSpecificPage(page, content, asPng, transparentBackground)
+    }
+
+    fun exportPageEntity(page: PageEntity, asPng: Boolean = true, transparentBackground: Boolean = false) {
+        val content = repository.parsePageContent(page.contentJson)
+        exportSpecificPage(page, content, asPng, transparentBackground)
+    }
+
+    private fun exportSpecificPage(
+        page: PageEntity,
+        content: PageContent,
+        asPng: Boolean,
+        transparentBackground: Boolean
+    ) {
+        val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
+            ?: PaperTemplate.PURE_WHITE
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = ExportEngine.exportSinglePageImage(
+                context = getApplication(),
+                fileName = "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
+                content = content,
+                template = template,
+                grainEnabled = page.paperGrainEnabled,
+                asPng = asPng,
+                transparentBackground = transparentBackground
+            )
+            _isBusy.value = false
+            res.onSuccess { file ->
+                _exportEvent.tryEmit(
+                    ExportResultEvent(
+                        file = file,
+                        mimeType = if (asPng) "image/png" else "image/jpeg",
+                        label = if (asPng) "高清 PNG" else "高清 JPG"
+                    )
+                )
+            }.onFailure {
+                _snackbarMessage.tryEmit("导出失败：${it.message}")
+            }
+        }
+    }
+
+    fun exportJournalPdf(journal: JournalEntity, twoPageSpread: Boolean) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val pages = repository.getPagesOnce(journal.id).map { entity ->
+                entity to repository.parsePageContent(entity.contentJson)
+            }
+            val res = ExportEngine.exportJournalPdf(
+                context = getApplication(),
+                journalTitle = journal.title,
+                pages = pages,
+                twoPageSpread = twoPageSpread
+            )
+            _isBusy.value = false
+            res.onSuccess { file ->
+                _exportEvent.tryEmit(
+                    ExportResultEvent(
+                        file = file,
+                        mimeType = "application/pdf",
+                        label = if (twoPageSpread) "双页装订 PDF" else "单页高清 PDF"
+                    )
+                )
+            }.onFailure {
+                _snackbarMessage.tryEmit("PDF 导出失败：${it.message}")
+            }
+        }
+    }
+
+    fun exportInkPaperBackup(outputStream: OutputStream) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repository.exportBackupToStream(outputStream)
+            _isBusy.value = false
+            res.onSuccess { count ->
+                _snackbarMessage.tryEmit("已导出 .inkpaper 整库备份（共 $count 本笔记本）")
+            }.onFailure {
+                _snackbarMessage.tryEmit("备份导出失败：${it.message}")
+            }
+        }
+    }
+
+    fun importInkPaperBackup(inputStream: InputStream) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repository.importBackupFromStream(inputStream)
+            _isBusy.value = false
+            res.onSuccess { count ->
+                _snackbarMessage.tryEmit("已恢复 .inkpaper 备份（共 $count 本笔记本）")
+            }.onFailure {
+                _snackbarMessage.tryEmit("备份导入失败：${it.message}")
+            }
+        }
+    }
+
+    fun syncUploadWebDav(url: String, user: String, pass: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            preferencesRepository.saveWebDavConfig(url, user, pass)
+            val res = repository.uploadBackupToWebDav(url, user, pass)
+            _isBusy.value = false
+            res.onSuccess { msg -> _snackbarMessage.tryEmit(msg) }
+                .onFailure { err -> _snackbarMessage.tryEmit(err.message ?: "WebDAV 上传失败") }
+        }
+    }
+
+    fun syncDownloadWebDav(url: String, user: String, pass: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            preferencesRepository.saveWebDavConfig(url, user, pass)
+            val res = repository.downloadBackupFromWebDav(url, user, pass)
+            _isBusy.value = false
+            res.onSuccess { count -> _snackbarMessage.tryEmit("已从 WebDAV 恢复 $count 本笔记本") }
+                .onFailure { err -> _snackbarMessage.tryEmit(err.message ?: "WebDAV 下载失败") }
+        }
+    }
+
+    // endregion
+}

@@ -1,0 +1,812 @@
+package com.example.ui.canvas
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PointF
+import android.graphics.PorterDuff
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
+import com.example.data.model.EraserSoftness
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
+import com.example.data.model.StylusPreset
+import com.example.engine.PaperRenderer
+import com.example.engine.SmartShapeRecognizer
+import com.example.engine.StrokeRenderer
+import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.pow
+
+/**
+ * Hardware-accelerated two-stage Wet-Ink / Dry-Ink Android View providing 1:1 Paper interaction:
+ * - Sub-frame responsive stroke drawing with MotionEvent pressure, tilt, orientation, hover, and stylus barrel button
+ * - Vendor-calibrated pressure curves (Samsung S-Pen, Xiaomi, Huawei M-Pencil, OPPO/OnePlus/Vivo/Lenovo)
+ * - Palm rejection (stylus draws, fingers pan/zoom/smudge cleanly)
+ * - Two-finger tap undo, three-finger tap redo
+ * - Two-finger circular Rewind gesture streaming exact dial angle + haptic ticks
+ * - Live Canvas Eyedropper with Paper's floating magnified circular color loupe ring
+ * - Pinch zoom up to 400%, pan, and pinch-out (< 0.72x) to exit seamlessly to Pages
+ * - 0.4s Smart Shape hold recognition
+ * - Freehand Lasso selection & live drag
+ */
+class DrawingSurfaceView(context: Context) : View(context) {
+
+    // Callbacks wired from Compose
+    var onStrokeCompleted: ((CanvasStroke) -> Unit)? = null
+    var onUndoRequested: (() -> Unit)? = null
+    var onRedoRequested: (() -> Unit)? = null
+    var onPinchExitRequested: (() -> Unit)? = null
+    var onDrawingActiveChanged: ((Boolean) -> Unit)? = null
+    var onSmartShapeRecognized: ((String?) -> Unit)? = null
+    var onRewindDeltaChanged: ((Int) -> Unit)? = null
+    var onRewindAngleChanged: ((Float) -> Unit)? = null
+    var onEyedropperColorPicked: ((Long) -> Unit)? = null
+    var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
+    var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float) -> Unit)? = null
+    var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
+
+    // Render state synced from Compose
+    private var strokes: List<CanvasStroke> = emptyList()
+    private var paperTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
+    private var paperGrainEnabled: Boolean = true
+    private var isSpreadGutter: Boolean = false
+    private var pageBackgroundArgb: Long? = null
+    private var activeTool: BrushTool = BrushTool.FOUNTAIN_PEN
+    private var activeColorArgb: Long = 0xFF1F1C19L
+    private var eraserSoftness: EraserSoftness = EraserSoftness.SOFT
+    private var palmRejectionEnabled: Boolean = false
+    private var rewindGestureEnabled: Boolean = true
+    private var smartShapeEnabled: Boolean = true
+    private var stylusBarrelEraser: Boolean = true
+    private var stylusPreset: StylusPreset = StylusPreset.STANDARD
+    private var selectedLassoIds: Set<String> = emptySet()
+    private var isEyedropperActive: Boolean = false
+
+    // Offscreen Dry-Ink cache bitmap
+    private var dryInkBitmap: Bitmap? = null
+    private var dryInkCanvas: Canvas? = null
+    private var dryInkDirty: Boolean = true
+    private var lastRenderedStrokeSignature: Int = 0
+
+    // Viewport pan & zoom transform
+    private var viewScale: Float = 1.0f
+    private var offsetX: Float = 0f
+    private var offsetY: Float = 0f
+
+    // Live Wet-Ink stroke state
+    private val activePoints = mutableListOf<StrokePoint>()
+    private var isDrawingStroke = false
+    private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
+    private var smartShapeApplied = false
+    private var smartShapePoints: List<StrokePoint>? = null
+    private var lastMovementX = 0f
+    private var lastMovementY = 0f
+
+    // Eyedropper loupe state
+    private var eyedropperPoint: PointF? = null
+    private var eyedropperSampledColor: Int = Color.BLACK
+
+    // Hover stylus cursor
+    private var hoverPoint: PointF? = null
+
+    // Multi-touch gesture tracking
+    private var maxPointersInGesture = 0
+    private var gestureStartTime = 0L
+    private var gestureMoved = false
+    private var prevSpan = 0f
+    private var prevFocusX = 0f
+    private var prevFocusY = 0f
+    private var prevAngle = 0f
+    private var cumulativeRewindAngle = 0f
+    private var visualRewindDialDeg = 0f
+    private var isRewinding = false
+    private var isMultiTouchTransforming = false
+
+    // Lasso dragging state
+    private var isDraggingLasso = false
+    private var lassoDragDx = 0f
+    private var lassoDragDy = 0f
+    private var lassoStartNormX = 0f
+    private var lassoStartNormY = 0f
+    private var lassoPivotX = 0.5f
+    private var lassoPivotY = 0.5f
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val smartShapeRunnable = Runnable {
+        if (!isDrawingStroke || !smartShapeEnabled || smartShapeApplied) return@Runnable
+        if (activeDrawingTool !in setOf(BrushTool.FOUNTAIN_PEN, BrushTool.PENCIL, BrushTool.MARKER)) return@Runnable
+        val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
+        val recognized = SmartShapeRecognizer.recognize(activePoints.toList(), aspect)
+        if (recognized != null) {
+            smartShapeApplied = true
+            smartShapePoints = recognized.points
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            onSmartShapeRecognized?.invoke(recognized.shapeLabel)
+            invalidate()
+        }
+    }
+
+    private val lassoOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#C85D3E")
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f
+        pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
+    }
+
+    private val fillPreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val hoverCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 44, 42, 41)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f
+    }
+
+    private val loupeOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 22f
+        setShadowLayer(14f, 0f, 6f, Color.argb(80, 0, 0, 0))
+    }
+
+    private val loupeRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+    }
+
+    init {
+        setLayerType(LAYER_TYPE_HARDWARE, null)
+        isFocusable = true
+    }
+
+    fun updateState(
+        strokes: List<CanvasStroke>,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        spreadGutter: Boolean,
+        pageBackgroundArgb: Long?,
+        tool: BrushTool,
+        colorArgb: Long,
+        eraserSoftness: EraserSoftness,
+        palmRejection: Boolean,
+        rewindEnabled: Boolean,
+        smartShape: Boolean,
+        barrelEraser: Boolean,
+        preset: StylusPreset,
+        selectedLassoIds: Set<String>,
+        eyedropperActive: Boolean
+    ) {
+        val sig = strokes.hashCode()
+        if (sig != lastRenderedStrokeSignature || strokes.size != this.strokes.size) {
+            this.strokes = strokes
+            lastRenderedStrokeSignature = sig
+            dryInkDirty = true
+        }
+        val paperChanged = this.paperTemplate != template ||
+            this.paperGrainEnabled != grainEnabled ||
+            this.isSpreadGutter != spreadGutter ||
+            this.pageBackgroundArgb != pageBackgroundArgb
+        this.paperTemplate = template
+        this.paperGrainEnabled = grainEnabled
+        this.isSpreadGutter = spreadGutter
+        this.pageBackgroundArgb = pageBackgroundArgb
+        this.activeTool = tool
+        this.activeColorArgb = colorArgb
+        this.eraserSoftness = eraserSoftness
+        this.palmRejectionEnabled = palmRejection
+        this.rewindGestureEnabled = rewindEnabled
+        this.smartShapeEnabled = smartShape
+        this.stylusBarrelEraser = barrelEraser
+        this.stylusPreset = preset
+        this.isEyedropperActive = eyedropperActive
+        if (!eyedropperActive) eyedropperPoint = null
+
+        val lassoChanged = this.selectedLassoIds != selectedLassoIds
+        this.selectedLassoIds = selectedLassoIds
+
+        if (dryInkDirty || paperChanged || lassoChanged) {
+            invalidate()
+        }
+    }
+
+    fun resetViewport() {
+        viewScale = 1f
+        offsetX = 0f
+        offsetY = 0f
+        onViewportChanged?.invoke(viewScale, offsetX, offsetY)
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
+        dryInkBitmap?.recycle()
+        val maxDim = 2048
+        val ratio = minOf(1f, maxDim.toFloat() / maxOf(w, h).toFloat())
+        val bw = (w * ratio).toInt().coerceAtLeast(1)
+        val bh = (h * ratio).toInt().coerceAtLeast(1)
+        dryInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        dryInkCanvas = Canvas(dryInkBitmap!!)
+        dryInkDirty = true
+    }
+
+    override fun onDetachedFromWindow() {
+        handler.removeCallbacks(smartShapeRunnable)
+        dryInkBitmap?.recycle()
+        dryInkBitmap = null
+        dryInkCanvas = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun rebuildDryInkIfNeeded() {
+        if (!dryInkDirty) return
+        val bmp = dryInkBitmap ?: return
+        val c = dryInkCanvas ?: return
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        val wF = bmp.width.toFloat()
+        val hF = bmp.height.toFloat()
+        for (stroke in strokes) {
+            if (isDraggingLasso && stroke.id in selectedLassoIds) continue
+            StrokeRenderer.renderStroke(c, stroke, wF, hF, bmp)
+        }
+        dryInkDirty = false
+    }
+
+    private fun sampleCompositedColorAt(screenX: Float, screenY: Float): Int {
+        val basePaper = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+        val bmp = dryInkBitmap ?: return basePaper
+        if (bmp.isRecycled || width <= 0 || height <= 0) return basePaper
+        val nx = ((screenX - offsetX) / viewScale) / width.toFloat()
+        val ny = ((screenY - offsetY) / viewScale) / height.toFloat()
+        val px = (nx * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+        val py = (ny * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+        val ink = bmp.getPixel(px, py)
+        val a = Color.alpha(ink) / 255f
+        if (a <= 0.02f) return basePaper
+        val inv = 1f - a
+        return Color.rgb(
+            (Color.red(ink) * a + Color.red(basePaper) * inv).toInt().coerceIn(0, 255),
+            (Color.green(ink) * a + Color.green(basePaper) * inv).toInt().coerceIn(0, 255),
+            (Color.blue(ink) * a + Color.blue(basePaper) * inv).toInt().coerceIn(0, 255)
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
+        rebuildDryInkIfNeeded()
+
+        canvas.save()
+        canvas.translate(offsetX, offsetY)
+        canvas.scale(viewScale, viewScale)
+
+        val wF = width.toFloat()
+        val hF = height.toFloat()
+
+        // Layer 1: Tactile paper sheet & template
+        PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
+
+        // Layer 2: Cached Dry-Ink offscreen bitmap
+        dryInkBitmap?.let { bmp ->
+            canvas.drawBitmap(bmp, null, RectF(0f, 0f, wF, hF), null)
+        }
+
+        // Layer 3: Selected Lasso strokes highlight (or live dragged offset)
+        if (selectedLassoIds.isNotEmpty()) {
+            canvas.save()
+            if (isDraggingLasso) {
+                canvas.translate(lassoDragDx * wF, lassoDragDy * hF)
+            }
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+            for (stroke in strokes) {
+                if (stroke.id in selectedLassoIds) {
+                    if (isDraggingLasso) {
+                        StrokeRenderer.renderStroke(canvas, stroke, wF, hF, dryInkBitmap)
+                    }
+                    for (p in stroke.points) {
+                        val px = p.x * wF
+                        val py = p.y * hF
+                        if (px < minX) minX = px
+                        if (py < minY) minY = py
+                        if (px > maxX) maxX = px
+                        if (py > maxY) maxY = py
+                    }
+                }
+            }
+            if (minX < maxX && minY < maxY) {
+                canvas.drawRoundRect(
+                    RectF(minX - 18f, minY - 18f, maxX + 18f, maxY + 18f),
+                    16f, 16f, lassoOutlinePaint
+                )
+            }
+            canvas.restore()
+        }
+
+        // Layer 4: Live Wet-Ink current stroke
+        if (isDrawingStroke && activePoints.isNotEmpty()) {
+            val renderPts = smartShapePoints ?: activePoints
+            when (activeDrawingTool) {
+                BrushTool.CUT_LASSO -> {
+                    val path = Path().apply {
+                        moveTo(renderPts[0].x * wF, renderPts[0].y * hF)
+                        for (i in 1 until renderPts.size) {
+                            lineTo(renderPts[i].x * wF, renderPts[i].y * hF)
+                        }
+                    }
+                    canvas.drawPath(path, lassoOutlinePaint)
+                }
+                BrushTool.FILL -> {
+                    val path = Path().apply {
+                        moveTo(renderPts[0].x * wF, renderPts[0].y * hF)
+                        for (i in 1 until renderPts.size) {
+                            lineTo(renderPts[i].x * wF, renderPts[i].y * hF)
+                        }
+                        close()
+                    }
+                    val cInt = activeColorArgb.toInt()
+                    fillPreviewPaint.color = Color.argb(145, Color.red(cInt), Color.green(cInt), Color.blue(cInt))
+                    canvas.drawPath(path, fillPreviewPaint)
+                    canvas.drawPath(path, lassoOutlinePaint)
+                }
+                BrushTool.ERASER -> {
+                    val last = renderPts.last()
+                    val r = (activeDrawingTool.defaultSize * (wF / 1000f) * 0.55f).coerceAtLeast(10f)
+                    canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
+                }
+                else -> {
+                    val liveStroke = CanvasStroke(
+                        id = "wet_live",
+                        tool = activeDrawingTool.name,
+                        colorArgb = activeColorArgb,
+                        baseSize = activeDrawingTool.defaultSize,
+                        opacity = 1f,
+                        isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                        isSmartShape = smartShapeApplied,
+                        points = renderPts
+                    )
+                    StrokeRenderer.renderStroke(canvas, liveStroke, wF, hF, dryInkBitmap)
+                }
+            }
+        }
+
+        // Layer 5: Stylus Hover preview ring
+        hoverPoint?.let { hp ->
+            val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
+            canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
+        }
+
+        canvas.restore()
+
+        // Layer 6: Paper's Iconic Floating Circular Eyedropper Loupe Ring (screen-space, unscaled)
+        eyedropperPoint?.let { ep ->
+            val loupeRadius = 64f
+            val loupeCy = (ep.y - 110f).coerceAtLeast(loupeRadius + 24f)
+            loupeOuterPaint.color = eyedropperSampledColor
+            canvas.drawCircle(ep.x, loupeCy, loupeRadius, loupeOuterPaint)
+            canvas.drawCircle(ep.x, loupeCy, loupeRadius - 12f, loupeRimPaint)
+            canvas.drawCircle(ep.x, loupeCy, loupeRadius + 12f, loupeRimPaint)
+            // Tiny sample crosshair dot right under finger
+            canvas.drawCircle(ep.x, ep.y, 7f, loupeRimPaint)
+            canvas.drawCircle(ep.x, ep.y, 5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = eyedropperSampledColor })
+        }
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val toolType = event.getToolType(0)
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    val cx = (event.x - offsetX) / viewScale
+                    val cy = (event.y - offsetY) / viewScale
+                    hoverPoint = PointF(cx, cy)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    hoverPoint = null
+                    invalidate()
+                    return true
+                }
+            }
+        }
+        return super.onHoverEvent(event)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        // Dedicated Live Canvas Eyedropper sampling mode
+        if (isEyedropperActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    eyedropperPoint = PointF(event.x, event.y)
+                    eyedropperSampledColor = sampleCompositedColorAt(event.x, event.y)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val finalColor = sampleCompositedColorAt(event.x, event.y)
+                    eyedropperPoint = null
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    onEyedropperColorPicked?.invoke(finalColor.toLong() and 0xFFFFFFFFL)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    eyedropperPoint = null
+                    invalidate()
+                    return true
+                }
+            }
+        }
+
+        val action = event.actionMasked
+        val pointerCount = event.pointerCount
+        val primaryToolType = event.getToolType(0)
+        val isStylus = primaryToolType == MotionEvent.TOOL_TYPE_STYLUS || primaryToolType == MotionEvent.TOOL_TYPE_ERASER
+        val barrelPressed = stylusBarrelEraser &&
+            ((event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
+                primaryToolType == MotionEvent.TOOL_TYPE_ERASER)
+
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                maxPointersInGesture = 1
+                gestureStartTime = event.eventTime
+                gestureMoved = false
+                isRewinding = false
+                isMultiTouchTransforming = false
+                cumulativeRewindAngle = 0f
+                smartShapeApplied = false
+                smartShapePoints = null
+                onSmartShapeRecognized?.invoke(null)
+
+                val normPt = toNormalizedPoint(event, 0, isStylus)
+
+                if (palmRejectionEnabled && !isStylus && activeTool != BrushTool.SMUDGE) {
+                    isMultiTouchTransforming = true
+                    prevFocusX = event.x
+                    prevFocusY = event.y
+                    return true
+                }
+
+                if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty() && isNearSelectedLasso(normPt.x, normPt.y)) {
+                    isDraggingLasso = true
+                    lassoStartNormX = normPt.x
+                    lassoStartNormY = normPt.y
+                    lassoDragDx = 0f
+                    lassoDragDy = 0f
+                    dryInkDirty = true
+                    invalidate()
+                    return true
+                }
+
+                activeDrawingTool = if (barrelPressed) BrushTool.ERASER else activeTool
+                isDrawingStroke = true
+                activePoints.clear()
+                activePoints.add(normPt)
+                lastMovementX = event.x
+                lastMovementY = event.y
+                onDrawingActiveChanged?.invoke(true)
+                scheduleSmartShapeCheck()
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
+                if (isDrawingStroke) {
+                    cancelActiveStroke()
+                }
+                if (pointerCount == 2) {
+                    isMultiTouchTransforming = true
+                    prevSpan = getTwoFingerSpan(event)
+                    prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
+                    prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
+                    prevAngle = getTwoFingerAngle(event)
+                    cumulativeRewindAngle = 0f
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (isDraggingLasso) {
+                    val normPt = toNormalizedPoint(event, 0, isStylus)
+                    lassoDragDx = normPt.x - lassoStartNormX
+                    lassoDragDy = normPt.y - lassoStartNormY
+                    invalidate()
+                    return true
+                }
+
+                if (pointerCount >= 2 && isMultiTouchTransforming) {
+                    val focusX = (event.getX(0) + event.getX(1)) * 0.5f
+                    val focusY = (event.getY(0) + event.getY(1)) * 0.5f
+                    val span = getTwoFingerSpan(event)
+                    val angle = getTwoFingerAngle(event)
+
+                    val focusDelta = hypot(focusX - prevFocusX, focusY - prevFocusY)
+                    val spanDelta = abs(span - prevSpan)
+                    var angleDelta = angle - prevAngle
+                    if (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
+                    if (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
+
+                    if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f) {
+                        gestureMoved = true
+                    }
+
+                    val isRotatingSteady = rewindGestureEnabled &&
+                        spanDelta < 18f &&
+                        abs(angleDelta) > 0.032f &&
+                        (isRewinding || abs(angleDelta) > 0.055f)
+
+                    if (isRotatingSteady) {
+                        isRewinding = true
+                        cumulativeRewindAngle += angleDelta
+                        visualRewindDialDeg += Math.toDegrees(angleDelta.toDouble()).toFloat()
+                        onRewindAngleChanged?.invoke(visualRewindDialDeg)
+
+                        val stepThreshold = 0.34f
+                        while (cumulativeRewindAngle <= -stepThreshold) {
+                            cumulativeRewindAngle += stepThreshold
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onUndoRequested?.invoke()
+                            onRewindDeltaChanged?.invoke(-1)
+                        }
+                        while (cumulativeRewindAngle >= stepThreshold) {
+                            cumulativeRewindAngle -= stepThreshold
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onRedoRequested?.invoke()
+                            onRewindDeltaChanged?.invoke(1)
+                        }
+                    } else if (!isRewinding) {
+                        if (prevSpan > 10f && span > 10f) {
+                            val scaleFactor = span / prevSpan
+                            val nextScale = (viewScale * scaleFactor).coerceIn(0.55f, 4.0f)
+                            val actualFactor = nextScale / viewScale
+                            offsetX = focusX - (focusX - offsetX) * actualFactor + (focusX - prevFocusX)
+                            offsetY = focusY - (focusY - offsetY) * actualFactor + (focusY - prevFocusY)
+                            viewScale = nextScale
+                            clampOffsets()
+                            onViewportChanged?.invoke(viewScale, offsetX, offsetY)
+                            invalidate()
+                        }
+                    }
+
+                    prevSpan = span
+                    prevFocusX = focusX
+                    prevFocusY = focusY
+                    prevAngle = angle
+                    return true
+                }
+
+                if (isMultiTouchTransforming && pointerCount == 1 && palmRejectionEnabled && !isStylus) {
+                    offsetX += event.x - prevFocusX
+                    offsetY += event.y - prevFocusY
+                    prevFocusX = event.x
+                    prevFocusY = event.y
+                    clampOffsets()
+                    onViewportChanged?.invoke(viewScale, offsetX, offsetY)
+                    invalidate()
+                    return true
+                }
+
+                if (isDrawingStroke) {
+                    val histSize = event.historySize
+                    for (h in 0 until histSize) {
+                        val hx = ((event.getHistoricalX(0, h) - offsetX) / viewScale) / width.toFloat().coerceAtLeast(1f)
+                        val hy = ((event.getHistoricalY(0, h) - offsetY) / viewScale) / height.toFloat().coerceAtLeast(1f)
+                        val hp = calibratePressure(event.getHistoricalPressure(0, h), isStylus)
+                        val hTilt = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, 0, h) * stylusPreset.tiltBoost
+                        val hOrient = event.getHistoricalOrientation(0, h)
+                        activePoints.add(
+                            StrokePoint(hx, hy, hp, hTilt, hOrient, event.getHistoricalEventTime(h))
+                        )
+                    }
+                    val cur = toNormalizedPoint(event, 0, isStylus)
+                    activePoints.add(cur)
+
+                    if (hypot(event.x - lastMovementX, event.y - lastMovementY) > 10f) {
+                        lastMovementX = event.x
+                        lastMovementY = event.y
+                        if (smartShapeApplied) {
+                            smartShapeApplied = false
+                            smartShapePoints = null
+                            onSmartShapeRecognized?.invoke(null)
+                        }
+                        scheduleSmartShapeCheck()
+                    }
+                    invalidate()
+                    return true
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (isRewinding) {
+                    onRewindDeltaChanged?.invoke(0)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(smartShapeRunnable)
+                onRewindDeltaChanged?.invoke(0)
+
+                if (isDraggingLasso) {
+                    isDraggingLasso = false
+                    if (abs(lassoDragDx) > 0.002f || abs(lassoDragDy) > 0.002f) {
+                        onLassoTransformCommitted?.invoke(
+                            selectedLassoIds,
+                            lassoDragDx,
+                            lassoDragDy,
+                            1f,
+                            0f,
+                            lassoPivotX,
+                            lassoPivotY
+                        )
+                    }
+                    lassoDragDx = 0f
+                    lassoDragDy = 0f
+                    dryInkDirty = true
+                    invalidate()
+                    return true
+                }
+
+                val gestureDuration = event.eventTime - gestureStartTime
+                if (action == MotionEvent.ACTION_UP && !gestureMoved && gestureDuration < 320L) {
+                    if (maxPointersInGesture == 2) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onUndoRequested?.invoke()
+                        resetGestureFlags()
+                        return true
+                    } else if (maxPointersInGesture >= 3) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onRedoRequested?.invoke()
+                        resetGestureFlags()
+                        return true
+                    }
+                }
+
+                if (isMultiTouchTransforming && viewScale < 0.72f) {
+                    resetViewport()
+                    resetGestureFlags()
+                    onPinchExitRequested?.invoke()
+                    return true
+                } else if (viewScale < 1.0f) {
+                    resetViewport()
+                }
+
+                if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
+                    val finalPts = smartShapePoints ?: activePoints.toList()
+                    if (finalPts.isNotEmpty()) {
+                        if (activeDrawingTool == BrushTool.CUT_LASSO) {
+                            val selected = strokes.filter { s ->
+                                s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
+                            }.map { it.id }.toSet()
+                            onLassoSelectionChanged?.invoke(selected)
+                        } else {
+                            val committed = CanvasStroke(
+                                id = "s_${UUID.randomUUID()}",
+                                tool = activeDrawingTool.name,
+                                colorArgb = activeColorArgb,
+                                baseSize = activeDrawingTool.defaultSize,
+                                opacity = 1f,
+                                isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                                isSmartShape = smartShapeApplied,
+                                points = finalPts
+                            )
+                            onStrokeCompleted?.invoke(committed)
+                        }
+                    }
+                }
+
+                cancelActiveStroke()
+                resetGestureFlags()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun cancelActiveStroke() {
+        handler.removeCallbacks(smartShapeRunnable)
+        if (isDrawingStroke) {
+            isDrawingStroke = false
+            activePoints.clear()
+            smartShapePoints = null
+            smartShapeApplied = false
+            onDrawingActiveChanged?.invoke(false)
+            invalidate()
+        }
+    }
+
+    private fun resetGestureFlags() {
+        isMultiTouchTransforming = false
+        isRewinding = false
+        maxPointersInGesture = 0
+        cumulativeRewindAngle = 0f
+    }
+
+    private fun scheduleSmartShapeCheck() {
+        handler.removeCallbacks(smartShapeRunnable)
+        if (smartShapeEnabled && activeDrawingTool in setOf(BrushTool.FOUNTAIN_PEN, BrushTool.PENCIL, BrushTool.MARKER)) {
+            handler.postDelayed(smartShapeRunnable, 400L)
+        }
+    }
+
+    private fun toNormalizedPoint(event: MotionEvent, index: Int, isStylus: Boolean): StrokePoint {
+        val x = ((event.getX(index) - offsetX) / viewScale) / width.toFloat().coerceAtLeast(1f)
+        val y = ((event.getY(index) - offsetY) / viewScale) / height.toFloat().coerceAtLeast(1f)
+        val pressure = calibratePressure(event.getPressure(index), isStylus)
+        val tilt = event.getAxisValue(MotionEvent.AXIS_TILT, index) * stylusPreset.tiltBoost
+        val orient = event.getOrientation(index)
+        return StrokePoint(x, y, pressure, tilt, orient, event.eventTime)
+    }
+
+    private fun calibratePressure(raw: Float, isStylus: Boolean): Float {
+        if (!isStylus) return raw.coerceIn(0.35f, 0.72f)
+        val clamped = raw.coerceIn(0.01f, 1.0f)
+        val curved = clamped.pow(stylusPreset.gamma)
+        return curved.coerceIn(stylusPreset.minPressure, 1.0f)
+    }
+
+    private fun isNearSelectedLasso(nx: Float, ny: Float): Boolean {
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (s in strokes) {
+            if (s.id in selectedLassoIds) {
+                for (p in s.points) {
+                    if (p.x < minX) minX = p.x
+                    if (p.y < minY) minY = p.y
+                    if (p.x > maxX) maxX = p.x
+                    if (p.y > maxY) maxY = p.y
+                }
+            }
+        }
+        if (minX > maxX) return false
+        lassoPivotX = (minX + maxX) * 0.5f
+        lassoPivotY = (minY + maxY) * 0.5f
+        val pad = 0.05f
+        return nx in (minX - pad)..(maxX + pad) && ny in (minY - pad)..(maxY + pad)
+    }
+
+    private fun clampOffsets() {
+        if (viewScale <= 1.0f) {
+            offsetX = (width * (1f - viewScale)) * 0.5f
+            offsetY = (height * (1f - viewScale)) * 0.5f
+        } else {
+            val minX = width * (1f - viewScale)
+            val minY = height * (1f - viewScale)
+            offsetX = offsetX.coerceIn(minX - width * 0.15f, width * 0.15f)
+            offsetY = offsetY.coerceIn(minY - height * 0.15f, height * 0.15f)
+        }
+    }
+
+    private fun getTwoFingerSpan(event: MotionEvent): Float {
+        return hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
+    }
+
+    private fun getTwoFingerAngle(event: MotionEvent): Float {
+        return atan2(
+            (event.getY(1) - event.getY(0)).toDouble(),
+            (event.getX(1) - event.getX(0)).toDouble()
+        ).toFloat()
+    }
+}

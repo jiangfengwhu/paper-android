@@ -1,0 +1,1241 @@
+package com.example.ui.space
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.LibraryBooks
+import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.RestoreFromTrash
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
+import coil.compose.AsyncImage
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.local.SeedContentFactory
+import com.example.data.local.StudioSettings
+import com.example.data.model.CoverCatalog
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StylusPreset
+import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkMuted
+import com.example.ui.theme.PlusJakartaSansFont
+import com.example.ui.theme.StudioCardSurface
+import com.example.ui.theme.StudioTrayBorder
+import com.example.ui.theme.TerracottaPrimary
+import kotlinx.coroutines.launch
+import kotlin.math.absoluteValue
+import kotlin.math.sign
+
+/**
+ * Tier 1: 1:1 Video-Faithful Paper Bookshelf (Space).
+ * - Velvety slate-lavender gradient backdrop (#7D7B8F -> #717084 -> #67667B)
+ * - Top-left vertical books icon + "Paper Studio", top-right 3 translucent frosted circles (Trash, Search, Menu)
+ * - Focused notebook white Title + Open-Book Page Count cleanly floating ABOVE the carousel
+ * - Elevated 3D horizontal carousel showing adjacent books left/right with wide cloth spines & focus badge
+ * - Bottom centered 4 pure-white circular action buttons: [•••] [↑] [❐] [+]
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SpaceScreen(
+    journals: List<JournalEntity>,
+    trashedJournals: List<JournalEntity>,
+    journalPageCounts: Map<String, Int>,
+    allPages: List<PageEntity>,
+    settings: StudioSettings,
+    openProgress: Float = 0f,
+    openingJournalId: String? = null,
+    transparentBackground: Boolean = false,
+    onOpenJournal: (String) -> Unit,
+    onOpenPageDirect: (journalId: String, pageId: String) -> Unit,
+    onCreateJournal: (title: String, coverType: String, coverValue: String, template: PaperTemplate) -> Unit,
+    onUpdateJournal: (JournalEntity, String, String, String) -> Unit,
+    onDuplicateJournal: (JournalEntity) -> Unit,
+    onExportJournalPdf: (JournalEntity, twoPageSpread: Boolean) -> Unit,
+    onMoveJournalOrder: (String, Int) -> Unit,
+    onTrashJournal: (JournalEntity) -> Unit,
+    onRestoreJournal: (JournalEntity) -> Unit,
+    onPermanentDeleteJournal: (JournalEntity) -> Unit,
+    onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onToggleRewind: (Boolean) -> Unit,
+    onToggleSmartShape: (Boolean) -> Unit,
+    onToggleBarrelEraser: (Boolean) -> Unit,
+    onSelectStylusPreset: (StylusPreset) -> Unit,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit,
+    onUploadWebDav: (String, String, String) -> Unit,
+    onDownloadWebDav: (String, String, String) -> Unit
+) {
+    var showCreateSheet by remember { mutableStateOf(false) }
+    var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var exportingJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var showTrashSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
+    var showJournalMenu by remember { mutableStateOf(false) }
+
+    // 1:1 Video Baseline-Aligned Bookshelf Focus State:
+    // Books open upright and aligned along the same bottom baseline, with the focused center
+    // notebook rising taller (1.12x) and revealing its title, page count, and 4 white action circles.
+    var isShelfEngaged by remember { mutableStateOf(true) }
+
+    val pagerState = rememberPagerState(pageCount = { journals.size.coerceAtLeast(1) })
+    val scope = rememberCoroutineScope()
+
+    // Land directly on the iconic featured 2025 Red Apple notebook slot (or center book) on initial load
+    var didInitialFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(journals) {
+        if (!didInitialFocus && journals.isNotEmpty()) {
+            val idx2025 = journals.indexOfFirst { it.id == SeedContentFactory.FEATURED_2025_JOURNAL_ID }
+            if (idx2025 >= 0) {
+                pagerState.scrollToPage(idx2025)
+            }
+            didInitialFocus = true
+        }
+    }
+
+    LaunchedEffect(pagerState.isScrollInProgress) {
+        if (pagerState.isScrollInProgress && !isShelfEngaged) {
+            isShelfEngaged = true
+        }
+    }
+
+    LaunchedEffect(openingJournalId) {
+        if (openingJournalId != null) {
+            isShelfEngaged = true
+        }
+    }
+
+    val engagedAnim by animateFloatAsState(
+        targetValue = if (isShelfEngaged) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.78f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "shelfFocusLift"
+    )
+
+    val chromeFadeOut = (1f - openProgress * 2.2f).coerceIn(0f, 1f)
+    val focusedJournal = journals.getOrNull(pagerState.currentPage.coerceIn(0, (journals.size - 1).coerceAtLeast(0)))
+    val focusedPageCount = focusedJournal?.let { journalPageCounts[it.id] ?: 0 } ?: 0
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (transparentBackground) Modifier
+                else Modifier.background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFF7D7B8F), Color(0xFF717084), Color(0xFF67667B))
+                    )
+                )
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // 1:1 Video Top Chrome: Top-left vertical books icon + "Paper Studio", Top-right 3 dark frosted circles
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 1100.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .graphicsLayer { alpha = chromeFadeOut },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(start = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.LibraryBooks,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.90f),
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Text(
+                        text = "Paper Studio",
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        letterSpacing = 0.2.sp,
+                        color = Color.White.copy(alpha = 0.92f)
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    // Circle 1: 30-day Recycle Bin (with count badge when non-empty)
+                    IconButton(
+                        onClick = { showTrashSheet = true },
+                        modifier = Modifier.testTag("space_trash_button")
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (trashedJournals.isNotEmpty()) {
+                                    Badge(containerColor = TerracottaPrimary) {
+                                        Text("${trashedJournals.size}")
+                                    }
+                                }
+                            }
+                        ) {
+                            FrostedTopCircle(
+                                icon = Icons.Outlined.DeleteSweep,
+                                contentDescription = "30 天回收站"
+                            )
+                        }
+                    }
+
+                    // Circle 2: Real Global Search
+                    IconButton(
+                        onClick = { showSearchDialog = true },
+                        modifier = Modifier.testTag("space_search_button")
+                    ) {
+                        FrostedTopCircle(
+                            icon = Icons.Rounded.Search,
+                            contentDescription = "搜索笔记本与画页"
+                        )
+                    }
+
+                    // Circle 3: Hamburger Menu (Stylus, Gestures, .inkpaper Backup & WebDAV)
+                    IconButton(
+                        onClick = { showSettingsSheet = true },
+                        modifier = Modifier.testTag("space_settings_button")
+                    ) {
+                        FrostedTopCircle(
+                            icon = Icons.Rounded.Menu,
+                            contentDescription = "手写笔与备份设置"
+                        )
+                    }
+                }
+            }
+
+            // 1:1 Video Focused Journal Header ABOVE the carousel
+            Spacer(modifier = Modifier.height(6.dp))
+            AnimatedContent(
+                targetState = focusedJournal?.let { it.title to focusedPageCount },
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                label = "focusedJournalHeader",
+                modifier = Modifier.graphicsLayer {
+                    alpha = engagedAnim * chromeFadeOut
+                    translationY = (1f - engagedAnim) * -14f
+                }
+            ) { info ->
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                ) {
+                    Text(
+                        text = info?.first ?: "我的书架",
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 22.sp,
+                        letterSpacing = 0.3.sp,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AutoStories,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.78f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "${info?.second ?: 0} 页",
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.80f)
+                        )
+                    }
+                }
+            }
+
+            // Centerpiece 1:1 Baseline-Aligned Bookshelf Row
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                val isWide = maxWidth >= 640.dp
+                val bookWidth = if (isWide) {
+                    (maxWidth * 0.25f).coerceIn(192.dp, 250.dp)
+                } else {
+                    (maxWidth * 0.54f).coerceIn(184.dp, 240.dp)
+                }
+                val horizontalPad = ((maxWidth - bookWidth) / 2f).coerceAtLeast(24.dp)
+
+                if (journals.isNotEmpty()) {
+                    HorizontalPager(
+                        state = pagerState,
+                        contentPadding = PaddingValues(horizontal = horizontalPad),
+                        pageSpacing = if (isWide) 28.dp else 22.dp,
+                        beyondViewportPageCount = 2,
+                        userScrollEnabled = openProgress < 0.02f,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bookshelf_pager")
+                    ) { pageIdx ->
+                        val journal = journals[pageIdx]
+                        val pageOffset = ((pagerState.currentPage - pageIdx) + pagerState.currentPageOffsetFraction)
+                        val absOffset = pageOffset.absoluteValue.coerceIn(0f, 1.5f)
+                        val focusAmount = (1f - absOffset).coerceIn(0f, 1f)
+
+                        // Exact 1:1 Baseline-Aligned Scaling:
+                        // All books share the same bottom shelf line (TransformOrigin(0.5f, 1f));
+                        // focused center book scales to 1.12x (rising taller at the top edge),
+                        // while adjacent books rest compact at 0.89x along the exact same baseline!
+                        val liftProgress = (engagedAnim * focusAmount).coerceIn(0f, 1f)
+                        val scale = lerp(0.89f, 1.12f, liftProgress)
+
+                        val isOpeningTarget = openingJournalId != null && journal.id == openingJournalId
+                        val exitSlideX = if (!isOpeningTarget && openProgress > 0.001f) {
+                            val dir = if (pageOffset >= 0f) -1f else 1f
+                            dir * openProgress * 460f
+                        } else 0f
+                        val finalAlpha = when {
+                            isOpeningTarget && openProgress > 0.005f -> 0f
+                            !isOpeningTarget && openProgress > 0.001f -> (1f - openProgress * 2.1f).coerceIn(0f, 1f)
+                            else -> lerp(0.93f, 1.0f, liftProgress)
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 28.dp, bottom = 10.dp)
+                                .graphicsLayer {
+                                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1.0f)
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = exitSlideX
+                                    alpha = finalAlpha
+                                },
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            JournalCoverCard(
+                                title = journal.title,
+                                coverType = journal.coverType,
+                                coverValue = journal.coverValue,
+                                showFocusedBadge = liftProgress > 0.72f && openProgress < 0.02f,
+                                modifier = Modifier
+                                    .width(bookWidth)
+                                    .clickable(enabled = openProgress < 0.02f) {
+                                        if (pageIdx == pagerState.currentPage) {
+                                            onOpenJournal(journal.id)
+                                        } else {
+                                            scope.launch { pagerState.animateScrollToPage(pageIdx) }
+                                        }
+                                    }
+                                    .testTag("journal_cover_${journal.id}")
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 1:1 Video Bottom Centered 4 Pure-White Circular Action Buttons (rise & fade in when book stands up!)
+            Row(
+                modifier = Modifier
+                    .padding(bottom = 18.dp, top = 6.dp)
+                    .graphicsLayer {
+                        alpha = engagedAnim * chromeFadeOut
+                        translationY = (1f - engagedAnim) * 48f
+                    },
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Button 1: [•••] Focused journal options
+                Box {
+                    WhiteActionCircleButton(
+                        icon = Icons.Rounded.MoreHoriz,
+                        contentDescription = "笔记本更多操作",
+                        testTag = "journal_edit_cover_button",
+                        onClick = { if (focusedJournal != null) showJournalMenu = true }
+                    )
+                    if (focusedJournal != null) {
+                        DropdownMenu(
+                            expanded = showJournalMenu,
+                            onDismissRequest = { showJournalMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("定制封面与重命名") },
+                                leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                                onClick = {
+                                    showJournalMenu = false
+                                    editingJournal = focusedJournal
+                                }
+                            )
+                            if (pagerState.currentPage > 0) {
+                                DropdownMenuItem(
+                                    text = { Text("向左移动排序") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null) },
+                                    onClick = {
+                                        showJournalMenu = false
+                                        val target = (pagerState.currentPage - 1).coerceAtLeast(0)
+                                        onMoveJournalOrder(focusedJournal.id, -1)
+                                        scope.launch { pagerState.animateScrollToPage(target) }
+                                    }
+                                )
+                            }
+                            if (pagerState.currentPage < journals.lastIndex) {
+                                DropdownMenuItem(
+                                    text = { Text("向右移动排序") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
+                                    onClick = {
+                                        showJournalMenu = false
+                                        val target = (pagerState.currentPage + 1).coerceAtMost(journals.lastIndex)
+                                        onMoveJournalOrder(focusedJournal.id, 1)
+                                        scope.launch { pagerState.animateScrollToPage(target) }
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("移入回收站（保留 30 天）", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
+                                },
+                                onClick = {
+                                    showJournalMenu = false
+                                    confirmingTrashJournal = focusedJournal
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Button 2: [↑] Export Focused Journal PDF
+                WhiteActionCircleButton(
+                    icon = Icons.Outlined.IosShare,
+                    contentDescription = "导出整本 PDF",
+                    testTag = "space_export_journal_button",
+                    onClick = { if (focusedJournal != null) exportingJournal = focusedJournal }
+                )
+
+                // Button 3: [❐] Duplicate Focused Journal
+                WhiteActionCircleButton(
+                    icon = Icons.Outlined.ContentCopy,
+                    contentDescription = "复制当前笔记本",
+                    testTag = "space_duplicate_journal_button",
+                    onClick = { if (focusedJournal != null) onDuplicateJournal(focusedJournal) }
+                )
+
+                // Button 4: [+] Create New Journal
+                WhiteActionCircleButton(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = "新建笔记本",
+                    testTag = "space_new_journal_button",
+                    onClick = { showCreateSheet = true }
+                )
+            }
+        }
+    }
+
+    // Global Search Modal (searches across all journals and pages by title or note text)
+    if (showSearchDialog) {
+        GlobalSearchDialog(
+            journals = journals,
+            allPages = allPages,
+            onDismiss = { showSearchDialog = false },
+            onSelectJournal = { jId ->
+                showSearchDialog = false
+                onOpenJournal(jId)
+            },
+            onSelectPage = { jId, pId ->
+                showSearchDialog = false
+                onOpenPageDirect(jId, pId)
+            }
+        )
+    }
+
+    // Export Journal PDF Sheet
+    exportingJournal?.let { target ->
+        val count = journalPageCounts[target.id] ?: 0
+        ModalBottomSheet(
+            onDismissRequest = { exportingJournal = null },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp)
+            ) {
+                Text("导出整本高清 PDF", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text("《${target.title}》 · 共 $count 页", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            exportingJournal = null
+                            onExportJournalPdf(target, false)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                    ) {
+                        Text("单页排版 PDF")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            exportingJournal = null
+                            onExportJournalPdf(target, true)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("双页装订 PDF")
+                    }
+                }
+            }
+        }
+    }
+
+    // Create / Edit Journal & Cover Studio Modal
+    if (showCreateSheet || editingJournal != null) {
+        val target = editingJournal
+        JournalCoverStudioSheet(
+            initialTitle = target?.title ?: "",
+            initialCoverType = target?.coverType ?: "BUILTIN",
+            initialCoverValue = target?.coverValue ?: CoverCatalog.builtInCovers.first().id,
+            initialTemplate = target?.let { j ->
+                PaperTemplate.entries.firstOrNull { it.name == j.defaultTemplate }
+            } ?: PaperTemplate.CREAM_JOURNAL,
+            isEditing = target != null,
+            onDismiss = {
+                showCreateSheet = false
+                editingJournal = null
+            },
+            onImportCustomCover = onImportCustomCover,
+            onConfirm = { title, coverType, coverValue, template ->
+                if (target == null) {
+                    onCreateJournal(title, coverType, coverValue, template)
+                } else {
+                    onUpdateJournal(target, title, coverType, coverValue)
+                }
+                showCreateSheet = false
+                editingJournal = null
+            }
+        )
+    }
+
+    confirmingTrashJournal?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmingTrashJournal = null },
+            containerColor = StudioCardSurface,
+            title = { Text("移入回收站？", style = MaterialTheme.typography.headlineMedium) },
+            text = {
+                Text("《${target.title}》将被移入回收站并保留 30 天，期间可随时无损恢复，不会丢失任何画稿。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onTrashJournal(target)
+                        confirmingTrashJournal = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("移入回收站")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingTrashJournal = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showTrashSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showTrashSheet = false },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                Text("回收站（保留 30 天）", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text("误删的笔记本会安全留存于此，点击即可恢复原位", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                if (trashedJournals.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Rounded.RestoreFromTrash,
+                                contentDescription = null,
+                                tint = InkMuted.copy(alpha = 0.45f),
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("回收站很干净，暂无已删笔记本", color = InkMuted)
+                        }
+                    }
+                } else {
+                    trashedJournals.forEach { trashed ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(trashed.title, style = MaterialTheme.typography.titleMedium, color = InkCharcoal)
+                                    Text("将在 30 天后自动清理", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                                }
+                                Row {
+                                    TextButton(onClick = { onRestoreJournal(trashed) }) {
+                                        Icon(Icons.Outlined.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("恢复")
+                                    }
+                                    TextButton(onClick = { onPermanentDeleteJournal(trashed) }) {
+                                        Text("彻底删除", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+    }
+
+    if (showSettingsSheet) {
+        StudioSettingsSheet(
+            settings = settings,
+            onDismiss = { showSettingsSheet = false },
+            onTogglePalmRejection = onTogglePalmRejection,
+            onToggleRewind = onToggleRewind,
+            onToggleSmartShape = onToggleSmartShape,
+            onToggleBarrelEraser = onToggleBarrelEraser,
+            onSelectStylusPreset = onSelectStylusPreset,
+            onTriggerBackupExport = onTriggerBackupExport,
+            onTriggerBackupImport = onTriggerBackupImport,
+            onUploadWebDav = onUploadWebDav,
+            onDownloadWebDav = onDownloadWebDav
+        )
+    }
+}
+
+@Composable
+internal fun FrostedTopCircle(
+    icon: ImageVector,
+    contentDescription: String,
+    active: Boolean = false
+) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(if (active) Color(0x55FFFFFF) else Color(0x2E0E101A))
+            .border(
+                width = 0.8.dp,
+                color = Color.White.copy(alpha = if (active) 0.55f else 0.20f),
+                shape = CircleShape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = Color.White.copy(alpha = 0.94f),
+            modifier = Modifier.size(17.dp)
+        )
+    }
+}
+
+@Composable
+internal fun WhiteActionCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.testTag(testTag)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .shadow(10.dp, CircleShape, ambientColor = Color(0x55000000), spotColor = Color(0x66000000))
+                .clip(CircleShape)
+                .background(Color.White),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = Color(0xFF23242B),
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun GlobalSearchDialog(
+    journals: List<JournalEntity>,
+    allPages: List<PageEntity>,
+    onDismiss: () -> Unit,
+    onSelectJournal: (String) -> Unit,
+    onSelectPage: (journalId: String, pageId: String) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val trimmed = query.trim()
+    val journalById = remember(journals) { journals.associateBy { it.id } }
+
+    val matchingJournals = remember(journals, trimmed) {
+        if (trimmed.isEmpty()) journals
+        else journals.filter { it.title.contains(trimmed, ignoreCase = true) }
+    }
+    val matchingPages = remember(allPages, journals, trimmed) {
+        if (trimmed.isEmpty()) emptyList()
+        else allPages.filter { p ->
+            journalById.containsKey(p.journalId) &&
+                (p.title.contains(trimmed, ignoreCase = true) ||
+                    p.contentJson.contains(trimmed, ignoreCase = true))
+        }.take(12)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface,
+        title = { Text("搜索笔记本与画页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("输入年份、月份或便签关键词…") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("global_search_input")
+                )
+
+                if (matchingJournals.isNotEmpty()) {
+                    Text("笔记本", style = MaterialTheme.typography.labelLarge, color = InkMuted)
+                    matchingJournals.forEach { j ->
+                        Surface(
+                            onClick = { onSelectJournal(j.id) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(Icons.Outlined.LibraryBooks, null, tint = InkCharcoal, modifier = Modifier.size(18.dp))
+                                Text(j.title, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                            }
+                        }
+                    }
+                }
+
+                if (matchingPages.isNotEmpty()) {
+                    Text("匹配画页", style = MaterialTheme.typography.labelLarge, color = InkMuted)
+                    matchingPages.forEach { p ->
+                        val parentTitle = journalById[p.journalId]?.title ?: "手帐"
+                        Surface(
+                            onClick = { onSelectPage(p.journalId, p.id) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                Text(p.title, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                                Text(
+                                    "$parentTitle · 第 ${p.pageIndex + 1} 页",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = InkMuted
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (matchingJournals.isEmpty() && matchingPages.isEmpty()) {
+                    Text("未找到与「$trimmed」匹配的内容", color = InkMuted)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun JournalCoverStudioSheet(
+    initialTitle: String,
+    initialCoverType: String,
+    initialCoverValue: String,
+    initialTemplate: PaperTemplate,
+    isEditing: Boolean,
+    onDismiss: () -> Unit,
+    onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
+    onConfirm: (String, String, String, PaperTemplate) -> Unit
+) {
+    var title by remember { mutableStateOf(initialTitle) }
+    var coverType by remember { mutableStateOf(initialCoverType) }
+    var coverValue by remember { mutableStateOf(initialCoverValue) }
+    var template by remember { mutableStateOf(initialTemplate) }
+
+    val coverPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onImportCustomCover(uri) { savedPath ->
+                coverType = "CUSTOM_PHOTO"
+                coverValue = savedPath
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = if (isEditing) "定制封面与名称" else "新建物理笔记本",
+                style = MaterialTheme.typography.headlineMedium,
+                color = InkCharcoal
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                label = { Text("笔记本名称") },
+                placeholder = { Text("例如：2026 / 京都手帐 / 灵感随笔") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("journal_title_input")
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("精选内置封面", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                TextButton(
+                    onClick = {
+                        coverPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    }
+                ) {
+                    Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("从相册自定义")
+                }
+            }
+
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(230.dp)
+            ) {
+                items(CoverCatalog.builtInCovers, key = { it.id }) { cover ->
+                    val selected = coverType == "BUILTIN" && coverValue == cover.id
+                    Box(
+                        modifier = Modifier
+                            .height(86.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(cover.primaryColor)
+                            .border(
+                                width = if (selected) 2.5.dp else 1.dp,
+                                color = if (selected) TerracottaPrimary else StudioTrayBorder,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                coverType = "BUILTIN"
+                                coverValue = cover.id
+                            }
+                    ) {
+                        if (cover.drawableRes != null) {
+                            AsyncImage(
+                                model = cover.drawableRes,
+                                contentDescription = cover.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            // Subtle accent strip preview for cloth / video covers
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(8.dp)
+                                    .background(cover.spineColor)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .padding(vertical = 3.dp, horizontal = 4.dp)
+                        ) {
+                            Text(
+                                text = cover.title,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Button(
+                onClick = {
+                    onConfirm(title.ifBlank { "未命名手帐" }, coverType, coverValue, template)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("journal_confirm_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+            ) {
+                Text(if (isEditing) "保存修改" else "创建并翻开", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun StudioSettingsSheet(
+    settings: StudioSettings,
+    onDismiss: () -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onToggleRewind: (Boolean) -> Unit,
+    onToggleSmartShape: (Boolean) -> Unit,
+    onToggleBarrelEraser: (Boolean) -> Unit,
+    onSelectStylusPreset: (StylusPreset) -> Unit,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit,
+    onUploadWebDav: (String, String, String) -> Unit,
+    onDownloadWebDav: (String, String, String) -> Unit
+) {
+    var webDavUrl by remember { mutableStateOf(settings.webDavUrl) }
+    var webDavUser by remember { mutableStateOf(settings.webDavUser) }
+    var webDavPass by remember { mutableStateOf(settings.webDavPass) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("手写笔、手势与数据安全", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+
+            SettingSwitchRow(
+                title = "手写笔防误触模式",
+                subtitle = "开启后手写笔专注绘制，手指负责缩放平移与涂抹",
+                checked = settings.palmRejectionEnabled,
+                onCheckedChange = onTogglePalmRejection
+            )
+            SettingSwitchRow(
+                title = "双指画圈时光倒流（Rewind）",
+                subtitle = "双指逆时针旋转连续撤回，顺时针连续恢复",
+                checked = settings.rewindGestureEnabled,
+                onCheckedChange = onToggleRewind
+            )
+            SettingSwitchRow(
+                title = "智能图形规整（停顿 0.4s）",
+                subtitle = "画完直线、圆、矩形或箭头后停顿自动平滑校正",
+                checked = settings.smartShapeEnabled,
+                onCheckedChange = onToggleSmartShape
+            )
+            SettingSwitchRow(
+                title = "手写笔侧键临时切橡皮擦",
+                subtitle = "按住 S-Pen / M-Pencil 侧键即刻擦除",
+                checked = settings.stylusBarrelEraser,
+                onCheckedChange = onToggleBarrelEraser
+            )
+
+            Text("主流安卓手写笔压感曲线调校", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                StylusPreset.entries.forEach { preset ->
+                    val selected = preset == settings.stylusPreset
+                    Surface(
+                        onClick = { onSelectStylusPreset(preset) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
+                        border = BorderStroke(
+                            width = if (selected) 1.8.dp else 1.dp,
+                            color = if (selected) TerracottaPrimary else StudioTrayBorder
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = preset.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = InkCharcoal,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            Text("本地 .inkpaper 整库备份", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onTriggerBackupExport,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                ) {
+                    Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("导出备份包")
+                }
+                OutlinedButton(
+                    onClick = onTriggerBackupImport,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("导入恢复")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            Text("WebDAV 私有云同步（坚果云 / NAS）", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            OutlinedTextField(
+                value = webDavUrl,
+                onValueChange = { webDavUrl = it },
+                label = { Text("WebDAV 目录地址") },
+                placeholder = { Text("https://dav.jianguoyun.com/dav/InkPaper/") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = webDavUser,
+                    onValueChange = { webDavUser = it },
+                    label = { Text("账号") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = webDavPass,
+                    onValueChange = { webDavPass = it },
+                    label = { Text("应用密码") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onUploadWebDav(webDavUrl, webDavUser, webDavPass) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("上传同步")
+                }
+                OutlinedButton(
+                    onClick = { onDownloadWebDav(webDavUrl, webDavUser, webDavPass) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("拉取恢复")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = InkMuted)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

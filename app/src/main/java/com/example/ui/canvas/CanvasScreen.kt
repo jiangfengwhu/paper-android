@@ -1,0 +1,1085 @@
+package com.example.ui.canvas
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import coil.compose.AsyncImage
+import com.example.data.local.PageEntity
+import com.example.data.local.StudioSettings
+import com.example.data.model.CanvasTextNote
+import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NoteFontStyle
+import com.example.data.model.PageContent
+import com.example.data.model.PageTintCatalog
+import com.example.data.model.PaletteCatalog
+import com.example.data.model.PaperTemplate
+import com.example.engine.PaperRenderer
+import com.example.ui.CanvasToolState
+import com.example.ui.theme.CaveatFont
+import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkMuted
+import com.example.ui.theme.JetBrainsMonoFont
+import com.example.ui.theme.PlayfairDisplayFont
+import com.example.ui.theme.PlusJakartaSansFont
+import com.example.ui.theme.StudioCardSurface
+import com.example.ui.theme.StudioTrayBorder
+import com.example.ui.theme.TerracottaPrimary
+import kotlinx.coroutines.delay
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CanvasScreen(
+    page: PageEntity?,
+    pageIndexLabel: String,
+    content: PageContent,
+    toolState: CanvasToolState,
+    settings: StudioSettings,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onBackToPages: () -> Unit,
+    onFlipPage: (Int) -> Unit,
+    onStrokeCompleted: (com.example.data.model.CanvasStroke) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClearCanvas: () -> Unit,
+    onSelectTool: (com.example.data.model.BrushTool) -> Unit,
+    onToggleEraserSoftness: () -> Unit,
+    onSelectColor: (Long) -> Unit,
+    onSelectPaletteIndex: (Int) -> Unit,
+    onSetTrayExpanded: (Boolean) -> Unit,
+    onToggleSpreadMode: () -> Unit,
+    onSetDrawingActive: (Boolean) -> Unit,
+    onSetColorMixerVisible: (Boolean) -> Unit,
+    onSaveFavoriteColor: (Long) -> Unit,
+    onSmartShapeBanner: (String?) -> Unit,
+    onRewindDelta: (Int) -> Unit,
+    onLassoSelectionChanged: (Set<String>) -> Unit,
+    onLassoTransformCommitted: (Set<String>, Float, Float, Float, Float, Float, Float) -> Unit,
+    onDuplicateLasso: () -> Unit,
+    onDeleteLasso: () -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onApplyTemplate: (PaperTemplate, Boolean) -> Unit,
+    onToggleGrain: (Boolean) -> Unit,
+    onSetPageBackgroundTint: (Long?) -> Unit,
+    onAddCollagePhoto: (android.net.Uri) -> Unit,
+    onUpdateCollagePhoto: (CollagePhotoItem) -> Unit,
+    onDeleteCollagePhoto: (String) -> Unit,
+    onSaveTextNote: (String?, String, NoteFontStyle, Long, Float, Long) -> Unit,
+    onMoveTextNote: (String, Float, Float) -> Unit,
+    onDeleteTextNote: (String) -> Unit,
+    onExportImage: (asPng: Boolean, transparentBg: Boolean) -> Unit
+) {
+    BackHandler { onBackToPages() }
+
+    val template = remember(page?.paperTemplate) {
+        PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
+    }
+    val grainEnabled = page?.paperGrainEnabled ?: true
+
+    var showTemplateSheet by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
+    var showNewNoteDialog by remember { mutableStateOf(false) }
+    var selectedPhotoId by remember { mutableStateOf<String?>(null) }
+    var isEyedropperActive by remember { mutableStateOf(false) }
+    var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
+
+    var viewScale by remember { mutableFloatStateOf(1f) }
+    var viewOffsetX by remember { mutableFloatStateOf(0f) }
+    var viewOffsetY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(toolState.smartShapeBanner) {
+        if (toolState.smartShapeBanner != null) {
+            delay(1500)
+            onSmartShapeBanner(null)
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onAddCollagePhoto(uri)
+    }
+
+    // 1:1 Paper behavior: ALL top chrome dissolves completely to 0% alpha the instant pen touches paper!
+    val topBarAlpha by animateFloatAsState(
+        targetValue = if (toolState.isDrawingActive) 0f else 1f,
+        animationSpec = tween(durationMillis = 140),
+        label = "paperChromeDissolve"
+    )
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFEBEAE6))
+    ) {
+        val isWideDevice = maxWidth >= 820.dp
+        val showSpreadGutter = toolState.spreadModeEnabled || isWideDevice
+        val containerWidthPx = with(LocalDensity.current) { maxWidth.toPx() }
+        val containerHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
+
+        // Full-Bleed Physical Paper & Two-Stage Ink Surface
+        AndroidView(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("drawing_canvas_surface"),
+            factory = { ctx ->
+                DrawingSurfaceView(ctx).apply {
+                    this.onStrokeCompleted = { stroke -> onStrokeCompleted(stroke) }
+                    this.onUndoRequested = { onUndo() }
+                    this.onRedoRequested = { onRedo() }
+                    this.onPinchExitRequested = { onBackToPages() }
+                    this.onDrawingActiveChanged = { active ->
+                        if (active) selectedPhotoId = null
+                        onSetDrawingActive(active)
+                    }
+                    this.onSmartShapeRecognized = { label -> onSmartShapeBanner(label) }
+                    this.onRewindDeltaChanged = { delta -> onRewindDelta(delta) }
+                    this.onRewindAngleChanged = { deg -> rewindDialAngleDeg = deg }
+                    this.onEyedropperColorPicked = { argb ->
+                        isEyedropperActive = false
+                        onSelectColor(argb)
+                    }
+                    this.onLassoSelectionChanged = { ids -> onLassoSelectionChanged(ids) }
+                    this.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py ->
+                        onLassoTransformCommitted(ids, dx, dy, sc, rot, px, py)
+                    }
+                    this.onViewportChanged = { sc, ox, oy ->
+                        viewScale = sc
+                        viewOffsetX = ox
+                        viewOffsetY = oy
+                    }
+                }
+            },
+            update = { view ->
+                view.updateState(
+                    strokes = content.strokes,
+                    template = template,
+                    grainEnabled = grainEnabled,
+                    spreadGutter = showSpreadGutter,
+                    pageBackgroundArgb = content.pageBackgroundArgb,
+                    tool = toolState.activeTool,
+                    colorArgb = toolState.activeColorArgb,
+                    eraserSoftness = toolState.eraserSoftness,
+                    palmRejection = settings.palmRejectionEnabled,
+                    rewindEnabled = settings.rewindGestureEnabled,
+                    smartShape = settings.smartShapeEnabled,
+                    barrelEraser = settings.stylusBarrelEraser,
+                    preset = settings.stylusPreset,
+                    selectedLassoIds = toolState.selectedLassoStrokeIds,
+                    eyedropperActive = isEyedropperActive
+                )
+            }
+        )
+
+        // Collage Photos Layer
+        content.photos.forEach { photo ->
+            CollagePhotoOverlay(
+                item = photo,
+                isSelected = selectedPhotoId == photo.id,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                viewScale = viewScale,
+                viewOffsetX = viewOffsetX,
+                viewOffsetY = viewOffsetY,
+                onSelect = { selectedPhotoId = if (selectedPhotoId == photo.id) null else photo.id },
+                onUpdate = onUpdateCollagePhoto,
+                onDelete = {
+                    selectedPhotoId = null
+                    onDeleteCollagePhoto(photo.id)
+                }
+            )
+        }
+
+        // Floating Editorial Note Text Layer
+        content.notes.forEach { note ->
+            FloatingTextNoteItem(
+                note = note,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                viewScale = viewScale,
+                viewOffsetX = viewOffsetX,
+                viewOffsetY = viewOffsetY,
+                onEdit = { editingNote = note },
+                onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) }
+            )
+        }
+
+        // Adapt top bar chrome contrast smoothly for rich rainbow pages (e.g. crimson red, teal, cobalt)
+        val basePaperInt = PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
+        val paperLuma = (0.299f * android.graphics.Color.red(basePaperInt) +
+            0.587f * android.graphics.Color.green(basePaperInt) +
+            0.114f * android.graphics.Color.blue(basePaperInt)) / 255f
+        val chromeTint = if (paperLuma < 0.62f) Color.White else InkCharcoal
+
+        // 1:1 Video Ultra-Minimal Canvas Top Bar (00:29–00:43):
+        // ONLY crisp `×` on top-left and minimal `↶ ↷` Undo/Redo on top-right!
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .alpha(topBarAlpha),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            IconButton(
+                onClick = onBackToPages,
+                modifier = Modifier.testTag("canvas_back_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "关闭画布返回内页概览",
+                    tint = chromeTint.copy(alpha = 0.78f),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onUndo,
+                    enabled = canUndo,
+                    modifier = Modifier.testTag("canvas_undo_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = "撤销",
+                        tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.26f),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onRedo,
+                    enabled = canRedo,
+                    modifier = Modifier.testTag("canvas_redo_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Redo,
+                        contentDescription = "重做",
+                        tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.26f),
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
+        }
+
+        // Eyedropper active whisper banner
+        AnimatedVisibility(
+            visible = isEyedropperActive,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = InkCharcoal.copy(alpha = 0.85f),
+                shadowElevation = 4.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "吸管取色中 · 在画布任意位置滑动取色",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "取消",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFFFFB49E),
+                        modifier = Modifier.clickable { isEyedropperActive = false }
+                    )
+                }
+            }
+        }
+
+        // Smart Shape Recognition feedback badge
+        AnimatedVisibility(
+            visible = toolState.smartShapeBanner != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = InkCharcoal.copy(alpha = 0.84f),
+                shadowElevation = 6.dp
+            ) {
+                Text(
+                    text = "智能规整 · ${toolState.smartShapeBanner.orEmpty()}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // 1:1 Paper Vintage Circular Rewind Clock Dial (rotates 1:1 with your two fingers!)
+        AnimatedVisibility(
+            visible = toolState.rewindIndicatorDelta != 0,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            PaperRewindClockDial(
+                dialAngleDeg = rewindDialAngleDeg,
+                isRewindingBack = toolState.rewindIndicatorDelta < 0
+            )
+        }
+
+        // Lasso Selection Floating Action Pill
+        AnimatedVisibility(
+            visible = toolState.selectedLassoStrokeIds.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = InkCharcoal.copy(alpha = 0.90f),
+                shadowElevation = 8.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "已圈选 ${toolState.selectedLassoStrokeIds.size} 笔",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        modifier = Modifier.padding(start = 6.dp, end = 4.dp)
+                    )
+                    IconButton(onClick = onDuplicateLasso) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onDeleteLasso) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = Color(0xFFFFA599), modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { onLassoSelectionChanged(emptySet()) }) {
+                        Icon(Icons.Rounded.Check, contentDescription = "完成", tint = Color(0xFF9DE0AD), modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+
+        // 1:1 Flush-Bottom Matte Dark Charcoal Paper Physical Tool Tray + 3 Slide-Up Drawers
+        PhysicalToolTray(
+            toolState = toolState,
+            favoriteColors = settings.favoriteColors,
+            currentTemplate = template,
+            grainEnabled = grainEnabled,
+            pageBackgroundArgb = content.pageBackgroundArgb,
+            pageIndexLabel = pageIndexLabel,
+            palmRejectionEnabled = settings.palmRejectionEnabled,
+            isEyedropperActive = isEyedropperActive,
+            onToggleEyedropper = { isEyedropperActive = !isEyedropperActive },
+            onSelectTool = {
+                isEyedropperActive = false
+                onSelectTool(it)
+            },
+            onToggleEraserSoftness = onToggleEraserSoftness,
+            onSelectColor = onSelectColor,
+            onSelectPaletteIndex = onSelectPaletteIndex,
+            onOpenColorMixer = { onSetColorMixerVisible(true) },
+            onSetTrayExpanded = onSetTrayExpanded,
+            onPickPhoto = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onAddTextNote = { showNewNoteDialog = true },
+            onOpenExport = { showExportSheet = true },
+            onTogglePalmRejection = { onTogglePalmRejection(!settings.palmRejectionEnabled) },
+            onToggleSpreadMode = onToggleSpreadMode,
+            onFlipPage = onFlipPage,
+            onClearCanvas = onClearCanvas,
+            onApplyTemplate = onApplyTemplate,
+            onToggleGrain = onToggleGrain,
+            onSetPageTint = onSetPageBackgroundTint,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
+    }
+
+    if (toolState.showColorMixer) {
+        ColorMixerDialog(
+            initialColorArgb = toolState.activeColorArgb,
+            onDismiss = { onSetColorMixerVisible(false) },
+            onApplyColor = onSelectColor,
+            onSaveFavorite = onSaveFavoriteColor
+        )
+    }
+
+    if (showTemplateSheet) {
+        var applyWholeJournal by remember { mutableStateOf(false) }
+        ModalBottomSheet(
+            onDismissRequest = { showTemplateSheet = false },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Text("纸张底色、模板与纸纹质感", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text("手帐彩页底色", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PageTintCatalog.swatches.forEach { (tintArgb, label) ->
+                        val selected = content.pageBackgroundArgb == tintArgb
+                        val previewColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(template))
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(previewColor)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) TerracottaPrimary else StudioTrayBorder,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { onSetPageBackgroundTint(tintArgb) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = label,
+                                        tint = if (tintArgb in listOf(0xFFC9262FL, 0xFF28A994L, 0xFFA282D8L, 0xFF4783C9L)) Color.White else InkCharcoal,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(label, style = MaterialTheme.typography.labelSmall, color = InkMuted)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text("冷压纸纹肌理", style = MaterialTheme.typography.titleMedium)
+                        Text("模拟真实棉浆纸张的细腻凹凸感", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                    }
+                    Switch(checked = grainEnabled, onCheckedChange = onToggleGrain)
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("应用到整本笔记本", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                    Switch(checked = applyWholeJournal, onCheckedChange = { applyWholeJournal = it })
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                PaperTemplate.entries.chunked(2).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        rowItems.forEach { tmpl ->
+                            val isSelected = tmpl == template
+                            Surface(
+                                onClick = {
+                                    onApplyTemplate(tmpl, applyWholeJournal)
+                                    showTemplateSheet = false
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
+                                border = BorderStroke(
+                                    width = if (isSelected) 2.dp else 1.dp,
+                                    color = if (isSelected) TerracottaPrimary else StudioTrayBorder
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Text(tmpl.label, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(tmpl.description, style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+    }
+
+    if (showExportSheet) {
+        var transparentBg by remember { mutableStateOf(false) }
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                Text("导出当前高清画页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text("1536 × 2048 高清分辨率输出", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text("透明背景（仅 PNG）", style = MaterialTheme.typography.titleSmall)
+                        Text("关闭则保留真实纸张底纹与肌理", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                    }
+                    Switch(checked = transparentBg, onCheckedChange = { transparentBg = it })
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            showExportSheet = false
+                            onExportImage(true, transparentBg)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                    ) {
+                        Text("导出高清 PNG")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showExportSheet = false
+                            onExportImage(false, false)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("导出高清 JPG")
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+    }
+
+    if (showNewNoteDialog || editingNote != null) {
+        val current = editingNote
+        TextNoteEditorDialog(
+            initial = current,
+            defaultColorArgb = toolState.activeColorArgb,
+            onDismiss = {
+                showNewNoteDialog = false
+                editingNote = null
+            },
+            onSave = { text, fontStyle, color, fontSize, bgTint ->
+                onSaveTextNote(current?.id, text, fontStyle, color, fontSize, bgTint)
+                showNewNoteDialog = false
+                editingNote = null
+            },
+            onDelete = current?.let {
+                {
+                    onDeleteTextNote(it.id)
+                    editingNote = null
+                }
+            }
+        )
+    }
+}
+
+/**
+ * 1:1 Paper Iconic Translucent Circular Rewind Dial with 24 delicate radial clock ticks
+ * and a live rotating indicator needle matching your two-finger rotation angle.
+ */
+@Composable
+private fun PaperRewindClockDial(
+    dialAngleDeg: Float,
+    isRewindingBack: Boolean
+) {
+    Box(
+        modifier = Modifier
+            .size(124.dp)
+            .shadow(14.dp, CircleShape, ambientColor = Color(0x33000000))
+            .clip(CircleShape)
+            .background(Color(0xE8F8F6F1))
+            .border(1.dp, Color(0xFFDAD6CC), CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(116.dp)) {
+            val r = size.minDimension * 0.5f
+            val center = Offset(size.width * 0.5f, size.height * 0.5f)
+
+            // Outer fine ring
+            drawCircle(
+                color = InkCharcoal.copy(alpha = 0.14f),
+                radius = r - 4f,
+                center = center,
+                style = Stroke(width = 1.5f)
+            )
+
+            // 24 radial vintage clock ticks
+            for (i in 0 until 24) {
+                val a = (i / 24.0) * 2.0 * PI
+                val isQuarter = i % 6 == 0
+                val inner = r - if (isQuarter) 16f else 10f
+                val outer = r - 5f
+                drawLine(
+                    color = InkCharcoal.copy(alpha = if (isQuarter) 0.55f else 0.25f),
+                    start = Offset(center.x + (cos(a) * inner).toFloat(), center.y + (sin(a) * inner).toFloat()),
+                    end = Offset(center.x + (cos(a) * outer).toFloat(), center.y + (sin(a) * outer).toFloat()),
+                    strokeWidth = if (isQuarter) 2.2f else 1.2f,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Live rotating Rewind clock hand
+            val rad = Math.toRadians((dialAngleDeg - 90f).toDouble())
+            drawLine(
+                color = TerracottaPrimary,
+                start = center,
+                end = Offset(
+                    center.x + (cos(rad) * (r - 18f)).toFloat(),
+                    center.y + (sin(rad) * (r - 18f)).toFloat()
+                ),
+                strokeWidth = 3.2f,
+                cap = StrokeCap.Round
+            )
+            drawCircle(TerracottaPrimary, radius = 4.5f, center = center)
+        }
+
+        Text(
+            text = if (isRewindingBack) "REWIND" else "REDO",
+            style = MaterialTheme.typography.labelSmall,
+            color = InkCharcoal.copy(alpha = 0.72f),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 22.dp)
+        )
+    }
+}
+
+@Composable
+private fun CollagePhotoOverlay(
+    item: CollagePhotoItem,
+    isSelected: Boolean,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float,
+    onSelect: () -> Unit,
+    onUpdate: (CollagePhotoItem) -> Unit,
+    onDelete: () -> Unit
+) {
+    var localCx by remember(item.id, item.centerX) { mutableFloatStateOf(item.centerX) }
+    var localCy by remember(item.id, item.centerY) { mutableFloatStateOf(item.centerY) }
+    var localWidth by remember(item.id, item.widthNorm) { mutableFloatStateOf(item.widthNorm) }
+    var localRot by remember(item.id, item.rotationDeg) { mutableFloatStateOf(item.rotationDeg) }
+
+    val density = LocalDensity.current
+    val photoWpx = localWidth * containerWidthPx * viewScale
+    val photoHpx = photoWpx / item.aspectRatio.coerceIn(0.35f, 3.0f)
+    val leftPx = (localCx * containerWidthPx * viewScale + viewOffsetX - photoWpx * 0.5f).roundToInt()
+    val topPx = (localCy * containerHeightPx * viewScale + viewOffsetY - photoHpx * 0.5f).roundToInt()
+
+    val shape = when (item.cropShape) {
+        "FREEHAND_OVAL" -> CircleShape
+        "ROUNDED" -> RoundedCornerShape(22.dp)
+        else -> RoundedCornerShape(4.dp)
+    }
+
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(leftPx, topPx) }
+            .rotate(localRot)
+            .size(
+                width = with(density) { photoWpx.toDp() },
+                height = with(density) { photoHpx.toDp() }
+            )
+            .shadow(10.dp, shape, ambientColor = Color(0x441E1B18), spotColor = Color(0x551E1B18))
+            .clip(shape)
+            .background(Color.White)
+            .border(
+                width = if (isSelected) 2.5.dp else 4.dp,
+                color = if (isSelected) TerracottaPrimary else Color.White,
+                shape = shape
+            )
+            .clickable { onSelect() }
+            .pointerInput(item.id, isSelected) {
+                if (isSelected) {
+                    detectTransformGestures { _, pan, zoom, rotation ->
+                        localCx = (localCx + pan.x / (containerWidthPx * viewScale)).coerceIn(0.05f, 0.95f)
+                        localCy = (localCy + pan.y / (containerHeightPx * viewScale)).coerceIn(0.05f, 0.95f)
+                        localWidth = (localWidth * zoom).coerceIn(0.16f, 0.88f)
+                        localRot += rotation
+                        onUpdate(
+                            item.copy(
+                                centerX = localCx,
+                                centerY = localCy,
+                                widthNorm = localWidth,
+                                rotationDeg = localRot
+                            )
+                        )
+                    }
+                }
+            }
+    ) {
+        AsyncImage(
+            model = File(item.filePath),
+            contentDescription = "拼贴照片",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(5.dp)
+                .clip(shape)
+        )
+
+        if (isSelected) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(InkCharcoal.copy(alpha = 0.82f)),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = {
+                        val nextShape = when (item.cropShape) {
+                            "RECT" -> "ROUNDED"
+                            "ROUNDED" -> "FREEHAND_OVAL"
+                            else -> "RECT"
+                        }
+                        onUpdate(item.copy(cropShape = nextShape))
+                    }
+                ) {
+                    Icon(Icons.Rounded.Crop, contentDescription = "切换裁剪轮廓", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除照片", tint = Color(0xFFFFA599), modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingTextNoteItem(
+    note: CanvasTextNote,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float,
+    onEdit: () -> Unit,
+    onMove: (Float, Float) -> Unit
+) {
+    var nx by remember(note.id, note.x) { mutableFloatStateOf(note.x) }
+    var ny by remember(note.id, note.y) { mutableFloatStateOf(note.y) }
+
+    val fontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+        ?: NoteFontStyle.HANDWRITING
+    val fontFamily = when (fontStyle) {
+        NoteFontStyle.HANDWRITING -> CaveatFont
+        NoteFontStyle.SERIF -> PlayfairDisplayFont
+        NoteFontStyle.SANS -> PlusJakartaSansFont
+        NoteFontStyle.MONO -> JetBrainsMonoFont
+    }
+
+    val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
+    val yPx = (ny * containerHeightPx * viewScale + viewOffsetY).roundToInt()
+    val bgTint = Color(note.backgroundTintArgb)
+
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(xPx, yPx) }
+            .clip(RoundedCornerShape(10.dp))
+            .background(bgTint)
+            .clickable { onEdit() }
+            .pointerInput(note.id) {
+                detectDragGestures(
+                    onDragEnd = { onMove(nx, ny) }
+                ) { change, dragAmount ->
+                    change.consume()
+                    nx = (nx + dragAmount.x / (containerWidthPx * viewScale)).coerceIn(0.02f, 0.85f)
+                    ny = (ny + dragAmount.y / (containerHeightPx * viewScale)).coerceIn(0.02f, 0.90f)
+                }
+            }
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+    ) {
+        Text(
+            text = note.text,
+            color = Color(note.colorArgb),
+            fontFamily = fontFamily,
+            fontSize = (note.fontSizeSp * viewScale.coerceIn(0.75f, 1.8f)).sp,
+            lineHeight = (note.fontSizeSp * 1.32f * viewScale.coerceIn(0.75f, 1.8f)).sp
+        )
+    }
+}
+
+@Composable
+private fun TextNoteEditorDialog(
+    initial: CanvasTextNote?,
+    defaultColorArgb: Long,
+    onDismiss: () -> Unit,
+    onSave: (String, NoteFontStyle, Long, Float, Long) -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    var text by remember { mutableStateOf(initial?.text ?: "") }
+    var style by remember {
+        mutableStateOf(
+            NoteFontStyle.entries.firstOrNull { it.name == initial?.fontStyle } ?: NoteFontStyle.HANDWRITING
+        )
+    }
+    var colorArgb by remember { mutableStateOf(initial?.colorArgb ?: defaultColorArgb) }
+    var fontSize by remember { mutableFloatStateOf(initial?.fontSizeSp ?: 22f) }
+    var bgTintArgb by remember { mutableStateOf(initial?.backgroundTintArgb ?: 0x00000000L) }
+
+    val bgOptions = listOf(
+        0x00000000L to "透明",
+        0xDDFBF3D5L to "鹅黄便签",
+        0xDDE8F0E6L to "豆绿便签",
+        0xDDF7E4E0L to "樱粉便签"
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface,
+        title = { Text(if (initial == null) "添加便签文字" else "编辑便签文字", style = MaterialTheme.typography.headlineMedium) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = { Text("写下一句手帐灵感或标注…") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("note_text_input")
+                )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    NoteFontStyle.entries.forEach { option ->
+                        val selected = option == style
+                        Surface(
+                            onClick = { style = option },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) InkCharcoal else Color.White,
+                            border = BorderStroke(1.dp, if (selected) InkCharcoal else StudioTrayBorder)
+                        ) {
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) Color.White else InkCharcoal,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("字号 ${fontSize.toInt()}sp", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Slider(
+                        value = fontSize,
+                        onValueChange = { fontSize = it },
+                        valueRange = 14f..36f,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PaletteCatalog.curatedGroups[0].colors.forEach { argb ->
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .border(
+                                    width = if (argb == colorArgb) 2.5.dp else 1.dp,
+                                    color = if (argb == colorArgb) TerracottaPrimary else Color.White,
+                                    shape = CircleShape
+                                )
+                                .clickable { colorArgb = argb }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    bgOptions.forEach { (tint, label) ->
+                        val selected = tint == bgTintArgb
+                        Surface(
+                            onClick = { bgTintArgb = tint },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (tint == 0x00000000L) Color.White else Color(tint),
+                            border = BorderStroke(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) TerracottaPrimary else StudioTrayBorder
+                            )
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = InkCharcoal,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(text, style, colorArgb, fontSize, bgTintArgb) },
+                colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
+                modifier = Modifier.testTag("note_save_button")
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("删除", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+            }
+        }
+    )
+}

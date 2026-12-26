@@ -1,0 +1,1189 @@
+package com.example.engine3d
+
+import android.opengl.Matrix
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.local.SeedContentFactory
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+enum class SceneMode {
+    SHELF,
+    GRID,
+    FAN_SPREAD,
+    CANVAS_HANDOFF
+}
+
+data class SceneHudSnapshot(
+    val mode: SceneMode = SceneMode.SHELF,
+    val focusedJournalIndex: Int = 0,
+    val focusedJournalId: String? = null,
+    val currentPageIndex: Int = 0,
+    val openProgress: Float = 0f,
+    val gridFanBlend: Float = 1f, // 1f = Grid, 0f = Accordion Spread
+    val canvasZoomProgress: Float = 0f,
+    val isMultiSelectMode: Boolean = false,
+    val selectedPageIds: Set<String> = emptySet(),
+    val focusedCoverBadgeNormX: Float = 0.68f,
+    val focusedCoverBadgeNormY: Float = 0.28f
+)
+
+/**
+ * Unified 3D World Coordinate System, Camera & Continuous State Machine.
+ * Manages Shelf desk perspective books, zero-jitter 3D badge raycasting, 3-stage stand-up book opening,
+ * origin-anchored accordion flip, 3D Grid drag-and-drop card reordering, and 1:1 3D <-> 2D Canvas handoff.
+ */
+class Unified3DSceneController(
+    private val onHudSnapshotChanged: (SceneHudSnapshot) -> Unit,
+    private val onJournalOpened: (String) -> Unit,
+    private val onReturnedToShelf: () -> Unit,
+    private val onCanvasAligned: (journalId: String, pageId: String) -> Unit,
+    private val onHapticTick: () -> Unit,
+    private val onRequestFrame: () -> Unit,
+    private val onFocusedCoverBadgeTapped: (journalId: String) -> Unit = {},
+    private val onGridPageReordered: (journalId: String, pageId: String, targetIndex: Int) -> Unit = { _, _, _ -> }
+) {
+    // Scene datasets (mutated safely via synchronized lock from UI thread, read on GL thread)
+    private val lock = Any()
+    @Volatile var journals: List<JournalEntity> = emptyList()
+        private set
+    @Volatile var pages: List<PageEntity> = emptyList()
+        private set
+    @Volatile var activeJournalId: String? = null
+        private set
+    @Volatile var journalPageCounts: Map<String, Int> = emptyMap()
+        private set
+
+    // Viewport, Safe-Zone HUD Insets & Camera state
+    var viewportW: Int = 1080
+    var viewportH: Int = 1920
+    var safeTopRatio: Float = 0.13f
+        private set
+    var safeBottomRatio: Float = 0.14f
+        private set
+    val fovYDeg: Float = 38f
+    val baseCameraZ: Float = 8.2f
+
+    // Reusable matrices (GL thread)
+    val projMatrix = FloatArray(16)
+    val viewMatrix = FloatArray(16)
+    val viewProjMatrix = FloatArray(16)
+    val invViewProjMatrix = FloatArray(16)
+
+    // Core Continuous State Machine Springs (semi-fixed 1/240s step)
+    var mode: SceneMode = SceneMode.SHELF
+        private set
+    val shelfScroll = SpringScalar(0f, stiffness = 210f, damping = 26f)
+    val bookOpenSpring = SpringScalar(0f, stiffness = 104f, damping = 20.5f) // 0 = Shelf, 1 = Open (3-stage Stand-up -> Cover Open -> Card Deal)
+    val gridFanSpring = SpringScalar(1f, stiffness = 138f, damping = 23.2f)  // 1 = Grid, 0 = Accordion Spread
+    val fanPageSpring = SpringScalar(0f, stiffness = 185f, damping = 25.5f)  // Continuous page index in Accordion mode
+    val gridScrollSpring = SpringScalar(0f, stiffness = 210f, damping = 27f) // World Y offset in Grid mode
+    val canvasZoomSpring = SpringScalar(0f, stiffness = 185f, damping = 27.5f) // Critically damped: 0 = Pages, 1 = Exact Full-Screen Canvas
+    val touchCurlBiasY = SpringScalar(0f, stiffness = 180f, damping = 24f)
+
+    // 3D Grid Drag-and-Drop Reorder State
+    @Volatile var draggingPageId: String? = null
+        private set
+    val isDraggingGridCard: Boolean
+        get() = draggingPageId != null
+    var dragCardWorldX: Float = 0f
+        private set
+    var dragCardWorldY: Float = 0f
+        private set
+    var dragCardVelX: Float = 0f
+        private set
+    var dragCardVelY: Float = 0f
+        private set
+    val dragLiftSpring = SpringScalar(0f, stiffness = 250f, damping = 24f)
+    private var dragTargetIndex: Int = -1
+    private var dragEdgeScrollDir: Float = 0f
+    private val gridReorderOffsetX = HashMap<String, Float>()
+    private val gridReorderOffsetY = HashMap<String, Float>()
+
+    // Target page when zooming into Canvas
+    var zoomingPageId: String? = null
+        private set
+    private var canvasAlignedNotified = false
+    private var didInitialFocus = false
+    private var lastHapticPageIndex = -1
+    private var lastHapticBookIndex = -1
+
+    // Multi-select state for 3D Grid mode
+    var isMultiSelectMode: Boolean = false
+        private set
+    var selectedPageIds: Set<String> = emptySet()
+        private set
+
+    // Live interactive gesture flags & Accordion ballistic curve state
+    private var isDragging = false
+    private var dragStartScreenX = 0f
+    private var dragStartFanPos = 0f
+    private var smoothedDragOmega = 0f
+    private var accordionFlipActive = false
+    private var accordionFlipStart = 0f
+    private var accordionFlipTarget = 0f
+    private var accordionFlipElapsed = 0f
+    private var accordionFlipDuration = 0.44f
+    private var isPinching = false
+    private var pinchStartMode: SceneMode = SceneMode.SHELF
+    private var pinchStartOpen = 0f
+    private var pinchStartGridFan = 1f
+    private var pinchStartZoom = 0f
+    private var pinchTargetPageId: String? = null
+    private var pinchAccumScale = 1f
+
+    // Per-frame OBB tables rebuilt during render/update for accurate 3D raycast picking
+    private val shelfObbList = ArrayList<Obb3D>(16)
+    private var focusedCoverBadgeObb: Obb3D? = null
+    private val gridObbList = ArrayList<Obb3D>(64)
+    private var fanSpreadObb: Obb3D? = null
+
+    private var lastEmittedHud: SceneHudSnapshot? = null
+
+    fun setViewport(w: Int, h: Int) {
+        synchronized(lock) {
+            viewportW = w.coerceAtLeast(1)
+            viewportH = h.coerceAtLeast(1)
+            recomputeCameraMatrices()
+            emitHudIfChanged(force = true)
+        }
+    }
+
+    /**
+     * Synchronizes actual top/bottom Compose HUD heights (normalized 0..0.40) into the 3D scene
+     * so Shelf books, Grid cards, and Landscape Accordion spreads never collide with titles or docks!
+     */
+    fun setSafeAreaRatios(topRatio: Float, bottomRatio: Float) {
+        synchronized(lock) {
+            val nextTop = topRatio.coerceIn(0.06f, 0.34f)
+            val nextBot = bottomRatio.coerceIn(0.08f, 0.30f)
+            if (abs(nextTop - safeTopRatio) > 0.004f || abs(nextBot - safeBottomRatio) > 0.004f) {
+                safeTopRatio = nextTop
+                safeBottomRatio = nextBot
+                clampGridScroll(snap = false)
+                emitHudIfChanged(force = true)
+                onRequestFrame()
+            }
+        }
+    }
+
+    fun updateData(
+        newJournals: List<JournalEntity>,
+        newPages: List<PageEntity>,
+        currentJournalId: String?,
+        pageCounts: Map<String, Int> = emptyMap()
+    ) {
+        synchronized(lock) {
+            journals = newJournals
+            if (draggingPageId == null) {
+                pages = newPages
+            }
+            activeJournalId = currentJournalId
+            if (pageCounts.isNotEmpty()) {
+                journalPageCounts = pageCounts
+            }
+
+            if (!didInitialFocus && newJournals.isNotEmpty()) {
+                val idx2025 = newJournals.indexOfFirst { it.id == SeedContentFactory.FEATURED_2025_JOURNAL_ID }
+                val startIdx = if (idx2025 >= 0) idx2025 else (newJournals.size / 2)
+                shelfScroll.snapTo(startIdx.toFloat())
+                lastHapticBookIndex = startIdx
+                didInitialFocus = true
+            } else if (newJournals.isNotEmpty()) {
+                val clamped = shelfScroll.target.coerceIn(0f, (newJournals.size - 1).toFloat())
+                shelfScroll.target = clamped
+            }
+
+            if (newPages.isNotEmpty()) {
+                fanPageSpring.target = fanPageSpring.target.coerceIn(0f, (newPages.size - 1).toFloat())
+                if (accordionFlipActive) {
+                    accordionFlipTarget = accordionFlipTarget.coerceIn(0f, (newPages.size - 1).toFloat())
+                }
+            } else {
+                accordionFlipActive = false
+                fanPageSpring.snapTo(0f)
+            }
+            clampGridScroll(snap = false)
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    // region Programmatic Commands from Compose HUD Buttons
+
+    fun scrollToJournalIndex(index: Int) {
+        synchronized(lock) {
+            if (journals.isEmpty()) return
+            shelfScroll.target = index.coerceIn(0, journals.lastIndex).toFloat()
+        }
+        onRequestFrame()
+    }
+
+    fun openJournal(journalId: String, preferGrid: Boolean = true) {
+        synchronized(lock) {
+            val idx = journals.indexOfFirst { it.id == journalId }
+            if (idx >= 0) {
+                shelfScroll.target = idx.toFloat()
+            }
+            activeJournalId = journalId
+            isMultiSelectMode = false
+            selectedPageIds = emptySet()
+            canvasAlignedNotified = false
+            zoomingPageId = null
+            canvasZoomSpring.snapTo(0f)
+            gridScrollSpring.snapTo(0f)
+            fanPageSpring.snapTo(0f)
+            mode = if (preferGrid) SceneMode.GRID else SceneMode.FAN_SPREAD
+            gridFanSpring.snapTo(if (preferGrid) 1f else 0f)
+            bookOpenSpring.target = 1f
+            emitHudIfChanged(force = true)
+        }
+        onJournalOpened(journalId)
+        onRequestFrame()
+    }
+
+    fun backToShelf() {
+        synchronized(lock) {
+            isMultiSelectMode = false
+            selectedPageIds = emptySet()
+            zoomingPageId = null
+            canvasAlignedNotified = false
+            canvasZoomSpring.target = 0f
+            mode = SceneMode.SHELF
+            bookOpenSpring.target = 0f
+            emitHudIfChanged(force = true)
+        }
+        onReturnedToShelf()
+        onRequestFrame()
+    }
+
+    fun toggleGridAndFanMode() {
+        synchronized(lock) {
+            if (mode == SceneMode.SHELF || mode == SceneMode.CANVAS_HANDOFF) return
+            isMultiSelectMode = false
+            selectedPageIds = emptySet()
+            if (mode == SceneMode.GRID) {
+                mode = SceneMode.FAN_SPREAD
+                gridFanSpring.target = 0f
+            } else {
+                mode = SceneMode.GRID
+                gridFanSpring.target = 1f
+                clampGridScroll(snap = false)
+            }
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    fun setMultiSelectEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            isMultiSelectMode = enabled
+            if (!enabled) selectedPageIds = emptySet()
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    fun scrollToFanPage(index: Int) {
+        synchronized(lock) {
+            if (pages.isEmpty()) return
+            val target = index.coerceIn(0, pages.lastIndex).toFloat()
+            launchAccordionFlipTo(target, initialSpeed = 0f)
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    private fun launchAccordionFlipTo(targetPage: Float, initialSpeed: Float) {
+        val start = fanPageSpring.value
+        val dist = abs(targetPage - start)
+        if (dist < 0.002f) {
+            accordionFlipActive = false
+            fanPageSpring.snapTo(targetPage)
+            return
+        }
+        accordionFlipStart = start
+        accordionFlipTarget = targetPage
+        accordionFlipElapsed = 0f
+        // Fast decisive flip across 90° + silky weighted settle (shorter when already past halfway or flicked swiftly)
+        val speedBoost = (abs(initialSpeed) * 0.032f).coerceIn(0f, 0.14f)
+        accordionFlipDuration = (0.30f + dist.coerceAtMost(1.5f) * 0.20f - speedBoost).coerceIn(0.24f, 0.54f)
+        accordionFlipActive = true
+        fanPageSpring.target = targetPage
+    }
+
+    fun zoomIntoPage(pageId: String) {
+        synchronized(lock) {
+            val jId = activeJournalId ?: focusedJournal()?.id ?: return
+            activeJournalId = jId
+            zoomingPageId = pageId
+            canvasAlignedNotified = false
+            val pIdx = pages.indexOfFirst { it.id == pageId }
+            if (pIdx >= 0 && mode == SceneMode.FAN_SPREAD) {
+                fanPageSpring.target = pIdx.toFloat()
+            }
+            mode = SceneMode.CANVAS_HANDOFF
+            bookOpenSpring.target = 1f
+            canvasZoomSpring.target = 1f
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    /**
+     * Called when user exits 2D Canvas back to Pages (via `×` or 2-finger pinch-exit):
+     * snaps camera at exact aligned zoom=1 and springs smoothly back out to Grid or Fan Spread!
+     */
+    fun returnFromCanvas(pageId: String?) {
+        synchronized(lock) {
+            if (pageId != null) zoomingPageId = pageId
+            canvasAlignedNotified = false
+            mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
+            bookOpenSpring.snapTo(1f)
+            canvasZoomSpring.snapTo(1f)
+            canvasZoomSpring.target = 0f
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    // endregion
+
+    // region Continuous Physics Step & Camera Computation
+
+    /**
+     * Advances all semi-fixed 1/240s springs and updates camera matrices.
+     * Returns true if animation is still active and another frame is needed.
+     */
+    fun stepPhysics(dtSec: Float): Boolean {
+        var keepAnimating = false
+        var notifyCanvasPair: Pair<String, String>? = null
+
+        synchronized(lock) {
+            if (!isDragging && !isPinching) {
+                keepAnimating = shelfScroll.step(dtSec) or keepAnimating
+                keepAnimating = bookOpenSpring.step(dtSec) or keepAnimating
+                keepAnimating = gridFanSpring.step(dtSec) or keepAnimating
+                if (accordionFlipActive) {
+                    accordionFlipElapsed += dtSec
+                    val rawT = (accordionFlipElapsed / accordionFlipDuration.coerceAtLeast(0.05f)).coerceIn(0f, 1f)
+                    val easedT = Math3D.accordionFlipCurve(rawT)
+                    val prevVal = fanPageSpring.value
+                    val nextVal = Math3D.lerp(accordionFlipStart, accordionFlipTarget, easedT)
+                    fanPageSpring.value = nextVal
+                    fanPageSpring.target = accordionFlipTarget
+                    fanPageSpring.velocity = if (dtSec > 0.0005f) (nextVal - prevVal) / dtSec else 0f
+                    if (rawT >= 1f) {
+                        accordionFlipActive = false
+                        fanPageSpring.snapTo(accordionFlipTarget)
+                    } else {
+                        keepAnimating = true
+                    }
+                } else {
+                    keepAnimating = fanPageSpring.step(dtSec) or keepAnimating
+                }
+                keepAnimating = gridScrollSpring.step(dtSec) or keepAnimating
+                keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
+                keepAnimating = touchCurlBiasY.step(dtSec) or keepAnimating
+            } else {
+                // While pinching/dragging, still smoothly run non-driven springs
+                if (!isPinching) {
+                    keepAnimating = bookOpenSpring.step(dtSec) or keepAnimating
+                    keepAnimating = gridFanSpring.step(dtSec) or keepAnimating
+                    keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
+                    keepAnimating = touchCurlBiasY.step(dtSec) or keepAnimating
+                }
+            }
+
+            // 3D Grid drag-and-drop card lift spring, displaced card glide offsets, & edge auto-scroll
+            keepAnimating = dragLiftSpring.step(dtSec) or keepAnimating
+            val velDecay = exp(-14f * dtSec)
+            dragCardVelX *= velDecay
+            dragCardVelY *= velDecay
+
+            if (gridReorderOffsetX.isNotEmpty() || gridReorderOffsetY.isNotEmpty()) {
+                val offsetDecay = exp(-17f * dtSec)
+                val xIter = gridReorderOffsetX.entries.iterator()
+                while (xIter.hasNext()) {
+                    val e = xIter.next()
+                    val v = e.value * offsetDecay
+                    if (abs(v) < 0.0005f) xIter.remove() else e.setValue(v)
+                }
+                val yIter = gridReorderOffsetY.entries.iterator()
+                while (yIter.hasNext()) {
+                    val e = yIter.next()
+                    val v = e.value * offsetDecay
+                    if (abs(v) < 0.0005f) yIter.remove() else e.setValue(v)
+                }
+                if (gridReorderOffsetX.isNotEmpty() || gridReorderOffsetY.isNotEmpty()) {
+                    keepAnimating = true
+                }
+            }
+
+            if (draggingPageId != null && abs(dragEdgeScrollDir) > 0.01f) {
+                val maxScroll = computeMaxGridScroll()
+                val nextScroll = (gridScrollSpring.value + dragEdgeScrollDir * 3.8f * dtSec).coerceIn(0f, maxScroll)
+                if (abs(nextScroll - gridScrollSpring.value) > 0.0001f) {
+                    gridScrollSpring.snapTo(nextScroll)
+                    evaluateHoveredReorderSlotLocked()
+                    keepAnimating = true
+                }
+            }
+
+            // Haptic feedback on integer page / book detent crossing
+            val bookIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+            if (mode == SceneMode.SHELF && bookIdx != lastHapticBookIndex && journals.isNotEmpty()) {
+                lastHapticBookIndex = bookIdx
+                onHapticTick()
+            }
+            val pageIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+            if (mode == SceneMode.FAN_SPREAD && pageIdx != lastHapticPageIndex && pages.isNotEmpty()) {
+                lastHapticPageIndex = pageIdx
+                onHapticTick()
+            }
+
+            // Check 1:1 pixel alignment convergence for 3D -> 2D Canvas handoff (< 0.5px error!)
+            if (mode == SceneMode.CANVAS_HANDOFF && !canvasAlignedNotified && !isPinching) {
+                val remaining = abs(1f - canvasZoomSpring.value)
+                val speed = abs(canvasZoomSpring.velocity)
+                if (remaining < 0.004f && speed < 0.08f) {
+                    canvasZoomSpring.snapTo(1f)
+                    canvasAlignedNotified = true
+                    val jId = activeJournalId ?: focusedJournal()?.id
+                    val pId = zoomingPageId ?: pages.getOrNull(pageIdx)?.id
+                    if (jId != null && pId != null) {
+                        notifyCanvasPair = jId to pId
+                    }
+                }
+            }
+
+            recomputeCameraMatrices()
+            emitHudIfChanged(force = false)
+        }
+
+        notifyCanvasPair?.let { (jId, pId) ->
+            onCanvasAligned(jId, pId)
+        }
+
+        return keepAnimating || isDragging || isPinching || draggingPageId != null
+    }
+
+    fun getGridReorderOffset(pageId: String): Pair<Float, Float> {
+        synchronized(lock) {
+            return (gridReorderOffsetX[pageId] ?: 0f) to (gridReorderOffsetY[pageId] ?: 0f)
+        }
+    }
+
+    private fun recomputeCameraMatrices() {
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        Matrix.perspectiveM(projMatrix, 0, fovYDeg, aspect, 0.2f, 50f)
+
+        // Keep perspective camera steady at baseCameraZ so zoomed pages morph 1:1 edge-to-edge
+        // to the exact full-screen viewport rect (zero over-zoom overshoot or snap-back into CanvasScreen!)
+        Matrix.setLookAtM(
+            viewMatrix, 0,
+            0f, 0f, baseCameraZ,
+            0f, 0f, 0f,
+            0f, 1f, 0f
+        )
+        Matrix.multiplyMM(viewProjMatrix, 0, projMatrix, 0, viewMatrix, 0)
+        Matrix.invertM(invViewProjMatrix, 0, viewProjMatrix, 0)
+    }
+
+    /** Exact visible world width & height on plane `zPlane` matching 100% of the device screen corners. */
+    fun visibleWorldSizeAtZ(zPlane: Float): Pair<Float, Float> {
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val dist = (baseCameraZ - zPlane).coerceAtLeast(0.5f)
+        val visH = Math3D.exactVisibleHeightAtDistance(dist, fovYDeg)
+        return (visH * aspect) to visH
+    }
+
+    // endregion
+
+    // region Unified 3D World Spatial Metrics (Shared by Renderer + Raycaster)
+
+    data class ShelfBookSlot(
+        val index: Int,
+        val centerX: Float,
+        val bottomY: Float,
+        val z: Float,
+        val width: Float,
+        val height: Float,
+        val depth: Float,
+        val scale: Float,
+        val focusAmount: Float,
+        val pitchXDeg: Float,
+        val yawYDeg: Float
+    )
+
+    data class GridCardSlot(
+        val index: Int,
+        val cx: Float,
+        val cy: Float,
+        val cz: Float,
+        val w: Float,
+        val h: Float
+    )
+
+    data class FanSpreadMetrics(
+        val spreadW: Float,
+        val spreadH: Float,
+        val leafW: Float,
+        val centerY: Float
+    )
+
+    fun visibleWorldSizeAtZ0(): Pair<Float, Float> {
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
+        return (visH * aspect) to visH
+    }
+
+    fun computeShelfMetrics(): Triple<Float, Float, Float> {
+        val (visW, visH) = visibleWorldSizeAtZ0()
+        val isWide = visW >= visH * 0.92f
+        val safeH = visH * (1f - safeTopRatio - safeBottomRatio).coerceIn(0.45f, 0.85f)
+        val bookW = if (isWide) (visW * 0.22f).coerceIn(1.10f, 1.85f) else (visW * 0.50f).coerceIn(1.25f, 1.85f)
+        val maxBookH = if (isWide) safeH * 0.86f else safeH * 0.78f
+        val bookH = (bookW / 0.72f).coerceAtMost(maxBookH)
+        val finalW = bookH * 0.72f
+        val spacing = finalW * 1.24f
+        return Triple(finalW, bookH, spacing)
+    }
+
+    fun computeShelfSlot(index: Int): ShelfBookSlot {
+        val (_, visH) = visibleWorldSizeAtZ0()
+        val (bookW, bookH, spacing) = computeShelfMetrics()
+        val offset = index - shelfScroll.value
+        val focusAmount = (1f - abs(offset)).coerceIn(0f, 1f)
+        val focusEase = Math3D.smoothStep(0f, 1f, focusAmount)
+        val scale = Math3D.lerp(0.86f, 1.10f, focusEase)
+
+        // Vertically center the shelf row cleanly inside the unobstructed safe band between top & bottom HUDs
+        val topSafeY = visH * (0.5f - safeTopRatio)
+        val bottomSafeY = visH * (-0.5f + safeBottomRatio)
+        val safeCenterY = (topSafeY + bottomSafeY) * 0.5f
+        val bottomY = safeCenterY - (bookH * 1.04f) * 0.5f - (1f - focusEase) * 0.08f
+
+        val journalId = journals.getOrNull(index)?.id
+        val pageCount = if (journalId != null) (journalPageCounts[journalId] ?: 12) else 12
+        // Lush realistic hardbound thickness scaled by page count (matches Screenshot 1 thick paper stack!)
+        val dynamicDepth = 0.21f + (pageCount.coerceIn(2, 32) / 32f) * 0.14f
+
+        // Desk perspective pose: unfocused books rest gently tilted back on the studio desk with subtle lateral
+        // perspective yaw, while the focused book lifts forward and turns cleanly upright toward the camera!
+        val z = Math3D.lerp(-0.22f, 0.24f, focusEase)
+        val pitchXDeg = Math3D.lerp(-18f, 0f, focusEase)
+        val yawYDeg = (-offset.coerceIn(-2.2f, 2.2f) * 14f) * (1f - focusEase)
+
+        return ShelfBookSlot(
+            index = index,
+            centerX = offset * spacing,
+            bottomY = bottomY,
+            z = z,
+            width = bookW,
+            height = bookH,
+            depth = dynamicDepth,
+            scale = scale,
+            focusAmount = focusEase,
+            pitchXDeg = pitchXDeg,
+            yawYDeg = yawYDeg
+        )
+    }
+
+    fun computeGridColumns(): Int {
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        return when {
+            aspect >= 1.25f -> 4
+            aspect >= 0.85f -> 3
+            else -> 2
+        }
+    }
+
+    fun computeGridCardSlot(index: Int): GridCardSlot {
+        val (visW, visH) = visibleWorldSizeAtZ0()
+        val cols = computeGridColumns()
+        val marginX = visW * 0.045f
+        val gap = visW * 0.028f
+        val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
+        val cardH = cardW / 1.33f
+        val col = index % cols
+        val row = index / cols
+
+        val startX = -visW * 0.5f + marginX + cardW * 0.5f
+        val topSafeY = visH * (0.5f - (safeTopRatio + 0.025f))
+        val topStartY = topSafeY - cardH * 0.5f
+        val cx = startX + col * (cardW + gap)
+        val cy = topStartY - row * (cardH + gap) + gridScrollSpring.value
+        return GridCardSlot(index = index, cx = cx, cy = cy, cz = 0f, w = cardW, h = cardH)
+    }
+
+    /**
+     * Computes exact Accordion / Concertina Dual-Page Spread size & center strictly inside the unobstructed
+     * safe area between top HUD and bottom dock — guaranteeing ZERO overlap in Landscape or Portrait!
+     */
+    fun computeFanSpreadMetrics(): FanSpreadMetrics {
+        val (visW, visH) = visibleWorldSizeAtZ0()
+        val isLandscape = visW > visH * 1.05f
+        val topSafeY = visH * (0.5f - safeTopRatio)
+        val bottomSafeY = visH * (-0.5f + safeBottomRatio)
+        val safeH = (topSafeY - bottomSafeY).coerceAtLeast(visH * 0.42f)
+        val centerY = (topSafeY + bottomSafeY) * 0.5f
+
+        val aspect = 1.42f
+        // Reserve horizontal space on left & right for the 6-layer accordion wing stack!
+        val maxW = if (isLandscape) visW * 0.64f else visW * 0.72f
+        val maxH = if (isLandscape) safeH * 0.88f else safeH * 0.76f
+        val spreadW = min(maxW, maxH * aspect)
+        val spreadH = spreadW / aspect
+        return FanSpreadMetrics(
+            spreadW = spreadW,
+            spreadH = spreadH,
+            leafW = spreadW * 0.5f,
+            centerY = centerY
+        )
+    }
+
+    private fun computeMaxGridScroll(): Float {
+        val cols = computeGridColumns()
+        val totalRows = ceil(pages.size / cols.toFloat()).toInt().coerceAtLeast(1)
+        val (visW, visH) = visibleWorldSizeAtZ0()
+        val sample = computeGridCardSlot(0)
+        val gap = visW * 0.028f
+        val contentH = totalRows * (sample.h + gap)
+        return max(0f, contentH - visH * 0.56f)
+    }
+
+    private fun clampGridScroll(snap: Boolean) {
+        val maxScroll = computeMaxGridScroll()
+        val clamped = gridScrollSpring.target.coerceIn(0f, maxScroll)
+        if (snap) gridScrollSpring.snapTo(clamped) else gridScrollSpring.target = clamped
+    }
+
+    fun updateRaycastObbTables() {
+        synchronized(lock) {
+            shelfObbList.clear()
+            focusedCoverBadgeObb = null
+            val focusedIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+
+            for (i in journals.indices) {
+                val s = computeShelfSlot(i)
+                val sw = s.width * s.scale
+                val sh = s.height * s.scale
+                shelfObbList.add(
+                    Obb3D(
+                        id = journals[i].id,
+                        index = i,
+                        center = Float3(s.centerX, s.bottomY + sh * 0.5f, s.z),
+                        halfExtents = Float3(sw * 0.52f, sh * 0.52f, 0.30f)
+                    )
+                )
+                if (i == focusedIdx && s.focusAmount > 0.55f && bookOpenSpring.value < 0.12f) {
+                    val badgeHitHalf = max(sw * 0.135f, 0.18f)
+                    focusedCoverBadgeObb = Obb3D(
+                        id = journals[i].id,
+                        index = i,
+                        center = Float3(
+                            s.centerX + sw * 0.355f,
+                            s.bottomY + sh * 0.875f,
+                            s.z + s.depth * s.scale * 0.52f
+                        ),
+                        halfExtents = Float3(badgeHitHalf, badgeHitHalf, 0.20f)
+                    )
+                }
+            }
+
+            gridObbList.clear()
+            for (i in pages.indices) {
+                val g = computeGridCardSlot(i)
+                gridObbList.add(
+                    Obb3D(
+                        id = pages[i].id,
+                        index = i,
+                        center = Float3(g.cx, g.cy, g.cz),
+                        halfExtents = Float3(g.w * 0.52f, g.h * 0.52f, 0.20f)
+                    )
+                )
+            }
+
+            val fm = computeFanSpreadMetrics()
+            val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+            val curId = pages.getOrNull(curIdx)?.id
+            fanSpreadObb = if (curId != null) {
+                Obb3D(
+                    id = curId,
+                    index = curIdx,
+                    center = Float3(0f, fm.centerY, 0.05f),
+                    halfExtents = Float3(fm.spreadW * 0.52f, fm.spreadH * 0.52f, 0.35f)
+                )
+            } else null
+        }
+    }
+
+    // endregion
+
+    // region Touch Input, 3D Raycast Picking, 3D Grid Drag Reorder & Continuous Pinch Interruption
+
+    fun onSingleTap(screenX: Float, screenY: Float) {
+        var badgeTappedJournalId: String? = null
+        synchronized(lock) {
+            if (draggingPageId != null) return
+            updateRaycastObbTables()
+            val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+
+            when (mode) {
+                SceneMode.SHELF -> {
+                    val badgeBox = focusedCoverBadgeObb
+                    if (badgeBox != null && Math3D.rayIntersectsBox(ray, badgeBox) != null) {
+                        badgeTappedJournalId = badgeBox.id
+                        onHapticTick()
+                    } else {
+                        val hit = pickClosest(ray, shelfObbList) ?: return
+                        val focusedIdx = shelfScroll.target.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+                        if (hit.index == focusedIdx) {
+                            openJournal(hit.id, preferGrid = true)
+                        } else {
+                            shelfScroll.target = hit.index.toFloat()
+                        }
+                    }
+                }
+                SceneMode.GRID -> {
+                    val hit = pickClosest(ray, gridObbList) ?: return
+                    if (isMultiSelectMode) {
+                        selectedPageIds = if (hit.id in selectedPageIds) {
+                            selectedPageIds - hit.id
+                        } else {
+                            selectedPageIds + hit.id
+                        }
+                        emitHudIfChanged(force = true)
+                    } else {
+                        zoomIntoPage(hit.id)
+                    }
+                }
+                SceneMode.FAN_SPREAD -> {
+                    val box = fanSpreadObb ?: return
+                    if (Math3D.rayIntersectsBox(ray, box) != null) {
+                        zoomIntoPage(box.id)
+                    }
+                }
+                SceneMode.CANVAS_HANDOFF -> Unit
+            }
+        }
+        badgeTappedJournalId?.let { onFocusedCoverBadgeTapped(it) }
+        onRequestFrame()
+    }
+
+    /**
+     * Long-press any card in normal Grid mode to lift it into 3D space and immediately drag-reorder it!
+     * (Multi-select mode is controlled cleanly via the bottom circular button.)
+     */
+    fun onLongPress(screenX: Float, screenY: Float) {
+        synchronized(lock) {
+            if (mode != SceneMode.GRID || isMultiSelectMode || pages.size < 2) return
+            if (bookOpenSpring.value < 0.92f || gridFanSpring.value < 0.92f) return
+            updateRaycastObbTables()
+            val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+            val hit = pickClosest(ray, gridObbList) ?: return
+
+            val slot = computeGridCardSlot(hit.index)
+            isDragging = false
+            draggingPageId = hit.id
+            dragTargetIndex = hit.index
+            dragCardWorldX = slot.cx
+            dragCardWorldY = slot.cy
+            dragCardVelX = 0f
+            dragCardVelY = 0f
+            dragEdgeScrollDir = 0f
+            dragLiftSpring.snapTo(0f)
+            dragLiftSpring.target = 1f
+            onHapticTick()
+        }
+        onRequestFrame()
+    }
+
+    fun onReorderDragMove(screenX: Float, screenY: Float) {
+        synchronized(lock) {
+            if (draggingPageId == null) return
+            val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+            val planeZ = 0.36f
+            val denom = if (abs(ray.dir.z) > 1e-5f) ray.dir.z else -1f
+            val t = (planeZ - ray.origin.z) / denom
+            val wx = ray.origin.x + ray.dir.x * t
+            val wy = ray.origin.y + ray.dir.y * t
+
+            dragCardVelX = (dragCardVelX * 0.55f + (wx - dragCardWorldX) * 42f * 0.45f).coerceIn(-12f, 12f)
+            dragCardVelY = (dragCardVelY * 0.55f + (wy - dragCardWorldY) * 42f * 0.45f).coerceIn(-12f, 12f)
+            dragCardWorldX = wx
+            dragCardWorldY = wy
+
+            // Smooth edge auto-scroll when dragging near top or bottom of Grid viewport
+            val topZone = viewportH * (safeTopRatio + 0.08f)
+            val botZone = viewportH * (1f - safeBottomRatio - 0.08f)
+            dragEdgeScrollDir = when {
+                screenY < topZone -> -1f
+                screenY > botZone -> 1f
+                else -> 0f
+            }
+
+            evaluateHoveredReorderSlotLocked()
+        }
+        onRequestFrame()
+    }
+
+    private fun evaluateHoveredReorderSlotLocked() {
+        val dragId = draggingPageId ?: return
+        if (pages.size < 2) return
+
+        var closestIdx = dragTargetIndex.coerceIn(0, pages.lastIndex)
+        var bestDistSq = Float.POSITIVE_INFINITY
+        for (i in pages.indices) {
+            val s = computeGridCardSlot(i)
+            val dx = dragCardWorldX - s.cx
+            val dy = dragCardWorldY - s.cy
+            val distSq = dx * dx + dy * dy
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq
+                closestIdx = i
+            }
+        }
+
+        val currentIdx = pages.indexOfFirst { it.id == dragId }
+        if (currentIdx >= 0 && closestIdx != currentIdx && closestIdx in pages.indices) {
+            // Snapshot every card's current visual world center so displaced cards spring smoothly instead of snapping!
+            val oldVisualPos = HashMap<String, Pair<Float, Float>>(pages.size)
+            for (i in pages.indices) {
+                val pId = pages[i].id
+                val s = computeGridCardSlot(i)
+                val ox = gridReorderOffsetX[pId] ?: 0f
+                val oy = gridReorderOffsetY[pId] ?: 0f
+                oldVisualPos[pId] = (s.cx + ox) to (s.cy + oy)
+            }
+
+            val reordered = pages.toMutableList()
+            val moved = reordered.removeAt(currentIdx)
+            reordered.add(closestIdx, moved)
+            pages = reordered
+            dragTargetIndex = closestIdx
+
+            for (i in pages.indices) {
+                val pId = pages[i].id
+                if (pId == dragId) continue
+                val newSlot = computeGridCardSlot(i)
+                val old = oldVisualPos[pId] ?: continue
+                gridReorderOffsetX[pId] = old.first - newSlot.cx
+                gridReorderOffsetY[pId] = old.second - newSlot.cy
+            }
+            onHapticTick()
+        }
+    }
+
+    fun onReorderDragEnd() {
+        var commitTriple: Triple<String, String, Int>? = null
+        synchronized(lock) {
+            val dragId = draggingPageId ?: return
+            val finalIdx = pages.indexOfFirst { it.id == dragId }.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+            val targetSlot = computeGridCardSlot(finalIdx)
+            // Seed offset so the dropped card glides smoothly from finger release point into its final grid slot!
+            gridReorderOffsetX[dragId] = dragCardWorldX - targetSlot.cx
+            gridReorderOffsetY[dragId] = dragCardWorldY - targetSlot.cy
+            draggingPageId = null
+            dragTargetIndex = -1
+            dragEdgeScrollDir = 0f
+            dragLiftSpring.target = 0f
+            val jId = activeJournalId
+            if (jId != null) {
+                commitTriple = Triple(jId, dragId, finalIdx)
+            }
+        }
+        commitTriple?.let { (jId, pId, idx) ->
+            onGridPageReordered(jId, pId, idx)
+        }
+        onRequestFrame()
+    }
+
+    fun onDragStart(startScreenX: Float, startScreenY: Float) {
+        synchronized(lock) {
+            isDragging = true
+            accordionFlipActive = false
+            dragStartScreenX = startScreenX
+            dragStartFanPos = fanPageSpring.value
+            smoothedDragOmega = 0f
+            updateTouchCurlBiasY(startScreenY)
+        }
+    }
+
+    fun onDragMove(curScreenX: Float, curScreenY: Float, dxPx: Float, dyPx: Float) {
+        synchronized(lock) {
+            if (isPinching || mode == SceneMode.CANVAS_HANDOFF) return
+            val (visW, visH) = visibleWorldSizeAtZ0()
+            val worldDx = (dxPx / viewportW.coerceAtLeast(1)) * visW
+            val worldDy = (dyPx / viewportH.coerceAtLeast(1)) * visH
+
+            when (mode) {
+                SceneMode.SHELF -> {
+                    val (_, _, spacing) = computeShelfMetrics()
+                    val deltaBooks = -worldDx / spacing.coerceAtLeast(0.5f)
+                    val maxIdx = (journals.size - 1).coerceAtLeast(0).toFloat()
+                    val next = (shelfScroll.value + deltaBooks).coerceIn(-0.35f, maxIdx + 0.35f)
+                    shelfScroll.snapTo(next)
+                }
+                SceneMode.GRID -> {
+                    val next = gridScrollSpring.value - worldDy
+                    gridScrollSpring.snapTo(next)
+                }
+                SceneMode.FAN_SPREAD -> {
+                    val fm = computeFanSpreadMetrics()
+                    val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
+                    // 1:1 Direct absolute finger-position mapping across the spread width!
+                    // Moving finger from right edge to left edge maps cleanly 0 -> 1 (0° -> 180°),
+                    // and reversing finger direction immediately uncurls the page back 1:1!
+                    val spreadSpanPx = (fm.spreadW / visW.coerceAtLeast(0.1f)) * viewportW * 0.85f
+                    val totalDeltaPages = (-(curScreenX - dragStartScreenX) / spreadSpanPx.coerceAtLeast(120f))
+                        .coerceIn(-1.02f, 1.02f)
+                    val next = (dragStartFanPos + totalDeltaPages).coerceIn(0f, maxPage)
+                    val stepDelta = next - fanPageSpring.value
+                    smoothedDragOmega = smoothedDragOmega * 0.65f + (stepDelta * 55f) * 0.35f
+
+                    fanPageSpring.value = next
+                    fanPageSpring.target = next
+                    fanPageSpring.velocity = smoothedDragOmega
+                    updateTouchCurlBiasY(curScreenY)
+                }
+                SceneMode.CANVAS_HANDOFF -> Unit
+            }
+            emitHudIfChanged(force = false)
+        }
+        onRequestFrame()
+    }
+
+    private fun updateTouchCurlBiasY(screenY: Float) {
+        val normY = ((screenY / viewportH.coerceAtLeast(1)) - 0.5f) * 2.4f
+        touchCurlBiasY.target = normY.coerceIn(-1f, 1f)
+    }
+
+    fun onDragEnd(velXPxPerSec: Float, velYPxPerSec: Float) {
+        synchronized(lock) {
+            isDragging = false
+            touchCurlBiasY.target = 0f
+            val (visW, visH) = visibleWorldSizeAtZ0()
+            when (mode) {
+                SceneMode.SHELF -> {
+                    val (_, _, spacing) = computeShelfMetrics()
+                    val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
+                    val bookVel = -worldVelX / spacing.coerceAtLeast(0.5f)
+                    val projected = shelfScroll.value + bookVel * 0.18f
+                    val snapped = projected.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+                    shelfScroll.velocity = bookVel
+                    shelfScroll.target = snapped.toFloat()
+                }
+                SceneMode.GRID -> {
+                    val worldVelY = (velYPxPerSec / viewportH.coerceAtLeast(1)) * visH
+                    gridScrollSpring.velocity = -worldVelY
+                    gridScrollSpring.target = gridScrollSpring.value - worldVelY * 0.22f
+                    clampGridScroll(snap = false)
+                }
+                SceneMode.FAN_SPREAD -> {
+                    val fm = computeFanSpreadMetrics()
+                    val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
+                    val pageVel = -worldVelX / (fm.spreadW * 0.85f).coerceAtLeast(0.5f)
+                    val cur = fanPageSpring.value
+                    val targetIdx = when {
+                        pageVel > 0.55f -> ceil(cur).toInt()
+                        pageVel < -0.55f -> floor(cur).toInt()
+                        else -> cur.roundToInt()
+                    }.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                    launchAccordionFlipTo(targetIdx.toFloat(), initialSpeed = pageVel)
+                }
+                SceneMode.CANVAS_HANDOFF -> Unit
+            }
+        }
+        onRequestFrame()
+    }
+
+    fun onPinchBegin(focusX: Float, focusY: Float) {
+        synchronized(lock) {
+            isPinching = true
+            isDragging = false
+            pinchStartMode = mode
+            pinchStartOpen = bookOpenSpring.value
+            pinchStartGridFan = gridFanSpring.value
+            pinchStartZoom = canvasZoomSpring.value
+            pinchAccumScale = 1f
+
+            updateRaycastObbTables()
+            val ray = Math3D.screenPointToRay(focusX, focusY, viewportW, viewportH, invViewProjMatrix)
+            pinchTargetPageId = when (mode) {
+                SceneMode.GRID -> pickClosest(ray, gridObbList)?.id ?: pages.firstOrNull()?.id
+                SceneMode.FAN_SPREAD -> fanSpreadObb?.id ?: pages.firstOrNull()?.id
+                else -> null
+            }
+        }
+        onRequestFrame()
+    }
+
+    fun onPinchScale(scaleFactor: Float) {
+        synchronized(lock) {
+            if (!isPinching) return
+            pinchAccumScale = (pinchAccumScale * scaleFactor).coerceIn(0.35f, 2.8f)
+            val delta = pinchAccumScale - 1f
+
+            when (pinchStartMode) {
+                SceneMode.SHELF -> {
+                    if (delta > 0f) {
+                        val p = (pinchStartOpen + delta * 1.1f).coerceIn(0f, 1f)
+                        bookOpenSpring.snapTo(p)
+                        gridFanSpring.snapTo(1f)
+                        activeJournalId = focusedJournal()?.id
+                    }
+                }
+                SceneMode.GRID -> {
+                    if (delta < 0f) {
+                        // Pinch in -> continuously fold grid back to Shelf!
+                        val p = (pinchStartOpen + delta * 1.4f).coerceIn(0f, 1f)
+                        bookOpenSpring.snapTo(p)
+                    } else if (delta > 0f && pinchTargetPageId != null) {
+                        // Pinch out -> continuously zoom target 3D card into 1:1 Canvas!
+                        zoomingPageId = pinchTargetPageId
+                        val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
+                        canvasZoomSpring.snapTo(z)
+                    }
+                }
+                SceneMode.FAN_SPREAD -> {
+                    if (delta < 0f) {
+                        // Pinch in -> continuously scatter Fan Spread into 3D Plane Grid!
+                        val gf = (pinchStartGridFan - delta * 1.5f).coerceIn(0f, 1f)
+                        gridFanSpring.snapTo(gf)
+                    } else if (delta > 0f && pinchTargetPageId != null) {
+                        // Pinch out -> zoom into Canvas!
+                        zoomingPageId = pinchTargetPageId
+                        val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
+                        canvasZoomSpring.snapTo(z)
+                    }
+                }
+                SceneMode.CANVAS_HANDOFF -> Unit
+            }
+            emitHudIfChanged(force = false)
+        }
+        onRequestFrame()
+    }
+
+    fun onPinchEnd() {
+        synchronized(lock) {
+            if (!isPinching) return
+            isPinching = false
+
+            when (pinchStartMode) {
+                SceneMode.SHELF -> {
+                    val jId = focusedJournal()?.id
+                    if (bookOpenSpring.value > 0.34f && jId != null) {
+                        openJournal(jId, preferGrid = true)
+                    } else {
+                        bookOpenSpring.target = 0f
+                    }
+                }
+                SceneMode.GRID -> {
+                    when {
+                        bookOpenSpring.value < 0.66f -> backToShelf()
+                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
+                        else -> {
+                            bookOpenSpring.target = 1f
+                            canvasZoomSpring.target = 0f
+                        }
+                    }
+                }
+                SceneMode.FAN_SPREAD -> {
+                    when {
+                        gridFanSpring.value > 0.38f -> {
+                            mode = SceneMode.GRID
+                            gridFanSpring.target = 1f
+                            clampGridScroll(snap = false)
+                        }
+                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
+                        else -> {
+                            gridFanSpring.target = 0f
+                            canvasZoomSpring.target = 0f
+                        }
+                    }
+                }
+                SceneMode.CANVAS_HANDOFF -> Unit
+            }
+            emitHudIfChanged(force = true)
+        }
+        onRequestFrame()
+    }
+
+    private fun pickClosest(ray: Ray3D, boxes: List<Obb3D>): Obb3D? {
+        var best: Obb3D? = null
+        var bestT = Float.POSITIVE_INFINITY
+        for (box in boxes) {
+            val t = Math3D.rayIntersectsBox(ray, box)
+            if (t != null && t < bestT) {
+                bestT = t
+                best = box
+            }
+        }
+        return best
+    }
+
+    // endregion
+
+    fun focusedJournal(): JournalEntity? {
+        if (journals.isEmpty()) return null
+        val idx = shelfScroll.value.roundToInt().coerceIn(0, journals.lastIndex)
+        return journals[idx]
+    }
+
+    private fun projectWorldToScreenNorm(wx: Float, wy: Float, wz: Float): Pair<Float, Float> {
+        val inVec = floatArrayOf(wx, wy, wz, 1f)
+        val outVec = FloatArray(4)
+        Matrix.multiplyMV(outVec, 0, viewProjMatrix, 0, inVec, 0)
+        val w = if (abs(outVec[3]) > 1e-5f) outVec[3] else 1f
+        val ndcX = outVec[0] / w
+        val ndcY = outVec[1] / w
+        return ((ndcX + 1f) * 0.5f).coerceIn(0.05f, 0.95f) to ((1f - ndcY) * 0.5f).coerceIn(0.05f, 0.95f)
+    }
+
+    private fun emitHudIfChanged(force: Boolean) {
+        val jIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+        val pIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+
+        // Project top-right corner of the focused 3D shelf book so the Screenshot 3 circular sliders badge
+        // locks seamlessly onto the cover corner!
+        var badgeNx = 0.68f
+        var badgeNy = 0.28f
+        if (journals.isNotEmpty()) {
+            val slot = computeShelfSlot(jIdx)
+            val sw = slot.width * slot.scale
+            val sh = slot.height * slot.scale
+            val cornerWx = slot.centerX + sw * 0.37f
+            val cornerWy = slot.bottomY + sh * 0.90f
+            val cornerWz = slot.z + slot.depth * slot.scale * 0.52f
+            val projected = projectWorldToScreenNorm(cornerWx, cornerWy, cornerWz)
+            badgeNx = (projected.first * 200f).roundToInt() / 200f
+            badgeNy = (projected.second * 200f).roundToInt() / 200f
+        }
+
+        val snap = SceneHudSnapshot(
+            mode = mode,
+            focusedJournalIndex = jIdx,
+            focusedJournalId = journals.getOrNull(jIdx)?.id,
+            currentPageIndex = pIdx,
+            openProgress = (bookOpenSpring.value * 20f).roundToInt() / 20f,
+            gridFanBlend = (gridFanSpring.value * 20f).roundToInt() / 20f,
+            canvasZoomProgress = (canvasZoomSpring.value * 20f).roundToInt() / 20f,
+            isMultiSelectMode = isMultiSelectMode,
+            selectedPageIds = selectedPageIds,
+            focusedCoverBadgeNormX = badgeNx,
+            focusedCoverBadgeNormY = badgeNy
+        )
+        if (force || snap != lastEmittedHud) {
+            lastEmittedHud = snap
+            onHudSnapshotChanged(snap)
+        }
+    }
+}

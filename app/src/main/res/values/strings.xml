@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">InkPaper</string>
+    <string name="space_subtitle">纸感创意手帐画室</string>
+    <string name="action_new_journal">新建笔记本</string>
+    <string name="action_recycle_bin">回收站</string>
+    <string name="action_settings_backup">设置与备份</string>
+    <string name="action_new_page">新建画页</string>
+    <string name="action_export_pdf">导出 PDF</string>
+    <string name="action_export_image">导出画页</string>
+    <string name="action_paper_template">纸张底纹</string>
+    <string name="action_add_photo">导入拼贴照片</string>
+    <string name="action_add_text">添加便签文字</string>
+    <string name="action_undo">撤销</string>
+    <string name="action_redo">重做</string>
+    <string name="action_back_to_pages">返回内页</string>
+    <string name="action_back_to_space">返回书架</string>
+    <string name="action_spread_toggle">双页摊开</string>
+    <string name="action_palm_rejection">防误触模式</string>
+    <string name="action_color_mixer">物理调色碗</string>
+    <string name="action_hide_tray">收起工具托盘</string>
+    <string name="action_show_tray">展开工具托盘</string>
+    <string name="cd_journal_cover">笔记本封面</string>
+    <string name="cd_page_preview">画页预览</string>
+    <string name="cd_collage_photo">拼贴照片</string>
+    <string name="cd_close">关闭</string>
+    <string name="cd_more_options">更多操作</string>
+</resources>

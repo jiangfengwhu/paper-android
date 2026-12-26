@@ -1,0 +1,360 @@
+package com.example.engine3d
+
+import android.opengl.GLES30
+import android.util.Log
+
+/**
+ * Compiles and manages the GLSL ES 3.00 shader programs for the unified True-3D Paper Studio engine:
+ * 1. BackdropShader: smooth studio vertical gradient (Slate-Lavender <-> Twilight Navy)
+ * 2. StudioMeshShader: studio key light + hemisphere ambient fill + double-sided gl_FrontFacing textures
+ *    + procedural cloth micro-weave + dynamic Gutter AO + SDF rounded corners + multi-select border
+ * 3. SoftShadowShader: smooth analytical Gaussian rounded-rect drop shadow plane
+ */
+class GlShaderPrograms {
+
+    var backdropProgram: Int = 0
+        private set
+    var studioProgram: Int = 0
+        private set
+    var shadowProgram: Int = 0
+        private set
+
+    // Backdrop uniforms
+    var uBgTopColor = -1
+    var uBgMidColor = -1
+    var uBgBotColor = -1
+
+    // Studio mesh uniforms
+    var uMvpMatrix = -1
+    var uModelMatrix = -1
+    var uFrontTex = -1
+    var uBackTex = -1
+    var uUseBackTex = -1
+    var uAlpha = -1
+    var uMaterialType = -1   // 0 = matte paper, 1 = cloth cover, 2 = paper block edge
+    var uGutterStrength = -1 // 0..1 dynamic crease/gutter ambient occlusion
+    var uCornerRadius = -1   // normalized UV corner radius (0 = sharp)
+    var uLeftRoundFactor = -1 // 0 = sharp left spine (hardbound book), 1 = rounded all 4 corners (page card)
+    var uSelectedBorder = -1 // 0..1 bright green border highlight for grid multi-select
+    var uTintColor = -1      // multiplicative / fallback tint
+    var uFrontUvRect = -1    // vec4(offsetX, offsetY, scaleX, scaleY)
+    var uBackUvRect = -1     // vec4(offsetX, offsetY, scaleX, scaleY)
+
+    // Soft shadow uniforms
+    var uShadowMvp = -1
+    var uShadowAlpha = -1
+    var uShadowSoftness = -1
+    var uShadowCorner = -1
+
+    fun init() {
+        backdropProgram = linkProgram(BACKDROP_VERT, BACKDROP_FRAG)
+        uBgTopColor = GLES30.glGetUniformLocation(backdropProgram, "uTopColor")
+        uBgMidColor = GLES30.glGetUniformLocation(backdropProgram, "uMidColor")
+        uBgBotColor = GLES30.glGetUniformLocation(backdropProgram, "uBotColor")
+
+        studioProgram = linkProgram(STUDIO_VERT, STUDIO_FRAG)
+        uMvpMatrix = GLES30.glGetUniformLocation(studioProgram, "uMvpMatrix")
+        uModelMatrix = GLES30.glGetUniformLocation(studioProgram, "uModelMatrix")
+        uFrontTex = GLES30.glGetUniformLocation(studioProgram, "uFrontTex")
+        uBackTex = GLES30.glGetUniformLocation(studioProgram, "uBackTex")
+        uUseBackTex = GLES30.glGetUniformLocation(studioProgram, "uUseBackTex")
+        uAlpha = GLES30.glGetUniformLocation(studioProgram, "uAlpha")
+        uMaterialType = GLES30.glGetUniformLocation(studioProgram, "uMaterialType")
+        uGutterStrength = GLES30.glGetUniformLocation(studioProgram, "uGutterStrength")
+        uCornerRadius = GLES30.glGetUniformLocation(studioProgram, "uCornerRadius")
+        uLeftRoundFactor = GLES30.glGetUniformLocation(studioProgram, "uLeftRoundFactor")
+        uSelectedBorder = GLES30.glGetUniformLocation(studioProgram, "uSelectedBorder")
+        uTintColor = GLES30.glGetUniformLocation(studioProgram, "uTintColor")
+        uFrontUvRect = GLES30.glGetUniformLocation(studioProgram, "uFrontUvRect")
+        uBackUvRect = GLES30.glGetUniformLocation(studioProgram, "uBackUvRect")
+
+        shadowProgram = linkProgram(SHADOW_VERT, SHADOW_FRAG)
+        uShadowMvp = GLES30.glGetUniformLocation(shadowProgram, "uMvpMatrix")
+        uShadowAlpha = GLES30.glGetUniformLocation(shadowProgram, "uShadowAlpha")
+        uShadowSoftness = GLES30.glGetUniformLocation(shadowProgram, "uSoftness")
+        uShadowCorner = GLES30.glGetUniformLocation(shadowProgram, "uCornerRadius")
+    }
+
+    fun release() {
+        if (backdropProgram != 0) GLES30.glDeleteProgram(backdropProgram)
+        if (studioProgram != 0) GLES30.glDeleteProgram(studioProgram)
+        if (shadowProgram != 0) GLES30.glDeleteProgram(shadowProgram)
+        backdropProgram = 0
+        studioProgram = 0
+        shadowProgram = 0
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(shader, src)
+        GLES30.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            val log = GLES30.glGetShaderInfoLog(shader)
+            Log.e(TAG, "Shader compile error: $log")
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    private fun linkProgram(vertSrc: String, fragSrc: String): Int {
+        val v = compileShader(GLES30.GL_VERTEX_SHADER, vertSrc)
+        val f = compileShader(GLES30.GL_FRAGMENT_SHADER, fragSrc)
+        val prog = GLES30.glCreateProgram()
+        GLES30.glAttachShader(prog, v)
+        GLES30.glAttachShader(prog, f)
+        GLES30.glLinkProgram(prog)
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            Log.e(TAG, "Program link error: ${GLES30.glGetProgramInfoLog(prog)}")
+        }
+        GLES30.glDeleteShader(v)
+        GLES30.glDeleteShader(f)
+        return prog
+    }
+
+    companion object {
+        private const val TAG = "GlShaderPrograms"
+
+        private val BACKDROP_VERT = """
+            #version 300 es
+            layout(location = 0) in vec2 aPos;
+            out vec2 vUv;
+            void main() {
+                vUv = aPos * 0.5 + 0.5;
+                gl_Position = vec4(aPos, 0.999, 1.0);
+            }
+        """.trimIndent()
+
+        private val BACKDROP_FRAG = """
+            #version 300 es
+            precision mediump float;
+            in vec2 vUv;
+            uniform vec3 uTopColor;
+            uniform vec3 uMidColor;
+            uniform vec3 uBotColor;
+            out vec4 fragColor;
+            void main() {
+                float y = 1.0 - vUv.y;
+                vec3 col = y < 0.5
+                    ? mix(uTopColor, uMidColor, y * 2.0)
+                    : mix(uMidColor, uBotColor, (y - 0.5) * 2.0);
+                // Soft overhead studio spotlight radial warmth
+                vec2 centerDelta = (vUv - vec2(0.5, 0.56)) * vec2(1.0, 1.25);
+                float vignette = 1.0 - dot(centerDelta, centerDelta) * 0.22;
+                fragColor = vec4(col * clamp(vignette, 0.84, 1.04), 1.0);
+            }
+        """.trimIndent()
+
+        private val STUDIO_VERT = """
+            #version 300 es
+            layout(location = 0) in vec3 aPos;
+            layout(location = 1) in vec3 aNormal;
+            layout(location = 2) in vec2 aUv;
+
+            uniform mat4 uMvpMatrix;
+            uniform mat4 uModelMatrix;
+
+            out vec3 vWorldNormal;
+            out vec2 vUv;
+            out vec3 vWorldPos;
+
+            void main() {
+                vec4 worldPos = uModelMatrix * vec4(aPos, 1.0);
+                vWorldPos = worldPos.xyz;
+                vWorldNormal = normalize(mat3(uModelMatrix) * aNormal);
+                vUv = aUv;
+                gl_Position = uMvpMatrix * vec4(aPos, 1.0);
+            }
+        """.trimIndent()
+
+        private val STUDIO_FRAG = """
+            #version 300 es
+            precision highp float;
+
+            in vec3 vWorldNormal;
+            in vec2 vUv;
+            in vec3 vWorldPos;
+
+            uniform sampler2D uFrontTex;
+            uniform sampler2D uBackTex;
+            uniform int uUseBackTex;
+            uniform float uAlpha;
+            uniform int uMaterialType;
+            uniform float uGutterStrength;
+            uniform float uCornerRadius;
+            uniform float uLeftRoundFactor;
+            uniform float uSelectedBorder;
+            uniform vec3 uTintColor;
+            uniform vec4 uFrontUvRect;
+            uniform vec4 uBackUvRect;
+
+            out vec4 fragColor;
+
+            float sdRoundedBox(vec2 p, vec2 b, vec4 r) {
+                r.xy = (p.x > 0.0) ? r.xy : r.zw;
+                r.x  = (p.y > 0.0) ? r.x  : r.y;
+                vec2 q = abs(p) - b + r.x;
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
+            }
+
+            void main() {
+                float cornerAlpha = 1.0;
+                float borderMask = 0.0;
+                // uLeftRoundFactor encodes edge mode:
+                //  1.0 -> All 4 corners rounded (standalone grid card / full spread)
+                //  0.0 -> Left edge (vUv.x == 0) is straight airtight spine (right leaf / curling leaf / book cover)
+                //  2.0 -> Right edge (vUv.x == 1) is straight airtight spine (left leaf of open spread)
+                if (uCornerRadius > 0.0005) {
+                    vec2 p = vUv - vec2(0.5);
+                    float fwX = max(fwidth(vUv.x), 0.0020);
+                    float fwY = max(fwidth(vUv.y), 0.0020);
+                    float aa = max(max(fwX, fwY) * 1.15, 0.0028);
+
+                    // Inset outer non-spine edges by 1.35*aa so alpha fades cleanly to 0 strictly INSIDE
+                    // the triangle boundary (eliminates 100% of jagged silhouette stairs even at 0x MSAA!),
+                    // while keeping the spine seam completely un-inset so left & right halves meet airtight!
+                    float insetLeft = (uLeftRoundFactor < 0.5) ? 0.0 : aa * 1.35;
+                    float insetRight = (uLeftRoundFactor > 1.5) ? 0.0 : aa * 1.35;
+                    float insetY = aa * 1.35;
+
+                    float halfW = 0.5 - 0.5 * (insetLeft + insetRight);
+                    float shiftX = 0.5 * (insetLeft - insetRight);
+                    vec2 qCenter = vec2(p.x - shiftX, p.y);
+                    vec2 boxHalf = vec2(halfW, 0.5 - insetY);
+
+                    float rRight = (uLeftRoundFactor > 1.5) ? 0.0001 : uCornerRadius;
+                    float rLeft = (uLeftRoundFactor < 0.5) ? 0.0001 : uCornerRadius;
+                    float dist = sdRoundedBox(qCenter, boxHalf, vec4(rRight, rRight, rLeft, rLeft));
+
+                    // Do not fade alpha across the straight spine seam so left+right leaves weld invisibly!
+                    bool onSpineEdge = (uLeftRoundFactor < 0.5 && vUv.x < aa * 2.5) ||
+                                       (uLeftRoundFactor > 1.5 && vUv.x > 1.0 - aa * 2.5);
+                    if (!onSpineEdge) {
+                        cornerAlpha = 1.0 - smoothstep(-aa * 0.85, aa * 0.85, dist);
+                        if (cornerAlpha < 0.01) discard;
+                    }
+                    if (uSelectedBorder > 0.01) {
+                        borderMask = smoothstep(-0.022, -0.014, dist) * uSelectedBorder;
+                    }
+                }
+
+                // Double-sided texture lookup via gl_FrontFacing with sub-rect UV mapping
+                bool front = gl_FrontFacing;
+                vec2 localUv = front ? vUv : vec2(1.0 - vUv.x, vUv.y);
+                vec4 uvRect = (!front && uUseBackTex == 1) ? uBackUvRect : uFrontUvRect;
+                vec2 sampleUv = uvRect.xy + localUv * uvRect.zw;
+                vec4 texCol = (!front && uUseBackTex == 1)
+                    ? texture(uBackTex, sampleUv)
+                    : texture(uFrontTex, sampleUv);
+
+                // Material 3: Unlit crisp 3D-pinned UI badge (zero frame lag / zero lighting distortion)
+                if (uMaterialType == 3) {
+                    float ba = texCol.a * uAlpha;
+                    if (ba < 0.01) discard;
+                    fragColor = vec4(texCol.rgb * uTintColor, ba);
+                    return;
+                }
+
+                vec3 albedo = texCol.rgb * uTintColor;
+                vec3 N = normalize(front ? vWorldNormal : -vWorldNormal);
+
+                // Subtle woven fabric normal perturbation for cloth covers (materialType == 1)
+                if (uMaterialType == 1) {
+                    float weaveX = sin(vUv.x * 260.0) * 0.025;
+                    float weaveY = sin(vUv.y * 340.0) * 0.025;
+                    N = normalize(N + vec3(weaveX, weaveY, 0.0));
+                }
+
+                // Restrained studio lighting: soft top-left overhead key + gentle opposite fill so curling pages never black out at 90 deg
+                vec3 keyDir = normalize(vec3(-0.18, 0.42, 0.89));
+                vec3 fillDir = normalize(vec3(0.45, 0.18, 0.87));
+
+                // Silky wrapped diffuse keeps matte cotton paper luminous across the full 0..180 degree curl
+                float keyWrap = clamp((dot(N, keyDir) + 0.72) / 1.72, 0.0, 1.0);
+                float fillWrap = clamp((dot(N, fillDir) + 0.65) / 1.65, 0.0, 1.0);
+
+                // Warm studio hemisphere ambient floor
+                vec3 hemi = mix(vec3(0.84, 0.84, 0.87), vec3(1.02, 1.01, 0.99), N.y * 0.5 + 0.5);
+
+                // Ultra-restrained matte specular (paper roughness ~0.92, cloth ~0.85)
+                vec3 viewDir = normalize(vec3(0.0, 0.0, 1.0));
+                vec3 halfVec = normalize(keyDir + viewDir);
+                float specPower = (uMaterialType == 1) ? 18.0 : 12.0;
+                float specStrength = (uMaterialType == 1) ? 0.055 : 0.025;
+                float spec = pow(max(dot(N, halfVec), 0.0), specPower) * specStrength;
+
+                vec3 lit = albedo * (hemi * 0.58 + vec3(0.32) * keyWrap + vec3(0.14) * fillWrap) + vec3(spec);
+
+                // Dynamic Spine / Gutter Ambient Occlusion (symmetric V-crease shading along the binding seam)
+                if (uGutterStrength > 0.001) {
+                    float gutterDist;
+                    if (uLeftRoundFactor > 1.5) {
+                        gutterDist = 1.0 - vUv.x;        // Left leaf: spine at right edge (vUv.x = 1)
+                    } else if (uLeftRoundFactor < 0.5) {
+                        gutterDist = vUv.x;              // Right / curling leaf: spine at left edge (vUv.x = 0)
+                    } else {
+                        gutterDist = abs(vUv.x - 0.5) * 2.0; // Full-spread card: spine at center (vUv.x = 0.5)
+                    }
+                    float ao = smoothstep(0.0, 0.16, gutterDist) * (0.22 * uGutterStrength)
+                        + (1.0 - 0.22 * uGutterStrength);
+                    lit *= ao;
+                }
+
+                // Multi-select bright green border highlight (#34C759)
+                if (borderMask > 0.01) {
+                    lit = mix(lit, vec3(0.204, 0.780, 0.349), clamp(borderMask, 0.0, 1.0));
+                }
+
+                fragColor = vec4(lit, texCol.a * cornerAlpha * uAlpha);
+            }
+        """.trimIndent()
+
+        private val SHADOW_VERT = """
+            #version 300 es
+            layout(location = 0) in vec3 aPos;
+            layout(location = 1) in vec3 aNormal;
+            layout(location = 2) in vec2 aUv;
+            uniform mat4 uMvpMatrix;
+            out vec2 vUv;
+            void main() {
+                vUv = aUv;
+                gl_Position = uMvpMatrix * vec4(aPos, 1.0);
+            }
+        """.trimIndent()
+
+        private val SHADOW_FRAG = """
+            #version 300 es
+            precision mediump float;
+            in vec2 vUv;
+            uniform float uShadowAlpha;
+            uniform float uSoftness;
+            uniform float uCornerRadius;
+            out vec4 fragColor;
+
+            float sdBox(vec2 p, vec2 b, float r) {
+                vec2 q = abs(p) - b + vec2(r);
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+            }
+
+            void main() {
+                vec2 p = vUv - vec2(0.5);
+                // Dynamically inset core half-size by softness so falloff ALWAYS hits 0.0 strictly inside |p| < 0.492
+                // guaranteeing ZERO hard rectangular shadow clipping anywhere in the 3D scene!
+                float soft = clamp(uSoftness, 0.04, 0.42);
+                vec2 coreHalf = vec2(max(0.05, 0.492 - soft));
+                float r = min(uCornerRadius, coreHalf.x * 0.90);
+                float d = sdBox(p, coreHalf, r);
+                float t = clamp(d / soft, 0.0, 1.0);
+                float outer = (1.0 - t) * (1.0 - t) * (1.0 - 0.25 * t);
+                float core = 1.0 - smoothstep(-0.02, soft * 0.42, d);
+                float a = (outer * 0.62 + core * 0.38) * uShadowAlpha;
+                if (a < 0.002) discard;
+                fragColor = vec4(0.05, 0.06, 0.12, a);
+            }
+        """.trimIndent()
+    }
+}

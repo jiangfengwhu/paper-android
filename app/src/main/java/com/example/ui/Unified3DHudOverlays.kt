@@ -1,0 +1,1574 @@
+package com.example.ui
+
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.LibraryBooks
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.RestoreFromTrash
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.local.StudioSettings
+import com.example.data.model.CoverCatalog
+import com.example.data.model.NoteFontStyle
+import com.example.data.model.PageContent
+import com.example.data.model.PageTintCatalog
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StylusPreset
+import com.example.engine.PaperRenderer
+import com.example.engine3d.SceneHudSnapshot
+import com.example.ui.pages.PageActionDropdown
+import com.example.ui.space.FrostedTopCircle
+import com.example.ui.space.GlobalSearchDialog
+import com.example.ui.space.JournalCoverStudioSheet
+import com.example.ui.space.StudioSettingsSheet
+import com.example.ui.space.WhiteActionCircleButton
+import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkMuted
+import com.example.ui.theme.PlusJakartaSansFont
+import com.example.ui.theme.StudioCardSurface
+import com.example.ui.theme.StudioTrayBorder
+import com.example.ui.theme.TerracottaPrimary
+
+/**
+ * Layer 3 Transparent Compose HUD for Bookshelf (Space).
+ * Leaves the entire center viewport completely untouched so every tap, drag, and 2-finger pinch
+ * goes directly into the Layer 1 OpenGL ES 3D Scene (Paper3DTextureView)!
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SpaceHudOverlay(
+    hud: SceneHudSnapshot,
+    coverMenuRequestToken: Int = 0,
+    journals: List<JournalEntity>,
+    trashedJournals: List<JournalEntity>,
+    journalPageCounts: Map<String, Int>,
+    allPages: List<PageEntity>,
+    settings: StudioSettings,
+    onSelectJournalFromSearch: (String) -> Unit,
+    onOpenFocusedJournalGrid: (String) -> Unit,
+    onOpenPageDirect: (journalId: String, pageId: String) -> Unit,
+    onCreateJournal: (title: String, coverType: String, coverValue: String, template: PaperTemplate) -> Unit,
+    onCreatePageWithPhotoInJournal: (journalId: String, uri: Uri) -> Unit,
+    onCreatePageWithNoteInJournal: (journalId: String, text: String, style: NoteFontStyle) -> Unit,
+    onUpdateJournal: (JournalEntity, String, String, String) -> Unit,
+    onDuplicateJournal: (JournalEntity) -> Unit,
+    onExportJournalPdf: (JournalEntity, twoPageSpread: Boolean) -> Unit,
+    onMoveJournalOrder: (String, Int) -> Unit,
+    onTrashJournal: (JournalEntity) -> Unit,
+    onRestoreJournal: (JournalEntity) -> Unit,
+    onPermanentDeleteJournal: (JournalEntity) -> Unit,
+    onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
+    onReportSafeAreaRatios: (topRatio: Float, bottomRatio: Float) -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onToggleRewind: (Boolean) -> Unit,
+    onToggleSmartShape: (Boolean) -> Unit,
+    onToggleBarrelEraser: (Boolean) -> Unit,
+    onSelectStylusPreset: (StylusPreset) -> Unit,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit,
+    onUploadWebDav: (String, String, String) -> Unit,
+    onDownloadWebDav: (String, String, String) -> Unit
+) {
+    var showCreateSheet by remember { mutableStateOf(false) }
+    var showQuickNoteDialog by remember { mutableStateOf(false) }
+    var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var exportingJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var showTrashSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
+    var showJournalMenu by remember { mutableStateOf(false) }
+
+    val chromeAlpha = (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
+    val focusedJournal = journals.getOrNull(hud.focusedJournalIndex.coerceIn(0, (journals.size - 1).coerceAtLeast(0)))
+    val focusedPageCount = focusedJournal?.let { journalPageCounts[it.id] ?: 0 } ?: 0
+
+    LaunchedEffect(coverMenuRequestToken) {
+        if (coverMenuRequestToken > 0 && focusedJournal != null) {
+            showJournalMenu = true
+        }
+    }
+
+    val shelfPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val target = focusedJournal
+        if (uri != null && target != null) {
+            onCreatePageWithPhotoInJournal(target.id, uri)
+        }
+    }
+
+    val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val density = LocalDensity.current
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isCompactLandscape = maxWidth > maxHeight || maxHeight < 520.dp
+        val viewportH = maxHeight.value.coerceAtLeast(320f)
+        val headerClearanceDp = if (isCompactLandscape) 62f else 112f
+        val dockClearanceDp = if (isCompactLandscape) 78f else 92f
+        val safeTopRatio = ((statusTopDp.value + headerClearanceDp) / viewportH).coerceIn(0.08f, 0.28f)
+        val safeBottomRatio = ((navBottomDp.value + dockClearanceDp) / viewportH).coerceIn(0.12f, 0.28f)
+
+        val isShelfDominant = hud.openProgress < 0.5f
+        LaunchedEffect(isShelfDominant, safeTopRatio, safeBottomRatio) {
+            if (isShelfDominant) {
+                onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
+            }
+        }
+
+        // TOP MINIMAL PAPER HEADER (Screenshot 1: ✓ N 页 + Compact Title + Subtle Utility Circles)
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .graphicsLayer { alpha = chromeAlpha },
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 1120.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = if (isCompactLandscape) 4.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(start = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.LibraryBooks,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.88f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    if (!isCompactLandscape) {
+                        Text(
+                            text = "Paper Studio",
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 14.sp,
+                            letterSpacing = 0.2.sp,
+                            color = Color.White.copy(alpha = 0.88f)
+                        )
+                    }
+                }
+
+                // In landscape, place Title + ✓ N 页 right in the center of the single top row!
+                if (isCompactLandscape && focusedJournal != null) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = focusedJournal.title,
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = "  ·  ",
+                            fontFamily = PlusJakartaSansFont,
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.52f)
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.86f),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.size(4.dp))
+                        Text(
+                            text = "$focusedPageCount 页",
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.88f),
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = { showTrashSheet = true },
+                        modifier = Modifier.testTag("space_trash_button")
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (trashedJournals.isNotEmpty()) {
+                                    Badge(containerColor = TerracottaPrimary) {
+                                        Text("${trashedJournals.size}", color = Color.White)
+                                    }
+                                }
+                            }
+                        ) {
+                            FrostedTopCircle(icon = Icons.Outlined.DeleteSweep, contentDescription = "回收站")
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { showSearchDialog = true },
+                        modifier = Modifier.testTag("space_search_button")
+                    ) {
+                        FrostedTopCircle(icon = Icons.Rounded.Search, contentDescription = "搜索笔记本与画页")
+                    }
+
+                    IconButton(
+                        onClick = { showSettingsSheet = true },
+                        modifier = Modifier.testTag("space_settings_button")
+                    ) {
+                        FrostedTopCircle(icon = Icons.Rounded.Menu, contentDescription = "手写笔与数据设置")
+                    }
+                }
+            }
+
+            // Portrait: Screenshot 1 clean centered ✓ N 页 + crisp title right below top bar
+            if (!isCompactLandscape && focusedJournal != null) {
+                AnimatedContent(
+                    targetState = focusedJournal.id to focusedPageCount,
+                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                    label = "space3dTitle"
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(top = 2.dp, bottom = 2.dp, start = 24.dp, end = 24.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CheckCircle,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.88f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "$focusedPageCount 页",
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                                color = Color.White.copy(alpha = 0.90f)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = focusedJournal.title,
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 19.sp,
+                            letterSpacing = 0.2.sp,
+                            color = Color.White.copy(alpha = 0.96f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // ZERO-JITTER 3D COVER BADGE MENU ANCHOR:
+        // The dark-translucent circular sliders badge is rendered directly inside OpenGL ES on the
+        // FrontCover matrix (0-frame lag, 0px jitter) and hit-tested via 3D OBB raycast.
+        // Compose mounts only a tiny invisible menu anchor here while the DropdownMenu is expanded.
+        if (showJournalMenu && focusedJournal != null && chromeAlpha > 0.08f) {
+            val maxWpx = with(density) { maxWidth.toPx() }
+            val maxHpx = with(density) { maxHeight.toPx() }
+            val anchorNormX = hud.focusedCoverBadgeNormX.coerceIn(0.15f, 0.88f)
+            val anchorNormY = hud.focusedCoverBadgeNormY.coerceIn(0.12f, 0.82f)
+            val offsetX = (anchorNormX * maxWpx).roundToInt()
+            val offsetY = (anchorNormY * maxHpx).roundToInt()
+            val idx = hud.focusedJournalIndex.coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(offsetX, offsetY) }
+                    .size(1.dp)
+            ) {
+                DropdownMenu(
+                    expanded = showJournalMenu,
+                    onDismissRequest = { showJournalMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("自定义封面与名称") },
+                        leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                        onClick = {
+                            showJournalMenu = false
+                            editingJournal = focusedJournal
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出整本高清 PDF") },
+                        leadingIcon = { Icon(Icons.Outlined.IosShare, null) },
+                        onClick = {
+                            showJournalMenu = false
+                            exportingJournal = focusedJournal
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("复制当前笔记本") },
+                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+                        onClick = {
+                            showJournalMenu = false
+                            onDuplicateJournal(focusedJournal)
+                        }
+                    )
+                    if (idx > 0) {
+                        DropdownMenuItem(
+                            text = { Text("向左移动位置") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null) },
+                            onClick = {
+                                showJournalMenu = false
+                                onMoveJournalOrder(focusedJournal.id, -1)
+                            }
+                        )
+                    }
+                    if (idx < journals.lastIndex) {
+                        DropdownMenuItem(
+                            text = { Text("向右移动位置") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
+                            onClick = {
+                                showJournalMenu = false
+                                onMoveJournalOrder(focusedJournal.id, 1)
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("移至回收站", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
+                        },
+                        onClick = {
+                            showJournalMenu = false
+                            confirmingTrashJournal = focusedJournal
+                        }
+                    )
+                }
+            }
+        }
+
+        // SCREENSHOT 1: BOTTOM 4 PURE-WHITE CIRCULAR BUTTONS: [4-dot Grid] [Image] [T] [+]
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (isCompactLandscape) 12.dp else 20.dp, top = 6.dp)
+                .graphicsLayer { alpha = chromeAlpha },
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FourDotGridCircleButton(
+                contentDescription = "打开当前笔记本网格概览",
+                testTag = "space_grid_open_button",
+                onClick = {
+                    if (focusedJournal != null) onOpenFocusedJournalGrid(focusedJournal.id)
+                }
+            )
+
+            WhiteActionCircleButton(
+                icon = Icons.Outlined.Image,
+                contentDescription = "导入照片新建画页",
+                testTag = "space_import_photo_button",
+                onClick = {
+                    if (focusedJournal != null) {
+                        shelfPhotoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    }
+                }
+            )
+
+            SerifTextCircleButton(
+                contentDescription = "新建文字便签页",
+                testTag = "space_new_note_button",
+                onClick = {
+                    if (focusedJournal != null) showQuickNoteDialog = true
+                }
+            )
+
+            WhiteActionCircleButton(
+                icon = Icons.Rounded.Add,
+                contentDescription = "新建物理笔记本",
+                testTag = "space_new_journal_fab",
+                onClick = { showCreateSheet = true }
+            )
+        }
+    }
+
+    if (showQuickNoteDialog && focusedJournal != null) {
+        var noteText by remember { mutableStateOf("") }
+        var noteStyle by remember { mutableStateOf(NoteFontStyle.SERIF) }
+        AlertDialog(
+            onDismissRequest = { showQuickNoteDialog = false },
+            containerColor = StudioCardSurface,
+            title = { Text("在《${focusedJournal.title}》新建文字页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = noteText,
+                        onValueChange = { noteText = it },
+                        placeholder = { Text("写下一段灵感、日程或诗句…") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("space_quick_note_input")
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NoteFontStyle.entries.forEach { style ->
+                            val selected = noteStyle == style
+                            Surface(
+                                onClick = { noteStyle = style },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) InkCharcoal else Color.White,
+                                border = BorderStroke(1.dp, if (selected) InkCharcoal else StudioTrayBorder)
+                            ) {
+                                Text(
+                                    text = style.label,
+                                    color = if (selected) Color.White else InkCharcoal,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val content = noteText.trim().ifEmpty { "灵感速记" }
+                        showQuickNoteDialog = false
+                        onCreatePageWithNoteInJournal(focusedJournal.id, content, noteStyle)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                ) { Text("创建并打开") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuickNoteDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // MODALS & DIALOGS
+    if (showSearchDialog) {
+        GlobalSearchDialog(
+            journals = journals,
+            allPages = allPages,
+            onDismiss = { showSearchDialog = false },
+            onSelectJournal = { jId ->
+                showSearchDialog = false
+                onSelectJournalFromSearch(jId)
+            },
+            onSelectPage = { jId, pId ->
+                showSearchDialog = false
+                onOpenPageDirect(jId, pId)
+            }
+        )
+    }
+
+    if (showCreateSheet) {
+        JournalCoverStudioSheet(
+            initialTitle = "",
+            initialCoverType = "BUILTIN",
+            initialCoverValue = CoverCatalog.builtInCovers.first().id,
+            initialTemplate = PaperTemplate.PURE_WHITE,
+            isEditing = false,
+            onDismiss = { showCreateSheet = false },
+            onImportCustomCover = onImportCustomCover,
+            onConfirm = { title, cType, cVal, tmpl ->
+                showCreateSheet = false
+                onCreateJournal(title, cType, cVal, tmpl)
+            }
+        )
+    }
+
+    editingJournal?.let { target ->
+        JournalCoverStudioSheet(
+            initialTitle = target.title,
+            initialCoverType = target.coverType,
+            initialCoverValue = target.coverValue,
+            initialTemplate = PaperTemplate.PURE_WHITE,
+            isEditing = true,
+            onDismiss = { editingJournal = null },
+            onImportCustomCover = onImportCustomCover,
+            onConfirm = { title, cType, cVal, _ ->
+                onUpdateJournal(target, title, cType, cVal)
+                editingJournal = null
+            }
+        )
+    }
+
+    exportingJournal?.let { target ->
+        ModalBottomSheet(
+            onDismissRequest = { exportingJournal = null },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("导出整本高清 PDF", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text("笔记本：《${target.title}》", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            exportingJournal = null
+                            onExportJournalPdf(target, false)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                    ) { Text("单页排版 PDF") }
+                    OutlinedButton(
+                        onClick = {
+                            exportingJournal = null
+                            onExportJournalPdf(target, true)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text("双页装订 PDF") }
+                }
+            }
+        }
+    }
+
+    confirmingTrashJournal?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmingTrashJournal = null },
+            title = { Text("移至回收站") },
+            text = { Text("确定将《${target.title}》移入回收站吗？您随时可以从右上角回收站中一键恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onTrashJournal(target)
+                        confirmingTrashJournal = null
+                    }
+                ) { Text("移至回收站", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingTrashJournal = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showTrashSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showTrashSheet = false },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.RestoreFromTrash, contentDescription = null, tint = TerracottaPrimary)
+                    Text("笔记本回收站", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                }
+                if (trashedJournals.isEmpty()) {
+                    Text(
+                        text = "回收站空空如也。删除的笔记本会先安全存放在这里，随时可恢复。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = InkMuted,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                } else {
+                    trashedJournals.forEach { trashed ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = trashed.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = InkCharcoal,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    IconButton(onClick = { onRestoreJournal(trashed) }) {
+                                        Icon(Icons.Outlined.Restore, contentDescription = "恢复笔记本", tint = TerracottaPrimary)
+                                    }
+                                    IconButton(onClick = { onPermanentDeleteJournal(trashed) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "永久删除", tint = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSettingsSheet) {
+        StudioSettingsSheet(
+            settings = settings,
+            onDismiss = { showSettingsSheet = false },
+            onTogglePalmRejection = onTogglePalmRejection,
+            onToggleRewind = onToggleRewind,
+            onToggleSmartShape = onToggleSmartShape,
+            onToggleBarrelEraser = onToggleBarrelEraser,
+            onSelectStylusPreset = onSelectStylusPreset,
+            onTriggerBackupExport = onTriggerBackupExport,
+            onTriggerBackupImport = onTriggerBackupImport,
+            onUploadWebDav = onUploadWebDav,
+            onDownloadWebDav = onDownloadWebDav
+        )
+    }
+}
+
+/**
+ * Layer 3 Transparent Compose HUD for Open Pages (3D Plane Grid <-> 3D Fan Spread).
+ * Completely transparent in the center viewport so all 3D card raycasts, scrolling, 24x2 curling
+ * leaf drags, and 2-finger pinches pass seamlessly to Paper3DTextureView!
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PagesHudOverlay(
+    hud: SceneHudSnapshot,
+    journal: JournalEntity?,
+    pages: List<PageEntity>,
+    allJournals: List<JournalEntity>,
+    allPages: List<PageEntity>,
+    settings: StudioSettings,
+    parsePageContent: (String) -> PageContent,
+    onBackToShelf: () -> Unit,
+    onToggleGridAndFan: () -> Unit,
+    onSetMultiSelect: (Boolean) -> Unit,
+    onScrollToFanPage: (Int) -> Unit,
+    onOpenJournal: (String) -> Unit,
+    onOpenPageDirect: (journalId: String, pageId: String) -> Unit,
+    onCreatePageAfter: (insertAfterIndex: Int?, onCreated: (PageEntity) -> Unit) -> Unit,
+    onCreatePageWithPhoto: (Uri) -> Unit,
+    onCreatePageWithNote: (text: String, style: NoteFontStyle) -> Unit,
+    onDuplicatePage: (PageEntity) -> Unit,
+    onDuplicatePages: (List<PageEntity>) -> Unit,
+    onDeletePage: (PageEntity) -> Unit,
+    onDeletePages: (List<PageEntity>) -> Unit,
+    onReorderPage: (String, Int) -> Unit,
+    onMovePageToJournal: (PageEntity, JournalEntity) -> Unit,
+    onMovePagesToJournal: (List<PageEntity>, JournalEntity) -> Unit,
+    onApplyTemplate: (String, PaperTemplate, Boolean) -> Unit,
+    onToggleGrain: (String, Boolean) -> Unit,
+    onSetPageTint: (String, Long?) -> Unit,
+    onExportPageImage: (PageEntity, Boolean, Boolean) -> Unit,
+    onExportPdf: (JournalEntity, Boolean) -> Unit,
+    onReportSafeAreaRatios: (topRatio: Float, bottomRatio: Float) -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onToggleRewind: (Boolean) -> Unit,
+    onToggleSmartShape: (Boolean) -> Unit,
+    onToggleBarrelEraser: (Boolean) -> Unit,
+    onSelectStylusPreset: (StylusPreset) -> Unit,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit,
+    onUploadWebDav: (String, String, String) -> Unit,
+    onDownloadWebDav: (String, String, String) -> Unit
+) {
+    val isGridMode = hud.gridFanBlend >= 0.5f
+    val isMultiSelectMode = hud.isMultiSelectMode
+    val selectedPageIds = hud.selectedPageIds
+    val currentIdx = hud.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+    val focusedPage = pages.getOrNull(currentIdx)
+    val selectedPagesList = remember(pages, selectedPageIds) {
+        pages.filter { it.id in selectedPageIds }
+    }
+
+    var showExportSheet by remember { mutableStateOf(false) }
+    var styleEditingPage by remember { mutableStateOf<PageEntity?>(null) }
+    var movingPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
+    var showPageMenu by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showQuickNoteDialog by remember { mutableStateOf(false) }
+
+    val gridPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onCreatePageWithPhoto(uri)
+    }
+
+    BackHandler {
+        if (isMultiSelectMode) {
+            onSetMultiSelect(false)
+        } else {
+            onBackToShelf()
+        }
+    }
+
+    val openFade = ((hud.openProgress - 0.30f) / 0.70f).coerceIn(0f, 1f)
+    val zoomFade = (1f - hud.canvasZoomProgress * 2.2f).coerceIn(0f, 1f)
+    val chromeAlpha = openFade * zoomFade
+
+    val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        // Collapse top title & page count into ONE single inline bar in Landscape OR Accordion mode!
+        // This guarantees zero overlap with the 3D accordion pages in any orientation.
+        val isCompactHeader = maxWidth > maxHeight || maxHeight < 540.dp || !isGridMode
+        val viewportH = maxHeight.value.coerceAtLeast(320f)
+        val headerHeightDp = if (isCompactHeader) 62f else 118f
+        val dockHeightDp = if (isMultiSelectMode && isGridMode) 128f else if (isCompactHeader) 76f else 88f
+        val safeTopRatio = ((statusTopDp.value + headerHeightDp) / viewportH).coerceIn(0.08f, 0.30f)
+        val safeBottomRatio = ((navBottomDp.value + dockHeightDp) / viewportH).coerceIn(0.12f, 0.30f)
+
+        val isPagesDominant = hud.openProgress >= 0.5f
+        LaunchedEffect(isPagesDominant, safeTopRatio, safeBottomRatio) {
+            if (isPagesDominant) {
+                onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
+            }
+        }
+
+        val pageCounterLabel = if (isMultiSelectMode) {
+            "已选 ${selectedPageIds.size}/${pages.size} 页"
+        } else {
+            "${pages.size} 页"
+        }
+
+        // TOP CHROME: SINGLE COMPACT LINE IN LANDSCAPE/ACCORDION; CLEAN STACKED HEADER IN PORTRAIT GRID
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .graphicsLayer { alpha = chromeAlpha },
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 1120.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = if (isCompactHeader) 4.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = onBackToShelf,
+                        modifier = Modifier.testTag("pages_back_to_space_button")
+                    ) {
+                        FrostedTopCircle(icon = Icons.Outlined.LibraryBooks, contentDescription = "返回书架")
+                    }
+                    IconButton(
+                        onClick = onToggleGridAndFan,
+                        modifier = Modifier.testTag("pages_toggle_spread_button")
+                    ) {
+                        FrostedTopCircle(
+                            icon = if (isGridMode) Icons.Outlined.AutoStories else Icons.Outlined.GridView,
+                            contentDescription = if (isGridMode) "切换 3D 手风琴阅读视图" else "切换网格概览视图",
+                            active = !isGridMode
+                        )
+                    }
+                }
+
+                // Single-line centered Title · ✓ N 页 in Landscape or Accordion Dual-Page Mode
+                if (isCompactHeader) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = journal?.title ?: "笔记本",
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp,
+                            letterSpacing = 0.2.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = "  ·  ",
+                            fontFamily = PlusJakartaSansFont,
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.52f)
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.86f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.size(4.dp))
+                        Text(
+                            text = pageCounterLabel,
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.88f),
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = { showSearchDialog = true },
+                        modifier = Modifier.testTag("pages_search_button")
+                    ) {
+                        FrostedTopCircle(icon = Icons.Rounded.Search, contentDescription = "搜索笔记本与画页")
+                    }
+                    IconButton(
+                        onClick = { showSettingsSheet = true },
+                        modifier = Modifier.testTag("pages_settings_button")
+                    ) {
+                        FrostedTopCircle(icon = Icons.Rounded.Menu, contentDescription = "手写笔与备份设置")
+                    }
+                }
+            }
+
+            if (!isCompactHeader) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(top = 2.dp, bottom = 4.dp, start = 24.dp, end = 24.dp)
+                ) {
+                    Text(
+                        text = journal?.title ?: "笔记本",
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 21.sp,
+                        letterSpacing = 0.3.sp,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.82f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = pageCounterLabel,
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.84f)
+                        )
+                    }
+                }
+            }
+        }
+
+        // BOTTOM FLOATING ACTION DOCK (1:1 DISTINCT BETWEEN GRID AND ACCORDION READING MODE!)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (isCompactHeader) 12.dp else 18.dp, top = 4.dp)
+                .graphicsLayer { alpha = chromeAlpha },
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AnimatedVisibility(
+                visible = isGridMode && isMultiSelectMode,
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xEC222531),
+                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)),
+                    shadowElevation = 10.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        if (selectedPagesList.size == 1) {
+                            IconButton(onClick = { styleEditingPage = selectedPagesList.first() }) {
+                                Icon(Icons.Outlined.Palette, contentDescription = "纸张底色与底纹", tint = Color.White, modifier = Modifier.size(19.dp))
+                            }
+                        }
+                        IconButton(
+                            enabled = selectedPagesList.isNotEmpty(),
+                            onClick = {
+                                onDuplicatePages(selectedPagesList)
+                                onSetMultiSelect(false)
+                            }
+                        ) {
+                            Icon(
+                                Icons.Outlined.ContentCopy,
+                                contentDescription = "复制所选画页",
+                                tint = Color.White.copy(alpha = if (selectedPagesList.isNotEmpty()) 0.94f else 0.35f),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        if (allJournals.size > 1) {
+                            IconButton(
+                                enabled = selectedPagesList.isNotEmpty(),
+                                onClick = { movingPages = selectedPagesList }
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.DriveFileMove,
+                                    contentDescription = "移动到其他笔记本",
+                                    tint = Color.White.copy(alpha = if (selectedPagesList.isNotEmpty()) 0.94f else 0.35f),
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            enabled = selectedPagesList.isNotEmpty(),
+                            onClick = {
+                                onDeletePages(selectedPagesList)
+                                onSetMultiSelect(false)
+                            }
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除所选画页",
+                                tint = if (selectedPagesList.isNotEmpty()) Color(0xFFFF8C82) else Color.White.copy(alpha = 0.35f),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        IconButton(onClick = { onSetMultiSelect(false) }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "退出多选", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            }
+
+            if (isGridMode) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    WhiteActionCircleButton(
+                        icon = if (isMultiSelectMode) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                        contentDescription = if (isMultiSelectMode) "完成多选整理" else "多选整理画页",
+                        testTag = "grid_multiselect_button",
+                        onClick = { onSetMultiSelect(!isMultiSelectMode) }
+                    )
+                    WhiteActionCircleButton(
+                        icon = Icons.Outlined.Image,
+                        contentDescription = "导入照片新建画页",
+                        testTag = "grid_import_photo_button",
+                        onClick = {
+                            gridPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    )
+                    WhiteActionCircleButton(
+                        icon = Icons.Outlined.TextFields,
+                        contentDescription = "新建文字便签页",
+                        testTag = "grid_new_note_button",
+                        onClick = { showQuickNoteDialog = true }
+                    )
+                    WhiteActionCircleButton(
+                        icon = Icons.Rounded.Add,
+                        contentDescription = "新建空白画页",
+                        testTag = "pages_new_page_fab",
+                        onClick = { onCreatePageAfter(null) { } }
+                    )
+                }
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box {
+                        WhiteActionCircleButton(
+                            icon = Icons.Rounded.MoreHoriz,
+                            contentDescription = "当前画页更多操作",
+                            testTag = "pages_more_button",
+                            onClick = { if (focusedPage != null) showPageMenu = true }
+                        )
+                        if (focusedPage != null) {
+                            PageActionDropdown(
+                                expanded = showPageMenu,
+                                index = currentIdx,
+                                totalCount = pages.size,
+                                canMoveToOtherJournal = allJournals.size > 1,
+                                onDismiss = { showPageMenu = false },
+                                onEditPaper = { styleEditingPage = focusedPage },
+                                onDuplicate = { onDuplicatePage(focusedPage) },
+                                onMoveOrder = { delta ->
+                                    val target = (currentIdx + delta).coerceIn(0, pages.lastIndex)
+                                    onReorderPage(focusedPage.id, delta)
+                                    onScrollToFanPage(target)
+                                },
+                                onRequestCrossJournalMove = { movingPages = listOf(focusedPage) },
+                                onDelete = { onDeletePage(focusedPage) }
+                            )
+                        }
+                    }
+
+                    WhiteActionCircleButton(
+                        icon = Icons.Outlined.IosShare,
+                        contentDescription = "导出画页或整本 PDF",
+                        testTag = "pages_export_pdf_button",
+                        onClick = { showExportSheet = true }
+                    )
+
+                    WhiteActionCircleButton(
+                        icon = Icons.Outlined.ContentCopy,
+                        contentDescription = "复制当前画页",
+                        testTag = "pages_duplicate_button",
+                        onClick = {
+                            if (focusedPage != null) {
+                                onDuplicatePage(focusedPage)
+                                onScrollToFanPage(currentIdx + 1)
+                            }
+                        }
+                    )
+
+                    WhiteActionCircleButton(
+                        icon = Icons.Rounded.Add,
+                        contentDescription = "新建空白画页",
+                        testTag = "pages_new_page_fab",
+                        onClick = {
+                            onCreatePageAfter(currentIdx) {
+                                onScrollToFanPage(currentIdx + 1)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // QUICK NOTE CREATION DIALOG
+    if (showQuickNoteDialog) {
+        var noteText by remember { mutableStateOf("") }
+        var noteStyle by remember { mutableStateOf(NoteFontStyle.SERIF) }
+        AlertDialog(
+            onDismissRequest = { showQuickNoteDialog = false },
+            containerColor = StudioCardSurface,
+            title = { Text("新建文字便签页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = noteText,
+                        onValueChange = { noteText = it },
+                        placeholder = { Text("写下一段灵感、日程或诗句…") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("grid_quick_note_input")
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NoteFontStyle.entries.forEach { style ->
+                            val selected = noteStyle == style
+                            Surface(
+                                onClick = { noteStyle = style },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) InkCharcoal else Color.White,
+                                border = BorderStroke(1.dp, if (selected) InkCharcoal else StudioTrayBorder)
+                            ) {
+                                Text(
+                                    text = style.label,
+                                    color = if (selected) Color.White else InkCharcoal,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val content = noteText.trim().ifEmpty { "灵感速记" }
+                        showQuickNoteDialog = false
+                        onCreatePageWithNote(content, noteStyle)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                ) { Text("创建并打开") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuickNoteDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showSearchDialog) {
+        GlobalSearchDialog(
+            journals = allJournals,
+            allPages = allPages,
+            onDismiss = { showSearchDialog = false },
+            onSelectJournal = { jId ->
+                showSearchDialog = false
+                onOpenJournal(jId)
+            },
+            onSelectPage = { jId, pId ->
+                showSearchDialog = false
+                onOpenPageDirect(jId, pId)
+            }
+        )
+    }
+
+    if (showSettingsSheet) {
+        StudioSettingsSheet(
+            settings = settings,
+            onDismiss = { showSettingsSheet = false },
+            onTogglePalmRejection = onTogglePalmRejection,
+            onToggleRewind = onToggleRewind,
+            onToggleSmartShape = onToggleSmartShape,
+            onToggleBarrelEraser = onToggleBarrelEraser,
+            onSelectStylusPreset = onSelectStylusPreset,
+            onTriggerBackupExport = onTriggerBackupExport,
+            onTriggerBackupImport = onTriggerBackupImport,
+            onUploadWebDav = onUploadWebDav,
+            onDownloadWebDav = onDownloadWebDav
+        )
+    }
+
+    styleEditingPage?.let { editing ->
+        val content = remember(editing.id, editing.contentJson) {
+            parsePageContent(editing.contentJson)
+        }
+        val currentTemplate = PaperTemplate.entries.firstOrNull { it.name == editing.paperTemplate }
+            ?: PaperTemplate.PURE_WHITE
+        var applyWholeJournal by remember { mutableStateOf(false) }
+
+        ModalBottomSheet(
+            onDismissRequest = { styleEditingPage = null },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text("彩页底色与纸张底纹", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PageTintCatalog.swatches.forEach { (tintArgb, label) ->
+                        val selected = content.pageBackgroundArgb == tintArgb
+                        val previewColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(currentTemplate))
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(previewColor)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) TerracottaPrimary else StudioTrayBorder,
+                                        shape = CircleShape
+                                    )
+                                    .clickable {
+                                        onSetPageTint(editing.id, tintArgb)
+                                        styleEditingPage = null
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = label,
+                                        tint = if (tintArgb in listOf(0xFFC9262FL, 0xFF28A994L, 0xFFA282D8L, 0xFF4783C9L)) Color.White else InkCharcoal,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(label, style = MaterialTheme.typography.labelSmall, color = InkMuted)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("物理水彩纸纹颗粒", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                    Switch(
+                        checked = editing.paperGrainEnabled,
+                        onCheckedChange = { onToggleGrain(editing.id, it) }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("将底纹应用到整本笔记本", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                    Switch(
+                        checked = applyWholeJournal,
+                        onCheckedChange = {
+                            applyWholeJournal = it
+                            if (it) onApplyTemplate(editing.id, currentTemplate, true)
+                        }
+                    )
+                }
+
+                PaperTemplate.entries.chunked(2).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        rowItems.forEach { tmpl ->
+                            val selected = tmpl == currentTemplate
+                            Surface(
+                                onClick = {
+                                    onApplyTemplate(editing.id, tmpl, applyWholeJournal)
+                                    styleEditingPage = null
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
+                                border = BorderStroke(
+                                    width = if (selected) 2.dp else 1.dp,
+                                    color = if (selected) TerracottaPrimary else StudioTrayBorder
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(tmpl.label, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                                    Text(tmpl.description, style = MaterialTheme.typography.labelSmall, color = InkMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (movingPages.isNotEmpty()) {
+        val destinations = allJournals.filter { it.id != journal?.id }
+        AlertDialog(
+            onDismissRequest = { movingPages = emptyList() },
+            title = {
+                Text(if (movingPages.size == 1) "跨本移动画页" else "移动已选的 ${movingPages.size} 页")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("选择目标笔记本：", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                    destinations.forEach { dest ->
+                        Surface(
+                            onClick = {
+                                if (movingPages.size == 1) {
+                                    onMovePageToJournal(movingPages.first(), dest)
+                                } else {
+                                    onMovePagesToJournal(movingPages, dest)
+                                }
+                                movingPages = emptyList()
+                                onSetMultiSelect(false)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = dest.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = InkCharcoal,
+                                modifier = Modifier.padding(14.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { movingPages = emptyList() }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showExportSheet && journal != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            containerColor = StudioCardSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("导出与分享", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text("《${journal.title}》 · 共 ${pages.size} 页", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+
+                if (focusedPage != null) {
+                    Text("当前页高清图片（${focusedPage.title}）", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showExportSheet = false
+                                onExportPageImage(focusedPage, true, false)
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("导出 PNG") }
+                        OutlinedButton(
+                            onClick = {
+                                showExportSheet = false
+                                onExportPageImage(focusedPage, false, false)
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("导出 JPG") }
+                    }
+                }
+
+                Text("整本高清 PDF", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            showExportSheet = false
+                            onExportPdf(journal, false)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                    ) { Text("单页排版 PDF") }
+                    OutlinedButton(
+                        onClick = {
+                            showExportSheet = false
+                            onExportPdf(journal, true)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text("双页装订 PDF") }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Screenshot 1 Bottom-Left Action Button: Pure-white circle with 4 crisp dark dots in a 2x2 grid.
+ */
+@Composable
+private fun FourDotGridCircleButton(
+    contentDescription: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = Color.White,
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .size(48.dp)
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Button
+            }
+            .testTag(testTag)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.size(18.dp)) {
+                val r = size.minDimension * 0.16f
+                val c1 = size.minDimension * 0.28f
+                val c2 = size.minDimension * 0.72f
+                val dotColor = Color(0xFF1F2128)
+                drawCircle(dotColor, r, Offset(c1, c1))
+                drawCircle(dotColor, r, Offset(c2, c1))
+                drawCircle(dotColor, r, Offset(c1, c2))
+                drawCircle(dotColor, r, Offset(c2, c2))
+            }
+        }
+    }
+}
+
+/**
+ * Screenshot 1 Bottom-3rd Action Button: Pure-white circle with classic serif "T" glyph.
+ */
+@Composable
+private fun SerifTextCircleButton(
+    contentDescription: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = Color.White,
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .size(48.dp)
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Button
+            }
+            .testTag(testTag)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = "T",
+                fontFamily = FontFamily.Serif,
+                fontWeight = FontWeight.Medium,
+                fontSize = 21.sp,
+                color = Color(0xFF1F2128)
+            )
+        }
+    }
+}

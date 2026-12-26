@@ -1,0 +1,6 @@
+{
+  "name": "InkPaper",
+  "description": "Tactile creative sketching & visual journaling studio for Android featuring 3D notebooks, expressive natural-media brushes, physical color mixing bowl, gesture rewind, photo collage, and offline local-first archival.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

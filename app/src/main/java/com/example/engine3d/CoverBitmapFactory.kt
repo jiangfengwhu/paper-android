@@ -1,0 +1,592 @@
+package com.example.engine3d
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.res.ResourcesCompat
+import com.example.R
+import com.example.data.local.JournalEntity
+import com.example.data.model.BuiltInCover
+import com.example.data.model.CoverArtType
+import com.example.data.model.CoverCatalog
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Offscreen 1:1 Cover & Bookbinding Material Rasterizer for OpenGL ES 3.0 GPU Textures.
+ * Generates high-craft textures for:
+ * - All 5 showcase covers (2025 Red Apple, 2024 Meadow Lion, 2023 Diary, hello 2022 Tiger, 2021 Minimal)
+ * - Drawable covers, procedural linen cloths, and custom user photos
+ * - Stacked horizontal page-edge stripe texture for PaperBlockLeft / PaperBlockRight
+ * - Cream endpaper lining texture for inside FrontCover
+ */
+object CoverBitmapFactory {
+
+    fun renderJournalCover(
+        context: Context,
+        journal: JournalEntity,
+        width: Int = 512,
+        height: Int = 700
+    ): Bitmap {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val w = width.toFloat()
+        val h = height.toFloat()
+
+        val builtIn = CoverCatalog.findById(journal.coverValue)
+        val spineW = w * 0.095f
+        val panelLeft = spineW
+        val panelW = w - spineW
+
+        // 1. Clean Matte Cloth Spine Strip (no muddy multi-stop dark seam!)
+        val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = builtIn.spineColor.toArgb() }
+        canvas.drawRect(0f, 0f, spineW, h, spinePaint)
+        // Subtle tactile cloth sheen along the outer spine edge + fine debossed crease
+        val spineSheen = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, spineW, 0f,
+                intArrayOf(
+                    Color.argb(18, 255, 255, 255),
+                    Color.TRANSPARENT,
+                    Color.argb(26, 0, 0, 0)
+                ),
+                floatArrayOf(0f, 0.72f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, spineW, h, spineSheen)
+
+        // 2. Main Cover Panel Artwork
+        canvas.save()
+        canvas.translate(panelLeft, 0f)
+        canvas.clipRect(0f, 0f, panelW, h)
+
+        val customFile = if (journal.coverType == "CUSTOM_PHOTO") File(journal.coverValue) else null
+        when {
+            customFile != null && customFile.exists() -> {
+                val photo = runCatching { BitmapFactory.decodeFile(customFile.absolutePath) }.getOrNull()
+                if (photo != null) {
+                    drawCenterCropBitmap(canvas, photo, panelW, h)
+                    photo.recycle()
+                } else {
+                    drawProceduralCloth(canvas, builtIn, panelW, h)
+                }
+            }
+            builtIn.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2024_MEADOW -> draw2024Meadow(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2021_MINIMAL -> draw2021Minimal(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.DRAWABLE && builtIn.drawableRes != null -> {
+                val resBmp = runCatching { BitmapFactory.decodeResource(context.resources, builtIn.drawableRes) }.getOrNull()
+                if (resBmp != null) {
+                    drawCenterCropBitmap(canvas, resBmp, panelW, h)
+                    resBmp.recycle()
+                } else {
+                    drawProceduralCloth(canvas, builtIn, panelW, h)
+                }
+            }
+            else -> drawProceduralCloth(canvas, builtIn, panelW, h)
+        }
+
+        // Crisp subtle debossed hinge line right beside the cloth spine (Paper hardbound signature)
+        val hingeDark = Paint().apply {
+            color = Color.argb(38, 0, 0, 0)
+            strokeWidth = (w * 0.003f).coerceAtLeast(1.2f)
+        }
+        val hingeLight = Paint().apply {
+            color = Color.argb(54, 255, 255, 255)
+            strokeWidth = (w * 0.003f).coerceAtLeast(1.2f)
+        }
+        canvas.drawLine(0.8f, 0f, 0.8f, h, hingeDark)
+        canvas.drawLine(2.6f, 0f, 2.6f, h, hingeLight)
+        canvas.restore()
+
+        return bmp
+    }
+
+    /**
+     * Crisp layered paper-stack striations for thick recessed PaperBlock 3D fore-edges.
+     * Mapped across Z-depth via RoundedThickCardMesh rim UVs so stacked sheets catch light cleanly.
+     */
+    fun createPaperBlockEdgeBitmap(size: Int = 256): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.parseColor("#F5F3EE"))
+        val linePaint = Paint().apply { strokeWidth = 1.4f }
+        for (i in 0 until size step 4) {
+            linePaint.color = when {
+                i % 16 == 0 -> Color.argb(58, 128, 126, 122)
+                i % 8 == 0 -> Color.argb(34, 152, 150, 146)
+                else -> Color.argb(20, 175, 173, 170)
+            }
+            canvas.drawLine(i.toFloat(), 0f, i.toFloat(), size.toFloat(), linePaint)
+        }
+        // Subtle ambient occlusion near the front & back covers (x near 0 and size)
+        val edgeAo = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, size.toFloat(), 0f,
+                intArrayOf(
+                    Color.argb(46, 70, 72, 82),
+                    Color.TRANSPARENT,
+                    Color.TRANSPARENT,
+                    Color.argb(46, 70, 72, 82)
+                ),
+                floatArrayOf(0f, 0.14f, 0.86f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), edgeAo)
+        return bmp
+    }
+
+    /**
+     * Warm cotton cream endpaper texture shown on the interior side of FrontCover when open.
+     */
+    fun createEndpaperBitmap(size: Int = 256): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.parseColor("#F5F2EA"))
+        val paint = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, size.toFloat(), 0f,
+                intArrayOf(Color.argb(34, 0, 0, 0), Color.TRANSPARENT, Color.argb(22, 255, 255, 255)),
+                floatArrayOf(0f, 0.18f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), paint)
+        return bmp
+    }
+
+    /**
+     * Neutral solid white 4x4 fallback texture.
+     */
+    fun createSolidColorBitmap(colorInt: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(colorInt)
+        return bmp
+    }
+
+    /**
+     * Screenshot 3: High-DPI anti-aliased dark-translucent circular sliders badge rendered directly
+     * inside OpenGL on the focused book's FrontCover transform (0-frame lag, 0.0px jitter!).
+     */
+    fun createCoverBadgeBitmap(size: Int = 160): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val cx = size * 0.5f
+        val cy = size * 0.5f
+        val radius = size * 0.44f
+
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        // Translucent charcoal frosted circle
+        p.style = Paint.Style.FILL
+        p.color = Color.argb(176, 26, 28, 38)
+        canvas.drawCircle(cx, cy, radius, p)
+
+        // Subtle crisp white rim highlight
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = size * 0.018f
+        p.color = Color.argb(56, 255, 255, 255)
+        canvas.drawCircle(cx, cy, radius - size * 0.01f, p)
+
+        // Two horizontal slider tracks with hollow-centered white knobs (1:1 Screenshot 3 Tune icon)
+        val lineLeft = size * 0.29f
+        val lineRight = size * 0.71f
+        val topY = size * 0.415f
+        val botY = size * 0.585f
+        val trackStroke = size * 0.044f
+        val knobR = size * 0.068f
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = trackStroke
+        p.strokeCap = Paint.Cap.ROUND
+        p.color = Color.argb(245, 255, 255, 255)
+        canvas.drawLine(lineLeft, topY, lineRight, topY, p)
+        canvas.drawLine(lineLeft, botY, lineRight, botY, p)
+
+        // Top slider knob on right-center; bottom slider knob on left-center
+        val knob1X = size * 0.58f
+        val knob2X = size * 0.42f
+        p.style = Paint.Style.FILL
+        p.color = Color.argb(215, 28, 30, 40)
+        canvas.drawCircle(knob1X, topY, knobR, p)
+        canvas.drawCircle(knob2X, botY, knobR, p)
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = trackStroke * 0.95f
+        p.color = Color.argb(248, 255, 255, 255)
+        canvas.drawCircle(knob1X, topY, knobR, p)
+        canvas.drawCircle(knob2X, botY, knobR, p)
+
+        return bmp
+    }
+
+    private fun drawCenterCropBitmap(canvas: Canvas, src: Bitmap, dstW: Float, dstH: Float) {
+        val scale = maxOf(dstW / src.width.toFloat(), dstH / src.height.toFloat())
+        val drawW = src.width * scale
+        val drawH = src.height * scale
+        val dx = (dstW - drawW) * 0.5f
+        val dy = (dstH - drawH) * 0.5f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(src, Rect(0, 0, src.width, src.height), RectF(dx, dy, dx + drawW, dy + drawH), paint)
+    }
+
+    /**
+     * Screenshot 3 Center Hero Cover: Bauhaus Multicolor Geometric Mosaic on Dark Teal Spine.
+     */
+    private fun draw2025Apple(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+        val cRed = Color.parseColor("#F04E4E")
+        val cCoral = Color.parseColor("#F37E82")
+        val cMint = Color.parseColor("#63C7C4")
+        val cTealDark = Color.parseColor("#1D3944")
+        val cYellow = Color.parseColor("#F8CA5D")
+        val cCream = Color.parseColor("#F6ECD7")
+
+        val cols = 3
+        val rows = 5
+        val cw = w / cols.toFloat()
+        val ch = h / rows.toFloat()
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun cellRect(c: Int, r: Int) = RectF(c * cw, r * ch, (c + 1) * cw + 0.8f, (r + 1) * ch + 0.8f)
+
+        fun drawTri(x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float, color: Int) {
+            p.color = color
+            val path = Path().apply {
+                moveTo(x0, y0)
+                lineTo(x1, y1)
+                lineTo(x2, y2)
+                close()
+            }
+            canvas.drawPath(path, p)
+        }
+
+        // Row 0: [Yellow/Red diagonal] [Hourglass Mint/Navy] [Red with Cream Ring]
+        var r0c0 = cellRect(0, 0)
+        p.color = cYellow; canvas.drawRect(r0c0, p)
+        drawTri(r0c0.left, r0c0.top, r0c0.right, r0c0.top, r0c0.left, r0c0.bottom, cRed)
+
+        var r0c1 = cellRect(1, 0)
+        p.color = cMint; canvas.drawRect(r0c1, p)
+        drawTri(r0c1.left, r0c1.top, r0c1.right, r0c1.top, r0c1.centerX(), r0c1.centerY(), cTealDark)
+        drawTri(r0c1.left, r0c1.bottom, r0c1.right, r0c1.bottom, r0c1.centerX(), r0c1.centerY(), cTealDark)
+
+        var r0c2 = cellRect(2, 0)
+        p.color = cRed; canvas.drawRect(r0c2, p)
+        p.color = cCream; canvas.drawCircle(r0c2.centerX(), r0c2.centerY(), cw * 0.34f, p)
+        p.color = cRed; canvas.drawCircle(r0c2.centerX(), r0c2.centerY(), cw * 0.16f, p)
+
+        // Row 1: [Cream w/ Mint Block] [Coral w/ 4 Red Dots] [Mint w/ Cream Triangle]
+        val r1c0 = cellRect(0, 1)
+        p.color = cCream; canvas.drawRect(r1c0, p)
+        p.color = cMint; canvas.drawRect(r1c0.left, r1c0.top + ch * 0.25f, r1c0.left + cw * 0.45f, r1c0.bottom - ch * 0.25f, p)
+
+        val r1c1 = cellRect(1, 1)
+        p.color = cCoral; canvas.drawRect(r1c1, p)
+        p.color = cRed
+        val dOff = cw * 0.17f
+        canvas.drawCircle(r1c1.centerX() - dOff, r1c1.centerY() - dOff, cw * 0.11f, p)
+        canvas.drawCircle(r1c1.centerX() + dOff, r1c1.centerY() - dOff, cw * 0.11f, p)
+        canvas.drawCircle(r1c1.centerX() - dOff, r1c1.centerY() + dOff, cw * 0.11f, p)
+        canvas.drawCircle(r1c1.centerX() + dOff, r1c1.centerY() + dOff, cw * 0.11f, p)
+
+        val r1c2 = cellRect(2, 1)
+        p.color = cMint; canvas.drawRect(r1c2, p)
+        drawTri(r1c2.left, r1c2.bottom, r1c2.right, r1c2.bottom, r1c2.centerX(), r1c2.centerY() - ch * 0.04f, cCream)
+
+        // Row 2: [Navy solid + corner] [Red w/ Yellow Dot] [Mint/Navy split + Yellow right tri]
+        val r2c0 = cellRect(0, 2)
+        p.color = cTealDark; canvas.drawRect(r2c0, p)
+
+        val r2c1 = cellRect(1, 2)
+        p.color = cRed; canvas.drawRect(r2c1, p)
+        p.color = cYellow; canvas.drawCircle(r2c1.centerX(), r2c1.centerY(), cw * 0.15f, p)
+
+        val r2c2 = cellRect(2, 2)
+        p.color = cMint; canvas.drawRect(r2c2, p)
+        drawTri(r2c2.left, r2c2.top, r2c2.right, r2c2.top, r2c2.right, r2c2.bottom, cTealDark)
+        drawTri(r2c2.right, r2c2.top + ch * 0.25f, r2c2.right, r2c2.bottom - ch * 0.15f, r2c2.centerX() + cw * 0.10f, r2c2.centerY(), cYellow)
+
+        // Row 3: [Mint w/ Cream square] [Coral w/ Cream top tri] [Yellow w/ Navy Ring]
+        val r3c0 = cellRect(0, 3)
+        p.color = cMint; canvas.drawRect(r3c0, p)
+        p.color = cCream; canvas.drawRect(r3c0.left, r3c0.top + ch * 0.28f, r3c0.left + cw * 0.48f, r3c0.bottom - ch * 0.28f, p)
+
+        val r3c1 = cellRect(1, 3)
+        p.color = cCoral; canvas.drawRect(r3c1, p)
+        drawTri(r3c1.left, r3c1.top, r3c1.right, r3c1.top, r3c1.centerX(), r3c1.centerY() + ch * 0.06f, cCream)
+
+        val r3c2 = cellRect(2, 3)
+        p.color = cYellow; canvas.drawRect(r3c2, p)
+        p.color = cTealDark; canvas.drawCircle(r3c2.centerX(), r3c2.centerY(), cw * 0.28f, p)
+        p.color = cYellow; canvas.drawCircle(r3c2.centerX(), r3c2.centerY(), cw * 0.11f, p)
+
+        // Row 4: [Red solid] [Navy w/ 9 Mint Dots] [Mint/Red Diagonal]
+        val r4c0 = cellRect(0, 4)
+        p.color = cRed; canvas.drawRect(r4c0, p)
+
+        val r4c1 = cellRect(1, 4)
+        p.color = cTealDark; canvas.drawRect(r4c1, p)
+        p.color = cMint
+        val step = cw * 0.21f
+        for (gx in -1..1) {
+            for (gy in -1..1) {
+                canvas.drawCircle(r4c1.centerX() + gx * step, r4c1.centerY() + gy * step, cw * 0.068f, p)
+            }
+        }
+
+        val r4c2 = cellRect(2, 4)
+        p.color = cMint; canvas.drawRect(r4c2, p)
+        drawTri(r4c2.right, r4c2.top, r4c2.right, r4c2.bottom, r4c2.left, r4c2.bottom, cRed)
+    }
+
+    /**
+     * Screenshot 3 Left Cover: Warm Golden Botanical Pears & Leaves on Sage Green Spine.
+     */
+    private fun draw2024Meadow(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+        canvas.drawColor(Color.parseColor("#F5BD2E"))
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun drawPear(cx: Float, cy: Float, scale: Float, angleDeg: Float) {
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(angleDeg)
+            val pear = Path().apply {
+                moveTo(0f, -scale * 0.78f)
+                cubicTo(scale * 0.24f, -scale * 0.72f, scale * 0.34f, -scale * 0.25f, scale * 0.52f, scale * 0.14f)
+                cubicTo(scale * 0.65f, scale * 0.48f, scale * 0.38f, scale * 0.78f, 0f, scale * 0.78f)
+                cubicTo(-scale * 0.38f, scale * 0.78f, -scale * 0.65f, scale * 0.48f, -scale * 0.52f, scale * 0.14f)
+                cubicTo(-scale * 0.34f, -scale * 0.25f, -scale * 0.24f, -scale * 0.72f, 0f, -scale * 0.78f)
+                close()
+            }
+            p.style = Paint.Style.FILL
+            p.color = Color.parseColor("#EE8624")
+            canvas.drawPath(pear, p)
+            // Tiny dark stem
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = scale * 0.06f
+            p.strokeCap = Paint.Cap.ROUND
+            p.color = Color.parseColor("#2B4930")
+            canvas.drawLine(0f, -scale * 0.76f, scale * 0.08f, -scale * 0.96f, p)
+            p.style = Paint.Style.FILL
+            canvas.restore()
+        }
+
+        fun drawFernBranch(x0: Float, y0: Float, len: Float, angleDeg: Float) {
+            canvas.save()
+            canvas.translate(x0, y0)
+            canvas.rotate(angleDeg)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = w * 0.008f
+            p.strokeCap = Paint.Cap.ROUND
+            p.color = Color.parseColor("#21472E")
+            canvas.drawLine(0f, 0f, 0f, -len, p)
+            val pairs = 6
+            for (i in 1..pairs) {
+                val fy = -len * (i.toFloat() / (pairs + 0.5f))
+                val lw = len * 0.22f * (1f - i * 0.07f)
+                canvas.drawLine(0f, fy, -lw, fy - lw * 0.45f, p)
+                canvas.drawLine(0f, fy, lw, fy - lw * 0.45f, p)
+            }
+            p.style = Paint.Style.FILL
+            canvas.restore()
+        }
+
+        fun drawCreamBerry(cx: Float, cy: Float, r: Float) {
+            p.style = Paint.Style.FILL
+            p.color = Color.parseColor("#FBF4DF")
+            canvas.drawCircle(cx, cy, r, p)
+            p.color = Color.parseColor("#3E3828")
+            canvas.drawCircle(cx - r * 0.32f, cy - r * 0.22f, r * 0.11f, p)
+            canvas.drawCircle(cx + r * 0.25f, cy - r * 0.10f, r * 0.10f, p)
+            canvas.drawCircle(cx - r * 0.08f, cy + r * 0.30f, r * 0.11f, p)
+        }
+
+        fun drawLeafBlob(cx: Float, cy: Float, rx: Float, ry: Float, angleDeg: Float, colorHex: String) {
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(angleDeg)
+            p.style = Paint.Style.FILL
+            p.color = Color.parseColor(colorHex)
+            canvas.drawOval(RectF(-rx, -ry, rx, ry), p)
+            canvas.restore()
+        }
+
+        // Scattered warm pears
+        drawPear(w * 0.25f, h * 0.24f, w * 0.15f, 38f)
+        drawPear(w * 0.86f, h * 0.65f, w * 0.16f, -32f)
+        drawPear(w * 0.20f, h * 0.77f, w * 0.15f, -40f)
+        drawPear(w * 0.61f, h * 0.90f, w * 0.14f, 6f)
+
+        // Botanical fern stems
+        drawFernBranch(w * 0.76f, h * 0.37f, h * 0.21f, -22f)
+        drawFernBranch(w * 0.94f, h * 0.14f, h * 0.16f, -64f)
+        drawFernBranch(w * 0.15f, h * 0.56f, h * 0.17f, 24f)
+        drawFernBranch(w * 0.50f, h * 0.85f, h * 0.13f, 8f)
+        drawFernBranch(w * 0.82f, h * 0.92f, h * 0.14f, -18f)
+
+        // Olive & crimson leaf accents
+        drawLeafBlob(w * 0.18f, h * 0.13f, w * 0.08f, w * 0.032f, -24f, "#DE4728")
+        drawLeafBlob(w * 0.64f, h * 0.13f, w * 0.075f, w * 0.030f, 18f, "#DE4728")
+        drawLeafBlob(w * 0.30f, h * 0.46f, w * 0.08f, w * 0.036f, -35f, "#5C7536")
+        drawLeafBlob(w * 0.69f, h * 0.51f, w * 0.085f, w * 0.038f, -16f, "#5C7536")
+        drawLeafBlob(w * 0.42f, h * 0.73f, w * 0.08f, w * 0.036f, 42f, "#5C7536")
+        drawLeafBlob(w * 0.37f, h * 0.82f, w * 0.07f, w * 0.028f, 62f, "#DE4728")
+
+        // Dotted cream berries
+        drawCreamBerry(w * 0.34f, h * 0.10f, w * 0.062f)
+        drawCreamBerry(w * 0.88f, h * 0.47f, w * 0.068f)
+        drawCreamBerry(w * 0.28f, h * 0.69f, w * 0.062f)
+        drawCreamBerry(w * 0.56f, h * 0.46f, w * 0.056f)
+
+        // Small coral red berry clusters
+        p.color = Color.parseColor("#E04926")
+        val clusterPoints = listOf(
+            0.40f to 0.34f, 0.44f to 0.32f, 0.42f to 0.37f,
+            0.54f to 0.59f, 0.58f to 0.57f, 0.56f to 0.62f,
+            0.16f to 0.90f, 0.20f to 0.88f, 0.22f to 0.92f
+        )
+        clusterPoints.forEach { (bx, by) ->
+            canvas.drawCircle(w * bx, h * by, w * 0.018f, p)
+        }
+    }
+
+    /**
+     * Screenshot 3 Right-1 Cover: Minimal Sunny Mustard Yellow Cloth Hardcover.
+     */
+    private fun draw2023Diary(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+        val bg = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, w, h,
+                Color.parseColor("#F5BF2B"),
+                Color.parseColor("#EBAD1D"),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, bg)
+        // Ultra-fine matte cloth weave texture
+        val weave = Paint().apply { color = Color.argb(11, 255, 255, 255); strokeWidth = 1.2f }
+        var y = 0f
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, weave)
+            y += 9f
+        }
+    }
+
+    /**
+     * Screenshot 3 Right-2 Cover: Rich Vermilion Terracotta Cloth Hardcover.
+     */
+    private fun draw2022Tiger(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+        val bg = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, w, h,
+                Color.parseColor("#DF4A2B"),
+                Color.parseColor("#D13F23"),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, bg)
+        val weave = Paint().apply { color = Color.argb(12, 255, 255, 255); strokeWidth = 1.2f }
+        var y = 0f
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, weave)
+            y += 9f
+        }
+    }
+
+    /**
+     * Screenshot 1 Hero Cover: Warm Cream Hardcover with Hand-Drawn Blue Ink Frame & Walking Character.
+     */
+    private fun draw2021Minimal(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+        canvas.drawColor(Color.parseColor("#ECEAE4"))
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        // Painterly cobalt-blue rectangle panel in center
+        val frameRect = RectF(w * 0.14f, h * 0.14f, w * 0.86f, h * 0.82f)
+        p.color = Color.parseColor("#1D72B4")
+        canvas.drawRoundRect(frameRect, w * 0.08f, w * 0.06f, p)
+
+        // Loose light-blue sketchy scribble loops inside blue panel
+        p.style = Paint.Style.STROKE
+        p.color = Color.argb(64, 154, 212, 245)
+        p.strokeWidth = w * 0.008f
+        canvas.drawCircle(w * 0.34f, h * 0.32f, w * 0.14f, p)
+        canvas.drawCircle(w * 0.66f, h * 0.36f, w * 0.13f, p)
+        canvas.drawCircle(w * 0.42f, h * 0.64f, w * 0.16f, p)
+
+        // Hand-drawn slightly organic ink border around blue panel
+        p.color = Color.parseColor("#181A1E")
+        p.strokeWidth = w * 0.011f
+        p.strokeCap = Paint.Cap.ROUND
+        p.strokeJoin = Paint.Join.ROUND
+        canvas.drawRoundRect(
+            RectF(frameRect.left - w * 0.01f, frameRect.top + h * 0.005f, frameRect.right + w * 0.006f, frameRect.bottom - h * 0.006f),
+            w * 0.07f, w * 0.055f, p
+        )
+
+        // Large warm-white moon/balloon circle behind walking figure
+        p.style = Paint.Style.FILL
+        p.color = Color.parseColor("#E3E8EC")
+        canvas.drawCircle(w * 0.51f, h * 0.42f, w * 0.24f, p)
+        p.style = Paint.Style.STROKE
+        p.color = Color.parseColor("#181A1E")
+        p.strokeWidth = w * 0.016f
+        canvas.drawCircle(w * 0.51f, h * 0.42f, w * 0.24f, p)
+
+        // Minimal whimsical white walking character in crisp black ink
+        val figBody = Path().apply {
+            moveTo(w * 0.44f, h * 0.55f)
+            lineTo(w * 0.57f, h * 0.55f)
+            lineTo(w * 0.58f, h * 0.67f)
+            lineTo(w * 0.64f, h * 0.72f)
+            lineTo(w * 0.59f, h * 0.75f)
+            lineTo(w * 0.51f, h * 0.69f)
+            lineTo(w * 0.46f, h * 0.76f)
+            lineTo(w * 0.41f, h * 0.74f)
+            lineTo(w * 0.44f, h * 0.65f)
+            close()
+        }
+        p.style = Paint.Style.FILL
+        p.color = Color.parseColor("#E8ECEF")
+        canvas.drawPath(figBody, p)
+        canvas.drawCircle(w * 0.51f, h * 0.50f, w * 0.095f, p)
+
+        p.style = Paint.Style.STROKE
+        p.color = Color.parseColor("#181A1E")
+        p.strokeWidth = w * 0.015f
+        canvas.drawPath(figBody, p)
+        canvas.drawCircle(w * 0.51f, h * 0.50f, w * 0.095f, p)
+    }
+
+    private fun drawProceduralCloth(canvas: Canvas, builtIn: BuiltInCover, w: Float, h: Float) {
+        val bg = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, w, h,
+                builtIn.primaryColor.toArgb(),
+                builtIn.secondaryColor.toArgb(),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, bg)
+        val linePaint = Paint().apply { color = Color.argb(14, 255, 255, 255); strokeWidth = 1.4f }
+        var y = 0f
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, linePaint)
+            y += 10f
+        }
+    }
+}
