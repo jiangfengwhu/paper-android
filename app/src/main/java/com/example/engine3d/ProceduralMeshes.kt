@@ -682,9 +682,10 @@ class DynamicCurlPageMesh(
         thetaRad: Float,
         angularVel: Float,
         curlWeight: Float,
-        touchBiasY: Float = 0f
+        touchBiasY: Float = 0f,
+        cardstockMode: Boolean = false
     ) {
-        computeGeometry(leafWidth, leafHeight, thetaRad, angularVel, curlWeight, touchBiasY)
+        computeGeometry(leafWidth, leafHeight, thetaRad, angularVel, curlWeight, touchBiasY, cardstockMode)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, vertexFloats.size * 4, vertexBuffer)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
@@ -696,18 +697,23 @@ class DynamicCurlPageMesh(
         thetaRad: Float,
         angularVel: Float,
         curlWeight: Float,
-        touchBiasY: Float
+        touchBiasY: Float,
+        cardstockMode: Boolean = false
     ) {
         val du = 1f / cols
         val segLen = leafWidth * du
-        val kDrag = 0.040f * curlWeight
-        val kArch = 0.42f * curlWeight
+        val kDrag = (if (cardstockMode) 0.026f else 0.040f) * curlWeight
+        val kArch = (if (cardstockMode) 0.28f else 0.42f) * curlWeight
+        // Gentle elastic cardstock S-bow across u so the leaf never collapses into a 1D 90° vertical razor edge at midpoint
+        val kFlex = (if (cardstockMode) 0.30f else 0f) * curlWeight
         val clampedOmega = angularVel.coerceIn(-7.0f, 7.0f)
         val clampedBiasY = touchBiasY.coerceIn(-1f, 1f)
         val piF = PI.toFloat()
         val sinTheta = sin(thetaRad)
-        // Resting gutter arch blends smoothly out near 90° and back in at 0° / 180° to match CurvedSpreadLeafMesh!
+        // Resting gutter arch blends smoothly out near 90° and back in at 0° / 180°
         val restArchWeight = (1f - sinTheta) * curlWeight
+        // Subtle 2.6° backward V-dihedral at rest (matching resting concertina leaves seamlessly at theta=0 and theta=PI)
+        val restDihedralSlope = if (cardstockMode) -0.045f * (1f - sinTheta) else 0f
 
         var idx = 0
         for (r in 0..rows) {
@@ -715,7 +721,7 @@ class DynamicCurlPageMesh(
             val y = (0.5f - v) * leafHeight
             // Smooth cubic corner-lead distribution across 12 vertical rows so images/text curve with ZERO kinks!
             val vCentered = v - 0.5f
-            val rowCornerLead = clampedBiasY * (vCentered * 0.30f + vCentered * vCentered * vCentered * 0.24f) * sinTheta * curlWeight
+            val rowCornerLead = clampedBiasY * (vCentered * 0.24f + vCentered * vCentered * vCentered * 0.18f) * sinTheta * curlWeight
 
             // Integrate curve per row from spine (u = 0) outward to outer edge (u = 1) preserving paper arc length!
             colX[0] = 0f
@@ -726,11 +732,13 @@ class DynamicCurlPageMesh(
             for (c in 0..cols) {
                 val u = c * du
                 val cornerTerm = rowCornerLead * u * u
+                val flexTerm = kFlex * sinTheta * (u - 0.5f)
                 val localTheta = (
                     thetaRad +
                         cornerTerm -
                         kDrag * clampedOmega * u * u -
-                        kArch * sinTheta * u * (1f - u)
+                        kArch * sinTheta * u * (1f - u) -
+                        flexTerm
                     ).coerceIn(0f, piF)
                 val tx = cos(localTheta)
                 val tz = sin(localTheta)
@@ -738,11 +746,15 @@ class DynamicCurlPageMesh(
                     curX += tx * segLen
                     curZ += tz * segLen
                 }
-                // Match resting CurvedSpreadLeafMesh spine arch + tiny +0.008 lift so turning leaf stays cleanly above static leaf!
-                val gutterArch = sin(u * piF).coerceAtLeast(0f) * (1f - u * 0.45f) * 0.055f * restArchWeight
-                val clearance = (0.006f + 0.010f * sinTheta) * sin(u * piF * 0.5f)
+                val gutterArch = if (cardstockMode) {
+                    sin(u * piF).coerceAtLeast(0f) * (1f - u * 0.5f) * 0.022f * restArchWeight
+                } else {
+                    sin(u * piF).coerceAtLeast(0f) * (1f - u * 0.45f) * 0.055f * restArchWeight
+                }
+                val dihedralZ = restDihedralSlope * u * leafWidth
+                val clearance = (0.008f + 0.014f * sinTheta) * sin(u * piF * 0.5f)
                 colX[c] = curX
-                colZ[c] = curZ + gutterArch + clearance
+                colZ[c] = curZ + gutterArch + dihedralZ + clearance
             }
 
             // Smooth analytical normals from finite difference along integrated paper curve

@@ -276,4 +276,161 @@ class Unified3DSceneControllerTest {
             prevX = curX
         }
     }
+
+    @Test
+    fun `book open and close animations follow 650-850ms weighted curve without mode flicker`() {
+        val controller = createController()
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        // Verify bookOpenCurve is smooth, monotonic, and bounded in [0, 1]
+        assertEquals(0f, Math3D.bookOpenCurve(0f), 1e-4f)
+        assertEquals(1f, Math3D.bookOpenCurve(1f), 1e-4f)
+        var prevCurve = -1f
+        for (i in 0..40) {
+            val v = Math3D.bookOpenCurve(i / 40f)
+            assertTrue("bookOpenCurve should be in [0, 1]", v in 0f..1f)
+            assertTrue("bookOpenCurve should be monotonic", v >= prevCurve - 1e-5f)
+            prevCurve = v
+        }
+
+        // Verify open duration lies within [650ms, 850ms] and does not snap early or flicker mode
+        assertTrue(
+            "Book open duration should be in 650ms..850ms",
+            Unified3DSceneController.BOOK_OPEN_DURATION_SEC in 0.65f..0.85f
+        )
+        assertTrue(
+            "Book close duration should be in 650ms..850ms",
+            Unified3DSceneController.BOOK_CLOSE_DURATION_SEC in 0.65f..0.85f
+        )
+
+        controller.openJournal("j-0", preferGrid = true)
+        var prevOpen = controller.bookOpenSpring.value
+        var elapsedSec = 0f
+        var settledAtSec = -1f
+        val dt = 1f / 60f
+        repeat(80) {
+            val moving = controller.stepPhysics(dt)
+            elapsedSec += dt
+            val cur = controller.bookOpenSpring.value
+            assertTrue("openProgress must increase monotonically while opening", cur >= prevOpen - 1e-5f)
+            assertEquals("Mode must remain GRID throughout open transition (no intermediate spread mode flicker)", SceneMode.GRID, controller.mode)
+            assertEquals("gridFanSpring must stay locked at 1f when opening directly to Grid", 1f, controller.gridFanSpring.value, 1e-4f)
+            prevOpen = cur
+            if (!moving && settledAtSec < 0f && cur >= 0.999f) {
+                settledAtSec = elapsedSec
+            }
+        }
+        assertTrue("Book open should still be smoothly animating at 200ms", settledAtSec >= 0.65f)
+        assertTrue("Book open should settle within 900ms (actual=$settledAtSec)", settledAtSec <= 0.90f)
+        assertEquals(1f, controller.bookOpenSpring.value, 1e-4f)
+
+        // Verify symmetric unhurried close back to Shelf
+        controller.backToShelf()
+        var prevClose = controller.bookOpenSpring.value
+        var closeElapsed = 0f
+        var closeSettledAt = -1f
+        repeat(80) {
+            val moving = controller.stepPhysics(dt)
+            closeElapsed += dt
+            val cur = controller.bookOpenSpring.value
+            assertTrue("openProgress must decrease monotonically while closing", cur <= prevClose + 1e-5f)
+            assertEquals("Mode must remain SHELF throughout close transition", SceneMode.SHELF, controller.mode)
+            prevClose = cur
+            if (!moving && closeSettledAt < 0f && cur <= 0.001f) {
+                closeSettledAt = closeElapsed
+            }
+        }
+        assertTrue("Book close should take at least 650ms (actual=$closeSettledAt)", closeSettledAt >= 0.65f)
+        assertTrue("Book close should settle within 860ms (actual=$closeSettledAt)", closeSettledAt <= 0.86f)
+        assertEquals(0f, controller.bookOpenSpring.value, 1e-4f)
+    }
+
+    @Test
+    fun `landscape concertina fills safe viewport boldly and keeps raycast hit testing aligned`() {
+        var alignedPageId: String? = null
+        val controller = createController(
+            onCanvasAligned = { _, pageId -> alignedPageId = pageId }
+        )
+        val pages10 = samplePages("j-0", 10)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages10,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 10)
+        )
+
+        // Landscape viewport (e.g. 2400x1080) with compact landscape accordion HUD ratios
+        controller.setViewport(2400, 1080)
+        controller.setSafeAreaRatios(topRatio = 0.12f, bottomRatio = 0.15f)
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        val (visW, visH) = controller.visibleWorldSizeAtZ0()
+        val fm = controller.computeFanSpreadMetrics()
+        val topSafeY = visH * (0.5f - controller.safeTopRatio)
+        val bottomSafeY = visH * (-0.5f + controller.safeBottomRatio)
+        val safeH = topSafeY - bottomSafeY
+
+        // Spread should fill the landscape safe height boldly without colliding with top or bottom HUDs
+        assertTrue("Landscape spread height (${fm.spreadH}) should fill >= 85% of safeH ($safeH)", fm.spreadH >= safeH * 0.85f)
+        assertTrue("Top edge of spread must stay below topSafeY", fm.centerY + fm.spreadH * 0.5f <= topSafeY + 1e-3f)
+        assertTrue("Bottom edge of spread must stay above bottomSafeY", fm.centerY - fm.spreadH * 0.5f >= bottomSafeY - 1e-3f)
+
+        // Wider concertina wing step in landscape vs portrait
+        val landscapeWingRatio = controller.computeFanWingStepX(fm.leafW) / fm.leafW
+        assertTrue("Landscape wing step ratio ($landscapeWingRatio) should exceed 0.125", landscapeWingRatio >= 0.125f)
+
+        // Tap right wing in landscape -> flips to page 1
+        controller.onSingleTap(screenX = 2400f * 0.78f, screenY = 1080f * 0.50f)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(1f, controller.fanPageSpring.target, 0.01f)
+
+        // Tap left wing in landscape (at page 1, silhouette shifts slightly left so left wing sits around 0.14*W) -> flips back to page 0
+        controller.onSingleTap(screenX = 2400f * 0.14f, screenY = 1080f * 0.50f)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.fanPageSpring.target, 0.01f)
+
+        // Tap center spread in landscape -> enters Canvas for page 0
+        controller.onSingleTap(screenX = 2400f * 0.50f, screenY = 1080f * 0.50f)
+        settlePhysics(controller)
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertEquals("j-0-p-0", alignedPageId)
+    }
+
+    @Test
+    fun `grid to book and shelf transitions enforce strict non-overlapping Z layers`() {
+        val controller = createController()
+        controller.setViewport(2400, 1080)
+
+        // Mid-transition Grid <-> Concertina (gfEase = 0.5f): every deltaFromFocus in -4..+4 must have a strictly distinct Z plane
+        val gfZValues = (-4..4).map { delta ->
+            val fanZ = if (delta == 0) -0.002f else (-0.082f - (abs(delta) - 1) * 0.072f)
+            delta to controller.computeGridFanLayerZ(deltaFromFocus = delta, fanTargetZ = fanZ, gridZ = 0f, gfEase = 0.5f)
+        }
+        val focusZ = gfZValues.first { it.first == 0 }.second
+        for ((delta, z) in gfZValues) {
+            if (delta != 0) {
+                assertTrue("Focused card Z ($focusZ) must fly strictly above wing delta=$delta Z ($z)", focusZ > z + 0.02f)
+            }
+        }
+        // Symmetric opposite wings (+k vs -k) must NOT share the same Z plane at mid-transition
+        for (k in 1..4) {
+            val posZ = gfZValues.first { it.first == k }.second
+            val negZ = gfZValues.first { it.first == -k }.second
+            assertTrue("Opposite wings +$k ($posZ) and -$k ($negZ) must have distinct Z layers", abs(posZ - negZ) > 0.01f)
+        }
+
+        // Mid-transition Shelf -> Grid Card Dealing (dealPosT = 0.5f): Z must be strictly decreasing with card index
+        val dealZValues = (0 until 10).map { idx ->
+            controller.computeDealLayerZ(index = idx, bookOriginZ = 0.45f, targetZ = 0f, dealPosT = 0.5f)
+        }
+        for (i in 0 until dealZValues.lastIndex) {
+            assertTrue(
+                "Card $i Z (${dealZValues[i]}) must stay strictly above card ${i + 1} Z (${dealZValues[i + 1]})",
+                dealZValues[i] > dealZValues[i + 1] + 0.01f
+            )
+        }
+    }
 }

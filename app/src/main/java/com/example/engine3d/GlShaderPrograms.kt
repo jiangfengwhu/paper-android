@@ -324,13 +324,13 @@ class GlShaderPrograms {
                 if (uWingShadow > 0.001) {
                     // outerDist = 0 at the visible outer edge of the wing, increasing inward toward the overlapping card
                     float outerDist = (uLeftRoundFactor > 1.5) ? vUv.x : (1.0 - vUv.x);
-                    // Exposed strip is roughly outerDist in [0.0..0.14]; shadow deepens inward under the front card
-                    float contactShadow = smoothstep(0.015, 0.145, outerDist);
-                    float wingAo = 1.0 - contactShadow * (0.28 * clamp(uWingShadow, 0.0, 1.2));
+                    // Exposed strip is roughly outerDist in [0.0..0.18]; shadow deepens softly inward under the front card
+                    float contactShadow = smoothstep(0.012, 0.185, outerDist);
+                    float wingAo = 1.0 - contactShadow * (0.34 * clamp(uWingShadow, 0.0, 1.2));
                     lit *= wingAo;
                     // Crisp subtle paper-edge highlight right along the outer cardstock lip
-                    float edgeHighlight = (1.0 - smoothstep(0.0, 0.022, outerDist)) * clamp(uWingShadow, 0.0, 1.0);
-                    lit = mix(lit, vec3(0.99, 0.985, 0.97), edgeHighlight * 0.32);
+                    float edgeHighlight = (1.0 - smoothstep(0.0, 0.026, outerDist)) * clamp(uWingShadow, 0.0, 1.0);
+                    lit = mix(lit, vec3(0.995, 0.990, 0.975), edgeHighlight * 0.36);
                 }
 
                 // Multi-select bright green border highlight (#34C759)
