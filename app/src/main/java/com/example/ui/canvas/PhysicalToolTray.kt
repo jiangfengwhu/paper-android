@@ -3,7 +3,9 @@ package com.example.ui.canvas
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,6 +58,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,14 +74,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.data.model.BrushTool
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PageTintCatalog
@@ -92,10 +101,10 @@ private enum class TrayDrawer {
     NONE, COLOR, PHOTO, TEMPLATE
 }
 
-private val TrayDarkTop = Color(0xFF28282C)
-private val TrayDarkBottom = Color(0xFF1D1D20)
-private val DrawerDarkSurface = Color(0xF52A2A2E)
-private val DrawerHairline = Color(0xFF3E3E44)
+private val TrayDarkTop = Color(0xFF26262B)
+private val TrayDarkBottom = Color(0xFF19191D)
+private val DrawerDarkSurface = Color(0xF8242429)
+private val DrawerHairline = Color(0xFF3E3E46)
 private val TemplateActiveGreen = Color(0xFF34C759)
 private val TemplatePlusBlue = Color(0xFF2F80ED)
 
@@ -139,11 +148,24 @@ fun PhysicalToolTray(
     onSetPageTint: (Long?) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
     val activeColor = Color(toolState.activeColorArgb)
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }
     var showPaletteGroups by remember { mutableStateOf(false) }
     var showTintSubRow by remember { mutableStateOf(false) }
     var whisperLabel by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    val animatedDragOffsetY by animateFloatAsState(
+        targetValue = dragOffsetY,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "trayDragOffset"
+    )
+
+    LaunchedEffect(toolState.trayExpanded) {
+        if (!toolState.trayExpanded) {
+            dragOffsetY = 0f
+        }
+    }
 
     LaunchedEffect(toolState.activeTool, toolState.eraserSoftness) {
         whisperLabel = if (toolState.activeTool == BrushTool.ERASER) {
@@ -176,8 +198,12 @@ fun PhysicalToolTray(
         // Collapsed whisper-thin dark pill when tray is tucked away (00:43)
         AnimatedVisibility(
             visible = !toolState.trayExpanded,
-            enter = fadeIn() + slideInVertically { it },
-            exit = fadeOut() + slideOutVertically { it },
+            enter = fadeIn(tween(180)) + slideInVertically(
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)
+            ) { it },
+            exit = fadeOut(tween(120)) + slideOutVertically(
+                animationSpec = spring(dampingRatio = 0.90f, stiffness = Spring.StiffnessMedium)
+            ) { it },
             modifier = Modifier.navigationBarsPadding()
         ) {
             Box(
@@ -217,13 +243,17 @@ fun PhysicalToolTray(
         // Expanded 1:1 Matte Dark Charcoal Tool Tray + Mutually-Exclusive Slide-Up Drawers
         AnimatedVisibility(
             visible = toolState.trayExpanded,
-            enter = fadeIn() + slideInVertically(
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow)
+            enter = fadeIn(tween(160)) + slideInVertically(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
             ) { it },
-            exit = fadeOut() + slideOutVertically { it }
+            exit = fadeOut(tween(140)) + slideOutVertically(
+                animationSpec = spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMedium)
+            ) { it }
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .offset { IntOffset(0, animatedDragOffsetY.roundToInt()) },
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 // Brief dark whisper pill when switching tools (only when drawers are closed)
@@ -249,15 +279,22 @@ fun PhysicalToolTray(
                 // DRAWER 1: 1:1 Color Swatch Bar (00:31–00:37)
                 AnimatedVisibility(
                     visible = openDrawer == TrayDrawer.COLOR,
-                    enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
-                    exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
+                    enter = fadeIn(tween(150)) + expandVertically(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                        expandFrom = Alignment.Bottom
+                    ),
+                    exit = fadeOut(tween(110)) + shrinkVertically(
+                        animationSpec = tween(130),
+                        shrinkTowards = Alignment.Bottom
+                    )
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -323,35 +360,55 @@ fun PhysicalToolTray(
                                 }
                             }
 
-                            // Center horizontal row of crisp circular swatches (active swatch has bright white ring!)
+                            // Center horizontal row of crisp circular swatches (active swatch has crisp white outer ring!)
                             Row(
                                 modifier = Modifier
                                     .weight(1f)
                                     .horizontalScroll(rememberScrollState())
                                     .padding(horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 activeSwatches.forEach { argb ->
                                     val isSelected = argb == toolState.activeColorArgb
                                     val lift by animateDpAsState(
                                         targetValue = if (isSelected) (-2).dp else 0.dp,
-                                        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                                        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
                                         label = "swatchLift"
+                                    )
+                                    val swatchScale by animateFloatAsState(
+                                        targetValue = if (isSelected) 1.10f else 1.0f,
+                                        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                        label = "swatchScale"
                                     )
                                     Box(
                                         modifier = Modifier
                                             .minimumInteractiveComponentSize()
                                             .offset(y = lift)
-                                            .size(32.dp)
+                                            .graphicsLayer {
+                                                scaleX = swatchScale
+                                                scaleY = swatchScale
+                                            }
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .then(
+                                                if (isSelected) {
+                                                    Modifier
+                                                        .border(2.2.dp, Color.White, CircleShape)
+                                                        .padding(3.5.dp)
+                                                } else {
+                                                    Modifier.padding(2.dp)
+                                                }
+                                            )
                                             .clip(CircleShape)
                                             .background(Color(argb))
                                             .border(
-                                                width = if (isSelected) 2.5.dp else 1.dp,
-                                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.16f),
+                                                width = 0.9.dp,
+                                                color = Color.White.copy(alpha = if (isSelected) 0.28f else 0.18f),
                                                 shape = CircleShape
                                             )
                                             .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 onSelectColor(argb)
                                             }
                                             .semantics { contentDescription = "选择颜色" }
@@ -394,18 +451,25 @@ fun PhysicalToolTray(
                 // DRAWER 2: 1:1 Photo & Studio Actions Dark Strip (00:39)
                 AnimatedVisibility(
                     visible = openDrawer == TrayDrawer.PHOTO,
-                    enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
-                    exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
+                    enter = fadeIn(tween(150)) + expandVertically(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                        expandFrom = Alignment.Bottom
+                    ),
+                    exit = fadeOut(tween(110)) + shrinkVertically(
+                        animationSpec = tween(130),
+                        shrinkTowards = Alignment.Bottom
+                    )
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.Image,
@@ -477,12 +541,19 @@ fun PhysicalToolTray(
                 // DRAWER 3: 1:1 Paper Template Visual Strip with Green Checkmark Badge (00:40–00:42)
                 AnimatedVisibility(
                     visible = openDrawer == TrayDrawer.TEMPLATE,
-                    enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
-                    exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
+                    enter = fadeIn(tween(150)) + expandVertically(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                        expandFrom = Alignment.Bottom
+                    ),
+                    exit = fadeOut(tween(110)) + shrinkVertically(
+                        animationSpec = tween(130),
+                        shrinkTowards = Alignment.Bottom
+                    )
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
                             .padding(vertical = 10.dp),
@@ -552,11 +623,23 @@ fun PhysicalToolTray(
                             Box(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .width(56.dp)
-                                    .height(54.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(TemplatePlusBlue)
-                                    .clickable { showTintSubRow = !showTintSubRow }
+                                    .width(58.dp)
+                                    .height(56.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color(0xFF3A8CF5), Color(0xFF256FD6))
+                                        )
+                                    )
+                                    .border(
+                                        width = if (showTintSubRow) 1.5.dp else 0.8.dp,
+                                        color = if (showTintSubRow) Color.White else Color.White.copy(alpha = 0.24f),
+                                        shape = RoundedCornerShape(9.dp)
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showTintSubRow = !showTintSubRow
+                                    }
                                     .testTag("template_tint_plus_card"),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -568,13 +651,24 @@ fun PhysicalToolTray(
                                         imageVector = Icons.Rounded.Add,
                                         contentDescription = "自定义彩页底色与纸纹",
                                         tint = Color.White,
-                                        modifier = Modifier.size(22.dp)
+                                        modifier = Modifier.size(21.dp)
                                     )
                                     Text(
                                         text = "底色",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = Color.White
+                                    )
+                                }
+                                if (pageBackgroundArgb != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(4.dp)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(pageBackgroundArgb))
+                                            .border(1.dp, Color.White, CircleShape)
                                     )
                                 }
                             }
@@ -591,57 +685,60 @@ fun PhysicalToolTray(
                     }
                 }
 
-                // FLUSH-BOTTOM 1:1 MATTE DARK CHARCOAL INSTRUMENT BAR (00:29–00:42)
+                // FLUSH-BOTTOM 1:1 MATTE DARK CHARCOAL RECESSED INSTRUMENT BAR (00:29–00:42)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .shadow(18.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x66000000))
+                        .shadow(20.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x77000000))
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(TrayDarkTop, TrayDarkBottom)
                             )
                         )
                         .pointerInput(Unit) {
-                            detectVerticalDragGestures { _, dragAmount ->
-                                if (dragAmount > 24f) {
-                                    openDrawer = TrayDrawer.NONE
-                                    onSetTrayExpanded(false)
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    if (dragOffsetY > 42f) {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSetTrayExpanded(false)
+                                    }
+                                    dragOffsetY = 0f
+                                },
+                                onDragCancel = { dragOffsetY = 0f },
+                                onVerticalDrag = { _, dragAmount ->
+                                    dragOffsetY = (dragOffsetY + dragAmount).coerceIn(0f, 110f)
                                 }
-                            }
+                            )
                         }
                         .navigationBarsPadding(),
                     contentAlignment = Alignment.BottomCenter
                 ) {
-                    // Subtle matte top rim hairline
+                    // Subtle matte top rim highlight + recessed inner well shadow
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
                             .height(0.8.dp)
-                            .background(DrawerHairline)
+                            .background(Color.White.copy(alpha = 0.13f))
                     )
-
-                    // Subtle centered hide-tray grip
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 4.dp)
-                            .width(28.dp)
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.20f))
-                            .clickable {
-                                openDrawer = TrayDrawer.NONE
-                                onSetTrayExpanded(false)
-                            }
-                            .testTag("hide_tray_handle")
+                            .padding(top = 0.8.dp)
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Black.copy(alpha = 0.28f), Color.Transparent)
+                                )
+                            )
                     )
 
                     Row(
                         modifier = Modifier
-                            .widthIn(max = 820.dp)
+                            .widthIn(max = 840.dp)
                             .fillMaxWidth()
-                            .height(78.dp)
+                            .height(86.dp)
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.Bottom,
@@ -747,16 +844,44 @@ fun PhysicalToolTray(
                             }
                         )
 
-                        Spacer(modifier = Modifier.width(6.dp))
-
-                        // 9. CIRCULAR COLOR WELL (right group — toggles Color Swatch Drawer!)
+                        // Subtle vertical studio divider separating drawing instruments from Color/Photo/Template cluster
                         Box(
                             modifier = Modifier
-                                .padding(bottom = 14.dp)
+                                .padding(bottom = 17.dp, start = 4.dp, end = 4.dp)
+                                .width(1.dp)
+                                .height(36.dp)
+                                .background(Color.White.copy(alpha = 0.12f))
+                        )
+
+                        // 9. CIRCULAR BEVELED COLOR WELL (right group — toggles Color Swatch Drawer!)
+                        val colorWellScale by animateFloatAsState(
+                            targetValue = if (openDrawer == TrayDrawer.COLOR) 1.08f else 1.0f,
+                            animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                            label = "colorWellScale"
+                        )
+                        Box(
+                            modifier = Modifier
+                                .padding(bottom = 15.dp)
                                 .minimumInteractiveComponentSize()
-                                .size(38.dp)
+                                .graphicsLayer {
+                                    scaleX = colorWellScale
+                                    scaleY = colorWellScale
+                                }
+                                .size(40.dp)
+                                .shadow(if (openDrawer == TrayDrawer.COLOR) 8.dp else 4.dp, CircleShape)
                                 .clip(CircleShape)
-                                .background(Color.White)
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(Color(0xFF4B4B54), Color(0xFF1A1A1E))
+                                    )
+                                )
+                                .padding(2.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(Color(0xFFFFFFFF), Color(0xFFD5D7DE))
+                                    )
+                                )
                                 .padding(2.5.dp)
                                 .clip(CircleShape)
                                 .background(activeColor)
@@ -766,29 +891,56 @@ fun PhysicalToolTray(
                                     } else Modifier
                                 )
                                 .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     openDrawer = if (openDrawer == TrayDrawer.COLOR) TrayDrawer.NONE else TrayDrawer.COLOR
                                 }
                                 .testTag("color_mixer_button")
                                 .semantics { contentDescription = "展开调色卡与混色碗" }
-                        )
+                        ) {
+                            // Subtle ceramic gloss sheen inside the color well
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(Color.White.copy(alpha = 0.30f), Color.Transparent),
+                                        center = Offset(size.width * 0.32f, size.height * 0.28f),
+                                        radius = size.minDimension * 0.55f
+                                    )
+                                )
+                            }
+                        }
 
                         // 10. PHOTO THUMBNAIL CARD BUTTON (toggles Photo & Canvas Studio Drawer!)
+                        val photoBtnScale by animateFloatAsState(
+                            targetValue = if (openDrawer == TrayDrawer.PHOTO) 1.07f else 1.0f,
+                            animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                            label = "photoBtnScale"
+                        )
                         Box(
                             modifier = Modifier
-                                .padding(bottom = 16.dp)
+                                .padding(bottom = 18.dp)
                                 .minimumInteractiveComponentSize()
-                                .width(36.dp)
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .graphicsLayer {
+                                    scaleX = photoBtnScale
+                                    scaleY = photoBtnScale
+                                }
+                                .width(38.dp)
+                                .height(32.dp)
+                                .shadow(if (openDrawer == TrayDrawer.PHOTO) 6.dp else 2.dp, RoundedCornerShape(7.dp))
+                                .clip(RoundedCornerShape(7.dp))
                                 .background(
-                                    if (openDrawer == TrayDrawer.PHOTO) TemplatePlusBlue else Color(0xFF3E3E46)
+                                    if (openDrawer == TrayDrawer.PHOTO) {
+                                        Brush.verticalGradient(listOf(Color(0xFF3A8CF5), Color(0xFF256FD6)))
+                                    } else {
+                                        Brush.verticalGradient(listOf(Color(0xFF45454F), Color(0xFF32323A)))
+                                    }
                                 )
                                 .border(
-                                    1.dp,
-                                    if (openDrawer == TrayDrawer.PHOTO) Color.White else Color.White.copy(alpha = 0.25f),
-                                    RoundedCornerShape(6.dp)
+                                    width = if (openDrawer == TrayDrawer.PHOTO) 1.5.dp else 1.dp,
+                                    color = if (openDrawer == TrayDrawer.PHOTO) Color.White else Color.White.copy(alpha = 0.24f),
+                                    shape = RoundedCornerShape(7.dp)
                                 )
                                 .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     openDrawer = if (openDrawer == TrayDrawer.PHOTO) TrayDrawer.NONE else TrayDrawer.PHOTO
                                 }
                                 .testTag("canvas_add_photo_button"),
@@ -803,20 +955,31 @@ fun PhysicalToolTray(
                         }
 
                         // 11. PAPER TEMPLATE CARD BUTTON (toggles Paper Template Visual Drawer!)
+                        val templateBtnScale by animateFloatAsState(
+                            targetValue = if (openDrawer == TrayDrawer.TEMPLATE) 1.07f else 1.0f,
+                            animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                            label = "templateBtnScale"
+                        )
                         Box(
                             modifier = Modifier
-                                .padding(bottom = 16.dp)
+                                .padding(bottom = 18.dp)
                                 .minimumInteractiveComponentSize()
-                                .width(34.dp)
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .graphicsLayer {
+                                    scaleX = templateBtnScale
+                                    scaleY = templateBtnScale
+                                }
+                                .width(36.dp)
+                                .height(32.dp)
+                                .shadow(if (openDrawer == TrayDrawer.TEMPLATE) 6.dp else 2.dp, RoundedCornerShape(7.dp))
+                                .clip(RoundedCornerShape(7.dp))
                                 .background(Color(PaperRenderer.getPaperBaseColor(currentTemplate, pageBackgroundArgb)))
                                 .border(
                                     width = if (openDrawer == TrayDrawer.TEMPLATE) 2.dp else 1.dp,
-                                    color = if (openDrawer == TrayDrawer.TEMPLATE) TemplateActiveGreen else Color.White.copy(alpha = 0.45f),
-                                    shape = RoundedCornerShape(6.dp)
+                                    color = if (openDrawer == TrayDrawer.TEMPLATE) TemplateActiveGreen else Color.White.copy(alpha = 0.48f),
+                                    shape = RoundedCornerShape(7.dp)
                                 )
                                 .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     openDrawer = if (openDrawer == TrayDrawer.TEMPLATE) TrayDrawer.NONE else TrayDrawer.TEMPLATE
                                 }
                                 .testTag("canvas_template_drawer_button")
@@ -824,6 +987,28 @@ fun PhysicalToolTray(
                         ) {
                             MiniTemplatePatternCanvas(template = currentTemplate, modifier = Modifier.fillMaxSize())
                         }
+                    }
+
+                    // Subtle centered hide-tray grip placed above Row so taps always register cleanly
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .width(56.dp)
+                            .height(14.dp)
+                            .clickable {
+                                openDrawer = TrayDrawer.NONE
+                                onSetTrayExpanded(false)
+                            }
+                            .testTag("hide_tray_handle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(30.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color.White.copy(alpha = 0.24f))
+                        )
                     }
                 }
             }
@@ -840,40 +1025,57 @@ private fun DarkDrawerActionCard(
     testTag: String,
     onClick: () -> Unit
 ) {
-    val bg = when {
-        highlighted -> TemplatePlusBlue.copy(alpha = 0.26f)
-        accent != Color(0xFF3A3A42) -> accent.copy(alpha = 0.24f)
-        else -> Color(0xFF36363D)
+    val bgBrush = when {
+        highlighted -> Brush.verticalGradient(listOf(TemplatePlusBlue.copy(alpha = 0.34f), TemplatePlusBlue.copy(alpha = 0.20f)))
+        accent != Color(0xFF3A3A42) -> Brush.verticalGradient(listOf(accent.copy(alpha = 0.32f), accent.copy(alpha = 0.18f)))
+        else -> Brush.verticalGradient(listOf(Color(0xFF393942), Color(0xFF2D2D34)))
     }
     val border = when {
         highlighted -> TemplatePlusBlue
         accent != Color(0xFF3A3A42) -> accent.copy(alpha = 0.72f)
         else -> Color.White.copy(alpha = 0.14f)
     }
-    Column(
+    Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
+            .widthIn(min = 70.dp)
+            .height(56.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(bg)
+            .background(bgBrush)
             .border(1.dp, border, RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .testTag(testTag)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = Color.White,
-            modifier = Modifier.size(19.dp)
-        )
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            color = Color.White.copy(alpha = 0.92f)
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(19.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White.copy(alpha = 0.92f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (highlighted) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(TemplateActiveGreen)
+            )
+        }
     }
 }
 
@@ -888,17 +1090,27 @@ private fun PaperTemplateVisualCard(
     onClick: () -> Unit
 ) {
     val paperBg = Color(PaperRenderer.getPaperBaseColor(template))
+    val cardScale by animateFloatAsState(
+        targetValue = if (isActive) 1.04f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+        label = "templateCardScale"
+    )
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .width(74.dp)
-            .height(54.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
+            .width(78.dp)
+            .height(56.dp)
+            .shadow(if (isActive) 6.dp else 2.dp, RoundedCornerShape(9.dp))
+            .clip(RoundedCornerShape(9.dp))
             .background(paperBg)
             .border(
                 width = if (isActive) 2.dp else 1.dp,
                 color = if (isActive) TemplateActiveGreen else Color.White.copy(alpha = 0.22f),
-                shape = RoundedCornerShape(8.dp)
+                shape = RoundedCornerShape(9.dp)
             )
             .clickable(onClick = onClick)
             .testTag("template_card_${template.name}")
@@ -910,7 +1122,7 @@ private fun PaperTemplateVisualCard(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color(0x991C1C20))
+                .background(Color(0xA61A1A1E))
                 .padding(vertical = 2.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -918,7 +1130,9 @@ private fun PaperTemplateVisualCard(
                 text = template.label,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Medium,
-                color = Color.White
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -930,14 +1144,15 @@ private fun PaperTemplateVisualCard(
                     .padding(4.dp)
                     .size(18.dp)
                     .clip(CircleShape)
-                    .background(TemplateActiveGreen),
+                    .background(TemplateActiveGreen)
+                    .border(1.2.dp, Color.White.copy(alpha = 0.90f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Check,
                     contentDescription = "当前已选模板",
                     tint = Color.White,
-                    modifier = Modifier.size(12.dp)
+                    modifier = Modifier.size(11.dp)
                 )
             }
         }
@@ -1022,18 +1237,32 @@ private fun PaperInstrumentItem(
     testTag: String,
     onClick: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     val verticalOffset by animateDpAsState(
-        targetValue = if (isSelected) 0.dp else 14.dp,
-        animationSpec = spring(dampingRatio = 0.64f, stiffness = Spring.StiffnessMedium),
+        targetValue = if (isSelected) 0.dp else 16.dp,
+        animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMediumLow),
         label = "instrumentRise"
+    )
+    val shadowAlpha by animateFloatAsState(
+        targetValue = if (isSelected) 0.44f else 0.16f,
+        animationSpec = spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMediumLow),
+        label = "instrumentShadowAlpha"
+    )
+    val shadowShift by animateFloatAsState(
+        targetValue = if (isSelected) 5.5f else 2.5f,
+        animationSpec = spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMediumLow),
+        label = "instrumentShadowShift"
     )
 
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
             .width(42.dp)
-            .height(74.dp)
-            .clickable(onClick = onClick)
+            .height(82.dp)
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
             .testTag(testTag)
             .semantics { contentDescription = tool.displayName },
         contentAlignment = Alignment.BottomCenter
@@ -1041,18 +1270,23 @@ private fun PaperInstrumentItem(
         Canvas(
             modifier = Modifier
                 .width(38.dp)
-                .height(70.dp)
+                .height(72.dp)
                 .offset(y = verticalOffset)
         ) {
             val w = size.width
             val h = size.height
             val cx = w * 0.5f
 
-            val shadowAlpha = if (isSelected) 0.34f else 0.16f
+            // Soft layered elevation shadow cast onto the dark matte tray
+            drawOval(
+                color = Color.Black.copy(alpha = shadowAlpha * 0.55f),
+                topLeft = Offset(cx - w * 0.30f + shadowShift, h * 0.18f),
+                size = Size(w * 0.62f, h * 0.86f)
+            )
             drawOval(
                 color = Color.Black.copy(alpha = shadowAlpha),
-                topLeft = Offset(cx - w * 0.24f + 4f, h * 0.24f),
-                size = Size(w * 0.52f, h * 0.78f)
+                topLeft = Offset(cx - w * 0.24f + shadowShift * 0.7f, h * 0.22f),
+                size = Size(w * 0.52f, h * 0.80f)
             )
 
             when (tool) {
