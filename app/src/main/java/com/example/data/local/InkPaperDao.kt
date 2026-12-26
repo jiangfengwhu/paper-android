@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -24,14 +25,17 @@ interface InkPaperDao {
     @Query("SELECT COUNT(*) FROM journals")
     suspend fun countAllJournals(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertJournal(journal: JournalEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertJournals(journals: List<JournalEntity>)
 
     @Update
     suspend fun updateJournal(journal: JournalEntity)
+
+    @Update
+    suspend fun updateJournals(journals: List<JournalEntity>)
 
     @Query("UPDATE journals SET deletedAt = :timestamp WHERE id = :id")
     suspend fun softDeleteJournal(id: String, timestamp: Long)
