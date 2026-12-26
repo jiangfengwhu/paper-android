@@ -50,19 +50,19 @@ object CoverBitmapFactory {
         val panelLeft = spineW
         val panelW = w - spineW
 
-        // 1. Clean Matte Cloth Spine Strip (no muddy multi-stop dark seam!)
+        // 1. Clean Matte Cloth Spine Strip with subtle cylindrical wrap highlight & tactile hinge groove
         val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = builtIn.spineColor.toArgb() }
         canvas.drawRect(0f, 0f, spineW, h, spinePaint)
-        // Subtle tactile cloth sheen along the outer spine edge + fine debossed crease
         val spineSheen = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, spineW, 0f,
                 intArrayOf(
-                    Color.argb(18, 255, 255, 255),
+                    Color.argb(36, 0, 0, 0),
+                    Color.argb(26, 255, 255, 255),
                     Color.TRANSPARENT,
-                    Color.argb(26, 0, 0, 0)
+                    Color.argb(38, 0, 0, 0)
                 ),
-                floatArrayOf(0f, 0.72f, 1f),
+                floatArrayOf(0f, 0.22f, 0.72f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
@@ -101,17 +101,17 @@ object CoverBitmapFactory {
             else -> drawProceduralCloth(canvas, builtIn, panelW, h)
         }
 
-        // Crisp subtle debossed hinge line right beside the cloth spine (Paper hardbound signature)
+        // Crisp debossed hinge groove right beside the cloth spine (iOS Paper hardbound signature)
         val hingeDark = Paint().apply {
-            color = Color.argb(38, 0, 0, 0)
-            strokeWidth = (w * 0.003f).coerceAtLeast(1.2f)
+            color = Color.argb(56, 0, 0, 0)
+            strokeWidth = (w * 0.0042f).coerceAtLeast(1.8f)
         }
         val hingeLight = Paint().apply {
-            color = Color.argb(54, 255, 255, 255)
-            strokeWidth = (w * 0.003f).coerceAtLeast(1.2f)
+            color = Color.argb(72, 255, 255, 255)
+            strokeWidth = (w * 0.0035f).coerceAtLeast(1.5f)
         }
-        canvas.drawLine(0.8f, 0f, 0.8f, h, hingeDark)
-        canvas.drawLine(2.6f, 0f, 2.6f, h, hingeLight)
+        canvas.drawLine(1.0f, 0f, 1.0f, h, hingeDark)
+        canvas.drawLine(3.2f, 0f, 3.2f, h, hingeLight)
         canvas.restore()
 
         return bmp
@@ -124,27 +124,31 @@ object CoverBitmapFactory {
     fun createPaperBlockEdgeBitmap(size: Int = 256): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        canvas.drawColor(Color.parseColor("#F5F3EE"))
-        val linePaint = Paint().apply { strokeWidth = 1.4f }
-        for (i in 0 until size step 4) {
+        // Warm cream stacked paper base matching reference angled 3D book
+        canvas.drawColor(Color.parseColor("#F6F3EC"))
+        val linePaint = Paint().apply { strokeWidth = 1.3f }
+        for (i in 0 until size step 3) {
             linePaint.color = when {
-                i % 16 == 0 -> Color.argb(58, 128, 126, 122)
-                i % 8 == 0 -> Color.argb(34, 152, 150, 146)
-                else -> Color.argb(20, 175, 173, 170)
+                i % 18 == 0 -> Color.argb(68, 122, 118, 112)
+                i % 9 == 0 -> Color.argb(40, 146, 142, 136)
+                i % 6 == 0 -> Color.argb(24, 168, 164, 158)
+                else -> Color.argb(14, 184, 180, 174)
             }
             canvas.drawLine(i.toFloat(), 0f, i.toFloat(), size.toFloat(), linePaint)
         }
-        // Subtle ambient occlusion near the front & back covers (x near 0 and size)
+        // Soft ambient occlusion near the overhanging front & back hardcover boards
         val edgeAo = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, size.toFloat(), 0f,
                 intArrayOf(
-                    Color.argb(46, 70, 72, 82),
+                    Color.argb(62, 56, 58, 72),
+                    Color.argb(16, 70, 72, 84),
                     Color.TRANSPARENT,
                     Color.TRANSPARENT,
-                    Color.argb(46, 70, 72, 82)
+                    Color.argb(16, 70, 72, 84),
+                    Color.argb(62, 56, 58, 72)
                 ),
-                floatArrayOf(0f, 0.14f, 0.86f, 1f),
+                floatArrayOf(0f, 0.08f, 0.18f, 0.82f, 0.92f, 1f),
                 Shader.TileMode.CLAMP
             )
         }

@@ -41,3 +41,18 @@ val StudioSurfaceDark = Color(0xFF24201C)
 val StudioTrayDark = Color(0xFF2B2622)
 val InkIvory = Color(0xFFF3ECE2)
 val InkWarmSilver = Color(0xFFB5ABA0)
+
+// iOS Paper 3D Stage & HUD Chrome Tokens
+val PaperShelfBackdropTop = Color(0xFF7D7F97)
+val PaperShelfBackdropMid = Color(0xFF72738B)
+val PaperShelfBackdropBot = Color(0xFF676880)
+
+val PaperPagesBackdropTop = Color(0xFF38415E)
+val PaperPagesBackdropMid = Color(0xFF303852)
+val PaperPagesBackdropBot = Color(0xFF272F46)
+
+val PaperDockIconCharcoal = Color(0xFF1F2128)
+val PaperHudGlassFill = Color(0x36101322)
+val PaperHudGlassActiveFill = Color(0x5AFFFFFF)
+val PaperHudGlassBorder = Color(0x36FFFFFF)
+

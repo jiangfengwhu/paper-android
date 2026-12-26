@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,6 +45,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoStories
@@ -55,7 +57,6 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.IosShare
-import androidx.compose.material.icons.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -98,6 +99,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -113,6 +118,13 @@ import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkMuted
+import com.example.ui.theme.PaperDockIconCharcoal
+import com.example.ui.theme.PaperHudGlassActiveFill
+import com.example.ui.theme.PaperHudGlassBorder
+import com.example.ui.theme.PaperHudGlassFill
+import com.example.ui.theme.PaperShelfBackdropBot
+import com.example.ui.theme.PaperShelfBackdropMid
+import com.example.ui.theme.PaperShelfBackdropTop
 import com.example.ui.theme.PlusJakartaSansFont
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
@@ -222,7 +234,7 @@ fun SpaceScreen(
                 if (transparentBackground) Modifier
                 else Modifier.background(
                     Brush.verticalGradient(
-                        colors = listOf(Color(0xFF7D7B8F), Color(0xFF717084), Color(0xFF67667B))
+                        colors = listOf(PaperShelfBackdropTop, PaperShelfBackdropMid, PaperShelfBackdropBot)
                     )
                 )
             )
@@ -250,13 +262,13 @@ fun SpaceScreen(
                     modifier = Modifier.padding(start = 6.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.LibraryBooks,
+                        imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
                         contentDescription = null,
                         tint = Color.White.copy(alpha = 0.90f),
                         modifier = Modifier.size(19.dp)
                     )
                     Text(
-                        text = "Paper Studio",
+                        text = "Paper Store",
                         fontFamily = PlusJakartaSansFont,
                         fontWeight = FontWeight.Medium,
                         fontSize = 15.sp,
@@ -452,7 +464,7 @@ fun SpaceScreen(
                         alpha = engagedAnim * chromeFadeOut
                         translationY = (1f - engagedAnim) * 48f
                     },
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // Button 1: [•••] Focused journal options
@@ -754,12 +766,12 @@ internal fun FrostedTopCircle(
 ) {
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(36.dp)
             .clip(CircleShape)
-            .background(if (active) Color(0x55FFFFFF) else Color(0x2E0E101A))
+            .background(if (active) PaperHudGlassActiveFill else PaperHudGlassFill)
             .border(
-                width = 0.8.dp,
-                color = Color.White.copy(alpha = if (active) 0.55f else 0.20f),
+                width = 0.85.dp,
+                color = if (active) Color.White.copy(alpha = 0.62f) else PaperHudGlassBorder,
                 shape = CircleShape
             ),
         contentAlignment = Alignment.Center
@@ -767,8 +779,8 @@ internal fun FrostedTopCircle(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = Color.White.copy(alpha = 0.94f),
-            modifier = Modifier.size(17.dp)
+            tint = Color.White.copy(alpha = 0.95f),
+            modifier = Modifier.size(18.dp)
         )
     }
 }
@@ -780,23 +792,47 @@ internal fun WhiteActionCircleButton(
     testTag: String,
     onClick: () -> Unit
 ) {
-    IconButton(
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.91f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "dockButtonPressScale"
+    )
+
+    Surface(
         onClick = onClick,
-        modifier = Modifier.testTag(testTag)
+        interactionSource = interactionSource,
+        shape = CircleShape,
+        color = Color.White,
+        shadowElevation = if (isPressed) 5.dp else 10.dp,
+        modifier = Modifier
+            .size(46.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .shadow(
+                elevation = if (isPressed) 4.dp else 10.dp,
+                shape = CircleShape,
+                ambientColor = Color(0x38101428),
+                spotColor = Color(0x52101428)
+            )
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Button
+            }
+            .testTag(testTag)
     ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .shadow(10.dp, CircleShape, ambientColor = Color(0x55000000), spotColor = Color(0x66000000))
-                .clip(CircleShape)
-                .background(Color.White),
-            contentAlignment = Alignment.Center
-        ) {
+        Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = Color(0xFF23242B),
-                modifier = Modifier.size(20.dp)
+                tint = PaperDockIconCharcoal,
+                modifier = Modifier.size(21.dp)
             )
         }
     }
@@ -863,7 +899,7 @@ internal fun GlobalSearchDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(Icons.Outlined.LibraryBooks, null, tint = InkCharcoal, modifier = Modifier.size(18.dp))
+                                Icon(Icons.AutoMirrored.Outlined.LibraryBooks, null, tint = InkCharcoal, modifier = Modifier.size(18.dp))
                                 Text(j.title, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                             }
                         }

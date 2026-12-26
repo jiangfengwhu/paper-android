@@ -7,9 +7,14 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -17,6 +22,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,6 +47,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -51,11 +59,9 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.IosShare
-import androidx.compose.material.icons.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Restore
-import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -92,6 +98,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -127,6 +134,7 @@ import com.example.ui.space.StudioSettingsSheet
 import com.example.ui.space.WhiteActionCircleButton
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkMuted
+import com.example.ui.theme.PaperDockIconCharcoal
 import com.example.ui.theme.PlusJakartaSansFont
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
@@ -182,7 +190,15 @@ fun SpaceHudOverlay(
     var showSearchDialog by remember { mutableStateOf(false) }
     var showJournalMenu by remember { mutableStateOf(false) }
 
-    val chromeAlpha = (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
+    val rawChromeAlpha = (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
+    val chromeAlpha by animateFloatAsState(
+        targetValue = rawChromeAlpha,
+        animationSpec = spring(
+            dampingRatio = 0.86f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "spaceChromeSpring"
+    )
     val focusedJournal = journals.getOrNull(hud.focusedJournalIndex.coerceIn(0, (journals.size - 1).coerceAtLeast(0)))
     val focusedPageCount = focusedJournal?.let { journalPageCounts[it.id] ?: 0 } ?: 0
 
@@ -220,13 +236,16 @@ fun SpaceHudOverlay(
             }
         }
 
-        // TOP MINIMAL PAPER HEADER (Screenshot 1: ✓ N 页 + Compact Title + Subtle Utility Circles)
+        // TOP MINIMAL PAPER HEADER (Paper Store top-left, Centered Journal Title + ✓ N 页 subtitle, Translucent Utility Circles top-right)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .graphicsLayer { alpha = chromeAlpha },
+                .graphicsLayer {
+                    alpha = chromeAlpha
+                    translationY = (1f - chromeAlpha) * -18f
+                },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
@@ -239,23 +258,23 @@ fun SpaceHudOverlay(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier.padding(start = 4.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.LibraryBooks,
+                        imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
                         contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.88f),
+                        tint = Color.White.copy(alpha = 0.90f),
                         modifier = Modifier.size(18.dp)
                     )
                     if (!isCompactLandscape) {
                         Text(
-                            text = "Paper Studio",
+                            text = "Paper Store",
                             fontFamily = PlusJakartaSansFont,
                             fontWeight = FontWeight.Medium,
                             fontSize = 14.sp,
                             letterSpacing = 0.2.sp,
-                            color = Color.White.copy(alpha = 0.88f)
+                            color = Color.White.copy(alpha = 0.90f)
                         )
                     }
                 }
@@ -340,17 +359,28 @@ fun SpaceHudOverlay(
                 }
             }
 
-            // Portrait: Screenshot 1 clean centered ✓ N 页 + crisp title right below top bar
+            // Portrait: Clean centered Journal Title + subtle ✓ N 页 subtitle right below top bar
             if (!isCompactLandscape && focusedJournal != null) {
                 AnimatedContent(
                     targetState = focusedJournal.id to focusedPageCount,
-                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                    transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(120)) },
                     label = "space3dTitle"
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(top = 2.dp, bottom = 2.dp, start = 24.dp, end = 24.dp)
                     ) {
+                        Text(
+                            text = focusedJournal.title,
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 20.sp,
+                            letterSpacing = 0.25.sp,
+                            color = Color.White.copy(alpha = 0.97f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -358,28 +388,17 @@ fun SpaceHudOverlay(
                             Icon(
                                 imageVector = Icons.Outlined.CheckCircle,
                                 contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.88f),
-                                modifier = Modifier.size(16.dp)
+                                tint = Color.White.copy(alpha = 0.82f),
+                                modifier = Modifier.size(14.dp)
                             )
                             Text(
                                 text = "$focusedPageCount 页",
                                 fontFamily = PlusJakartaSansFont,
                                 fontWeight = FontWeight.Medium,
-                                fontSize = 14.sp,
-                                color = Color.White.copy(alpha = 0.90f)
+                                fontSize = 13.sp,
+                                color = Color.White.copy(alpha = 0.84f)
                             )
                         }
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = focusedJournal.title,
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 19.sp,
-                            letterSpacing = 0.2.sp,
-                            color = Color.White.copy(alpha = 0.96f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
                 }
             }
@@ -465,14 +484,20 @@ fun SpaceHudOverlay(
             }
         }
 
-        // SCREENSHOT 1: BOTTOM 4 PURE-WHITE CIRCULAR BUTTONS: [4-dot Grid] [Image] [T] [+]
+        // BOTTOM FLOATING DOCK: 4 UNIFORM PURE-WHITE CIRCULAR BUTTONS [4-dot Grid] [Image] [T] [+]
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = if (isCompactLandscape) 12.dp else 20.dp, top = 6.dp)
-                .graphicsLayer { alpha = chromeAlpha },
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .graphicsLayer {
+                    alpha = chromeAlpha
+                    translationY = (1f - chromeAlpha) * 26f
+                    val s = 0.94f + 0.06f * chromeAlpha
+                    scaleX = s
+                    scaleY = s
+                },
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             FourDotGridCircleButton(
@@ -835,7 +860,15 @@ fun PagesHudOverlay(
 
     val openFade = ((hud.openProgress - 0.30f) / 0.70f).coerceIn(0f, 1f)
     val zoomFade = (1f - hud.canvasZoomProgress * 2.2f).coerceIn(0f, 1f)
-    val chromeAlpha = openFade * zoomFade
+    val rawChromeAlpha = openFade * zoomFade
+    val chromeAlpha by animateFloatAsState(
+        targetValue = rawChromeAlpha,
+        animationSpec = spring(
+            dampingRatio = 0.86f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "pagesChromeSpring"
+    )
 
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -869,7 +902,10 @@ fun PagesHudOverlay(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .graphicsLayer { alpha = chromeAlpha },
+                .graphicsLayer {
+                    alpha = chromeAlpha
+                    translationY = (1f - chromeAlpha) * -18f
+                },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
@@ -888,7 +924,7 @@ fun PagesHudOverlay(
                         onClick = onBackToShelf,
                         modifier = Modifier.testTag("pages_back_to_space_button")
                     ) {
-                        FrostedTopCircle(icon = Icons.Outlined.LibraryBooks, contentDescription = "返回书架")
+                        FrostedTopCircle(icon = Icons.AutoMirrored.Outlined.LibraryBooks, contentDescription = "返回书架")
                     }
                     IconButton(
                         onClick = onToggleGridAndFan,
@@ -1008,8 +1044,14 @@ fun PagesHudOverlay(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = if (isCompactHeader) 12.dp else 18.dp, top = 4.dp)
-                .graphicsLayer { alpha = chromeAlpha },
+                .padding(bottom = if (isCompactHeader) 12.dp else 20.dp, top = 4.dp)
+                .graphicsLayer {
+                    alpha = chromeAlpha
+                    translationY = (1f - chromeAlpha) * 26f
+                    val s = 0.94f + 0.06f * chromeAlpha
+                    scaleX = s
+                    scaleY = s
+                },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -1082,101 +1124,109 @@ fun PagesHudOverlay(
                 }
             }
 
-            if (isGridMode) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    WhiteActionCircleButton(
-                        icon = if (isMultiSelectMode) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-                        contentDescription = if (isMultiSelectMode) "完成多选整理" else "多选整理画页",
-                        testTag = "grid_multiselect_button",
-                        onClick = { onSetMultiSelect(!isMultiSelectMode) }
-                    )
-                    WhiteActionCircleButton(
-                        icon = Icons.Outlined.Image,
-                        contentDescription = "导入照片新建画页",
-                        testTag = "grid_import_photo_button",
-                        onClick = {
-                            gridPhotoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        }
-                    )
-                    WhiteActionCircleButton(
-                        icon = Icons.Outlined.TextFields,
-                        contentDescription = "新建文字便签页",
-                        testTag = "grid_new_note_button",
-                        onClick = { showQuickNoteDialog = true }
-                    )
-                    WhiteActionCircleButton(
-                        icon = Icons.Rounded.Add,
-                        contentDescription = "新建空白画页",
-                        testTag = "pages_new_page_fab",
-                        onClick = { onCreatePageAfter(null) { } }
-                    )
-                }
-            } else {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box {
+            AnimatedContent(
+                targetState = isGridMode,
+                transitionSpec = {
+                    (fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium))) togetherWith
+                        (fadeOut(tween(130)) + scaleOut(targetScale = 0.92f, animationSpec = tween(130)))
+                },
+                label = "pagesDockMode"
+            ) { gridMode ->
+                if (gridMode) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         WhiteActionCircleButton(
-                            icon = Icons.Rounded.MoreHoriz,
-                            contentDescription = "当前画页更多操作",
-                            testTag = "pages_more_button",
-                            onClick = { if (focusedPage != null) showPageMenu = true }
+                            icon = if (isMultiSelectMode) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                            contentDescription = if (isMultiSelectMode) "完成多选整理" else "多选整理画页",
+                            testTag = "grid_multiselect_button",
+                            onClick = { onSetMultiSelect(!isMultiSelectMode) }
                         )
-                        if (focusedPage != null) {
-                            PageActionDropdown(
-                                expanded = showPageMenu,
-                                index = currentIdx,
-                                totalCount = pages.size,
-                                canMoveToOtherJournal = allJournals.size > 1,
-                                onDismiss = { showPageMenu = false },
-                                onEditPaper = { styleEditingPage = focusedPage },
-                                onDuplicate = { onDuplicatePage(focusedPage) },
-                                onMoveOrder = { delta ->
-                                    val target = (currentIdx + delta).coerceIn(0, pages.lastIndex)
-                                    onReorderPage(focusedPage.id, delta)
-                                    onScrollToFanPage(target)
-                                },
-                                onRequestCrossJournalMove = { movingPages = listOf(focusedPage) },
-                                onDelete = { onDeletePage(focusedPage) }
-                            )
-                        }
+                        WhiteActionCircleButton(
+                            icon = Icons.Outlined.Image,
+                            contentDescription = "导入照片新建画页",
+                            testTag = "grid_import_photo_button",
+                            onClick = {
+                                gridPhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }
+                        )
+                        SerifTextCircleButton(
+                            contentDescription = "新建文字便签页",
+                            testTag = "grid_new_note_button",
+                            onClick = { showQuickNoteDialog = true }
+                        )
+                        WhiteActionCircleButton(
+                            icon = Icons.Rounded.Add,
+                            contentDescription = "新建空白画页",
+                            testTag = "pages_new_page_fab",
+                            onClick = { onCreatePageAfter(null) { } }
+                        )
                     }
-
-                    WhiteActionCircleButton(
-                        icon = Icons.Outlined.IosShare,
-                        contentDescription = "导出画页或整本 PDF",
-                        testTag = "pages_export_pdf_button",
-                        onClick = { showExportSheet = true }
-                    )
-
-                    WhiteActionCircleButton(
-                        icon = Icons.Outlined.ContentCopy,
-                        contentDescription = "复制当前画页",
-                        testTag = "pages_duplicate_button",
-                        onClick = {
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box {
+                            WhiteActionCircleButton(
+                                icon = Icons.Rounded.MoreHoriz,
+                                contentDescription = "当前画页更多操作",
+                                testTag = "pages_more_button",
+                                onClick = { if (focusedPage != null) showPageMenu = true }
+                            )
                             if (focusedPage != null) {
-                                onDuplicatePage(focusedPage)
-                                onScrollToFanPage(currentIdx + 1)
+                                PageActionDropdown(
+                                    expanded = showPageMenu,
+                                    index = currentIdx,
+                                    totalCount = pages.size,
+                                    canMoveToOtherJournal = allJournals.size > 1,
+                                    onDismiss = { showPageMenu = false },
+                                    onEditPaper = { styleEditingPage = focusedPage },
+                                    onDuplicate = { onDuplicatePage(focusedPage) },
+                                    onMoveOrder = { delta ->
+                                        val target = (currentIdx + delta).coerceIn(0, pages.lastIndex)
+                                        onReorderPage(focusedPage.id, delta)
+                                        onScrollToFanPage(target)
+                                    },
+                                    onRequestCrossJournalMove = { movingPages = listOf(focusedPage) },
+                                    onDelete = { onDeletePage(focusedPage) }
+                                )
                             }
                         }
-                    )
 
-                    WhiteActionCircleButton(
-                        icon = Icons.Rounded.Add,
-                        contentDescription = "新建空白画页",
-                        testTag = "pages_new_page_fab",
-                        onClick = {
-                            onCreatePageAfter(currentIdx) {
-                                onScrollToFanPage(currentIdx + 1)
+                        WhiteActionCircleButton(
+                            icon = Icons.Outlined.IosShare,
+                            contentDescription = "导出画页或整本 PDF",
+                            testTag = "pages_export_pdf_button",
+                            onClick = { showExportSheet = true }
+                        )
+
+                        WhiteActionCircleButton(
+                            icon = Icons.Outlined.ContentCopy,
+                            contentDescription = "复制当前画页",
+                            testTag = "pages_duplicate_button",
+                            onClick = {
+                                if (focusedPage != null) {
+                                    onDuplicatePage(focusedPage)
+                                    onScrollToFanPage(currentIdx + 1)
+                                }
                             }
-                        }
-                    )
+                        )
+
+                        WhiteActionCircleButton(
+                            icon = Icons.Rounded.Add,
+                            contentDescription = "新建空白画页",
+                            testTag = "pages_new_page_fab",
+                            onClick = {
+                                onCreatePageAfter(currentIdx) {
+                                    onScrollToFanPage(currentIdx + 1)
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1503,7 +1553,7 @@ fun PagesHudOverlay(
 }
 
 /**
- * Screenshot 1 Bottom-Left Action Button: Pure-white circle with 4 crisp dark dots in a 2x2 grid.
+ * Bottom-Left Action Button: Pure-white circle with 4 crisp charcoal dots in a 2x2 grid (uniform 46dp).
  */
 @Composable
 private fun FourDotGridCircleButton(
@@ -1511,13 +1561,35 @@ private fun FourDotGridCircleButton(
     testTag: String,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.91f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "fourDotPressScale"
+    )
+
     Surface(
         onClick = onClick,
+        interactionSource = interactionSource,
         shape = CircleShape,
         color = Color.White,
-        shadowElevation = 8.dp,
+        shadowElevation = if (isPressed) 5.dp else 10.dp,
         modifier = Modifier
-            .size(48.dp)
+            .size(46.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .shadow(
+                elevation = if (isPressed) 4.dp else 10.dp,
+                shape = CircleShape,
+                ambientColor = Color(0x38101428),
+                spotColor = Color(0x52101428)
+            )
             .semantics {
                 this.contentDescription = contentDescription
                 this.role = Role.Button
@@ -1529,18 +1601,17 @@ private fun FourDotGridCircleButton(
                 val r = size.minDimension * 0.16f
                 val c1 = size.minDimension * 0.28f
                 val c2 = size.minDimension * 0.72f
-                val dotColor = Color(0xFF1F2128)
-                drawCircle(dotColor, r, Offset(c1, c1))
-                drawCircle(dotColor, r, Offset(c2, c1))
-                drawCircle(dotColor, r, Offset(c1, c2))
-                drawCircle(dotColor, r, Offset(c2, c2))
+                drawCircle(PaperDockIconCharcoal, r, Offset(c1, c1))
+                drawCircle(PaperDockIconCharcoal, r, Offset(c2, c1))
+                drawCircle(PaperDockIconCharcoal, r, Offset(c1, c2))
+                drawCircle(PaperDockIconCharcoal, r, Offset(c2, c2))
             }
         }
     }
 }
 
 /**
- * Screenshot 1 Bottom-3rd Action Button: Pure-white circle with classic serif "T" glyph.
+ * Bottom-3rd Action Button: Pure-white circle with classic serif "T" glyph (uniform 46dp).
  */
 @Composable
 private fun SerifTextCircleButton(
@@ -1548,13 +1619,35 @@ private fun SerifTextCircleButton(
     testTag: String,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.91f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "serifTextPressScale"
+    )
+
     Surface(
         onClick = onClick,
+        interactionSource = interactionSource,
         shape = CircleShape,
         color = Color.White,
-        shadowElevation = 8.dp,
+        shadowElevation = if (isPressed) 5.dp else 10.dp,
         modifier = Modifier
-            .size(48.dp)
+            .size(46.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .shadow(
+                elevation = if (isPressed) 4.dp else 10.dp,
+                shape = CircleShape,
+                ambientColor = Color(0x38101428),
+                spotColor = Color(0x52101428)
+            )
             .semantics {
                 this.contentDescription = contentDescription
                 this.role = Role.Button
@@ -1567,7 +1660,7 @@ private fun SerifTextCircleButton(
                 fontFamily = FontFamily.Serif,
                 fontWeight = FontWeight.Medium,
                 fontSize = 21.sp,
-                color = Color(0xFF1F2128)
+                color = PaperDockIconCharcoal
             )
         }
     }

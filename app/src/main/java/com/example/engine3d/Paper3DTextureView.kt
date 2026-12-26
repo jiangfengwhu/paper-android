@@ -408,24 +408,25 @@ class Paper3DTextureView(
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glUseProgram(shaders.backdropProgram)
 
-        // Slate-Lavender (#7D7B8F -> #717084 -> #67667B) <-> Twilight Navy (#3B425B -> #32384E -> #2B3145)
+        val t = Math3D.smoothStep(0f, 1f, openP)
+        // Muted Slate-Lavender (#7D7F97 -> #72738B -> #676880) <-> Deep Twilight Slate-Navy (#38415E -> #303852 -> #272F46)
         GLES30.glUniform3f(
             shaders.uBgTopColor,
-            Math3D.lerp(0.490f, 0.231f, openP),
-            Math3D.lerp(0.482f, 0.259f, openP),
-            Math3D.lerp(0.561f, 0.357f, openP)
+            Math3D.lerp(0.490f, 0.220f, t),
+            Math3D.lerp(0.498f, 0.255f, t),
+            Math3D.lerp(0.592f, 0.369f, t)
         )
         GLES30.glUniform3f(
             shaders.uBgMidColor,
-            Math3D.lerp(0.443f, 0.196f, openP),
-            Math3D.lerp(0.439f, 0.220f, openP),
-            Math3D.lerp(0.518f, 0.306f, openP)
+            Math3D.lerp(0.447f, 0.188f, t),
+            Math3D.lerp(0.451f, 0.220f, t),
+            Math3D.lerp(0.545f, 0.322f, t)
         )
         GLES30.glUniform3f(
             shaders.uBgBotColor,
-            Math3D.lerp(0.404f, 0.169f, openP),
-            Math3D.lerp(0.400f, 0.192f, openP),
-            Math3D.lerp(0.482f, 0.271f, openP)
+            Math3D.lerp(0.404f, 0.153f, t),
+            Math3D.lerp(0.408f, 0.184f, t),
+            Math3D.lerp(0.502f, 0.275f, t)
         )
         backdropMesh.draw()
     }
@@ -488,17 +489,18 @@ class Paper3DTextureView(
             val finalPitchX = slot.pitchXDeg * (1f - standUpT) + standPitchDeg
             val finalYawY = slot.yawYDeg * (1f - standUpT) + standYawDeg
 
-            // 1. Unclipped Soft Studio Desk Shadow underneath BookRoot
+            // 1. Unclipped Soft Angled Studio Cast Shadow underneath BookRoot (deepens & softens on focus lift)
             GLES30.glDisable(GLES30.GL_CULL_FACE)
-            val shadowSoft = 0.24f + 0.05f * slot.focusAmount + 0.04f * standUpT
-            val shadowOffsetY = -0.09f - 0.05f * slot.focusAmount - 0.06f * standUpT
+            val shadowSoft = 0.24f + 0.07f * slot.focusAmount + 0.04f * standUpT
+            val shadowOffsetX = 0.055f + 0.045f * slot.focusAmount + 0.04f * standUpT
+            val shadowOffsetY = -0.075f - 0.075f * slot.focusAmount - 0.055f * standUpT
             drawSoftShadow(
-                cx = rootX + 0.04f - (w * 0.48f) * coverOpenT,
+                cx = rootX + shadowOffsetX - (w * 0.48f) * coverOpenT,
                 cy = rootY + shadowOffsetY,
-                cz = rootZ - thickness * 0.65f - 0.14f,
-                w = w * (1.02f + 0.96f * coverOpenT),
-                h = h * 1.00f,
-                alpha = (0.30f + 0.14f * slot.focusAmount) * bookAlpha,
+                cz = rootZ - thickness * 0.65f - 0.16f - 0.06f * slot.focusAmount,
+                w = w * (1.03f + 0.96f * coverOpenT),
+                h = h * 1.01f,
+                alpha = (0.28f + 0.17f * slot.focusAmount) * bookAlpha,
                 softness = shadowSoft,
                 rotXDeg = finalPitchX * 0.6f,
                 rotYDeg = finalYawY * 0.6f
@@ -673,16 +675,17 @@ class Paper3DTextureView(
                 tintR = 0.94f, tintG = 0.93f, tintB = 0.91f
             )
 
-            // 6. Screenshot 3 Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform!
-            val badgeAlpha = bookAlpha * Math3D.smoothStep(0.45f, 0.90f, slot.focusAmount) * (1f - Math3D.smoothStep(0.0f, 0.10f, openP))
+            // 6. Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform
+            val badgeAlpha = bookAlpha * Math3D.smoothStep(0.48f, 0.92f, slot.focusAmount) * (1f - Math3D.smoothStep(0.0f, 0.10f, openP))
             if (badgeAlpha > 0.02f && lodTextures.coverBadgeTex != 0) {
-                val badgeSize = w * 0.165f
+                val badgeScale = Math3D.lerp(0.78f, 1.0f, Math3D.easeOutCubic(badgeAlpha))
+                val badgeSize = w * 0.138f * badgeScale
                 Matrix.setIdentityM(localMatrix, 0)
                 Matrix.translateM(localMatrix, 0, localSpineX, 0f, frontBoardZ)
                 if (abs(coverDeg) > 0.01f) {
                     Matrix.rotateM(localMatrix, 0, coverDeg, 0f, 1f, 0f)
                 }
-                Matrix.translateM(localMatrix, 0, w * 0.855f, h * 0.375f, boardDepth * 0.5f + 0.004f)
+                Matrix.translateM(localMatrix, 0, w * 0.862f, h * 0.392f, boardDepth * 0.5f + 0.004f)
                 Matrix.scaleM(localMatrix, 0, badgeSize, badgeSize, 1f)
                 Matrix.multiplyMM(modelMatrix, 0, bookRootMatrix, 0, localMatrix, 0)
 
@@ -975,8 +978,9 @@ class Paper3DTextureView(
             if (abs(rotZDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotZDeg, 0f, 0f, 1f)
             Matrix.scaleM(modelMatrix, 0, cw, ch, 1f)
 
-            val cornerR = Math3D.lerp(0.046f, 0.0f, if (isZoomTarget) zoomEase else 0f)
-            val gutterAO = if (deltaFromFocus == 0) (1f - gfEase) * 0.25f * (1f - zoomEase) else 0f
+            val baseCornerR = Math3D.lerp(0.034f, 0.046f, gfEase)
+            val cornerR = Math3D.lerp(baseCornerR, 0.0f, if (isZoomTarget) zoomEase else 0f)
+            val gutterAO = if (deltaFromFocus == 0) (1f - gfEase) * 0.36f * (1f - zoomEase) else 0f
             val cardLeftRound = if (gfEase > 0.25f) 1.0f else fanLeftRound
             drawStudioMesh(
                 meshDraw = { centeredQuad.draw() },
@@ -1052,7 +1056,8 @@ class Paper3DTextureView(
             pageIdx: Int,
             isRight: Boolean,
             slotDist: Float,
-            baseAlpha: Float
+            baseAlpha: Float,
+            extraGutterBoost: Float = 0f
         ) {
             if (pageIdx !in pages.indices) return
             val s = slotDist.coerceAtLeast(0f)
@@ -1079,7 +1084,7 @@ class Paper3DTextureView(
             val rotYDeg = if (isRight) rotMag else -rotMag
 
             // Progressive subtle ambient shading between adjacent accordion cards for tactile depth!
-            val depthShade = (1f - s * 0.026f).coerceIn(0.80f, 1f)
+            val depthShade = (1f - s * 0.028f).coerceIn(0.78f, 1f)
 
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, spineX, cy, spineZ)
@@ -1101,7 +1106,7 @@ class Paper3DTextureView(
                 frontUvRect = uvRect,
                 backUvRect = uvRect,
                 materialType = 0,
-                gutterStrength = if (s < 0.08f) 0.34f else 0.42f,
+                gutterStrength = (if (s < 0.08f) 0.42f else 0.48f) + extraGutterBoost,
                 cornerRadius = 0f,
                 leftRound = edgeMode,
                 selectedBorder = 0f,
@@ -1199,12 +1204,44 @@ class Paper3DTextureView(
             // Active Accordion Flip:
             // - Left resting leaf (`baseIdx`) yields gently at mid-arc and recedes 0.0 -> 1.0 as turning slab lands
             // - Underlying right leaf (`nextIdx`) emerges cleanly 1.0 -> 0.0 as turning slab lifts off it
-            val midBreath = 0.08f * sin(frac * PI.toFloat())
+            // - Dynamic standing-page crease shadow intensifies on whichever side the turning page leans over
+            val midArcSin = sin(frac * PI.toFloat()).coerceIn(0f, 1f)
+            val midBreath = 0.08f * midArcSin
             val leftYieldSlot = (Math3D.smoothStep(0.38f, 1.0f, frac) + midBreath).coerceIn(0f, 1f)
             val rightEmergeSlot = (1f - Math3D.smoothStep(0.0f, 0.62f, frac) + midBreath).coerceIn(0f, 1f)
+            val leftShadowBoost = midArcSin * (0.28f + 0.48f * frac)
+            val rightShadowBoost = midArcSin * (0.28f + 0.48f * (1f - frac))
 
-            drawAccordionCardAtSlot(pageIdx = baseIdx, isRight = false, slotDist = leftYieldSlot, baseAlpha = alpha)
-            drawAccordionCardAtSlot(pageIdx = nextIdx, isRight = true, slotDist = rightEmergeSlot, baseAlpha = alpha)
+            drawAccordionCardAtSlot(
+                pageIdx = baseIdx,
+                isRight = false,
+                slotDist = leftYieldSlot,
+                baseAlpha = alpha,
+                extraGutterBoost = leftShadowBoost
+            )
+            drawAccordionCardAtSlot(
+                pageIdx = nextIdx,
+                isRight = true,
+                slotDist = rightEmergeSlot,
+                baseAlpha = alpha,
+                extraGutterBoost = rightShadowBoost
+            )
+
+            // Soft directional cast shadow from the standing 3D turning leaf onto the spread near the spine
+            if (midArcSin > 0.05f) {
+                GLES30.glDisable(GLES30.GL_CULL_FACE)
+                val leanDir = cos(frac * PI.toFloat()) // +1 right, 0 vertical, -1 left
+                drawSoftShadow(
+                    cx = leanDir * leafW * 0.14f,
+                    cy = cy - 0.01f,
+                    cz = 0.018f,
+                    w = leafW * (0.18f + 0.16f * midArcSin),
+                    h = leafH * 0.94f,
+                    alpha = 0.22f * midArcSin * alpha,
+                    softness = 0.34f
+                )
+                GLES30.glEnable(GLES30.GL_CULL_FACE)
+            }
 
             // 4. Rigid Thick-Cardstock Center Turning Panel — strictly origin-anchored at (0, cy, 0) with ZERO Z-height jump!
             val baseTex = lodTextures.getPageTexture(pages[baseIdx], requestHighRes = true)
