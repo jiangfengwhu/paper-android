@@ -149,6 +149,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var offsetY: Float = 0f
     private var springBackAnimator: ValueAnimator? = null
     private var hasTriggeredPinchExitHaptic = false
+    private var pinchCanExitBelowOne = true
+    private var hasTriggeredSnapToOneHaptic = false
     private val sheetClipPath = Path()
     private val sheetRect = RectF()
     private val shadowRect = RectF()
@@ -157,6 +159,43 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
     private val pinchShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
+    }
+
+    // Circular Zoom Loupe precision drawing state (reuses wet/dry ink pipeline with zero extra full-page bitmaps)
+    private var loupeState = CanvasZoomMath.LoupeState()
+    private var isDraggingLoupe = false
+    private var loupeDragGrabOffsetX = 0f
+    private var loupeDragGrabOffsetY = 0f
+    private var strokeStartedInLoupe = false
+    private val zoomLoupeClipPath = Path()
+    private val zoomLoupeRect = RectF()
+    private val zoomLoupeShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val zoomLoupeBackdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(235, 234, 230)
+        style = Paint.Style.FILL
+    }
+    private val zoomLoupeGlassOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(62, 24, 24, 28)
+        style = Paint.Style.STROKE
+    }
+    private val zoomLoupeGlassRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(242, 255, 255, 255)
+        style = Paint.Style.STROKE
+    }
+    private val zoomLoupeGlassInnerSpecPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(128, 255, 255, 255)
+        style = Paint.Style.STROKE
+    }
+    private val zoomLoupeGripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 200, 93, 62)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val zoomLoupeReticlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(72, 44, 42, 41)
+        style = Paint.Style.STROKE
     }
 
     // Live Wet-Ink stroke state
@@ -266,7 +305,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         barrelEraser: Boolean,
         preset: StylusPreset,
         selectedLassoIds: Set<String>,
-        eyedropperActive: Boolean
+        eyedropperActive: Boolean,
+        loupeActive: Boolean = false,
+        loupeMagnification: Float = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
     ) {
         if (strokes !== this.strokes) {
             val strokesChanged = !isSameStrokeList(this.strokes, strokes)
@@ -304,6 +345,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.isEyedropperActive = eyedropperActive
         if (!eyedropperActive) eyedropperPoint = null
 
+        val loupeChanged = this.loupeState.active != loupeActive ||
+            abs(this.loupeState.magnification - loupeMagnification) > 0.01f
+        if (loupeChanged) {
+            this.loupeState = if (!loupeActive) {
+                isDraggingLoupe = false
+                strokeStartedInLoupe = false
+                this.loupeState.copy(active = false, magnification = loupeMagnification)
+            } else {
+                this.loupeState.copy(active = true, magnification = loupeMagnification)
+            }
+        }
+
         val lassoChanged = this.selectedLassoIds != selectedLassoIds
         this.selectedLassoIds = selectedLassoIds
         if (selectedLassoIds.isEmpty()) {
@@ -315,7 +368,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             dryInkDirty = true
         }
 
-        if (dryInkDirty || paperChanged || lassoChanged || photosChanged) {
+        if (dryInkDirty || paperChanged || lassoChanged || photosChanged || loupeChanged) {
             invalidate()
         }
     }
@@ -327,11 +380,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         offsetX = 0f
         offsetY = 0f
         hasTriggeredPinchExitHaptic = false
+        pinchCanExitBelowOne = true
+        hasTriggeredSnapToOneHaptic = false
+        isDraggingLoupe = false
+        strokeStartedInLoupe = false
         onViewportChanged?.invoke(viewScale, offsetX, offsetY)
         invalidate()
     }
 
-    private fun animateViewportBackToIdentity() {
+    fun animateViewportBackToIdentity() {
         springBackAnimator?.cancel()
         val startScale = viewScale
         val startOffsetX = offsetX
@@ -430,6 +487,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         viewScale = scale
         offsetX = ox
         offsetY = oy
+    }
+
+    internal fun getLoupeStateForTest(): CanvasZoomMath.LoupeState = loupeState
+
+    internal fun setLoupeStateForTest(state: CanvasZoomMath.LoupeState) {
+        loupeState = state
+        invalidate()
     }
 
     private fun syncPhotoBitmapCache() {
@@ -913,6 +977,36 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.clipPath(sheetClipPath)
         }
 
+        drawCanvasContent(canvas, wF, hF)
+
+        // Layer 5: Stylus Hover preview ring
+        hoverPoint?.let { hp ->
+            val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
+            canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
+        }
+
+        canvas.restore()
+
+        // Layer 5.5: Circular Zoom Loupe precision window (screen-space, reuses wet/dry ink pipeline)
+        if (loupeState.active && !isPinchingOut && !isEyedropperActive) {
+            drawCircularZoomLoupe(canvas, wF, hF)
+        }
+
+        // Layer 6: Paper's Iconic Floating Circular Eyedropper Loupe Ring (screen-space, unscaled)
+        eyedropperPoint?.let { ep ->
+            val loupeRadius = 64f
+            val loupeCy = (ep.y - 110f).coerceAtLeast(loupeRadius + 24f)
+            loupeOuterPaint.color = eyedropperSampledColor
+            canvas.drawCircle(ep.x, loupeCy, loupeRadius, loupeOuterPaint)
+            canvas.drawCircle(ep.x, loupeCy, loupeRadius - 12f, loupeRimPaint)
+            canvas.drawCircle(ep.x, loupeCy, loupeRadius + 12f, loupeRimPaint)
+            // Tiny sample crosshair dot right under finger
+            canvas.drawCircle(ep.x, ep.y, 7f, loupeRimPaint)
+            canvas.drawCircle(ep.x, ep.y, 5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = eyedropperSampledColor })
+        }
+    }
+
+    private fun drawCanvasContent(canvas: Canvas, wF: Float, hF: Float) {
         // Layer 1: Tactile paper sheet & template
         PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
 
@@ -1040,27 +1134,70 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
             }
         }
+    }
 
-        // Layer 5: Stylus Hover preview ring
+    private fun drawCircularZoomLoupe(canvas: Canvas, wF: Float, hF: Float) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val loupeRadius = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+        val loupeCx = loupeState.centerXNorm * wF
+        val loupeCy = loupeState.centerYNorm * hF
+
+        // Soft layered glass elevation shadow beneath circular lens
+        for (i in 3 downTo 1) {
+            val spread = i * 4.5f * density
+            val yShift = i * 3.0f * density
+            zoomLoupeShadowPaint.color = Color.argb((4 - i) * 16, 0, 0, 0)
+            canvas.drawCircle(loupeCx, loupeCy + yShift, loupeRadius + spread * 0.5f, zoomLoupeShadowPaint)
+        }
+
+        // Clipped circular magnified content reusing existing wet/dry ink pipeline
+        val saveCount = canvas.save()
+        zoomLoupeClipPath.reset()
+        zoomLoupeClipPath.addCircle(loupeCx, loupeCy, loupeRadius, Path.Direction.CW)
+        canvas.clipPath(zoomLoupeClipPath)
+        canvas.drawCircle(loupeCx, loupeCy, loupeRadius, zoomLoupeBackdropPaint)
+
+        val safeScale = viewScale.coerceAtLeast(0.01f)
+        val focusCanvasX = (loupeCx - offsetX) / safeScale
+        val focusCanvasY = (loupeCy - offsetY) / safeScale
+        val effectiveScale = safeScale * loupeState.magnification
+
+        canvas.translate(loupeCx, loupeCy)
+        canvas.scale(effectiveScale, effectiveScale)
+        canvas.translate(-focusCanvasX, -focusCanvasY)
+        drawCanvasContent(canvas, wF, hF)
         hoverPoint?.let { hp ->
             val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
             canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
         }
+        canvas.restoreToCount(saveCount)
 
-        canvas.restore()
-
-        // Layer 6: Paper's Iconic Floating Circular Eyedropper Loupe Ring (screen-space, unscaled)
-        eyedropperPoint?.let { ep ->
-            val loupeRadius = 64f
-            val loupeCy = (ep.y - 110f).coerceAtLeast(loupeRadius + 24f)
-            loupeOuterPaint.color = eyedropperSampledColor
-            canvas.drawCircle(ep.x, loupeCy, loupeRadius, loupeOuterPaint)
-            canvas.drawCircle(ep.x, loupeCy, loupeRadius - 12f, loupeRimPaint)
-            canvas.drawCircle(ep.x, loupeCy, loupeRadius + 12f, loupeRimPaint)
-            // Tiny sample crosshair dot right under finger
-            canvas.drawCircle(ep.x, ep.y, 7f, loupeRimPaint)
-            canvas.drawCircle(ep.x, ep.y, 5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = eyedropperSampledColor })
+        // Subtle center reticle when idle (disappears while drawing for distraction-free precision)
+        if (!isDrawingStroke) {
+            val arm = 5f * density
+            zoomLoupeReticlePaint.strokeWidth = 1.2f * density
+            canvas.drawLine(loupeCx - arm, loupeCy, loupeCx + arm, loupeCy, zoomLoupeReticlePaint)
+            canvas.drawLine(loupeCx, loupeCy - arm, loupeCx, loupeCy + arm, zoomLoupeReticlePaint)
         }
+
+        // Glass-like multi-ring bezel (outer subtle dark edge + crisp white glass ring + inner specular)
+        zoomLoupeGlassOuterPaint.strokeWidth = 7.5f * density
+        zoomLoupeGlassRimPaint.strokeWidth = 4.2f * density
+        zoomLoupeGlassInnerSpecPaint.strokeWidth = 1.4f * density
+        canvas.drawCircle(loupeCx, loupeCy, loupeRadius, zoomLoupeGlassOuterPaint)
+        canvas.drawCircle(loupeCx, loupeCy, loupeRadius, zoomLoupeGlassRimPaint)
+        canvas.drawCircle(loupeCx, loupeCy, loupeRadius - 2.6f * density, zoomLoupeGlassInnerSpecPaint)
+
+        // Tactile bezel drag grip arc on the lower-right rim
+        zoomLoupeGripPaint.strokeWidth = 3.2f * density
+        val gripRadius = loupeRadius + 0.5f * density
+        zoomLoupeRect.set(
+            loupeCx - gripRadius,
+            loupeCy - gripRadius,
+            loupeCx + gripRadius,
+            loupeCy + gripRadius
+        )
+        canvas.drawArc(zoomLoupeRect, 28f, 34f, false, zoomLoupeGripPaint)
     }
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
@@ -1068,8 +1205,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                    val cx = (event.x - offsetX) / viewScale
-                    val cy = (event.y - offsetY) / viewScale
+                    val useLoupe = loupeState.active && width > 0 && height > 0 &&
+                        hitTestCurrentLoupe(event.x, event.y) == CanvasZoomMath.LoupeHitZone.INSIDE_DRAW
+                    val (cx, cy) = screenToCanvasCoords(event.x, event.y, useLoupe)
                     hoverPoint = PointF(cx, cy)
                     invalidate()
                     return true
@@ -1129,13 +1267,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 isRewinding = false
                 isMultiTouchTransforming = false
                 isTwoFingerLassoTransforming = false
+                isDraggingLoupe = false
+                strokeStartedInLoupe = false
                 hasTriggeredPinchExitHaptic = false
+                hasTriggeredSnapToOneHaptic = false
                 cumulativeRewindAngle = 0f
                 smartShapeApplied = false
                 smartShapePoints = null
                 onSmartShapeRecognized?.invoke(null)
-
-                val normPt = toNormalizedPoint(event, 0, isStylus)
 
                 if (palmRejectionEnabled && !isStylus && activeTool != BrushTool.SMUDGE) {
                     isMultiTouchTransforming = true
@@ -1143,6 +1282,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     prevFocusY = event.y
                     return true
                 }
+
+                if (loupeState.active && width > 0 && height > 0) {
+                    when (hitTestCurrentLoupe(event.x, event.y)) {
+                        CanvasZoomMath.LoupeHitZone.BEZEL_DRAG -> {
+                            val loupeCx = loupeState.centerXNorm * width.toFloat()
+                            val loupeCy = loupeState.centerYNorm * height.toFloat()
+                            isDraggingLoupe = true
+                            loupeDragGrabOffsetX = event.x - loupeCx
+                            loupeDragGrabOffsetY = event.y - loupeCy
+                            invalidate()
+                            return true
+                        }
+                        CanvasZoomMath.LoupeHitZone.INSIDE_DRAW -> {
+                            strokeStartedInLoupe = true
+                        }
+                        CanvasZoomMath.LoupeHitZone.OUTSIDE -> {
+                            strokeStartedInLoupe = false
+                        }
+                    }
+                }
+
+                val normPt = toNormalizedPoint(event, 0, isStylus, strokeStartedInLoupe)
 
                 if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty() && isNearSelectedLasso(normPt.x, normPt.y)) {
                     isDraggingLasso = true
@@ -1173,6 +1334,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
+                isDraggingLoupe = false
+                strokeStartedInLoupe = false
                 if (isDrawingStroke) {
                     cancelActiveStroke()
                 }
@@ -1201,6 +1364,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         return true
                     }
                     isMultiTouchTransforming = true
+                    pinchCanExitBelowOne = viewScale <= CanvasZoomMath.ZOOM_EXIT_ELIGIBLE_THRESHOLD
+                    hasTriggeredSnapToOneHaptic = false
                     onViewportTransformingChanged?.invoke(true)
                     prevSpan = getTwoFingerSpan(event)
                     prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -1212,6 +1377,26 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (isDraggingLoupe && pointerCount == 1 && width > 0 && height > 0) {
+                    val wF = width.toFloat()
+                    val hF = height.toFloat()
+                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                    val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+                    val targetCxNorm = (event.x - loupeDragGrabOffsetX) / wF
+                    val targetCyNorm = (event.y - loupeDragGrabOffsetY) / hF
+                    val (clampedX, clampedY) = CanvasZoomMath.clampLoupeCenterNorm(
+                        cxNorm = targetCxNorm,
+                        cyNorm = targetCyNorm,
+                        radiusPx = radiusPx,
+                        viewWidth = wF,
+                        viewHeight = hF
+                    )
+                    loupeState = loupeState.copy(centerXNorm = clampedX, centerYNorm = clampedY)
+                    gestureMoved = true
+                    invalidate()
+                    return true
+                }
+
                 if (isTwoFingerLassoTransforming && pointerCount >= 2) {
                     val focusX = (event.getX(0) + event.getX(1)) * 0.5f
                     val focusY = (event.getY(0) + event.getY(1)) * 0.5f
@@ -1304,17 +1489,30 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     } else if (!isRewinding) {
                         if (prevSpan > 10f && span > 10f) {
                             val scaleFactor = span / prevSpan
-                            val nextScale = (viewScale * scaleFactor).coerceIn(0.55f, 4.0f)
+                            val step = CanvasZoomMath.computePinchZoomStep(
+                                currentScale = viewScale,
+                                scaleFactor = scaleFactor,
+                                canExitBelowOne = pinchCanExitBelowOne,
+                                alreadySnappedToOne = hasTriggeredSnapToOneHaptic,
+                                alreadyTriggeredExitHaptic = hasTriggeredPinchExitHaptic
+                            )
+                            pinchCanExitBelowOne = step.canExitBelowOneAfterStep
+                            val nextScale = step.nextScale
                             val actualFactor = nextScale / viewScale
                             offsetX = focusX - (focusX - offsetX) * actualFactor + (focusX - prevFocusX)
                             offsetY = focusY - (focusY - offsetY) * actualFactor + (focusY - prevFocusY)
                             viewScale = nextScale
                             clampOffsets()
-                            // Tactile haptic detent when crossing the pinch-to-close threshold
-                            if (viewScale < 0.72f && !hasTriggeredPinchExitHaptic) {
+                            if (step.hitOneSnap) {
+                                hasTriggeredSnapToOneHaptic = true
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            } else if (step.resetOneSnap) {
+                                hasTriggeredSnapToOneHaptic = false
+                            }
+                            if (step.enteredExitThreshold) {
                                 hasTriggeredPinchExitHaptic = true
                                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            } else if (viewScale > 0.76f && hasTriggeredPinchExitHaptic) {
+                            } else if (step.exitedExitThreshold) {
                                 hasTriggeredPinchExitHaptic = false
                             }
                             onViewportChanged?.invoke(viewScale, offsetX, offsetY)
@@ -1343,8 +1541,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke) {
                     val histSize = event.historySize
                     for (h in 0 until histSize) {
-                        val hx = ((event.getHistoricalX(0, h) - offsetX) / viewScale) / width.toFloat().coerceAtLeast(1f)
-                        val hy = ((event.getHistoricalY(0, h) - offsetY) / viewScale) / height.toFloat().coerceAtLeast(1f)
+                        val (hCanvasX, hCanvasY) = screenToCanvasCoords(
+                            event.getHistoricalX(0, h),
+                            event.getHistoricalY(0, h),
+                            strokeStartedInLoupe
+                        )
+                        val hx = hCanvasX / width.toFloat().coerceAtLeast(1f)
+                        val hy = hCanvasY / height.toFloat().coerceAtLeast(1f)
                         val hp = calibratePressure(event.getHistoricalPressure(0, h), isStylus)
                         val hTilt = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, 0, h) * stylusPreset.tiltBoost
                         val hOrient = event.getHistoricalOrientation(0, h)
@@ -1352,7 +1555,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             StrokePoint(hx, hy, hp, hTilt, hOrient, event.getHistoricalEventTime(h))
                         )
                     }
-                    val cur = toNormalizedPoint(event, 0, isStylus)
+                    val cur = toNormalizedPoint(event, 0, isStylus, strokeStartedInLoupe)
                     activePoints.add(cur)
 
                     if (hypot(event.x - lastMovementX, event.y - lastMovementY) > 10f) {
@@ -1396,6 +1599,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         ).toFloat()
                     }
                     return true
+                }
+                if (isMultiTouchTransforming && pointerCount > 2) {
+                    val upIdx = event.actionIndex
+                    val p0 = if (upIdx == 0) 1 else 0
+                    val p1 = if (upIdx <= 1) 2 else 1
+                    prevSpan = hypot(event.getX(p0) - event.getX(p1), event.getY(p0) - event.getY(p1))
+                    prevFocusX = (event.getX(p0) + event.getX(p1)) * 0.5f
+                    prevFocusY = (event.getY(p0) + event.getY(p1)) * 0.5f
+                    prevAngle = atan2(
+                        (event.getY(p1) - event.getY(p0)).toDouble(),
+                        (event.getX(p1) - event.getX(p0)).toDouble()
+                    ).toFloat()
                 }
                 if (isRewinding) {
                     onRewindDeltaChanged?.invoke(0)
@@ -1459,11 +1674,34 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                 }
 
-                if (isMultiTouchTransforming && viewScale < 0.72f) {
+                if (isDraggingLoupe) {
+                    isDraggingLoupe = false
+                    resetGestureFlags()
+                    invalidate()
+                    return true
+                }
+
+                if (CanvasZoomMath.shouldTriggerPinchExitOnRelease(
+                        isMultiTouchTransforming = isMultiTouchTransforming,
+                        canExitBelowOne = pinchCanExitBelowOne,
+                        currentScale = viewScale
+                    )
+                ) {
                     resetGestureFlags()
                     onPinchExitRequested?.invoke()
                     return true
-                } else if (viewScale < 1.0f) {
+                } else if (CanvasZoomMath.shouldSnapBackToIdentityOnRelease(
+                        currentScale = viewScale,
+                        offsetX = offsetX,
+                        offsetY = offsetY,
+                        canExitBelowOne = pinchCanExitBelowOne
+                    )
+                ) {
+                    if (isMultiTouchTransforming && !hasTriggeredSnapToOneHaptic &&
+                        viewScale in CanvasZoomMath.SNAP_ZONE_LOW..CanvasZoomMath.SNAP_ZONE_HIGH
+                    ) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
                     animateViewportBackToIdentity()
                 }
 
@@ -1501,6 +1739,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun cancelActiveStroke() {
         handler.removeCallbacks(smartShapeRunnable)
+        strokeStartedInLoupe = false
         if (isDrawingStroke) {
             isDrawingStroke = false
             activePoints.clear()
@@ -1519,9 +1758,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         isMultiTouchTransforming = false
         isRewinding = false
+        isDraggingLoupe = false
+        strokeStartedInLoupe = false
         maxPointersInGesture = 0
         cumulativeRewindAngle = 0f
         hasTriggeredPinchExitHaptic = false
+        hasTriggeredSnapToOneHaptic = false
+        pinchCanExitBelowOne = true
     }
 
     private fun scheduleSmartShapeCheck() {
@@ -1531,9 +1774,44 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
-    private fun toNormalizedPoint(event: MotionEvent, index: Int, isStylus: Boolean): StrokePoint {
-        val x = ((event.getX(index) - offsetX) / viewScale) / width.toFloat().coerceAtLeast(1f)
-        val y = ((event.getY(index) - offsetY) / viewScale) / height.toFloat().coerceAtLeast(1f)
+    private fun hitTestCurrentLoupe(touchX: Float, touchY: Float): CanvasZoomMath.LoupeHitZone {
+        val wF = width.toFloat().coerceAtLeast(1f)
+        val hF = height.toFloat().coerceAtLeast(1f)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+        val loupeCx = loupeState.centerXNorm * wF
+        val loupeCy = loupeState.centerYNorm * hF
+        return CanvasZoomMath.hitTestLoupe(touchX, touchY, loupeCx, loupeCy, radiusPx, density)
+    }
+
+    private fun screenToCanvasCoords(screenX: Float, screenY: Float, useLoupeMapping: Boolean): Pair<Float, Float> {
+        if (useLoupeMapping && loupeState.active && width > 0 && height > 0) {
+            val loupeCx = loupeState.centerXNorm * width.toFloat()
+            val loupeCy = loupeState.centerYNorm * height.toFloat()
+            return CanvasZoomMath.mapLoupeTouchToCanvas(
+                touchX = screenX,
+                touchY = screenY,
+                loupeCx = loupeCx,
+                loupeCy = loupeCy,
+                viewScale = viewScale,
+                offsetX = offsetX,
+                offsetY = offsetY,
+                magnification = loupeState.magnification
+            )
+        }
+        val safeScale = viewScale.coerceAtLeast(0.01f)
+        return ((screenX - offsetX) / safeScale) to ((screenY - offsetY) / safeScale)
+    }
+
+    private fun toNormalizedPoint(
+        event: MotionEvent,
+        index: Int,
+        isStylus: Boolean,
+        useLoupeMapping: Boolean = false
+    ): StrokePoint {
+        val (canvasX, canvasY) = screenToCanvasCoords(event.getX(index), event.getY(index), useLoupeMapping)
+        val x = canvasX / width.toFloat().coerceAtLeast(1f)
+        val y = canvasY / height.toFloat().coerceAtLeast(1f)
         val pressure = calibratePressure(event.getPressure(index), isStylus)
         val tilt = event.getAxisValue(MotionEvent.AXIS_TILT, index) * stylusPreset.tiltBoost
         val orient = event.getOrientation(index)
@@ -1584,15 +1862,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun clampOffsets() {
-        if (viewScale <= 1.0f) {
-            offsetX = (width * (1f - viewScale)) * 0.5f
-            offsetY = (height * (1f - viewScale)) * 0.5f
-        } else {
-            val minX = width * (1f - viewScale)
-            val minY = height * (1f - viewScale)
-            offsetX = offsetX.coerceIn(minX - width * 0.15f, width * 0.15f)
-            offsetY = offsetY.coerceIn(minY - height * 0.15f, height * 0.15f)
-        }
+        val (clampedX, clampedY) = CanvasZoomMath.clampViewportOffsets(
+            scale = viewScale,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            width = width.toFloat(),
+            height = height.toFloat()
+        )
+        offsetX = clampedX
+        offsetY = clampedY
     }
 
     private fun getTwoFingerSpan(event: MotionEvent): Float {
