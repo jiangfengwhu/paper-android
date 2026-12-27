@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import androidx.room.withTransaction
 import com.example.data.model.PageContent
@@ -827,8 +828,23 @@ class InkPaperRepository(
 
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(dest.absolutePath, opts)
-                val aspect = if (opts.outWidth > 0 && opts.outHeight > 0) {
-                    opts.outWidth.toFloat() / opts.outHeight.toFloat()
+                val orientation = runCatching {
+                    ExifInterface(dest.absolutePath).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+                val swapDimensions = when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90,
+                    ExifInterface.ORIENTATION_ROTATE_270,
+                    ExifInterface.ORIENTATION_TRANSPOSE,
+                    ExifInterface.ORIENTATION_TRANSVERSE -> true
+                    else -> false
+                }
+                val effectiveWidth = if (swapDimensions) opts.outHeight else opts.outWidth
+                val effectiveHeight = if (swapDimensions) opts.outWidth else opts.outHeight
+                val aspect = if (effectiveWidth > 0 && effectiveHeight > 0) {
+                    effectiveWidth.toFloat() / effectiveHeight.toFloat()
                 } else {
                     1f
                 }
@@ -888,6 +904,7 @@ class InkPaperRepository(
         }
 
     private val mediaCleanupMutex = Mutex()
+    internal var protectedMediaPathsProvider: () -> Set<String> = { emptySet() }
 
     private fun extractCanonicalMediaFileName(rawPath: String, expectedDirName: String): String? {
         val trimmed = rawPath.trim()
@@ -949,24 +966,43 @@ class InkPaperRepository(
     }
 
     /**
-     * Safely deletes orphaned files under `filesDir/covers` and `filesDir/collage` that are no
-     * longer referenced by any DB journal (including Recycle Bin) or page, and whose `lastModified`
-     * is older than [graceWindowMs] so freshly imported in-flight files are never removed.
+     * Safely deletes orphaned files under `filesDir/covers`, `filesDir/collage`, and
+     * `cacheDir/camera` that are no longer referenced by any DB journal (including Recycle Bin)
+     * or page, are not in [protectedPaths] (such as an active page-delete undo window), and whose
+     * `lastModified` is older than [graceWindowMs] so freshly imported in-flight files are never removed.
      */
     suspend fun pruneOrphanedMediaFiles(
-        graceWindowMs: Long = orphanMediaGraceWindowMs
+        graceWindowMs: Long = orphanMediaGraceWindowMs,
+        protectedPaths: Set<String> = emptySet()
     ): Int = withContext(Dispatchers.IO) {
         mediaCleanupMutex.withLock {
             runCatching {
                 val journals = dao.getAllJournalsOnce()
                 val pages = dao.getAllPagesOnce()
                 val referenced = collectReferencedMediaFiles(journals, pages)
+                val allProtectedPaths = buildSet {
+                    addAll(protectedPaths)
+                    addAll(protectedMediaPathsProvider())
+                }
+                val protectedCoverNames = allProtectedPaths
+                    .mapNotNull { extractCanonicalMediaFileName(it, "covers") }
+                    .toSet()
+                val protectedCollageNames = allProtectedPaths
+                    .mapNotNull { extractCanonicalMediaFileName(it, "collage") }
+                    .toSet()
+                val canonicalProtectedPaths = allProtectedPaths
+                    .mapNotNull { raw ->
+                        val trimmed = raw.trim()
+                        if (trimmed.isEmpty()) null
+                        else runCatching { File(trimmed).canonicalFile.absolutePath }.getOrNull()
+                    }
+                    .toSet()
                 val cutoffMillis = clock() - graceWindowMs.coerceAtLeast(0L)
 
                 var deletedCount = 0
                 listOf(
-                    "covers" to referenced.coverFileNames,
-                    "collage" to referenced.collageFileNames
+                    "covers" to (referenced.coverFileNames + protectedCoverNames),
+                    "collage" to (referenced.collageFileNames + protectedCollageNames)
                 ).forEach { (dirName, referencedNames) ->
                     val dir = File(context.filesDir, dirName)
                     if (!dir.isDirectory) return@forEach
@@ -976,6 +1012,24 @@ class InkPaperRepository(
                         val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
                         if (canonicalFile.parentFile != canonicalDir) return@forEach
                         if (canonicalFile.name in referencedNames) return@forEach
+                        if (canonicalFile.absolutePath in canonicalProtectedPaths) return@forEach
+                        val lastModified = canonicalFile.lastModified()
+                        if (lastModified in 1L until cutoffMillis) {
+                            if (runCatching { canonicalFile.delete() }.getOrDefault(false)) {
+                                deletedCount++
+                            }
+                        }
+                    }
+                }
+
+                val cameraCacheDir = File(context.cacheDir, "camera")
+                if (cameraCacheDir.isDirectory) {
+                    val canonicalCameraDir = cameraCacheDir.canonicalFile
+                    cameraCacheDir.listFiles()?.forEach { file ->
+                        if (!file.isFile) return@forEach
+                        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
+                        if (canonicalFile.parentFile != canonicalCameraDir) return@forEach
+                        if (canonicalFile.absolutePath in canonicalProtectedPaths) return@forEach
                         val lastModified = canonicalFile.lastModified()
                         if (lastModified in 1L until cutoffMillis) {
                             if (runCatching { canonicalFile.delete() }.getOrDefault(false)) {

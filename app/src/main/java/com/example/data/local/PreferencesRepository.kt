@@ -14,6 +14,7 @@ import com.example.data.model.BrushTool
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.StylusPreset
+import com.example.engine.RollerPattern
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -140,6 +141,7 @@ class PreferencesRepository(
         val ACTIVE_COLOR_ARGB = longPreferencesKey("active_color_argb_v1")
         val ACTIVE_PALETTE_INDEX = intPreferencesKey("active_palette_index_v1")
         val ERASER_SOFTNESS = stringPreferencesKey("eraser_softness_v1")
+        val ACTIVE_ROLLER_PATTERN_ID = stringPreferencesKey("active_roller_pattern_id_v1")
         val HINT_REWIND_SEEN = booleanPreferencesKey("hint_rewind_seen")
         val HINT_PINCH_EXIT_SEEN = booleanPreferencesKey("hint_pinch_exit_seen")
         val HINT_TRAY_SWIPE_SEEN = booleanPreferencesKey("hint_tray_swipe_seen")
@@ -558,6 +560,23 @@ class PreferencesRepository(
         }
     }
 
+    val activeRollerPatternId: Flow<String> = dataStore.data
+        .map { prefs -> RollerPattern.fromIdOrDefault(prefs[Keys.ACTIVE_ROLLER_PATTERN_ID]).id }
+        .distinctUntilChanged()
+
+    suspend fun getActiveRollerPatternId(): String {
+        return RollerPattern.fromIdOrDefault(
+            dataStore.data.first()[Keys.ACTIVE_ROLLER_PATTERN_ID]
+        ).id
+    }
+
+    suspend fun setActiveRollerPatternId(patternId: String) {
+        val normalized = RollerPattern.fromIdOrDefault(patternId).id
+        dataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_ROLLER_PATTERN_ID] = normalized
+        }
+    }
+
     internal suspend fun writeRawToolStateForTest(
         toolName: String? = null,
         colorArgb: Long? = null,
@@ -578,6 +597,7 @@ class PreferencesRepository(
             prefs.remove(Keys.ACTIVE_COLOR_ARGB)
             prefs.remove(Keys.ACTIVE_PALETTE_INDEX)
             prefs.remove(Keys.ERASER_SOFTNESS)
+            prefs.remove(Keys.ACTIVE_ROLLER_PATTERN_ID)
         }
     }
 

@@ -51,7 +51,11 @@ class DeleteUndoViewModelTest {
     }
 
     private fun createViewModel(): InkPaperViewModel {
-        return InkPaperViewModel(application, autoSeed = false).apply {
+        return InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            parseDispatcher = testDispatcher
+        ).apply {
             lastLocationSaver = { _, _ -> }
         }
     }
