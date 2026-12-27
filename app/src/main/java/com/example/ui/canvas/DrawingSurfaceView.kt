@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
@@ -79,11 +80,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var selectedLassoIds: Set<String> = emptySet()
     private var isEyedropperActive: Boolean = false
 
-    // Offscreen Dry-Ink cache bitmap
+    // Offscreen Dry-Ink cache bitmap & bounded checkpoint snapshots
+    private data class DryInkCheckpoint(
+        val strokeCount: Int,
+        val bitmap: Bitmap,
+        val byteSize: Long
+    )
+
     private var dryInkBitmap: Bitmap? = null
     private var dryInkCanvas: Canvas? = null
     private var dryInkDirty: Boolean = true
-    private var lastRenderedStrokeSignature: Int = 0
+    private var hasRenderedDryInk: Boolean = false
+    private var renderedStrokes: List<CanvasStroke> = emptyList()
+    private var renderedHiddenLassoIds: Set<String> = emptySet()
+    private val dryInkCheckpoints = ArrayDeque<DryInkCheckpoint>()
+    private var dryInkCheckpointTotalBytes: Long = 0L
+    private val checkpointRestorePaint = Paint().apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+        isFilterBitmap = false
+        isDither = false
+    }
+    internal var totalDryInkStrokesRenderedForTest: Int = 0
+        private set
 
     // Offscreen Wet-Ink incremental cache bitmap & stateful live session
     private var wetInkBitmap: Bitmap? = null
@@ -217,11 +235,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         selectedLassoIds: Set<String>,
         eyedropperActive: Boolean
     ) {
-        val sig = strokes.hashCode()
-        if (sig != lastRenderedStrokeSignature || strokes.size != this.strokes.size) {
+        if (strokes !== this.strokes) {
+            val strokesChanged = !isSameStrokeList(this.strokes, strokes)
             this.strokes = strokes
-            lastRenderedStrokeSignature = sig
-            dryInkDirty = true
+            if (strokesChanged) {
+                dryInkDirty = true
+            }
         }
         val paperChanged = this.paperTemplate != template ||
             this.paperGrainEnabled != grainEnabled ||
@@ -249,6 +268,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 dryInkDirty = true
             }
             resetLassoTransformState()
+        } else if (lassoChanged && isDraggingLasso) {
+            dryInkDirty = true
         }
 
         if (dryInkDirty || paperChanged || lassoChanged) {
@@ -290,6 +311,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
+        clearDryInkCheckpoints()
         dryInkBitmap?.recycle()
         wetInkBitmap?.recycle()
         val maxDim = 2048
@@ -312,6 +334,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         handler.removeCallbacks(smartShapeRunnable)
         springBackAnimator?.cancel()
         springBackAnimator = null
+        clearDryInkCheckpoints()
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
@@ -322,6 +345,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
         liveStrokeSession.reset()
         super.onDetachedFromWindow()
     }
+
+    internal fun getDryInkBitmapForTest(): Bitmap? = dryInkBitmap
+
+    internal fun getDryInkCheckpointStrokeCountsForTest(): List<Int> =
+        dryInkCheckpoints.map { it.strokeCount }
+
+    internal fun getDryInkCheckpointBitmapsForTest(): List<Bitmap> =
+        dryInkCheckpoints.map { it.bitmap }
+
+    internal fun getDryInkCheckpointTotalBytesForTest(): Long = dryInkCheckpointTotalBytes
 
     internal fun getWetInkBitmapForTest(): Bitmap? = wetInkBitmap
 
@@ -403,21 +436,186 @@ class DrawingSurfaceView(context: Context) : View(context) {
         wetInkHasContent = true
     }
 
+    private fun isSameStrokeList(a: List<CanvasStroke>, b: List<CanvasStroke>): Boolean {
+        if (a === b) return true
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            val sA = a[i]
+            val sB = b[i]
+            if (sA !== sB && sA != sB) return false
+        }
+        return true
+    }
+
+    private fun findCommonPrefixLength(
+        oldStrokes: List<CanvasStroke>,
+        oldHidden: Set<String>,
+        newStrokes: List<CanvasStroke>,
+        newHidden: Set<String>
+    ): Int {
+        val minSize = minOf(oldStrokes.size, newStrokes.size)
+        val oldHasHidden = oldHidden.isNotEmpty()
+        val newHasHidden = newHidden.isNotEmpty()
+        for (i in 0 until minSize) {
+            val sOld = oldStrokes[i]
+            val sNew = newStrokes[i]
+            if (sOld !== sNew && sOld != sNew) return i
+            val wasHidden = oldHasHidden && sOld.id in oldHidden
+            val isHidden = newHasHidden && sNew.id in newHidden
+            if (wasHidden != isHidden) return i
+        }
+        return minSize
+    }
+
+    private fun captureCheckpointIfNeeded(strokeCount: Int, bmp: Bitmap) {
+        if (strokeCount <= 0 || strokeCount % CHECKPOINT_INTERVAL != 0) return
+        if (bmp.isRecycled) return
+        val newBytes = bmp.width.toLong() * bmp.height.toLong() * 4L
+        if (newBytes <= 0L || newBytes > MAX_CHECKPOINT_BYTES) return
+
+        // Replace existing checkpoint at the exact same strokeCount if present
+        val existingIdx = dryInkCheckpoints.indexOfFirst { it.strokeCount == strokeCount }
+        if (existingIdx >= 0) {
+            val removed = dryInkCheckpoints.removeAt(existingIdx)
+            dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - removed.byteSize).coerceAtLeast(0L)
+            if (!removed.bitmap.isRecycled) removed.bitmap.recycle()
+        }
+
+        // Evict oldest checkpoints to enforce both snapshot count and memory caps
+        while (
+            dryInkCheckpoints.isNotEmpty() &&
+            (dryInkCheckpoints.size >= MAX_CHECKPOINT_COUNT ||
+                dryInkCheckpointTotalBytes + newBytes > MAX_CHECKPOINT_BYTES)
+        ) {
+            val oldest = dryInkCheckpoints.removeFirst()
+            dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - oldest.byteSize).coerceAtLeast(0L)
+            if (!oldest.bitmap.isRecycled) oldest.bitmap.recycle()
+        }
+
+        val snapshot = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        dryInkCheckpoints.addLast(DryInkCheckpoint(strokeCount, snapshot, newBytes))
+        dryInkCheckpointTotalBytes += newBytes
+    }
+
+    private fun invalidateCheckpointsAfter(strokeCount: Int) {
+        while (dryInkCheckpoints.isNotEmpty() && dryInkCheckpoints.last().strokeCount > strokeCount) {
+            val removed = dryInkCheckpoints.removeLast()
+            dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - removed.byteSize).coerceAtLeast(0L)
+            if (!removed.bitmap.isRecycled) removed.bitmap.recycle()
+        }
+    }
+
+    private fun findLatestCheckpointAtOrBefore(strokeCount: Int, targetBmp: Bitmap): DryInkCheckpoint? {
+        for (i in dryInkCheckpoints.size - 1 downTo 0) {
+            val cp = dryInkCheckpoints[i]
+            if (cp.strokeCount <= strokeCount &&
+                !cp.bitmap.isRecycled &&
+                cp.bitmap.width == targetBmp.width &&
+                cp.bitmap.height == targetBmp.height
+            ) {
+                return cp
+            }
+        }
+        return null
+    }
+
+    private fun clearDryInkCheckpoints() {
+        for (cp in dryInkCheckpoints) {
+            if (!cp.bitmap.isRecycled) cp.bitmap.recycle()
+        }
+        dryInkCheckpoints.clear()
+        dryInkCheckpointTotalBytes = 0L
+        renderedStrokes = emptyList()
+        renderedHiddenLassoIds = emptySet()
+        hasRenderedDryInk = false
+    }
+
     private fun rebuildDryInkIfNeeded() {
         if (!dryInkDirty) return
         val bmp = dryInkBitmap ?: return
+        if (bmp.isRecycled) return
         val c = dryInkCanvas ?: return
-        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+
+        val desiredHiddenLassoIds = if (isDraggingLasso && selectedLassoIds.isNotEmpty()) {
+            selectedLassoIds
+        } else {
+            emptySet()
+        }
+        val canCaptureCheckpoints = desiredHiddenLassoIds.isEmpty()
+
+        if (hasRenderedDryInk &&
+            renderedStrokes === strokes &&
+            renderedHiddenLassoIds == desiredHiddenLassoIds
+        ) {
+            dryInkDirty = false
+            return
+        }
+
         val wF = bmp.width.toFloat()
         val hF = bmp.height.toFloat()
-        for (stroke in strokes) {
-            if (isDraggingLasso && stroke.id in selectedLassoIds) continue
-            StrokeRenderer.renderStroke(c, stroke, wF, hF, bmp)
+        val commonPrefix = if (hasRenderedDryInk) {
+            findCommonPrefixLength(renderedStrokes, renderedHiddenLassoIds, strokes, desiredHiddenLassoIds)
+        } else {
+            0
         }
+
+        // No-op if effective rendered prefix already matches target state completely
+        if (hasRenderedDryInk &&
+            commonPrefix == renderedStrokes.size &&
+            commonPrefix == strokes.size
+        ) {
+            renderedStrokes = strokes
+            renderedHiddenLassoIds = if (desiredHiddenLassoIds.isEmpty()) emptySet() else desiredHiddenLassoIds.toSet()
+            dryInkDirty = false
+            return
+        }
+
+        val isPureAppend = hasRenderedDryInk &&
+            commonPrefix == renderedStrokes.size &&
+            strokes.size > renderedStrokes.size &&
+            canCaptureCheckpoints &&
+            renderedHiddenLassoIds.isEmpty()
+
+        val startIndex: Int
+        if (isPureAppend) {
+            // Incremental append: keep existing dryInkBitmap pixels and render only the new tail strokes
+            startIndex = commonPrefix
+        } else {
+            invalidateCheckpointsAfter(commonPrefix)
+            val checkpoint = if (hasRenderedDryInk) {
+                findLatestCheckpointAtOrBefore(commonPrefix, bmp)
+            } else {
+                null
+            }
+            if (checkpoint != null) {
+                c.drawBitmap(checkpoint.bitmap, 0f, 0f, checkpointRestorePaint)
+                startIndex = checkpoint.strokeCount
+            } else {
+                c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                startIndex = 0
+            }
+        }
+
+        for (i in startIndex until strokes.size) {
+            val stroke = strokes[i]
+            if (desiredHiddenLassoIds.isNotEmpty() && stroke.id in desiredHiddenLassoIds) {
+                continue
+            }
+            StrokeRenderer.renderStroke(c, stroke, wF, hF, bmp)
+            totalDryInkStrokesRenderedForTest++
+            if (canCaptureCheckpoints) {
+                captureCheckpointIfNeeded(i + 1, bmp)
+            }
+        }
+
+        renderedStrokes = strokes
+        renderedHiddenLassoIds = if (desiredHiddenLassoIds.isEmpty()) emptySet() else desiredHiddenLassoIds.toSet()
+        hasRenderedDryInk = true
         dryInkDirty = false
     }
 
     private fun sampleCompositedColorAt(screenX: Float, screenY: Float): Int {
+        rebuildDryInkIfNeeded()
         val basePaper = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         val bmp = dryInkBitmap ?: return basePaper
         if (bmp.isRecycled || width <= 0 || height <= 0) return basePaper
@@ -1138,5 +1336,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
             (event.getY(1) - event.getY(0)).toDouble(),
             (event.getX(1) - event.getX(0)).toDouble()
         ).toFloat()
+    }
+
+    internal companion object {
+        internal const val CHECKPOINT_INTERVAL = 20
+        internal const val MAX_CHECKPOINT_COUNT = 4
+        internal const val MAX_CHECKPOINT_BYTES = 32L * 1024L * 1024L
     }
 }
