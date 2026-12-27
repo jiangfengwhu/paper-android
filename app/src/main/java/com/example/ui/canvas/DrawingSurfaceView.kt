@@ -33,6 +33,7 @@ import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -97,6 +98,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var dryInkBitmap: Bitmap? = null
     private var dryInkCanvas: Canvas? = null
     private var dryInkDirty: Boolean = true
+
+    // Offscreen Paper background cache bitmap
+    private var paperBitmap: Bitmap? = null
+    private var paperCanvas: Canvas? = null
+    private var paperDirty: Boolean = true
+    private val paperDestRect = RectF()
+    internal var totalPaperBackgroundRebuildsForTest: Int = 0
+        private set
     private var hasRenderedDryInk: Boolean = false
     private var renderedStrokes: List<CanvasStroke> = emptyList()
     private var renderedHiddenLassoIds: Set<String> = emptySet()
@@ -315,6 +324,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         isFocusable = true
+        scheduleProceduralGrainWarmUpIfNeeded()
     }
 
     fun updateState(
@@ -358,6 +368,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             this.paperGrainEnabled != grainEnabled ||
             this.isSpreadGutter != spreadGutter ||
             this.pageBackgroundArgb != pageBackgroundArgb
+        if (paperChanged) {
+            paperDirty = true
+        }
         this.paperTemplate = template
         this.paperGrainEnabled = grainEnabled
         this.isSpreadGutter = spreadGutter
@@ -442,10 +455,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         clearDryInkCheckpoints()
         dryInkBitmap?.recycle()
         wetInkBitmap?.recycle()
+        paperBitmap?.recycle()
         val maxDim = 2048
         val ratio = minOf(1f, maxDim.toFloat() / maxOf(w, h).toFloat())
         val bw = (w * ratio).toInt().coerceAtLeast(1)
         val bh = (h * ratio).toInt().coerceAtLeast(1)
+        paperBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        paperCanvas = Canvas(paperBitmap!!)
+        paperDirty = true
         dryInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         dryInkCanvas = Canvas(dryInkBitmap!!)
         dryInkDirty = true
@@ -479,6 +496,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         eyedropperSampleBitmap = null
         eyedropperSampleCanvas = null
         clearDryInkCheckpoints()
+        paperBitmap?.recycle()
+        paperBitmap = null
+        paperCanvas = null
+        paperDirty = true
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
@@ -489,6 +510,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         liveStrokeSession.reset()
         super.onDetachedFromWindow()
     }
+
+    internal fun getPaperBitmapForTest(): Bitmap? = paperBitmap
 
     internal fun getDryInkBitmapForTest(): Bitmap? = dryInkBitmap
 
@@ -970,9 +993,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return sampleBmp.getPixel(0, 0)
     }
 
+    private fun rebuildPaperBackgroundIfNeeded() {
+        if (!paperDirty) return
+        val bmp = paperBitmap ?: return
+        if (bmp.isRecycled) return
+        val c = paperCanvas ?: return
+        PaperRenderer.drawPaperBackground(
+            canvas = c,
+            width = bmp.width.toFloat(),
+            height = bmp.height.toFloat(),
+            template = paperTemplate,
+            grainEnabled = paperGrainEnabled,
+            isSpreadGutter = isSpreadGutter,
+            customTintArgb = pageBackgroundArgb
+        )
+        totalPaperBackgroundRebuildsForTest++
+        paperDirty = false
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
+        rebuildPaperBackgroundIfNeeded()
         rebuildDryInkIfNeeded()
 
         val wF = width.toFloat()
@@ -1041,8 +1083,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun drawCanvasContent(canvas: Canvas, wF: Float, hF: Float) {
-        // Layer 1: Tactile paper sheet & template
-        PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
+        // Layer 1: Cached tactile paper sheet & template (with safe direct-draw fallback)
+        val cachedPaper = paperBitmap
+        if (cachedPaper != null && !cachedPaper.isRecycled && !paperDirty) {
+            paperDestRect.set(0f, 0f, wF, hF)
+            canvas.drawBitmap(cachedPaper, null, paperDestRect, null)
+        } else {
+            PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
+        }
 
         // Layer 1.5: Collage photos underneath ink (shared with ExportEngine for 1:1 WYSIWYG parity)
         if (photos.isNotEmpty()) {
@@ -2067,10 +2115,31 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val REWIND_STEP_THRESHOLD_RAD = 0.34f
         private const val REWIND_DIRECTION_EPSILON = 0.0005f
 
+        private val proceduralGrainWarmUpScheduled = AtomicBoolean(false)
+
         private val defaultPhotoDecodeExecutor: ExecutorService by lazy {
             Executors.newFixedThreadPool(2) { runnable ->
                 Thread(runnable, "InkPaper-PhotoDecode").apply { isDaemon = true }
             }
+        }
+
+        internal fun scheduleProceduralGrainWarmUpIfNeeded(
+            executor: ExecutorService = defaultPhotoDecodeExecutor
+        ) {
+            if (proceduralGrainWarmUpScheduled.compareAndSet(false, true)) {
+                try {
+                    executor.execute {
+                        runCatching { PaperRenderer.warmUp() }
+                        runCatching { StrokeRenderer.warmUp() }
+                    }
+                } catch (_: Throwable) {
+                    proceduralGrainWarmUpScheduled.set(false)
+                }
+            }
+        }
+
+        internal fun resetProceduralGrainWarmUpForTest() {
+            proceduralGrainWarmUpScheduled.set(false)
         }
     }
 }
