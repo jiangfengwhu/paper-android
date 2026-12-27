@@ -37,6 +37,7 @@ internal interface GlTextureOps {
 
     fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int
     fun deleteTextures(textureIds: IntArray)
+    fun resetContextCache() = Unit
 
     companion object {
         const val GL_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
@@ -52,8 +53,44 @@ internal interface GlTextureOps {
     }
 }
 
+internal class AnisotropyCapabilityCache(
+    private val queryExtensions: () -> String? = {
+        runCatching { GLES30.glGetString(GLES30.GL_EXTENSIONS) }.getOrNull()
+    },
+    private val queryMaxAnisotropy: () -> Float = {
+        val maxAnisoBuf = FloatArray(1)
+        GLES30.glGetFloatv(GlTextureOps.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, maxAnisoBuf, 0)
+        maxAnisoBuf[0]
+    }
+) {
+    @Volatile private var cachedAnisotropyChecked: Boolean = false
+    @Volatile private var cachedMaxAnisotropy: Float = 0f
+
+    fun resolveTargetAnisotropy(maxCap: Float): Float? {
+        if (maxCap <= 1f) return null
+        if (!cachedAnisotropyChecked) {
+            cachedAnisotropyChecked = true
+            val extensions = queryExtensions()
+            cachedMaxAnisotropy = if (extensions != null && extensions.contains("GL_EXT_texture_filter_anisotropic")) {
+                val hwMax = queryMaxAnisotropy()
+                if (hwMax.isFinite() && hwMax > 1f) hwMax else 0f
+            } else {
+                0f
+            }
+        }
+        val hwMax = cachedMaxAnisotropy
+        return if (hwMax > 1f) hwMax.coerceAtMost(maxCap) else null
+    }
+
+    fun reset() {
+        cachedAnisotropyChecked = false
+        cachedMaxAnisotropy = 0f
+    }
+}
+
 internal object AndroidGlTextureOps : GlTextureOps {
     override val filterSpec: TextureFilterSpec = GlTextureOps.DEFAULT_TEXTURE_FILTER_SPEC
+    internal val anisotropyCache: AnisotropyCapabilityCache = AnisotropyCapabilityCache()
 
     override fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int {
         val ids = IntArray(1)
@@ -79,16 +116,12 @@ internal object AndroidGlTextureOps : GlTextureOps {
     }
 
     private fun applyAnisotropicFilteringIfSupported(maxCap: Float) {
-        if (maxCap <= 1f) return
-        val extensions = runCatching { GLES30.glGetString(GLES30.GL_EXTENSIONS) }.getOrNull() ?: return
-        if (!extensions.contains("GL_EXT_texture_filter_anisotropic")) return
-        val maxAnisoBuf = FloatArray(1)
-        GLES30.glGetFloatv(GlTextureOps.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, maxAnisoBuf, 0)
-        val hwMax = maxAnisoBuf[0]
-        if (hwMax.isFinite() && hwMax > 1f) {
-            val target = hwMax.coerceAtMost(maxCap)
-            GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GlTextureOps.GL_TEXTURE_MAX_ANISOTROPY_EXT, target)
-        }
+        val target = anisotropyCache.resolveTargetAnisotropy(maxCap) ?: return
+        GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GlTextureOps.GL_TEXTURE_MAX_ANISOTROPY_EXT, target)
+    }
+
+    override fun resetContextCache() {
+        anisotropyCache.reset()
     }
 
     override fun deleteTextures(textureIds: IntArray) {
@@ -292,6 +325,7 @@ class LodTextureManager internal constructor(
     }
 
     fun initSystemTextures() {
+        glOps.resetContextCache()
         whiteFallbackTex = uploadBitmapToGl(CoverBitmapFactory.createSolidColorBitmap(Color.parseColor("#FAF8F2")), recycle = true)
         paperEdgeTex = uploadBitmapToGl(CoverBitmapFactory.createPaperBlockEdgeBitmap(256), recycle = true)
         endpaperTex = uploadBitmapToGl(CoverBitmapFactory.createEndpaperBitmap(256), recycle = true)
@@ -863,6 +897,7 @@ class LodTextureManager internal constructor(
         deleteTex(coverBadgeTex); coverBadgeTex = 0
         deleteTex(selectRingBadgeTex); selectRingBadgeTex = 0
         deleteTex(selectCheckedBadgeTex); selectCheckedBadgeTex = 0
+        glOps.resetContextCache()
     }
 
     /**
