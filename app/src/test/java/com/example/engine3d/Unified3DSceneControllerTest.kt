@@ -834,4 +834,136 @@ class Unified3DSceneControllerTest {
             }
         }
     }
+
+    @Test
+    fun `page 3 and subsequent spreads preserve balanced non-squeezed d1 vs d2 screen edge spacing`() {
+        val controller = createController()
+        val pages14 = samplePages("j-0", 14)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages14,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 14)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        val viewports = listOf(
+            Triple("4:3 Tablet", 2880, 2160),
+            Triple("Landscape Phone", 2400, 1080),
+            Triple("Portrait Phone", 1080, 1920)
+        )
+
+        for ((label, vw, vh) in viewports) {
+            controller.setViewport(vw, vh)
+            val camZ = controller.baseCameraZ
+            for (pageIdx in listOf(2, 3, 4, 5)) {
+                val layout = controller.computeSteppedFanLayout(pageIdx.toFloat())
+                val leafW = layout.leafW
+                fun projX(panel: Unified3DSceneController.AccordionPanelPose): Float =
+                    panel.tipX * (camZ / (camZ - panel.tipZ))
+
+                val p0L = projX(layout.spreads[pageIdx].leftPanel)
+                val p1L = projX(layout.spreads[pageIdx - 1].leftPanel)
+                val p2L = projX(layout.spreads[pageIdx - 2].leftPanel)
+                val d1GapL = (p0L - p1L) / leafW
+                val d2GapL = (p1L - p2L) / leafW
+                assertTrue(
+                    "$label page ${pageIdx + 1}: left d1/d2 screen ratio (${d1GapL / d2GapL}) must not be severely squeezed (expected >= 0.78)",
+                    d1GapL >= d2GapL * 0.78f
+                )
+
+                val p0R = projX(layout.spreads[pageIdx].rightPanel)
+                val p1R = projX(layout.spreads[pageIdx + 1].rightPanel)
+                val p2R = projX(layout.spreads[pageIdx + 2].rightPanel)
+                val d1GapR = (p1R - p0R) / leafW
+                val d2GapR = (p2R - p1R) / leafW
+                assertTrue(
+                    "$label page ${pageIdx + 1}: right d1/d2 screen ratio (${d1GapR / d2GapR}) must stay generous (expected >= 0.85)",
+                    d1GapR >= d2GapR * 0.85f
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `cover-to-fan direct accordion unfold converges continuously to exact steady-state fan spread`() {
+        val controller = createController()
+        val pages8 = samplePages("j-0", 8)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages8,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 8)
+        )
+        controller.setViewport(2400, 1080)
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        // Verify monotonic unfold progression from openP = BOOK_OPEN_UNFOLD_START -> 1.0
+        var prevUnfold = -1f
+        for (step in 0..20) {
+            val openP = Unified3DSceneController.BOOK_OPEN_UNFOLD_START +
+                (1f - Unified3DSceneController.BOOK_OPEN_UNFOLD_START) * (step / 20f)
+            val unfold = controller.computeBookOpenUnfoldProgress(openP)
+            assertTrue("unfoldProgress must increase monotonically", unfold >= prevUnfold - 1e-5f)
+            prevUnfold = unfold
+        }
+        assertEquals(0f, controller.computeBookOpenUnfoldProgress(Unified3DSceneController.BOOK_OPEN_UNFOLD_START), 1e-4f)
+        assertEquals(1f, controller.computeBookOpenUnfoldProgress(1f), 1e-4f)
+
+        // At unfold == 1.0, layout must be bit-for-bit identical to default steady-state FAN_SPREAD
+        val endUnfoldLayout = controller.computeSteppedFanLayout(0f, unfoldProgress = 1f)
+        val steadyLayout = controller.computeSteppedFanLayout(0f)
+        assertEquals(steadyLayout.fanCenterX, endUnfoldLayout.fanCenterX, 1e-5f)
+        assertEquals(steadyLayout.spreads.size, endUnfoldLayout.spreads.size)
+        for (i in steadyLayout.spreads.indices) {
+            assertEquals("Spread $i spineX must match steady state", steadyLayout.spreads[i].spineX, endUnfoldLayout.spreads[i].spineX, 1e-5f)
+            assertEquals("Spread $i spineZ must match steady state", steadyLayout.spreads[i].spineZ, endUnfoldLayout.spreads[i].spineZ, 1e-5f)
+            assertEquals("Spread $i right elev must match steady state", steadyLayout.spreads[i].rightPanel.elevationDeg, endUnfoldLayout.spreads[i].rightPanel.elevationDeg, 1e-4f)
+            assertEquals("Spread $i left elev must match steady state", steadyLayout.spreads[i].leftPanel.elevationDeg, endUnfoldLayout.spreads[i].leftPanel.elevationDeg, 1e-4f)
+        }
+    }
+
+    @Test
+    fun `returnFromCanvas syncs activeJournalId fanPageSpring and skips openJournal after direct shelf entry`() {
+        val controller = createController()
+        val pagesJ1 = samplePages("j-1", 5)
+
+        // Start on Shelf (simulating direct entry into Canvas for journal j-1 page 2 via onOpenPageDirect)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        // User flips to page 3 (index 2) inside CanvasScreen, then taps close
+        controller.returnFromCanvas(journalId = "j-1", pageId = "j-1-p-2")
+
+        // MainActivity's LaunchedEffect(tier) must skip openJournal so canvasZoomSpring is NOT snapped to 0f!
+        assertTrue(
+            "shouldSkipOpenJournalForPages must be true after returnFromCanvas",
+            controller.shouldSkipOpenJournalForPages("j-1")
+        )
+        assertEquals("j-1", controller.activeJournalId)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(1f, controller.bookOpenSpring.value, 1e-4f)
+        assertEquals("canvasZoomSpring must start at 1f for smooth zoom-out", 1f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals("canvasZoomSpring target must be 0f", 0f, controller.canvasZoomSpring.target, 1e-4f)
+
+        // When j-1's pages arrive via updateData, pendingReturnPageId snaps fanPageSpring directly to page 3 (index 2)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pagesJ1,
+            currentJournalId = "j-1",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 5, "j-2" to 1)
+        )
+        assertEquals("fanPageSpring must align to page 3 (index 2)", 2f, controller.fanPageSpring.value, 1e-4f)
+
+        // Flipping pages inside Canvas via syncFanPageToPageId immediately updates fanPageSpring
+        controller.syncFanPageToPageId("j-1-p-4")
+        assertEquals("fanPageSpring must sync to page 5 (index 4)", 4f, controller.fanPageSpring.value, 1e-4f)
+
+        // Stepping physics smoothly animates canvasZoomSpring from 1f -> 0f
+        controller.stepPhysics(1f / 60f)
+        assertTrue("canvasZoomSpring should animate smoothly downward", controller.canvasZoomSpring.value < 1f && controller.canvasZoomSpring.value > 0f)
+        settlePhysics(controller)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-3f)
+    }
 }

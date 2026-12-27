@@ -211,10 +211,11 @@ private fun InkPaperAppRoot(
         when (val t = tier) {
             is AppTier.Canvas -> {
                 paper3DView.pauseRendering()
+                sceneController.syncFanPageToPageId(t.pageId)
             }
             is AppTier.Pages -> {
                 paper3DView.resumeRendering()
-                if (sceneController.mode == SceneMode.SHELF || sceneController.activeJournalId != t.journalId) {
+                if (!sceneController.shouldSkipOpenJournalForPages(t.journalId)) {
                     sceneController.openJournal(t.journalId, preferGrid = false)
                 }
             }
@@ -497,12 +498,16 @@ private fun InkPaperAppRoot(
                     onBackToPages = {
                         // Writeback invalidation: re-bake updated strokes/notes/photos into 3D LOD GPU texture
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
-                        sceneController.returnFromCanvas(canvasTier.pageId)
+                        sceneController.returnFromCanvas(canvasTier.journalId, canvasTier.pageId)
                         paper3DView.resumeRendering()
                         viewModel.backToPages()
                     },
                     onFlipPage = { delta ->
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+                        val targetIdx = currentIdx + delta
+                        pages.getOrNull(targetIdx)?.let { targetPage ->
+                            sceneController.syncFanPageToPageId(targetPage.id)
+                        }
                         viewModel.navigateToAdjacentPage(delta)
                     },
                     onStrokeCompleted = { stroke -> viewModel.addStroke(stroke) },

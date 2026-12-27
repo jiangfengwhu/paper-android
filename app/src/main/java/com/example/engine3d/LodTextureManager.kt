@@ -118,6 +118,13 @@ class LodTextureManager internal constructor(
     private val l0Textures = object : LinkedHashMap<String, Int>(maxL0Capacity + 16, 0.75f, true) {}
     private val l1Textures = object : LinkedHashMap<String, Int>(maxL1Capacity + 4, 0.75f, true) {}
 
+    @Volatile private var viewportAspectRatio: Float = DEFAULT_L1_ASPECT
+
+    data class ResolvedPageTexture(
+        val texId: Int,
+        val aspectRatio: Float
+    )
+
     var whiteFallbackTex: Int = 0
         private set
     var paperEdgeTex: Int = 0
@@ -235,23 +242,67 @@ class LodTextureManager internal constructor(
         return whiteFallbackTex
     }
 
+    fun setViewportAspectRatio(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        setViewportAspectRatio(width.toFloat() / height.toFloat())
+    }
+
+    fun setViewportAspectRatio(aspectRatio: Float) {
+        if (!aspectRatio.isFinite() || aspectRatio <= 0f) return
+        viewportAspectRatio = aspectRatio.coerceIn(MIN_VIEWPORT_ASPECT, MAX_VIEWPORT_ASPECT)
+    }
+
+    internal fun currentViewportAspectRatio(): Float = viewportAspectRatio
+
+    internal fun computeL1Dimensions(matchViewportAspect: Boolean = true): Pair<Int, Int> {
+        val aspect = if (matchViewportAspect) viewportAspectRatio else DEFAULT_L1_ASPECT
+        return if (aspect >= 1f) {
+            val w = L1_MAX_DIMENSION
+            val h = (w / aspect).toInt().coerceIn(L1_MIN_DIMENSION, L1_MAX_DIMENSION)
+            w to h
+        } else {
+            val h = L1_MAX_DIMENSION
+            val w = (h * aspect).toInt().coerceIn(L1_MIN_DIMENSION, L1_MAX_DIMENSION)
+            w to h
+        }
+    }
+
+    internal fun l1AspectBucket(matchViewportAspect: Boolean = true): Int {
+        val (w, h) = computeL1Dimensions(matchViewportAspect)
+        return ((w.toFloat() / h.toFloat()) * 100f).toInt().coerceAtLeast(1)
+    }
+
     /**
      * Returns best available GPU texture for a page (prefers L1 when highRes requested and cached,
      * falls back instantaneously to L0 while L1 decodes asynchronously off-thread).
      */
-    fun getPageTexture(page: PageEntity, requestHighRes: Boolean): Int {
-        val l1Key = "p1_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}"
+    fun getPageTexture(page: PageEntity, requestHighRes: Boolean): Int =
+        getPageTextureWithAspect(page, requestHighRes, matchViewportAspect = true).texId
+
+    /**
+     * Returns best available GPU texture along with the rasterized texture's true width/height aspect ratio
+     * so callers can preserve aspect ratio (zero stretch) during portrait/landscape Canvas zoom transitions.
+     */
+    fun getPageTextureWithAspect(
+        page: PageEntity,
+        requestHighRes: Boolean,
+        matchViewportAspect: Boolean = true
+    ): ResolvedPageTexture {
+        val (l1W, l1H) = computeL1Dimensions(matchViewportAspect)
+        val aspectBucket = l1AspectBucket(matchViewportAspect)
+        val l1Aspect = l1W.toFloat() / l1H.toFloat()
+        val l1Key = "p1_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}_ar$aspectBucket"
         val l0Key = "p0_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}"
 
         if (requestHighRes) {
-            l1Textures[l1Key]?.let { return it }
+            l1Textures[l1Key]?.let { return ResolvedPageTexture(it, l1Aspect) }
             val activeScope = activeScopeOrNull()
             if (activeScope != null && inFlightKeys.add(l1Key)) {
                 activeScope.launch {
                     try {
                         val content = parsePageContent(page.contentJson)
                         val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
-                        val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, 960, 720)
+                        val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
                         pendingUploads.offer(PendingUpload(l1Key, tier = 1, pageId = page.id, bitmap = bmp))
                         onTextureReady()
                     } catch (ce: CancellationException) {
@@ -264,14 +315,14 @@ class LodTextureManager internal constructor(
             }
         }
 
-        l0Textures[l0Key]?.let { return it }
-        val activeScope = activeScopeOrNull() ?: return whiteFallbackTex
+        l0Textures[l0Key]?.let { return ResolvedPageTexture(it, DEFAULT_L0_ASPECT) }
+        val activeScope = activeScopeOrNull() ?: return ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
         if (inFlightKeys.add(l0Key)) {
             activeScope.launch {
                 try {
                     val content = parsePageContent(page.contentJson)
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
-                    val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, 360, 270)
+                    val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, DEFAULT_L0_WIDTH, DEFAULT_L0_HEIGHT)
                     pendingUploads.offer(PendingUpload(l0Key, tier = 0, pageId = page.id, bitmap = bmp))
                     onTextureReady()
                 } catch (ce: CancellationException) {
@@ -283,7 +334,7 @@ class LodTextureManager internal constructor(
             }
         }
 
-        return whiteFallbackTex
+        return ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
     }
 
     /**
@@ -388,5 +439,13 @@ class LodTextureManager internal constructor(
     companion object {
         const val DEFAULT_MAX_L0_CAPACITY = 64
         const val DEFAULT_MAX_L1_CAPACITY = 14
+        const val DEFAULT_L0_WIDTH = 360
+        const val DEFAULT_L0_HEIGHT = 270
+        const val DEFAULT_L0_ASPECT = 4f / 3f
+        const val DEFAULT_L1_ASPECT = 4f / 3f
+        const val L1_MAX_DIMENSION = 960
+        const val L1_MIN_DIMENSION = 360
+        const val MIN_VIEWPORT_ASPECT = 0.38f
+        const val MAX_VIEWPORT_ASPECT = 2.50f
     }
 }
