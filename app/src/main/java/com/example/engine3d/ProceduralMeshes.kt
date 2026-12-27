@@ -262,7 +262,8 @@ class SpineArcMesh(private val segments: Int = 12) {
 class RoundedThickCardMesh(
     private val anchorRightEdge: Boolean = false,
     private val cornerRadiusNorm: Float = 0.068f,
-    private val cornerSegments: Int = 6
+    private val cornerSegments: Int = 6,
+    private val cornerRadiusYNorm: Float = cornerRadiusNorm
 ) {
     private var frontVao = 0; private var frontVbo = 0; private var frontIbo = 0; private var frontIndexCount = 0
     private var backVao = 0; private var backVbo = 0; private var backIbo = 0; private var backIndexCount = 0
@@ -271,29 +272,40 @@ class RoundedThickCardMesh(
 
     fun init() {
         // Build CCW 2D perimeter profile in XY plane (starting at spine bottom -> outer bottom -> rounded corners -> outer top -> spine top)
-        val r = cornerRadiusNorm.coerceIn(0.01f, 0.22f)
+        val rx = cornerRadiusNorm.coerceIn(0.01f, 0.22f)
+        val ry = cornerRadiusYNorm.coerceIn(0.01f, 0.22f)
         val perimX = ArrayList<Float>(cornerSegments * 2 + 6)
         val perimY = ArrayList<Float>(cornerSegments * 2 + 6)
         val perimNx = ArrayList<Float>(cornerSegments * 2 + 6)
         val perimNy = ArrayList<Float>(cornerSegments * 2 + 6)
+
+        fun addArcPoint(cx: Float, cy: Float, angle: Float) {
+            val ca = cos(angle)
+            val sa = sin(angle)
+            perimX.add(cx + ca * rx)
+            perimY.add(cy + sa * ry)
+            val rawNx = ca / rx
+            val rawNy = sa / ry
+            val nLen = sqrt(rawNx * rawNx + rawNy * rawNy).coerceAtLeast(1e-5f)
+            perimNx.add(rawNx / nLen)
+            perimNy.add(rawNy / nLen)
+        }
 
         if (!anchorRightEdge) {
             // Spans x in [0, 1], straight spine at x = 0, rounded corners at x = 1
             // 0: Spine bottom (0, -0.5)
             perimX.add(0f); perimY.add(-0.5f); perimNx.add(0f); perimNy.add(-1f)
             // Bottom-right rounded corner arc: angle -90° -> 0°
-            val brCx = 1f - r; val brCy = -0.5f + r
+            val brCx = 1f - rx; val brCy = -0.5f + ry
             for (i in 0..cornerSegments) {
                 val a = (-PI * 0.5 + (PI * 0.5) * i / cornerSegments).toFloat()
-                val nx = cos(a); val ny = sin(a)
-                perimX.add(brCx + nx * r); perimY.add(brCy + ny * r); perimNx.add(nx); perimNy.add(ny)
+                addArcPoint(brCx, brCy, a)
             }
             // Top-right rounded corner arc: angle 0° -> +90°
-            val trCx = 1f - r; val trCy = 0.5f - r
+            val trCx = 1f - rx; val trCy = 0.5f - ry
             for (i in 0..cornerSegments) {
                 val a = ((PI * 0.5) * i / cornerSegments).toFloat()
-                val nx = cos(a); val ny = sin(a)
-                perimX.add(trCx + nx * r); perimY.add(trCy + ny * r); perimNx.add(nx); perimNy.add(ny)
+                addArcPoint(trCx, trCy, a)
             }
             // Spine top (0, +0.5)
             perimX.add(0f); perimY.add(0.5f); perimNx.add(0f); perimNy.add(1f)
@@ -302,18 +314,16 @@ class RoundedThickCardMesh(
             // Start at spine top (0, +0.5) and go CCW around top-left & bottom-left to spine bottom (0, -0.5)
             perimX.add(0f); perimY.add(0.5f); perimNx.add(0f); perimNy.add(1f)
             // Top-left rounded corner arc: angle +90° -> +180°
-            val tlCx = -1f + r; val tlCy = 0.5f - r
+            val tlCx = -1f + rx; val tlCy = 0.5f - ry
             for (i in 0..cornerSegments) {
                 val a = (PI * 0.5 + (PI * 0.5) * i / cornerSegments).toFloat()
-                val nx = cos(a); val ny = sin(a)
-                perimX.add(tlCx + nx * r); perimY.add(tlCy + ny * r); perimNx.add(nx); perimNy.add(ny)
+                addArcPoint(tlCx, tlCy, a)
             }
             // Bottom-left rounded corner arc: angle +180° -> +270°
-            val blCx = -1f + r; val blCy = -0.5f + r
+            val blCx = -1f + rx; val blCy = -0.5f + ry
             for (i in 0..cornerSegments) {
                 val a = (PI + (PI * 0.5) * i / cornerSegments).toFloat()
-                val nx = cos(a); val ny = sin(a)
-                perimX.add(blCx + nx * r); perimY.add(blCy + ny * r); perimNx.add(nx); perimNy.add(ny)
+                addArcPoint(blCx, blCy, a)
             }
             // Spine bottom (0, -0.5)
             perimX.add(0f); perimY.add(-0.5f); perimNx.add(0f); perimNy.add(-1f)

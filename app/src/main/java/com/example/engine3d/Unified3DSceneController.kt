@@ -858,24 +858,28 @@ class Unified3DSceneController(
         val offset = index - shelfScroll.value
         val focusAmount = (1f - abs(offset)).coerceIn(0f, 1f)
         val focusEase = Math3D.smoothStep(0f, 1f, focusAmount)
-        val scale = Math3D.lerp(0.86f, 1.14f, focusEase)
-
-        // Vertically center the shelf row cleanly inside the unobstructed safe band between top & bottom HUDs
-        val topSafeY = visH * (0.5f - shelfSafeTopRatio)
-        val bottomSafeY = visH * (-0.5f + shelfSafeBottomRatio)
-        val safeCenterY = (topSafeY + bottomSafeY) * 0.5f
-        val bottomY = safeCenterY - (bookH * 1.04f) * 0.5f - (1f - focusEase) * 0.045f
+        val scale = Math3D.lerp(0.88f, 1.12f, focusEase)
 
         val journalId = journals.getOrNull(index)?.id
         val pageCount = if (journalId != null) (journalPageCounts[journalId] ?: 12) else 12
         // Lush realistic hardbound thickness scaled by page count (matches angled 3D book thick cream paper block)
         val dynamicDepth = 0.25f + (pageCount.coerceIn(2, 32) / 32f) * 0.16f
 
-        // Poised upright iOS Paper shelf stance: adjacent books sit cleanly aligned with subtle depth perspective,
-        // while the centered focused journal smoothly lifts forward toward the camera!
-        val z = Math3D.lerp(-0.18f, 0.30f, focusEase)
-        val pitchXDeg = Math3D.lerp(-3.8f, 0f, focusEase)
-        val yawYDeg = (-offset.coerceIn(-2.2f, 2.2f) * 5.8f) * (1f - focusEase)
+        // Authentic iOS Paper shelf stance: unfocused books recline back onto the studio desk surface
+        // (bottom edge resting along a shared desk baseline), while the focused book smoothly hinges up
+        // to stand upright (pitchXDeg: -32° -> 0°) and lifts forward toward the camera!
+        val z = Math3D.lerp(SHELF_UNFOCUSED_Z, SHELF_FOCUSED_Z, focusEase)
+        val pitchXDeg = Math3D.lerp(SHELF_UNFOCUSED_PITCH_X_DEG, SHELF_FOCUSED_PITCH_X_DEG, focusEase)
+        val yawYDeg = (-offset.coerceIn(-2.2f, 2.2f) * 6.5f) * (1f - focusEase)
+
+        // Anchor unfocused reclined books' bottom edge on the shared desk baseline while focused book
+        // rises upright and lifts subtly off the desk (+0.04f) with deeper studio drop shadow.
+        val topSafeY = visH * (0.5f - shelfSafeTopRatio)
+        val bottomSafeY = visH * (-0.5f + shelfSafeBottomRatio)
+        val safeCenterY = (topSafeY + bottomSafeY) * 0.5f
+        val deskBaseY = safeCenterY - (bookH * 1.12f) * 0.5f
+        val pitchCos = kotlin.math.cos(Math.toRadians(pitchXDeg.toDouble())).toFloat()
+        val bottomY = deskBaseY - (bookH * scale) * 0.5f * (1f - pitchCos) + focusEase * 0.04f
 
         return ShelfBookSlot(
             index = index,
@@ -1199,9 +1203,9 @@ class Unified3DSceneController(
         val dx0 = computeFanWingStepX(leafW)
         val dz0 = computeFirstWingRecessZ(leafW, dx0)
         // During direct cover-to-fan unfold (unfold < 1), hand off cleanly from the opened hardcover spread
-        // (gentle 26° V-fold) with side wings tucked neatly behind in -Z so wings fan out with ZERO clipping!
+        // (matching BOOK_OPEN_HANDOFF_ELEV_DEG V-fold) with side wings tucked neatly behind in -Z so wings fan out with ZERO clipping!
         val unfoldSpineScale = Math3D.lerp(0.28f, 1f, unfold)
-        val unfoldClosedElevDeg = 26f
+        val unfoldClosedElevDeg = BOOK_OPEN_HANDOFF_ELEV_DEG
         val activeHalfV = Math3D.lerp(unfoldClosedElevDeg, FAN_ACTIVE_HALF_V_DEG, unfold)
 
         // Precompute active pair's moving valley spines and exact 2-bar shared mountain ridge M
@@ -2182,6 +2186,12 @@ class Unified3DSceneController(
         const val BOOK_OPEN_DURATION_SEC: Float = 0.96f
         const val BOOK_CLOSE_DURATION_SEC: Float = 0.82f
         const val BOOK_OPEN_UNFOLD_START: Float = 0.50f
+        const val BOOK_OPEN_HANDOFF_END: Float = 0.55f
+        const val BOOK_OPEN_HANDOFF_ELEV_DEG: Float = 20.0f
+        const val SHELF_UNFOCUSED_PITCH_X_DEG: Float = -32.0f
+        const val SHELF_FOCUSED_PITCH_X_DEG: Float = 0.0f
+        const val SHELF_UNFOCUSED_Z: Float = -0.34f
+        const val SHELF_FOCUSED_Z: Float = 0.32f
         const val FAN_ACTIVE_HALF_V_DEG: Float = 8.4f
         const val FAN_WING_MIN_OUTWARD_YAW_DEG: Float = 4.1f
         const val FAN_WING_MAX_OUTWARD_YAW_DEG: Float = 11.0f

@@ -1247,4 +1247,155 @@ class Unified3DSceneControllerTest {
         )
         assertEquals(0f, controller.computeMaxGridScroll(), 1e-4f)
     }
+
+    @Test
+    fun `direct book-open handoff keeps shelf opaque with depth clear and zero left-panel jump near openP 1`() {
+        val controller = createController()
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 8),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 8)
+        )
+        controller.setViewport(1080, 2400)
+
+        // Before handoff start: only shelf book draws, no depth clear
+        val pre = Paper3DTextureView.computeDirectOpenHandoffState(0.40f)
+        assertTrue(pre.drawShelfBooks)
+        assertFalse(pre.drawFanBook)
+        assertFalse(pre.clearDepthBeforeFan)
+        assertEquals(0f, pre.fanAlpha, 1e-4f)
+
+        // During overlap window [BOOK_OPEN_UNFOLD_START, BOOK_OPEN_HANDOFF_END):
+        // shelf stays opaque underneath, depth is cleared before Fan draws on top, and Fan shadow/wings stay hidden
+        val midOpenP = (Unified3DSceneController.BOOK_OPEN_UNFOLD_START + Unified3DSceneController.BOOK_OPEN_HANDOFF_END) * 0.5f
+        val mid = Paper3DTextureView.computeDirectOpenHandoffState(midOpenP)
+        assertTrue(mid.drawShelfBooks)
+        assertTrue(mid.drawFanBook)
+        assertTrue("Depth must be cleared between opaque shelf and fading Fan to prevent left-half occlusion", mid.clearDepthBeforeFan)
+        assertFalse("Fan shadow must not draw on top of shelf during cross-dissolve", mid.drawFanShadow)
+        assertTrue("fanAlpha should cross-dissolve smoothly in (0, 1)", mid.fanAlpha in 0.1f..0.9f)
+
+        // After BOOK_OPEN_HANDOFF_END through 1.0: shelf is gone, Fan is 100% opaque, wings & shadow emerge cleanly
+        val post = Paper3DTextureView.computeDirectOpenHandoffState(0.75f)
+        assertFalse(post.drawShelfBooks)
+        assertTrue(post.drawFanBook)
+        assertFalse(post.clearDepthBeforeFan)
+        assertEquals(1f, post.fanAlpha, 1e-4f)
+        assertEquals(1f, post.wingAlpha, 1e-4f)
+        assertTrue(post.drawFanShadow)
+
+        // Near openP -> 1.0: left active panel must stay 100% continuous into steady-state FAN_SPREAD
+        val nearEnd = controller.computeSteppedFanLayout(
+            fanPos = 0f,
+            unfoldProgress = controller.computeBookOpenUnfoldProgress(0.995f)
+        )
+        val settled = controller.computeSteppedFanLayout(
+            fanPos = 0f,
+            unfoldProgress = controller.computeBookOpenUnfoldProgress(1.0f)
+        )
+        val nearLeft = nearEnd.spreads[0].leftPanel
+        val settledLeft = settled.spreads[0].leftPanel
+        assertTrue(nearLeft.visible && settledLeft.visible)
+        assertEquals("Left panel hingeX must be continuous at openP -> 1", settledLeft.hingeX, nearLeft.hingeX, 0.01f)
+        assertEquals("Left panel tipX must be continuous at openP -> 1", settledLeft.tipX, nearLeft.tipX, 0.01f)
+        assertEquals("Left panel elevation must be continuous at openP -> 1", settledLeft.elevationDeg, nearLeft.elevationDeg, 0.25f)
+    }
+
+    @Test
+    fun `grid to fan morph preserves identical world-space circular corner radii and smooth inner-edge rounding`() {
+        val spreadH = 3.0f
+        val spreadW = spreadH * (4f / 3f)
+        val leafW = spreadW * 0.5f
+
+        // 1. RoundedThickCardMesh half-card world corner radii must be strictly circular and equal UNIFIED_CARD_CORNER_RADIUS_Y * spreadH
+        val thickCardWorldRx = Paper3DTextureView.FAN_HALF_CARD_CORNER_RADIUS_X * leafW
+        val thickCardWorldRy = Paper3DTextureView.UNIFIED_CARD_CORNER_RADIUS_Y * spreadH
+        assertEquals("Half-card mesh corners must be circular in world space", thickCardWorldRy, thickCardWorldRx, 1e-4f)
+
+        // 2. Across gfEase = 0.25f (active spread handoff) and gfEase -> 0f (wing handoff to drawSteppedFanBook),
+        //    morphing SDF world corner radii must match RoundedThickCardMesh with zero jump
+        val activeAbove = Paper3DTextureView.computeMorphCornerMetrics(0.26f, 1.0f, spreadW, spreadH)
+        val activeBelow = Paper3DTextureView.computeMorphCornerMetrics(0.24f, 1.0f, spreadW, spreadH)
+        assertEquals(thickCardWorldRx, activeAbove.worldRadiusX, 1e-4f)
+        assertEquals(thickCardWorldRy, activeAbove.worldRadiusY, 1e-4f)
+        assertEquals(activeAbove.worldRadiusX, activeBelow.worldRadiusX, 1e-5f)
+        assertEquals(activeAbove.worldRadiusY, activeBelow.worldRadiusY, 1e-5f)
+
+        val wingAtHandoff = Paper3DTextureView.computeMorphCornerMetrics(0.008f, 2.0f, leafW, spreadH)
+        assertEquals(thickCardWorldRx, wingAtHandoff.worldRadiusX, 1e-4f)
+        assertEquals(thickCardWorldRy, wingAtHandoff.worldRadiusY, 1e-4f)
+        assertEquals("Left wing inner edge must reach straight spine (2.0) smoothly at handoff", 2.0f, wingAtHandoff.leftRoundFactor, 1e-3f)
+
+        // 3. Inner edge rounding factor for wings must vary continuously across gfEase in [0, 1] (no step jump at 0.25)
+        var prevLeft = 2.0f
+        var prevRight = 0.0f
+        for (step in 0..40) {
+            val gf = step / 40f
+            val leftM = Paper3DTextureView.computeMorphCornerMetrics(gf, 2.0f, leafW, spreadH)
+            val rightM = Paper3DTextureView.computeMorphCornerMetrics(gf, 0.0f, leafW, spreadH)
+            assertTrue("Left wing leftRoundFactor must decrease smoothly from 2 -> 1", leftM.leftRoundFactor <= prevLeft + 1e-5f)
+            assertTrue("Left wing step delta must stay smooth (no jump)", abs(leftM.leftRoundFactor - prevLeft) < 0.12f)
+            assertTrue("Right wing leftRoundFactor must increase smoothly from 0 -> 1", rightM.leftRoundFactor >= prevRight - 1e-5f)
+            assertTrue("Right wing step delta must stay smooth (no jump)", abs(rightM.leftRoundFactor - prevRight) < 0.12f)
+            prevLeft = leftM.leftRoundFactor
+            prevRight = rightM.leftRoundFactor
+        }
+        assertEquals(1.0f, prevLeft, 1e-4f)
+        assertEquals(1.0f, prevRight, 1e-4f)
+    }
+
+    @Test
+    fun `shelf unfocused books recline on desk and focused book stands upright smoothly during scroll`() {
+        val controller = createController()
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+
+        val left = controller.computeShelfSlot(0)
+        val center = controller.computeShelfSlot(1)
+        val right = controller.computeShelfSlot(2)
+
+        // Unfocused books must visibly recline backward (pitchXDeg <= -28°), while focused book stands upright (0°)
+        assertTrue(
+            "Left unfocused book should recline back on desk (actual=${left.pitchXDeg}°)",
+            left.pitchXDeg <= -28f
+        )
+        assertTrue(
+            "Right unfocused book should recline back on desk (actual=${right.pitchXDeg}°)",
+            right.pitchXDeg <= -28f
+        )
+        assertEquals("Focused book must stand upright at 0° pitch", 0f, center.pitchXDeg, 0.05f)
+        assertEquals("Focused book must face forward at 0° yaw", 0f, center.yawYDeg, 0.05f)
+
+        // Unfocused books' projected bottom edges must rest along the same desk baseline,
+        // while the focused standing book lifts slightly off the desk (+0.04f)
+        fun projectedBottomY(slot: Unified3DSceneController.ShelfBookSlot): Float {
+            val h = slot.height * slot.scale
+            val rootY = slot.bottomY + h * 0.5f
+            val cosP = kotlin.math.cos(Math.toRadians(slot.pitchXDeg.toDouble())).toFloat()
+            return rootY - h * 0.5f * cosP
+        }
+        val leftBot = projectedBottomY(left)
+        val rightBot = projectedBottomY(right)
+        val centerBot = projectedBottomY(center)
+        assertEquals("Unfocused left and right books must share the exact desk baseline", leftBot, rightBot, 1e-4f)
+        assertTrue("Focused standing book should lift subtly above the desk baseline", centerBot > leftBot + 0.02f)
+
+        // Scrolling smoothly from book 1 -> book 2 transitions book 1 from standing -> reclining
+        // and book 2 from reclining -> standing monotonically
+        var prevPitch1 = center.pitchXDeg
+        var prevPitch2 = right.pitchXDeg
+        for (step in 1..20) {
+            val scrollVal = 1f + step / 20f
+            controller.shelfScroll.snapTo(scrollVal)
+            val s1 = controller.computeShelfSlot(1)
+            val s2 = controller.computeShelfSlot(2)
+            assertTrue("Book 1 should recline monotonically while leaving focus", s1.pitchXDeg <= prevPitch1 + 1e-4f)
+            assertTrue("Book 2 should stand up monotonically while entering focus", s2.pitchXDeg >= prevPitch2 - 1e-4f)
+            prevPitch1 = s1.pitchXDeg
+            prevPitch2 = s2.pitchXDeg
+        }
+        assertEquals(Unified3DSceneController.SHELF_UNFOCUSED_PITCH_X_DEG, prevPitch1, 0.05f)
+        assertEquals(Unified3DSceneController.SHELF_FOCUSED_PITCH_X_DEG, prevPitch2, 0.05f)
+    }
 }

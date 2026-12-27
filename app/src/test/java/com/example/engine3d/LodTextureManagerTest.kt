@@ -384,4 +384,68 @@ class LodTextureManagerTest {
         assertEquals((1f - expectedUSpan) * 0.5f, fallback.uvRect[0], 1e-3f)
         assertEquals(1f, fallback.uvRect[3], 1e-4f)
     }
+
+    @Test
+    fun `canvas exit and entry zoom maintains strict 1 to 1 content aspect every frame and ends on 4 to 3 FULL_UV`() {
+        val bookAspect = 4f / 3f
+        val bookW = 4.0f
+        val bookH = 3.0f
+
+        val viewports = listOf(
+            Triple("Portrait 9:20", 2.7f, 6.0f),
+            Triple("Landscape 20:9", 6.666f, 3.0f),
+            Triple("Tablet 4:3", 4.8f, 3.6f)
+        )
+
+        for ((label, fullVisW, fullVisH) in viewports) {
+            val vpAspect = fullVisW / fullVisH
+
+            for (step in 0..40) {
+                val zoomEase = step / 40f
+                val curW = Math3D.lerp(bookW, fullVisW, zoomEase)
+                val curH = Math3D.lerp(bookH, fullVisH, zoomEase)
+                val panelAspect = curW / curH
+
+                // Both 4:3 texture and viewport-aspect texture must yield exact panelAspect after UV crop
+                val uv43 = Paper3DTextureView.computeAspectPreservingUvForPanel(curW, curH, bookAspect)
+                val effAspect43 = (uv43[2] / uv43[3]) * bookAspect
+                assertEquals(
+                    "$label zoomEase=$zoomEase: 4:3 texture effective aspect must match panelAspect ($panelAspect)",
+                    panelAspect,
+                    effAspect43,
+                    0.02f
+                )
+
+                val uvVp = Paper3DTextureView.computeAspectPreservingUvForPanel(curW, curH, vpAspect)
+                val effAspectVp = (uvVp[2] / uvVp[3]) * vpAspect
+                assertEquals(
+                    "$label zoomEase=$zoomEase: viewport texture effective aspect must match panelAspect ($panelAspect)",
+                    panelAspect,
+                    effAspectVp,
+                    0.02f
+                )
+            }
+
+            // Near zoom end returning to Fan/Grid (zoomEase <= 0.35): must strictly use 4:3 texture (blend == 0),
+            // and at zoomEase == 0.002 (last frame before steady-state) UV must already be FULL_UV with zero snap!
+            assertEquals(0f, Paper3DTextureView.computeZoomTextureBlend(0.002f), 1e-4f)
+            assertEquals(0f, Paper3DTextureView.computeZoomTextureBlend(0.35f), 1e-4f)
+            val lastFrameW = Math3D.lerp(bookW, fullVisW, 0.002f)
+            val lastFrameH = Math3D.lerp(bookH, fullVisH, 0.002f)
+            val lastFrameUv = Paper3DTextureView.computeAspectPreservingUvForPanel(lastFrameW, lastFrameH, bookAspect)
+            assertEquals("$label last exit frame u0 must be ~0", 0f, lastFrameUv[0], 0.01f)
+            assertEquals("$label last exit frame v0 must be ~0", 0f, lastFrameUv[1], 0.01f)
+            assertEquals("$label last exit frame uSpan must be ~1", 1f, lastFrameUv[2], 0.02f)
+            assertEquals("$label last exit frame vSpan must be ~1", 1f, lastFrameUv[3], 0.02f)
+
+            // Near full-screen Canvas handoff (zoomEase >= 0.85): must strictly use viewport texture (blend == 1)
+            assertEquals(1f, Paper3DTextureView.computeZoomTextureBlend(0.85f), 1e-4f)
+            assertEquals(1f, Paper3DTextureView.computeZoomTextureBlend(1.0f), 1e-4f)
+            val canvasFrameUv = Paper3DTextureView.computeAspectPreservingUvForPanel(fullVisW, fullVisH, vpAspect)
+            assertEquals(0f, canvasFrameUv[0], 1e-4f)
+            assertEquals(0f, canvasFrameUv[1], 1e-4f)
+            assertEquals(1f, canvasFrameUv[2], 1e-4f)
+            assertEquals(1f, canvasFrameUv[3], 1e-4f)
+        }
+    }
 }
