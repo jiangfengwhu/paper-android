@@ -1,6 +1,13 @@
 package com.example.ui.canvas
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.FileProvider
 import com.example.R
 
 import androidx.activity.compose.BackHandler
@@ -62,7 +69,10 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.FlipToBack
+import androidx.compose.material.icons.rounded.FlipToFront
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
@@ -159,6 +169,8 @@ import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -364,6 +376,10 @@ fun CanvasScreen(
     onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
     onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
     onToggleChecklistItem: ((String, Int) -> Unit)? = null,
+    onBringCollagePhotoToFront: ((String) -> Unit)? = null,
+    onSendCollagePhotoToBack: ((String) -> Unit)? = null,
+    onAddCameraPhoto: ((android.net.Uri, () -> Unit) -> Unit)? = null,
+    onShowUserMessage: ((String) -> Unit)? = null,
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null
 ) {
@@ -379,6 +395,9 @@ fun CanvasScreen(
     val grainEnabled = page?.paperGrainEnabled ?: true
 
     var showExportSheet by remember { mutableStateOf(false) }
+    var showPhotoSourceDialog by remember { mutableStateOf(false) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var isPhotoEditMode by remember { mutableStateOf(false) }
@@ -455,6 +474,7 @@ fun CanvasScreen(
         isRewindActive = false
         isRewindingBack = true
         exitPhotoEditMode()
+        showPhotoSourceDialog = false
         editingNote = null
         showNewNoteDialog = false
         isEyedropperActive = false
@@ -513,10 +533,81 @@ fun CanvasScreen(
         }
     }
 
+    fun notifyUser(message: String) {
+        if (onShowUserMessage != null) {
+            onShowUserMessage(message)
+        } else {
+            runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) onAddCollagePhoto(uri)
+    }
+
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = pendingCameraFile
+        val uri = pendingCameraUri
+        pendingCameraFile = null
+        pendingCameraUri = null
+        if (success && uri != null && file != null && file.exists() && file.length() > 0L) {
+            if (onAddCameraPhoto != null) {
+                onAddCameraPhoto(uri) { deleteCameraTempFileQuietly(file) }
+            } else {
+                onAddCollagePhoto(uri)
+                deleteCameraTempFileQuietly(file)
+            }
+        } else {
+            deleteCameraTempFileQuietly(file)
+            notifyUser("已取消拍照")
+        }
+    }
+
+    fun launchGalleryPicker() {
+        runCatching {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }.onFailure {
+            notifyUser("无法打开系统相册，请重试")
+        }
+    }
+
+    fun launchCameraCapture() {
+        if (!hasAvailableCameraApp(context)) {
+            notifyUser("当前设备无可用相机应用")
+            return
+        }
+        val createdFile = runCatching { createCameraTempPhotoFile(context) }.getOrNull()
+        if (createdFile == null) {
+            notifyUser("无法创建拍照临时文件，请检查存储空间")
+            return
+        }
+        val captureUri = runCatching { createCameraCaptureUri(context, createdFile) }.getOrNull()
+        if (captureUri == null) {
+            deleteCameraTempFileQuietly(createdFile)
+            notifyUser("无法初始化相机文件访问权限")
+            return
+        }
+        pendingCameraFile = createdFile
+        pendingCameraUri = captureUri
+        runCatching {
+            cameraCaptureLauncher.launch(captureUri)
+        }.onFailure { error ->
+            pendingCameraFile = null
+            pendingCameraUri = null
+            deleteCameraTempFileQuietly(createdFile)
+            val message = when (error) {
+                is ActivityNotFoundException -> "当前设备无可用相机应用"
+                is SecurityException -> "未获得相机权限，无法拍照"
+                else -> "无法启动相机，请重试"
+            }
+            notifyUser(message)
+        }
     }
 
     BoxWithConstraints(
@@ -654,11 +745,26 @@ fun CanvasScreen(
 
                 val selectedDisplayPhoto = displayPhotos.firstOrNull { it.id == selectedPhotoId }
                 if (selectedDisplayPhoto != null) {
+                    val selectedIndex = displayPhotos.indexOfFirst { it.id == selectedDisplayPhoto.id }
+                    val showLayerOrderControls = displayPhotos.size >= 2
+                    val canBringToFront = showLayerOrderControls && selectedIndex in 0 until displayPhotos.lastIndex
+                    val canSendToBack = showLayerOrderControls && selectedIndex > 0
                     PhotoEditFloatingCapsule(
                         item = selectedDisplayPhoto,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
                         viewportState = viewportState,
+                        showLayerOrderControls = showLayerOrderControls,
+                        canBringToFront = canBringToFront,
+                        canSendToBack = canSendToBack,
+                        onBringToFront = {
+                            previewPhotoOverride = null
+                            onBringCollagePhotoToFront?.invoke(selectedDisplayPhoto.id)
+                        },
+                        onSendToBack = {
+                            previewPhotoOverride = null
+                            onSendCollagePhotoToBack?.invoke(selectedDisplayPhoto.id)
+                        },
                         onCycleCropShape = {
                             val nextShape = when (selectedDisplayPhoto.cropShape) {
                                 "RECT" -> "ROUNDED"
@@ -1070,6 +1176,7 @@ fun CanvasScreen(
             showPhotoEditBanner ||
             showLassoBanner ||
             showSmartShapeBanner ||
+            showPhotoSourceDialog ||
             showNewNoteDialog ||
             editingNote != null
 
@@ -1186,9 +1293,7 @@ fun CanvasScreen(
                 onSetTrayExpanded(expanded)
             },
             onPickPhoto = {
-                photoPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
+                showPhotoSourceDialog = true
             },
             hasPhotos = content.photos.isNotEmpty(),
             isPhotoEditMode = isPhotoEditMode,
@@ -1279,6 +1384,20 @@ fun CanvasScreen(
                 }
             )
         }
+    }
+
+    if (showPhotoSourceDialog) {
+        PhotoSourcePickerDialog(
+            onDismiss = { showPhotoSourceDialog = false },
+            onPickFromGallery = {
+                showPhotoSourceDialog = false
+                launchGalleryPicker()
+            },
+            onTakePhoto = {
+                showPhotoSourceDialog = false
+                launchCameraCapture()
+            }
+        )
     }
 
     if (showExportSheet) {
@@ -2015,6 +2134,147 @@ private fun PhotoEditSelectionOverlay(
     )
 }
 
+internal fun createCameraTempPhotoFile(context: Context): File {
+    val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+    return File(dir, "capture_${System.currentTimeMillis()}_${UUID.randomUUID()}.jpg")
+}
+
+internal fun createCameraCaptureUri(context: Context, tempFile: File): Uri {
+    return FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        tempFile
+    )
+}
+
+internal fun deleteCameraTempFileQuietly(file: File?) {
+    if (file == null) return
+    runCatching {
+        if (file.exists()) {
+            file.delete()
+        }
+    }
+}
+
+internal fun hasAvailableCameraApp(context: Context): Boolean {
+    return runCatching {
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        intent.resolveActivity(context.packageManager) != null
+    }.getOrDefault(false)
+}
+
+@Composable
+private fun PhotoSourcePickerDialog(
+    onDismiss: () -> Unit,
+    onPickFromGallery: () -> Unit,
+    onTakePhoto: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface,
+        titleContentColor = InkCharcoal,
+        textContentColor = InkCharcoal,
+        modifier = Modifier.testTag("photo_source_picker_dialog"),
+        title = {
+            Text(
+                text = "插入照片",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = InkCharcoal
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, StudioTrayBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onPickFromGallery)
+                        .testTag("photo_source_gallery_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoLibrary,
+                            contentDescription = "从相册选择",
+                            tint = InkCharcoal,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "从相册选择",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = InkCharcoal
+                            )
+                            Text(
+                                text = "从系统相册挑选图片",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkMuted
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, StudioTrayBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onTakePhoto)
+                        .testTag("photo_source_camera_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = "拍照插入",
+                            tint = TerracottaPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "拍照插入",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = InkCharcoal
+                            )
+                            Text(
+                                text = "调用系统相机即时拍摄",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkMuted
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("photo_source_cancel_button")
+            ) {
+                Text("取消", color = InkMuted)
+            }
+        }
+    )
+}
+
 /**
  * Decoupled, non-clipped, zero-rotation floating action capsule anchored to the selected photo's
  * rotated screen-space AABB. Flips below the photo when top safe space is insufficient and clamps
@@ -2026,6 +2286,11 @@ private fun PhotoEditFloatingCapsule(
     containerWidthPx: Float,
     containerHeightPx: Float,
     viewportState: CanvasViewportState,
+    showLayerOrderControls: Boolean,
+    canBringToFront: Boolean,
+    canSendToBack: Boolean,
+    onBringToFront: () -> Unit,
+    onSendToBack: () -> Unit,
     onCycleCropShape: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -2033,7 +2298,7 @@ private fun PhotoEditFloatingCapsule(
     val viewOffsetX = viewportState.offsetX
     val viewOffsetY = viewportState.offsetY
     val density = LocalDensity.current
-    val fallbackCapsuleW = with(density) { 96.dp.toPx() }
+    val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 192.dp else 96.dp).toPx() }
     val fallbackCapsuleH = with(density) { 48.dp.toPx() }
     var capsuleSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -2076,6 +2341,32 @@ private fun PhotoEditFloatingCapsule(
         Row(
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (showLayerOrderControls) {
+                IconButton(
+                    onClick = onBringToFront,
+                    enabled = canBringToFront,
+                    modifier = Modifier.testTag("photo_edit_bring_front_${item.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.FlipToFront,
+                        contentDescription = "置顶照片",
+                        tint = if (canBringToFront) Color.White else Color.White.copy(alpha = 0.34f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onSendToBack,
+                    enabled = canSendToBack,
+                    modifier = Modifier.testTag("photo_edit_send_back_${item.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.FlipToBack,
+                        contentDescription = "置底照片",
+                        tint = if (canSendToBack) Color.White else Color.White.copy(alpha = 0.34f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
             IconButton(
                 onClick = onCycleCropShape,
                 modifier = Modifier.testTag("photo_edit_crop_${item.id}")

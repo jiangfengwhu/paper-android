@@ -5,6 +5,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -749,5 +751,180 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_edit_delete_ph_dedup").assertIsDisplayed().performClick()
         assertTrue(content.photos.isEmpty())
         composeRule.onNodeWithTag("photo_edit_capsule_ph_dedup").assertDoesNotExist()
+    }
+
+    @Test
+    fun photoEditCapsule_hidesLayerOrderForSinglePhoto_andShowsBringFrontSendBackForMultiplePhotos() {
+        var content by mutableStateOf(PageContent(photos = listOf(makePhoto("ph_a"))))
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onBringCollagePhotoToFront = { id ->
+                        val idx = content.photos.indexOfFirst { it.id == id }
+                        if (idx >= 0 && idx < content.photos.lastIndex) {
+                            val list = content.photos.toMutableList()
+                            val moved = list.removeAt(idx)
+                            list.add(moved)
+                            content = content.copy(photos = list)
+                        }
+                    },
+                    onSendCollagePhotoToBack = { id ->
+                        val idx = content.photos.indexOfFirst { it.id == id }
+                        if (idx > 0) {
+                            val list = content.photos.toMutableList()
+                            val moved = list.removeAt(idx)
+                            list.add(0, moved)
+                            content = content.copy(photos = list)
+                        }
+                    },
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Single photo: enter edit mode -> layer order controls must NOT appear
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_a").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_bring_front_ph_a").assertDoesNotExist()
+        composeRule.onNodeWithTag("photo_edit_send_back_ph_a").assertDoesNotExist()
+
+        // Add second photo -> ph_b is newly added, auto-selected, and on top (index 1 of 2)
+        content = content.copy(photos = listOf(makePhoto("ph_a"), makePhoto("ph_b")))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_b").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_bring_front_ph_b").assertIsDisplayed().assertIsNotEnabled()
+        composeRule.onNodeWithTag("photo_edit_send_back_ph_b").assertIsDisplayed().assertIsEnabled()
+
+        // Send ph_b to back -> order becomes [ph_b, ph_a]; bring_front enabled, send_back disabled
+        composeRule.onNodeWithTag("photo_edit_send_back_ph_b").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("ph_b", "ph_a"), content.photos.map { it.id })
+        composeRule.onNodeWithTag("photo_edit_bring_front_ph_b").assertIsDisplayed().assertIsEnabled()
+        composeRule.onNodeWithTag("photo_edit_send_back_ph_b").assertIsDisplayed().assertIsNotEnabled()
+
+        // Bring ph_b back to front -> order returns to [ph_a, ph_b]
+        composeRule.onNodeWithTag("photo_edit_bring_front_ph_b").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("ph_a", "ph_b"), content.photos.map { it.id })
+        composeRule.onNodeWithTag("photo_edit_bring_front_ph_b").assertIsNotEnabled()
+        composeRule.onNodeWithTag("photo_edit_send_back_ph_b").assertIsEnabled()
+    }
+
+    @Test
+    fun photoImportEntry_opensSourcePickerWithGalleryAndCamera_andHandlesMissingCameraGracefully() {
+        var content by mutableStateOf(PageContent())
+        var toolState by mutableStateOf(CanvasToolState())
+        val messages = mutableListOf<String>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onShowUserMessage = { messages += it },
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Open photo drawer -> tap "导入照片" -> source picker dialog opens with gallery & camera
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("drawer_pick_photo").performScrollTo().assertIsDisplayed().performClick()
+
+        composeRule.onNodeWithTag("photo_source_picker_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_source_gallery_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_source_camera_button").assertIsDisplayed()
+
+        // Tap "拍照插入" in environment without camera app -> dismisses cleanly & notifies user
+        composeRule.onNodeWithTag("photo_source_camera_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_source_picker_dialog").assertDoesNotExist()
+        assertTrue(
+            "Expected friendly no-camera message, got: $messages",
+            messages.any { it.contains("相机") }
+        )
+
+        // Re-open source picker and cancel -> dismisses cleanly
+        composeRule.onNodeWithTag("canvas_add_photo_button").performClick()
+        composeRule.onNodeWithTag("drawer_pick_photo").performScrollTo().performClick()
+        composeRule.onNodeWithTag("photo_source_picker_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_source_cancel_button").performClick()
+        composeRule.onNodeWithTag("photo_source_picker_dialog").assertDoesNotExist()
     }
 }

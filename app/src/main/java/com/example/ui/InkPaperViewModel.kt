@@ -1404,46 +1404,54 @@ class InkPaperViewModel internal constructor(
     }
 
     // Collage Photos
-    fun addCollagePhoto(uri: Uri) {
-        val targetPageId = _activePageId.value ?: return
+    fun addCollagePhoto(uri: Uri, onImportFinished: (() -> Unit)? = null) {
+        val targetPageId = _activePageId.value
+        if (targetPageId == null) {
+            onImportFinished?.invoke()
+            return
+        }
         viewModelScope.launch {
-            val imported = photoImporter(uri)
-            if (imported != null) {
-                val (path, aspect) = imported
-                val item = CollagePhotoItem(
-                    id = "ph_${UUID.randomUUID()}",
-                    filePath = path,
-                    centerX = 0.5f,
-                    centerY = 0.45f,
-                    widthNorm = 0.44f,
-                    aspectRatio = aspect,
-                    rotationDeg = (-4..4).random().toFloat(),
-                    cropShape = "RECT"
-                )
-                if (_activePageId.value == targetPageId &&
-                    _loadedPageId.value == targetPageId &&
-                    !_isPageLoading.value
-                ) {
-                    val current = _livePageContent.value
-                    if (commitContentMutation(current.copy(photos = current.photos + item))) {
-                        showSnackbar("已添加拼贴照片，可双指缩放或拖动")
-                    }
-                } else {
-                    flushPendingPageSaveAndAwait()
-                    val page = pageLoader(targetPageId) ?: return@launch
-                    val targetContent = repository.parsePageContentAsync(page.contentJson)
-                    val updatedTarget = targetContent.copy(photos = targetContent.photos + item)
-                    enqueuePageSave(targetPageId, updatedTarget)
+            try {
+                val imported = photoImporter(uri)
+                if (imported != null) {
+                    val (path, aspect) = imported
+                    val item = CollagePhotoItem(
+                        id = "ph_${UUID.randomUUID()}",
+                        filePath = path,
+                        centerX = 0.5f,
+                        centerY = 0.45f,
+                        widthNorm = 0.44f,
+                        aspectRatio = aspect,
+                        rotationDeg = (-4..4).random().toFloat(),
+                        cropShape = "RECT"
+                    )
                     if (_activePageId.value == targetPageId &&
                         _loadedPageId.value == targetPageId &&
                         !_isPageLoading.value
                     ) {
-                        _livePageContent.value = updatedTarget
+                        val current = _livePageContent.value
+                        if (commitContentMutation(current.copy(photos = current.photos + item))) {
+                            showSnackbar("已添加拼贴照片，可双指缩放或拖动")
+                        }
+                    } else {
+                        flushPendingPageSaveAndAwait()
+                        val page = pageLoader(targetPageId) ?: return@launch
+                        val targetContent = repository.parsePageContentAsync(page.contentJson)
+                        val updatedTarget = targetContent.copy(photos = targetContent.photos + item)
+                        enqueuePageSave(targetPageId, updatedTarget)
+                        if (_activePageId.value == targetPageId &&
+                            _loadedPageId.value == targetPageId &&
+                            !_isPageLoading.value
+                        ) {
+                            _livePageContent.value = updatedTarget
+                        }
+                        showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                     }
-                    showSnackbar("已添加拼贴照片，可双指缩放或拖动")
+                } else {
+                    showSnackbar("图片导入失败")
                 }
-            } else {
-                showSnackbar("图片导入失败")
+            } finally {
+                onImportFinished?.invoke()
             }
         }
     }
@@ -1462,6 +1470,36 @@ class InkPaperViewModel internal constructor(
         commitContentMutation(
             current.copy(photos = current.photos.filterNot { it.id == photoId })
         )
+    }
+
+    fun bringPhotoToFront(photoId: String) {
+        val current = _livePageContent.value
+        val photos = current.photos
+        if (photos.size < 2) return
+        val idx = photos.indexOfFirst { it.id == photoId }
+        if (idx < 0 || idx == photos.lastIndex) return
+        val reordered = buildList(photos.size) {
+            photos.forEachIndexed { i, item ->
+                if (i != idx) add(item)
+            }
+            add(photos[idx])
+        }
+        commitContentMutation(current.copy(photos = reordered))
+    }
+
+    fun sendPhotoToBack(photoId: String) {
+        val current = _livePageContent.value
+        val photos = current.photos
+        if (photos.size < 2) return
+        val idx = photos.indexOfFirst { it.id == photoId }
+        if (idx <= 0) return
+        val reordered = buildList(photos.size) {
+            add(photos[idx])
+            photos.forEachIndexed { i, item ->
+                if (i != idx) add(item)
+            }
+        }
+        commitContentMutation(current.copy(photos = reordered))
     }
 
     // Text Notes

@@ -807,6 +807,12 @@ private fun InkPaperAppRoot(
                     onAddCollagePhoto = { uri -> viewModel.addCollagePhoto(uri) },
                     onUpdateCollagePhoto = { item -> viewModel.updateCollagePhoto(item) },
                     onDeleteCollagePhoto = { id -> viewModel.deleteCollagePhoto(id) },
+                    onBringCollagePhotoToFront = { id -> viewModel.bringPhotoToFront(id) },
+                    onSendCollagePhotoToBack = { id -> viewModel.sendPhotoToBack(id) },
+                    onAddCameraPhoto = { uri, onFinished ->
+                        viewModel.addCollagePhoto(uri, onImportFinished = onFinished)
+                    },
+                    onShowUserMessage = { message -> viewModel.showUserMessage(message) },
                     onSaveTextNote = { id, text, style, color, sizeSp, bg ->
                         viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg)
                     },
