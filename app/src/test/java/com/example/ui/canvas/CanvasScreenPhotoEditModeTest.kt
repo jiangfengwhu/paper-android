@@ -675,4 +675,79 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("lasso_action_banner").assertIsDisplayed()
         composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
     }
+
+    @Test
+    fun photoEditBanner_hasNoDuplicateCropOrDeleteButtons_andCapsuleIsUniqueEntry() {
+        val photo = makePhoto("ph_dedup")
+        var content by mutableStateOf(PageContent(photos = listOf(photo)))
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = { updated ->
+                        content = content.copy(
+                            photos = content.photos.map { if (it.id == updated.id) updated else it }
+                        )
+                    },
+                    onDeleteCollagePhoto = { id ->
+                        content = content.copy(photos = content.photos.filterNot { it.id == id })
+                    },
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Enter photo edit mode -> top banner is shown without duplicate crop/delete chips
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_done_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_crop_banner_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("photo_edit_delete_banner_button").assertDoesNotExist()
+
+        // Floating capsule is the single entry point for crop & delete
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_dedup").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_crop_ph_dedup").assertIsDisplayed().performClick()
+        assertEquals("ROUNDED", content.photos.first().cropShape)
+
+        composeRule.onNodeWithTag("photo_edit_delete_ph_dedup").assertIsDisplayed().performClick()
+        assertTrue(content.photos.isEmpty())
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_dedup").assertDoesNotExist()
+    }
 }

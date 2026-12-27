@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
@@ -156,14 +157,140 @@ class PaperStyleSheetTest {
             templateCalls.isEmpty()
         )
 
-        // 3. Tapping a template card invokes onApplyTemplate once with wholeJournal = true and dismisses sheet
+        // 3. Tapping a template card invokes onApplyTemplate once with wholeJournal = true and keeps sheet open for continuous preview
         composeRule.onNodeWithTag("paper_style_template_${PaperTemplate.DOT_GRID.name}").performClick()
         composeRule.waitForIdle()
         assertEquals(
             listOf(Triple("page-1", PaperTemplate.DOT_GRID, true)),
             templateCalls
         )
+        composeRule.onNodeWithTag("paper_style_grain_switch").assertIsDisplayed()
+
+        // 4. Tapping Done ("完成") closes the sheet
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("paper_style_grain_switch").assertDoesNotExist()
+    }
+
+    @Test
+    fun pagesHudOverlay_paperStyleSheetSupportsContinuousPreviewAcrossTintCustomTintGrainAndTemplates() {
+        val journal = sampleJournal()
+        var pages by mutableStateOf(
+            listOf(
+                samplePage(id = "page-1", index = 0, grainEnabled = true, template = PaperTemplate.PURE_WHITE)
+            )
+        )
+        val tintCalls = mutableListOf<Pair<String, Long?>>()
+        val grainCalls = mutableListOf<Pair<String, Boolean>>()
+        val templateCalls = mutableListOf<Triple<String, PaperTemplate, Boolean>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.FAN_SPREAD,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 0f
+                    ),
+                    journal = journal,
+                    pages = pages,
+                    allJournals = listOf(journal),
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { pageId, tmpl, wholeJournal ->
+                        templateCalls.add(Triple(pageId, tmpl, wholeJournal))
+                        pages = pages.map { if (it.id == pageId) it.copy(paperTemplate = tmpl.name) else it }
+                    },
+                    onToggleGrain = { pageId, enabled ->
+                        grainCalls.add(pageId to enabled)
+                        pages = pages.map { if (it.id == pageId) it.copy(paperGrainEnabled = enabled) else it }
+                    },
+                    onSetPageTint = { pageId, argb ->
+                        tintCalls.add(pageId to argb)
+                    },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        // Open paper style sheet
+        composeRule.onNodeWithTag("pages_more_button").performClick()
+        composeRule.onNodeWithText("彩页底色与纸张底纹").performClick()
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed()
+
+        // Continuously tap preset tints without closing
+        val firstPresetTint = com.example.data.model.PageTintCatalog.swatches[1].first
+        val secondPresetTint = com.example.data.model.PageTintCatalog.swatches[2].first
+        composeRule.onNodeWithTag("paper_style_tint_${firstPresetTint!!.toString(16)}").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("paper_style_tint_${secondPresetTint!!.toString(16)}").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed()
+
+        // Apply custom HSL tint without closing
+        composeRule.onNodeWithTag("paper_style_custom_tint_toggle").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_apply_custom_tint_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed()
+        assertEquals(3, tintCalls.size)
+
+        // Toggle grain & switch multiple templates (including PR #70 ISOMETRIC & PLANNER) without closing
+        composeRule.onNodeWithTag("paper_style_grain_switch").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("page-1" to false), grainCalls)
+
+        composeRule.onNodeWithTag("paper_style_template_${PaperTemplate.ISOMETRIC.name}").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("paper_style_template_${PaperTemplate.PLANNER.name}").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_done_button").assertIsDisplayed()
+
+        assertEquals(
+            listOf(
+                Triple("page-1", PaperTemplate.ISOMETRIC, false),
+                Triple("page-1", PaperTemplate.PLANNER, false)
+            ),
+            templateCalls
+        )
+
+        // Explicit Done button closes the sheet
+        composeRule.onNodeWithTag("paper_style_done_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_style_done_button").assertDoesNotExist()
     }
 
     @Test

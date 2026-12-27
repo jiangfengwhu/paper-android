@@ -141,7 +141,6 @@ import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
-import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
@@ -379,7 +378,6 @@ fun CanvasScreen(
     }
     val grainEnabled = page?.paperGrainEnabled ?: true
 
-    var showTemplateSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
     var showNewNoteDialog by remember { mutableStateOf(false) }
@@ -1058,33 +1056,6 @@ fun CanvasScreen(
                                     onUpdateCollagePhoto(activeEditPhoto.copy(rotationDeg = nextRot))
                                 }
                             )
-                            PhotoEditActionChip(
-                                icon = Icons.Rounded.Crop,
-                                label = "轮廓",
-                                highlighted = false,
-                                accent = Color.White,
-                                testTag = "photo_edit_crop_banner_button",
-                                onClick = {
-                                    selectedPhotoId = activeEditPhoto.id
-                                    val nextShape = when (activeEditPhoto.cropShape) {
-                                        "RECT" -> "ROUNDED"
-                                        "ROUNDED" -> "FREEHAND_OVAL"
-                                        else -> "RECT"
-                                    }
-                                    onUpdateCollagePhoto(activeEditPhoto.copy(cropShape = nextShape))
-                                }
-                            )
-                            PhotoEditActionChip(
-                                icon = Icons.Rounded.DeleteOutline,
-                                label = "删除",
-                                highlighted = false,
-                                accent = Color(0xFFFFA599),
-                                testTag = "photo_edit_delete_banner_button",
-                                onClick = {
-                                    if (selectedPhotoId == activeEditPhoto.id) selectedPhotoId = null
-                                    onDeleteCollagePhoto(activeEditPhoto.id)
-                                }
-                            )
                         }
                     }
                 }
@@ -1307,129 +1278,6 @@ fun CanvasScreen(
                     }
                 }
             )
-        }
-    }
-
-    if (showTemplateSheet) {
-        var applyWholeJournal by remember { mutableStateOf(false) }
-        val templateSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showTemplateSheet = false },
-            sheetState = templateSheetState,
-            containerColor = StudioCardSurface
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
-            ) {
-                Text("纸张底色、模板与纸纹质感", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text("手帐彩页底色", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    PageTintCatalog.swatches.forEach { (tintArgb, label) ->
-                        val selected = content.pageBackgroundArgb == tintArgb
-                        val previewColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(template))
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(previewColor)
-                                    .border(
-                                        width = if (selected) 2.5.dp else 1.dp,
-                                        color = if (selected) TerracottaPrimary else StudioTrayBorder,
-                                        shape = CircleShape
-                                    )
-                                    .clickable { onSetPageBackgroundTint(tintArgb) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (selected) {
-                                    Icon(
-                                        Icons.Rounded.Check,
-                                        contentDescription = label,
-                                        tint = if (tintArgb in listOf(0xFFC9262FL, 0xFF28A994L, 0xFFA282D8L, 0xFF4783C9L)) Color.White else InkCharcoal,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(label, style = MaterialTheme.typography.labelSmall, color = InkMuted)
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column {
-                        Text("冷压纸纹肌理", style = MaterialTheme.typography.titleMedium)
-                        Text("模拟真实棉浆纸张的细腻凹凸感", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
-                    }
-                    Switch(checked = grainEnabled, onCheckedChange = onToggleGrain)
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("应用到整本笔记本", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-                    Switch(checked = applyWholeJournal, onCheckedChange = { applyWholeJournal = it })
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                PaperTemplate.entries.chunked(2).forEach { rowItems ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        rowItems.forEach { tmpl ->
-                            val isSelected = tmpl == template
-                            Surface(
-                                onClick = {
-                                    onApplyTemplate(tmpl, applyWholeJournal)
-                                    showTemplateSheet = false
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (isSelected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
-                                border = BorderStroke(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) TerracottaPrimary else StudioTrayBorder
-                                ),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(tmpl.label, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(tmpl.description, style = MaterialTheme.typography.labelMedium, color = InkMuted)
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(24.dp))
-            }
         }
     }
 
