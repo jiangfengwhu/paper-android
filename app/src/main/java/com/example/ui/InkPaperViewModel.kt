@@ -985,7 +985,9 @@ class InkPaperViewModel internal constructor(
     }
 
     fun selectPaletteGroup(index: Int) {
-        _toolState.update { it.copy(activePaletteIndex = index.coerceIn(0, PaletteCatalog.curatedGroups.size)) }
+        val customPageCount = maxOf(1, settings.value.customPalettePages.size)
+        val maxIndex = PaletteCatalog.curatedGroups.size + customPageCount - 1
+        _toolState.update { it.copy(activePaletteIndex = index.coerceIn(0, maxIndex)) }
     }
 
     fun setTrayExpanded(expanded: Boolean) {
@@ -1036,9 +1038,49 @@ class InkPaperViewModel internal constructor(
         preferencesRepository.setStylusPreset(preset)
     }
 
+    private fun customPaletteTitle(customPageIndex: Int, totalCustomPages: Int): String {
+        return if (totalCustomPages <= 1) "自定义色卡" else "自定义色卡 ${customPageIndex + 1}"
+    }
+
     fun addFavoriteColor(argb: Long) = viewModelScope.launch {
         preferencesRepository.addFavoriteColor(argb)
-        showSnackbar("已收藏到「自定义色卡」")
+        showSnackbar("已添加到「自定义色卡」")
+    }
+
+    fun addColorToCustomPalettePage(customPageIndex: Int, argb: Long) = viewModelScope.launch {
+        preferencesRepository.addColorToCustomPalettePage(customPageIndex, argb)
+        val total = maxOf(1, settings.value.customPalettePages.size)
+        val title = customPaletteTitle(customPageIndex.coerceIn(0, total - 1), total)
+        showSnackbar("已添加到「$title」")
+    }
+
+    fun replaceCustomPaletteColor(customPageIndex: Int, slotIndex: Int, argb: Long) = viewModelScope.launch {
+        preferencesRepository.replaceCustomPaletteColor(customPageIndex, slotIndex, argb)
+        val total = maxOf(1, settings.value.customPalettePages.size)
+        val title = customPaletteTitle(customPageIndex.coerceIn(0, total - 1), total)
+        showSnackbar("已更新「$title」色球")
+    }
+
+    fun removeCustomPaletteColor(customPageIndex: Int, slotIndex: Int) = viewModelScope.launch {
+        preferencesRepository.removeCustomPaletteColor(customPageIndex, slotIndex)
+        val total = maxOf(1, settings.value.customPalettePages.size)
+        val title = customPaletteTitle(customPageIndex.coerceIn(0, total - 1), total)
+        showSnackbar("已从「$title」移除色球")
+    }
+
+    fun createCustomPalettePage() = viewModelScope.launch {
+        val newCustomIndex = preferencesRepository.createCustomPalettePage()
+        val targetPaletteIndex = PaletteCatalog.curatedGroups.size + newCustomIndex
+        _toolState.update { it.copy(activePaletteIndex = targetPaletteIndex) }
+        showSnackbar("已新建「自定义色卡 ${newCustomIndex + 1}」")
+    }
+
+    fun deleteCustomPalettePage(customPageIndex: Int) = viewModelScope.launch {
+        val hadMultiple = settings.value.customPalettePages.size > 1
+        val remainingCount = preferencesRepository.deleteCustomPalettePage(customPageIndex)
+        val maxIndex = PaletteCatalog.curatedGroups.size + maxOf(1, remainingCount) - 1
+        _toolState.update { it.copy(activePaletteIndex = it.activePaletteIndex.coerceIn(0, maxIndex)) }
+        showSnackbar(if (hadMultiple) "已删除自定义色卡页" else "已清空「自定义色卡」")
     }
 
     fun saveWebDavConfig(url: String, user: String, pass: String) = viewModelScope.launch {

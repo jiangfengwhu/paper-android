@@ -71,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -87,6 +88,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -95,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.local.PageEntity
+import com.example.data.local.PreferencesRepository
 import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
@@ -116,6 +119,7 @@ import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -162,8 +166,16 @@ fun CanvasScreen(
     onSaveTextNote: (String?, String, NoteFontStyle, Long, Float, Long) -> Unit,
     onMoveTextNote: (String, Float, Float) -> Unit,
     onDeleteTextNote: (String) -> Unit,
-    onExportImage: (asPng: Boolean, transparentBg: Boolean) -> Unit
+    onExportImage: (asPng: Boolean, transparentBg: Boolean) -> Unit,
+    onAddColorToCustomPalettePage: ((Int, Long) -> Unit)? = null,
+    onReplaceCustomPaletteColor: ((Int, Int, Long) -> Unit)? = null,
+    onRemoveCustomPaletteColor: ((Int, Int) -> Unit)? = null,
+    onCreateCustomPalettePage: (() -> Unit)? = null,
+    onDeleteCustomPalettePage: ((Int) -> Unit)? = null
 ) {
+    val context = LocalContext.current
+    val canvasCoroutineScope = rememberCoroutineScope()
+    val fallbackPrefsRepository = remember(context) { PreferencesRepository(context) }
     val template = remember(page?.paperTemplate) {
         PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
@@ -900,6 +912,60 @@ fun CanvasScreen(
             onOpenColorMixer = { onSetColorMixerVisible(true) },
             onCloseColorMixer = { onSetColorMixerVisible(false) },
             onSaveFavoriteColor = onSaveFavoriteColor,
+            customPalettePages = settings.customPalettePages,
+            onAddColorToCustomPalettePage = { customPageIdx, argb ->
+                val handler = onAddColorToCustomPalettePage
+                if (handler != null) {
+                    handler(customPageIdx, argb)
+                } else {
+                    canvasCoroutineScope.launch {
+                        fallbackPrefsRepository.addColorToCustomPalettePage(customPageIdx, argb)
+                    }
+                }
+            },
+            onReplaceCustomPaletteColor = { customPageIdx, slotIdx, argb ->
+                val handler = onReplaceCustomPaletteColor
+                if (handler != null) {
+                    handler(customPageIdx, slotIdx, argb)
+                } else {
+                    canvasCoroutineScope.launch {
+                        fallbackPrefsRepository.replaceCustomPaletteColor(customPageIdx, slotIdx, argb)
+                    }
+                }
+            },
+            onRemoveCustomPaletteColor = { customPageIdx, slotIdx ->
+                val handler = onRemoveCustomPaletteColor
+                if (handler != null) {
+                    handler(customPageIdx, slotIdx)
+                } else {
+                    canvasCoroutineScope.launch {
+                        fallbackPrefsRepository.removeCustomPaletteColor(customPageIdx, slotIdx)
+                    }
+                }
+            },
+            onCreateCustomPalettePage = {
+                val handler = onCreateCustomPalettePage
+                if (handler != null) {
+                    handler()
+                } else {
+                    canvasCoroutineScope.launch {
+                        val newCustomIdx = fallbackPrefsRepository.createCustomPalettePage()
+                        onSelectPaletteIndex(PaletteCatalog.curatedGroups.size + newCustomIdx)
+                    }
+                }
+            },
+            onDeleteCustomPalettePage = { customPageIdx ->
+                val handler = onDeleteCustomPalettePage
+                if (handler != null) {
+                    handler(customPageIdx)
+                } else {
+                    canvasCoroutineScope.launch {
+                        val remaining = fallbackPrefsRepository.deleteCustomPalettePage(customPageIdx)
+                        val maxIndex = PaletteCatalog.curatedGroups.size + maxOf(1, remaining) - 1
+                        onSelectPaletteIndex(toolState.activePaletteIndex.coerceIn(0, maxIndex))
+                    }
+                }
+            },
             onSetTrayExpanded = onSetTrayExpanded,
             onPickPhoto = {
                 photoPickerLauncher.launch(
