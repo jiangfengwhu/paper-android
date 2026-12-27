@@ -16,15 +16,28 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,6 +51,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
@@ -57,7 +72,10 @@ import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
 import com.example.ui.canvas.CanvasScreen
 import com.example.ui.theme.InkCharcoal
+import com.example.ui.theme.InkIvory
 import com.example.ui.theme.InkPaperTheme
+import com.example.ui.theme.InkWarmSilver
+import com.example.ui.theme.PaperPagesBackdropBot
 import com.example.ui.theme.TerracottaPrimary
 
 class MainActivity : ComponentActivity() {
@@ -108,6 +126,7 @@ private fun InkPaperAppRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     var hudSnap by remember { mutableStateOf(SceneHudSnapshot()) }
     var shelfCoverMenuToken by remember { mutableStateOf(0) }
+    var renderErrorMessage by remember { mutableStateOf<String?>(null) }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
@@ -150,7 +169,10 @@ private fun InkPaperAppRoot(
         Paper3DTextureView(
             context = context,
             controller = sceneController,
-            parsePageContent = { json -> viewModel.repository.parsePageContent(json) }
+            parsePageContent = { json -> viewModel.repository.parsePageContent(json) },
+            onRenderErrorChanged = { err ->
+                mainHandler.post { renderErrorMessage = err }
+            }
         ).also { paper3DViewRef = it }
     }
 
@@ -521,6 +543,16 @@ private fun InkPaperAppRoot(
             }
         }
 
+        // GPU / EGL / Shader initialization failure recovery overlay
+        val activeRenderError = renderErrorMessage
+        if (activeRenderError != null && tier !is AppTier.Canvas) {
+            RenderErrorRecoveryOverlay(
+                errorMessage = activeRenderError,
+                onRetry = { paper3DView.retryInitialization() },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         // Non-blocking export/sync spinner overlay
         if (isBusy) {
             Box(
@@ -549,5 +581,65 @@ private fun InkPaperAppRoot(
                 .navigationBarsPadding()
                 .padding(bottom = 12.dp)
         )
+    }
+}
+
+@Composable
+internal fun RenderErrorRecoveryOverlay(
+    errorMessage: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .background(PaperPagesBackdropBot.copy(alpha = 0.88f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = InkCharcoal.copy(alpha = 0.94f),
+            shadowElevation = 12.dp,
+            modifier = Modifier.widthIn(max = 360.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = TerracottaPrimary,
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "3D 视图加载失败",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkIvory,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkWarmSilver,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+                Button(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TerracottaPrimary,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(text = "重试", fontWeight = FontWeight.Medium)
+                }
+            }
+        }
     }
 }
