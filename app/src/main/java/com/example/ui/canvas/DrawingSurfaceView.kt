@@ -72,6 +72,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
+    private var spotlightStrokes: List<CanvasStroke> = emptyList()
     private var photos: List<CollagePhotoItem> = emptyList()
     private var paperTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var paperGrainEnabled: Boolean = true
@@ -219,6 +220,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var isActiveStrokeStylus = false
     private var gestureSawStylus = false
     private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
+    private var activeRollerPatternId: String? = null
     private var smartShapeApplied = false
     private var smartShapePoints: List<StrokePoint>? = null
     private var smartShapeBaseResult: SmartShapeRecognizer.RecognitionResult? = null
@@ -379,6 +381,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         updateStateCallCountForTest++
         if (strokes !== this.strokes) {
             this.strokes = strokes
+            this.spotlightStrokes = strokes.filter { it.tool == BrushTool.SPOTLIGHT.name }
             dryInkDirty = true
         }
         val photosChanged = if (photos !== this.photos) {
@@ -723,7 +726,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             tool == BrushTool.MARKER ||
             tool == BrushTool.WATERCOLOR ||
             tool == BrushTool.SMUDGE ||
-            tool == BrushTool.ERASER
+            tool == BrushTool.ERASER ||
+            tool == BrushTool.ROLLER
     }
 
     private fun clearWetInkLayer() {
@@ -748,7 +752,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isSmartShape = smartShapeApplied,
             width = bmp.width.toFloat(),
             height = bmp.height.toFloat(),
-            isSoftEraser = eraserSoftness == EraserSoftness.SOFT
+            isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+            patternId = if (activeDrawingTool == BrushTool.ROLLER) activeRollerPatternId else null
         )
         liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
         wetInkHasContent = true
@@ -794,7 +799,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             height = bmp.height.toFloat(),
             points = points,
             sourceInkBitmap = dryInkBitmap,
-            isSoftEraser = eraserSoftness == EraserSoftness.SOFT
+            isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+            patternId = if (activeDrawingTool == BrushTool.ROLLER) activeRollerPatternId else null
         )
         wetInkHasContent = true
     }
@@ -1142,6 +1148,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
         }
 
+        // Layer 1.75: Spotlight dimming & cutout overlay above photos and underneath ink (zero overhead when absent)
+        val liveSpotlightPoints = if (isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()) {
+            smartShapePoints ?: activePoints
+        } else {
+            null
+        }
+        if (spotlightStrokes.isNotEmpty() || liveSpotlightPoints != null) {
+            StrokeRenderer.renderSpotlightOverlay(
+                canvas = canvas,
+                spotlightStrokes = spotlightStrokes,
+                livePoints = liveSpotlightPoints,
+                liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
+                width = wF,
+                height = hF
+            )
+        }
+
         // Layer 2: Cached Dry-Ink offscreen bitmap (with live offscreen DST_OUT eraser preview)
         dryInkBitmap?.let { bmp ->
             if (!bmp.isRecycled) {
@@ -1237,6 +1260,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 BrushTool.ERASER -> {
                     val last = renderPts.last()
                     val r = liveStrokeSession.getCurrentEraserRadiusPx(wF).coerceAtLeast(4f)
+                    canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
+                }
+                BrushTool.SPOTLIGHT -> {
+                    val last = renderPts.last()
+                    val r = (BrushTool.SPOTLIGHT.defaultSize * (wF / 1000f) * 0.5f).coerceAtLeast(6f)
                     canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
                 }
                 else -> {
@@ -2122,6 +2150,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val barrelPressed = isBarrelEraserForIndex(event, pointerIndex)
         activeDrawingTool = if (barrelPressed) BrushTool.ERASER else activeTool
+        activeRollerPatternId = if (activeDrawingTool == BrushTool.ROLLER) {
+            RollerPatternSelection.current.id
+        } else {
+            null
+        }
         isDrawingStroke = true
         activeStrokePointerId = event.getPointerId(pointerIndex)
         isActiveStrokeStylus = isStylus
@@ -2154,6 +2187,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (activeDrawingTool == BrushTool.CUT_LASSO) {
             val selected = strokes.filter { s ->
                 s.tool != BrushTool.ERASER.name &&
+                    s.tool != BrushTool.SPOTLIGHT.name &&
                     s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
             }.map { it.id }.toSet()
             onLassoSelectionChanged?.invoke(selected)
@@ -2166,7 +2200,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 opacity = 1f,
                 isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
                 isSmartShape = smartShapeApplied,
-                points = finalPts
+                points = finalPts,
+                patternId = if (activeDrawingTool == BrushTool.ROLLER) {
+                    activeRollerPatternId ?: RollerPatternSelection.current.id
+                } else {
+                    null
+                }
             )
             onStrokeCompleted?.invoke(committed)
         }
@@ -2177,6 +2216,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         strokeStartedInLoupe = false
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
         isActiveStrokeStylus = false
+        activeRollerPatternId = null
         if (isDrawingStroke) {
             isDrawingStroke = false
             activePoints.clear()

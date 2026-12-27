@@ -14,6 +14,7 @@ import android.text.TextPaint
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.data.local.PageEntity
+import com.example.data.model.BrushTool
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NoteBlockStyle
@@ -196,6 +197,17 @@ object ExportEngine {
 
             // 1. Collage photos underneath ink (with realistic paper shadow & explicit load reporting)
             val photoReport = drawCollagePhotos(canvas, content.photos, wF, hF)
+
+            // 1.5. Spotlight dimming & cutout overlay above photos and underneath ink (zero overhead when absent)
+            val spotlightStrokes = content.strokes.filter { it.tool == BrushTool.SPOTLIGHT.name }
+            if (spotlightStrokes.isNotEmpty()) {
+                StrokeRenderer.renderSpotlightOverlay(
+                    canvas = canvas,
+                    spotlightStrokes = spotlightStrokes,
+                    width = wF,
+                    height = hF
+                )
+            }
 
             // 2. Ink layer rendered onto dedicated transparent bitmap so Eraser CLEAR preserves paper & photos!
             val inkBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)

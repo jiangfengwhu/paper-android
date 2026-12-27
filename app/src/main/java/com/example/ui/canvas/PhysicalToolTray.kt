@@ -73,6 +73,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -115,6 +116,7 @@ import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
 import com.example.engine.PaperRenderer
+import com.example.engine.RollerPattern
 import com.example.ui.CanvasToolState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -259,6 +261,7 @@ fun PhysicalToolTray(
     val collapseThresholdPx = with(density) { TRAY_COLLAPSE_DRAG_THRESHOLD_DP.toPx() }
     val collapseMaxOffsetPx = with(density) { TRAY_COLLAPSE_DRAG_MAX_OFFSET_DP.toPx() }
     val activeColor = Color(toolState.activeColorArgb)
+    val activeRollerPattern by RollerPatternSelection.activePattern.collectAsState()
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }
     var showPaletteGroups by remember { mutableStateOf(false) }
     var showTintSubRow by remember { mutableStateOf(false) }
@@ -304,11 +307,11 @@ fun PhysicalToolTray(
         }
     }
 
-    LaunchedEffect(toolState.activeTool, toolState.eraserSoftness) {
-        whisperLabel = if (toolState.activeTool == BrushTool.ERASER) {
-            "${toolState.eraserSoftness.label} · 再次点击切换软硬"
-        } else {
-            "${toolState.activeTool.displayName} · ${toolState.activeTool.shortHint}"
+    LaunchedEffect(toolState.activeTool, toolState.eraserSoftness, activeRollerPattern) {
+        whisperLabel = when (toolState.activeTool) {
+            BrushTool.ERASER -> "${toolState.eraserSoftness.label} · 再次点击切换软硬"
+            BrushTool.ROLLER -> "${BrushTool.ROLLER.displayName} · ${activeRollerPattern.displayName}"
+            else -> "${toolState.activeTool.displayName} · ${toolState.activeTool.shortHint}"
         }
         delay(1200)
         whisperLabel = null
@@ -1423,6 +1426,31 @@ fun PhysicalToolTray(
                     }
                 }
 
+                // ROLLER PATTERN QUICK-SWITCH BAR (visible when Roller is active & no drawer is open)
+                AnimatedVisibility(
+                    visible = toolState.activeTool == BrushTool.ROLLER &&
+                        openDrawer == TrayDrawer.NONE &&
+                        !toolState.showColorMixer &&
+                        !toolState.isDrawingActive,
+                    enter = fadeIn(tween(140)) + expandVertically(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                        expandFrom = Alignment.Bottom
+                    ),
+                    exit = fadeOut(tween(110)) + shrinkVertically(
+                        animationSpec = tween(120),
+                        shrinkTowards = Alignment.Bottom
+                    )
+                ) {
+                    RollerPatternQuickBar(
+                        activePattern = activeRollerPattern,
+                        activeColor = activeColor,
+                        onSelectPattern = { pattern ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            RollerPatternSelection.select(pattern)
+                        }
+                    )
+                }
+
                 // FLUSH-BOTTOM 1:1 MATTE DARK CHARCOAL RECESSED INSTRUMENT BAR (00:29–00:42)
                 Box(
                     modifier = Modifier
@@ -1597,6 +1625,30 @@ fun PhysicalToolTray(
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.SMUDGE)
+                                    }
+                                )
+
+                                // 9. TEXTURE ROLLER
+                                PaperInstrumentItem(
+                                    tool = BrushTool.ROLLER,
+                                    isSelected = toolState.activeTool == BrushTool.ROLLER,
+                                    inkColor = activeColor,
+                                    testTag = "tool_roller",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.ROLLER)
+                                    }
+                                )
+
+                                // 10. SPOTLIGHT ANNOTATION PEN
+                                PaperInstrumentItem(
+                                    tool = BrushTool.SPOTLIGHT,
+                                    isSelected = toolState.activeTool == BrushTool.SPOTLIGHT,
+                                    inkColor = activeColor,
+                                    testTag = "tool_spotlight",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.SPOTLIGHT)
                                     }
                                 )
                             }
@@ -2735,6 +2787,288 @@ private fun PaperInstrumentItem(
                     )
                     drawLine(Color(0x45FFFFFF), Offset(cx - w * 0.20f, h * 0.57f), Offset(cx + w * 0.20f, h * 0.57f), strokeWidth = 1.5f)
                     drawLine(Color(0x28FFFFFF), Offset(cx - w * 0.20f, h * 0.65f), Offset(cx + w * 0.20f, h * 0.65f), strokeWidth = 1.2f)
+                }
+
+                BrushTool.ROLLER -> {
+                    // Iconic textured pattern roller drum dipped in live inkColor with embossed pattern & side endcaps
+                    val drumLeft = cx - w * 0.34f
+                    val drumTop = 6f
+                    val drumW = w * 0.68f
+                    val drumH = h * 0.25f
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to inkLight,
+                            0.36f to inkColor,
+                            0.82f to inkDeep,
+                            1.0f to inkDeep
+                        ),
+                        topLeft = Offset(drumLeft, drumTop),
+                        size = Size(drumW, drumH),
+                        cornerRadius = CornerRadius(6f, 6f)
+                    )
+                    // Embossed diagonal pattern ribs on roller cylinder surface
+                    for (idx in 0..4) {
+                        val sx = drumLeft + drumW * (0.14f + idx * 0.17f)
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.36f),
+                            start = Offset(sx, drumTop + 2.5f),
+                            end = Offset(sx - 4.5f, drumTop + drumH - 2.5f),
+                            strokeWidth = 1.6f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                    // Metallic drum endcaps & glossy top highlight
+                    drawRoundRect(
+                        color = Color(0xFF9EA2AC),
+                        topLeft = Offset(drumLeft - 1.5f, drumTop + 2f),
+                        size = Size(3.5f, drumH - 4f),
+                        cornerRadius = CornerRadius(2f, 2f)
+                    )
+                    drawRoundRect(
+                        color = Color(0xFF70747E),
+                        topLeft = Offset(drumLeft + drumW - 2f, drumTop + 2f),
+                        size = Size(3.5f, drumH - 4f),
+                        cornerRadius = CornerRadius(2f, 2f)
+                    )
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.24f),
+                        topLeft = Offset(drumLeft + 4f, drumTop + 2.5f),
+                        size = Size(drumW - 8f, 3.2f),
+                        cornerRadius = CornerRadius(2f, 2f)
+                    )
+                    // Bent brushed-steel wire yoke frame connecting roller to collar
+                    val yoke = Path().apply {
+                        moveTo(drumLeft + drumW - 1f, drumTop + drumH * 0.5f)
+                        lineTo(drumLeft + drumW + 3f, drumTop + drumH * 0.5f)
+                        lineTo(drumLeft + drumW + 3f, h * 0.37f)
+                        lineTo(cx, h * 0.39f)
+                        lineTo(cx, h * 0.47f)
+                    }
+                    drawPath(
+                        path = yoke,
+                        color = Color(0xFFD2D5DE),
+                        style = Stroke(width = 2.6f, cap = StrokeCap.Round)
+                    )
+                    // Brushed aluminum collar ring
+                    drawRect(
+                        Brush.horizontalGradient(listOf(Color(0xFF7F838D), Color(0xFFF0F2F7), Color(0xFF636770))),
+                        Offset(cx - w * 0.22f, h * 0.46f),
+                        Size(w * 0.44f, 5f)
+                    )
+                    // Matte charcoal ergonomic roller handle with live ink band
+                    drawRoundRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to Color(0xFF2B2C33),
+                            0.32f to Color(0xFF5D5F6B),
+                            0.72f to Color(0xFF34363E),
+                            1.0f to Color(0xFF1C1D22)
+                        ),
+                        topLeft = Offset(cx - w * 0.24f, h * 0.51f),
+                        size = Size(w * 0.48f, h * 0.60f),
+                        cornerRadius = CornerRadius(5f, 5f)
+                    )
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to inkDeep,
+                            0.35f to inkLight,
+                            0.70f to inkColor,
+                            1.0f to inkDeep
+                        ),
+                        topLeft = Offset(cx - w * 0.24f, h * 0.62f),
+                        size = Size(w * 0.48f, 6.5f)
+                    )
+                }
+
+                BrushTool.SPOTLIGHT -> {
+                    // Luminous studio spotlight lens dome with warm golden glow
+                    val glowColor = Color(0xFFFFE58F)
+                    val lensCore = Color(0xFFFFFBE6)
+                    val goldRim = Color(0xFFD9A94E)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to glowColor.copy(alpha = 0.52f),
+                            0.65f to glowColor.copy(alpha = 0.16f),
+                            1.0f to Color.Transparent,
+                            center = Offset(cx, h * 0.16f),
+                            radius = w * 0.40f
+                        ),
+                        radius = w * 0.40f,
+                        center = Offset(cx, h * 0.16f)
+                    )
+                    val lensDome = Path().apply {
+                        moveTo(cx - w * 0.22f, h * 0.27f)
+                        cubicTo(cx - w * 0.22f, h * 0.05f, cx + w * 0.22f, h * 0.05f, cx + w * 0.22f, h * 0.27f)
+                        close()
+                    }
+                    drawPath(
+                        lensDome,
+                        Brush.verticalGradient(
+                            0.0f to lensCore,
+                            0.55f to Color(0xFFFFE28A),
+                            1.0f to Color(0xFFE0B24F)
+                        )
+                    )
+                    // Specular glass highlight arc on dome
+                    drawLine(
+                        Color.White.copy(alpha = 0.85f),
+                        Offset(cx - w * 0.10f, h * 0.11f),
+                        Offset(cx - w * 0.14f, h * 0.22f),
+                        strokeWidth = 2.0f,
+                        cap = StrokeCap.Round
+                    )
+                    // Precision anodized gold & titanium bezel collar
+                    drawRect(
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xFF916E2E),
+                            0.30f to Color(0xFFF6DC96),
+                            0.65f to goldRim,
+                            1.0f to Color(0xFF6E511E)
+                        ),
+                        Offset(cx - w * 0.26f, h * 0.265f),
+                        Size(w * 0.52f, h * 0.11f)
+                    )
+                    // Tapered brushed titanium housing shoulder
+                    val shoulder = Path().apply {
+                        moveTo(cx - w * 0.26f, h * 0.375f)
+                        lineTo(cx + w * 0.26f, h * 0.375f)
+                        lineTo(cx + w * 0.29f, h * 0.49f)
+                        lineTo(cx - w * 0.29f, h * 0.49f)
+                        close()
+                    }
+                    drawPath(
+                        shoulder,
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xFF454852),
+                            0.32f to Color(0xFF9EA3B0),
+                            0.68f to Color(0xFF5D616D),
+                            1.0f to Color(0xFF2B2D34)
+                        )
+                    )
+                    // Sleek matte graphite-black cylindrical torch barrel with warm amber indicator ring
+                    drawRoundRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to Color(0xFF212228),
+                            0.30f to Color(0xFF525560),
+                            0.68f to Color(0xFF2C2E36),
+                            1.0f to Color(0xFF15161B)
+                        ),
+                        topLeft = Offset(cx - w * 0.29f, h * 0.49f),
+                        size = Size(w * 0.58f, h * 0.62f),
+                        cornerRadius = CornerRadius(5f, 5f)
+                    )
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to Color(0xFFB38632),
+                            0.35f to Color(0xFFFFE58F),
+                            0.70f to Color(0xFFE5B84B),
+                            1.0f to Color(0xFF8C6622)
+                        ),
+                        topLeft = Offset(cx - w * 0.29f, h * 0.60f),
+                        size = Size(w * 0.58f, 6f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RollerPatternQuickBar(
+    activePattern: RollerPattern,
+    activeColor: Color,
+    onSelectPattern: (RollerPattern) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = DrawerDarkSurface,
+        modifier = Modifier
+            .padding(bottom = 8.dp, start = 12.dp, end = 12.dp)
+            .shadow(8.dp, RoundedCornerShape(18.dp), ambientColor = Color(0x55000000))
+            .border(0.7.dp, DrawerHairline, RoundedCornerShape(18.dp))
+            .testTag("roller_pattern_bar")
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RollerPattern.entries.forEach { pattern ->
+                val isSelected = pattern == activePattern
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(if (isSelected) Color(0xFF3E3E46) else Color(0xFF2A2A30))
+                        .border(
+                            width = if (isSelected) 1.4.dp else 0.7.dp,
+                            color = if (isSelected) Color.White else Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(13.dp)
+                        )
+                        .clickable { onSelectPattern(pattern) }
+                        .semantics { contentDescription = "滚轮纹理 ${pattern.displayName}" }
+                        .testTag("roller_pattern_${pattern.id}")
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Canvas(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFAF6EE))
+                            .border(0.6.dp, Color.Black.copy(alpha = 0.18f), CircleShape)
+                    ) {
+                        val s = size.width
+                        when (pattern) {
+                            RollerPattern.DIAGONAL_STRIPE -> {
+                                for (i in -1..3) {
+                                    val x = i * (s * 0.34f)
+                                    drawLine(
+                                        color = activeColor,
+                                        start = Offset(x, s),
+                                        end = Offset(x + s, 0f),
+                                        strokeWidth = 2.2f
+                                    )
+                                }
+                            }
+                            RollerPattern.POLKA_DOTS -> {
+                                val r = s * 0.13f
+                                drawCircle(activeColor, r, Offset(s * 0.28f, s * 0.28f))
+                                drawCircle(activeColor, r, Offset(s * 0.72f, s * 0.28f))
+                                drawCircle(activeColor, r, Offset(s * 0.50f, s * 0.55f))
+                                drawCircle(activeColor, r, Offset(s * 0.28f, s * 0.78f))
+                                drawCircle(activeColor, r, Offset(s * 0.72f, s * 0.78f))
+                            }
+                            RollerPattern.HALFTONE_GRID -> {
+                                val step = s * 0.28f
+                                for (row in 0..2) {
+                                    for (col in 0..2) {
+                                        val cx = s * 0.22f + col * step
+                                        val cy = s * 0.22f + row * step
+                                        val r = if ((row + col) % 2 == 0) s * 0.10f else s * 0.06f
+                                        drawCircle(activeColor.copy(alpha = 0.88f), r, Offset(cx, cy))
+                                    }
+                                }
+                            }
+                            RollerPattern.PAPER_GRAIN -> {
+                                val pts = arrayOf(
+                                    0.22f to 0.26f, 0.52f to 0.20f, 0.78f to 0.32f,
+                                    0.34f to 0.50f, 0.64f to 0.48f, 0.24f to 0.72f,
+                                    0.50f to 0.76f, 0.76f to 0.68f, 0.44f to 0.34f
+                                )
+                                for ((px, py) in pts) {
+                                    drawCircle(activeColor.copy(alpha = 0.72f), s * 0.065f, Offset(s * px, s * py))
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = pattern.displayName,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isSelected) Color.White else Color.White.copy(alpha = 0.82f)
+                    )
                 }
             }
         }

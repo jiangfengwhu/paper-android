@@ -20,7 +20,9 @@ enum class BrushTool(
     FILL("填色", "一笔画轮廓 · 自动填充色块", 4.0f),
     CUT_LASSO("套索剪刀", "圈选局部 · 自由移动缩放复制", 3.0f),
     ERASER("橡皮擦", "压感控粗细 · 洁净不伤纸纹", 26.0f),
-    SMUDGE("涂抹棒", "轻揉过渡 · 柔和边缘混色", 28.0f)
+    SMUDGE("涂抹棒", "轻揉过渡 · 柔和边缘混色", 28.0f),
+    ROLLER("纹理滚轮", "无缝质感纹理 · 一笔滚涂底纹", 32.0f),
+    SPOTLIGHT("聚光标注", "压暗背景 · 局部聚焦高亮标注", 36.0f)
 }
 
 enum class EraserSoftness(val label: String) {
@@ -226,7 +228,8 @@ data class CanvasStroke(
     val opacity: Float = 1f,
     val isSoftEraser: Boolean = true,
     val isSmartShape: Boolean = false,
-    val points: List<StrokePoint>
+    val points: List<StrokePoint>,
+    val patternId: String? = null
 )
 
 @JsonClass(generateAdapter = true)
