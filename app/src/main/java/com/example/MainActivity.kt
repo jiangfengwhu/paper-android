@@ -298,11 +298,14 @@ private fun InkPaperAppRoot(
         }
     }
 
-    // Suspend EGL render loop cleanly in background
-    DisposableEffect(lifecycleOwner, paper3DView) {
+    // Suspend EGL render loop cleanly in background and flush pending canvas edits
+    DisposableEffect(lifecycleOwner, paper3DView, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> paper3DView.pauseRendering()
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.flushPendingPageSave()
+                    paper3DView.pauseRendering()
+                }
                 Lifecycle.Event.ON_RESUME -> {
                     if (viewModel.tier.value !is AppTier.Canvas) {
                         paper3DView.resumeRendering()
