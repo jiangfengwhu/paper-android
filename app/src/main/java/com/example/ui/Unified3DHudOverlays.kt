@@ -1,5 +1,8 @@
 package com.example.ui
 
+import androidx.compose.ui.res.stringResource
+import com.example.R
+
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -362,11 +365,12 @@ fun SpaceHudOverlay(
                         )
                         DropdownMenuItem(
                             text = {
+                                val trashTitle = stringResource(R.string.action_recycle_bin)
                                 Text(
                                     if (trashedJournals.isNotEmpty()) {
-                                        "回收站（${trashedJournals.size}）"
+                                        "$trashTitle（${trashedJournals.size}）"
                                     } else {
-                                        "回收站"
+                                        trashTitle
                                     }
                                 )
                             },
@@ -1039,7 +1043,10 @@ fun PagesHudOverlay(
                         onClick = onBackToShelf,
                         modifier = Modifier.testTag("pages_back_to_space_button")
                     ) {
-                        FrostedTopCircle(icon = Icons.AutoMirrored.Outlined.LibraryBooks, contentDescription = "返回书架")
+                        FrostedTopCircle(
+                            icon = Icons.AutoMirrored.Outlined.LibraryBooks,
+                            contentDescription = stringResource(R.string.action_back_to_space)
+                        )
                     }
                     IconButton(
                         onClick = onToggleGridAndFan,
@@ -1371,7 +1378,7 @@ fun PagesHudOverlay(
                         )
                         WhiteActionCircleButton(
                             icon = Icons.Rounded.Add,
-                            contentDescription = "新建空白画页",
+                            contentDescription = stringResource(R.string.action_new_page),
                             testTag = "pages_new_page_fab",
                             onClick = {
                                 onCreatePageAfter(null) { created ->
@@ -1389,7 +1396,7 @@ fun PagesHudOverlay(
                         Box {
                             WhiteActionCircleButton(
                                 icon = Icons.Rounded.MoreHoriz,
-                                contentDescription = "当前画页更多操作",
+                                contentDescription = stringResource(R.string.cd_more_options),
                                 testTag = "pages_more_button",
                                 enabled = hasFocusedPage,
                                 onClick = { if (focusedPage != null) showPageMenu = true }

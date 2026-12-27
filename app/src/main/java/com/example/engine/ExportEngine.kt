@@ -21,10 +21,15 @@ import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import kotlin.math.roundToInt
 
 /**
  * High-resolution offscreen renderer & exporter for PNG (opaque or transparent),
@@ -35,6 +40,50 @@ object ExportEngine {
     const val EXPORT_WIDTH = 1536
     const val EXPORT_HEIGHT = 2048
 
+    internal const val PHOTO_CLARITY_HEADROOM = 1.25f
+    internal const val MIN_PHOTO_DECODE_DIMENSION = 64
+    internal const val MAX_CACHED_EXPORT_FILES = 10
+    internal const val MAX_EXPORT_CACHE_AGE_MS = 24L * 60L * 60L * 1000L
+
+    data class PageRenderReport(
+        val totalPhotos: Int = 0,
+        val loadedPhotos: Int = 0,
+        val failedPhotos: Int = 0
+    ) {
+        val hasMissingPhotos: Boolean get() = failedPhotos > 0
+    }
+
+    data class RenderedPageBitmap(
+        val bitmap: Bitmap,
+        val report: PageRenderReport
+    )
+
+    data class ExportFileResult(
+        val file: File,
+        val totalPhotos: Int = 0,
+        val failedPhotos: Int = 0
+    ) {
+        val hasMissingPhotos: Boolean get() = failedPhotos > 0
+    }
+
+    /**
+     * Computes bounded downsampled decode dimensions for a collage photo based on the target
+     * offscreen canvas size and the photo's layout footprint, keeping [PHOTO_CLARITY_HEADROOM]
+     * so high-resolution PNG/PDF exports remain crisp while avoiding unbounded full-res decoding.
+     */
+    internal fun computeTargetPhotoDecodeSize(
+        item: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Pair<Int, Int> {
+        val geom = CollagePhotoRenderer.computePhotoGeometry(item, canvasWidth, canvasHeight)
+        val maxBound = (maxOf(canvasWidth, canvasHeight) * 2f).roundToInt().coerceAtLeast(MIN_PHOTO_DECODE_DIMENSION)
+        val minBound = minOf(MIN_PHOTO_DECODE_DIMENSION, maxBound)
+        val reqW = (geom.photoW * PHOTO_CLARITY_HEADROOM).roundToInt().coerceIn(minBound, maxBound)
+        val reqH = (geom.photoH * PHOTO_CLARITY_HEADROOM).roundToInt().coerceIn(minBound, maxBound)
+        return reqW to reqH
+    }
+
     fun renderPageToBitmap(
         context: Context,
         content: PageContent,
@@ -44,40 +93,72 @@ object ExportEngine {
         width: Int = EXPORT_WIDTH,
         height: Int = EXPORT_HEIGHT,
         isSpreadGutter: Boolean = false
-    ): Bitmap {
+    ): Bitmap = renderPageToBitmapWithReport(
+        context = context,
+        content = content,
+        template = template,
+        grainEnabled = grainEnabled,
+        transparentBackground = transparentBackground,
+        width = width,
+        height = height,
+        isSpreadGutter = isSpreadGutter
+    ).bitmap
+
+    fun renderPageToBitmapWithReport(
+        context: Context,
+        content: PageContent,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        transparentBackground: Boolean = false,
+        width: Int = EXPORT_WIDTH,
+        height: Int = EXPORT_HEIGHT,
+        isSpreadGutter: Boolean = false
+    ): RenderedPageBitmap {
         val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(result)
-        val wF = width.toFloat()
-        val hF = height.toFloat()
+        try {
+            val canvas = Canvas(result)
+            val wF = width.toFloat()
+            val hF = height.toFloat()
 
-        if (!transparentBackground) {
-            PaperRenderer.drawPaperBackground(
-                canvas = canvas,
-                width = wF,
-                height = hF,
-                template = template,
-                grainEnabled = grainEnabled,
-                isSpreadGutter = isSpreadGutter,
-                customTintArgb = content.pageBackgroundArgb
-            )
+            if (!transparentBackground) {
+                PaperRenderer.drawPaperBackground(
+                    canvas = canvas,
+                    width = wF,
+                    height = hF,
+                    template = template,
+                    grainEnabled = grainEnabled,
+                    isSpreadGutter = isSpreadGutter,
+                    customTintArgb = content.pageBackgroundArgb
+                )
+            }
+
+            // 1. Collage photos underneath ink (with realistic paper shadow & explicit load reporting)
+            val photoReport = drawCollagePhotos(canvas, content.photos, wF, hF)
+
+            // 2. Ink layer rendered onto dedicated transparent bitmap so Eraser CLEAR preserves paper & photos!
+            val inkBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            try {
+                val inkCanvas = Canvas(inkBitmap)
+                for (stroke in content.strokes) {
+                    StrokeRenderer.renderStroke(inkCanvas, stroke, wF, hF, inkBitmap)
+                }
+                canvas.drawBitmap(inkBitmap, 0f, 0f, null)
+            } finally {
+                if (!inkBitmap.isRecycled) {
+                    inkBitmap.recycle()
+                }
+            }
+
+            // 3. Text note boxes on top
+            drawTextNotes(context, canvas, content.notes, wF, hF)
+
+            return RenderedPageBitmap(bitmap = result, report = photoReport)
+        } catch (t: Throwable) {
+            if (!result.isRecycled) {
+                result.recycle()
+            }
+            throw t
         }
-
-        // 1. Collage photos underneath ink (with realistic paper shadow)
-        drawCollagePhotos(canvas, content.photos, wF, hF)
-
-        // 2. Ink layer rendered onto dedicated transparent bitmap so Eraser CLEAR preserves paper & photos!
-        val inkBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val inkCanvas = Canvas(inkBitmap)
-        for (stroke in content.strokes) {
-            StrokeRenderer.renderStroke(inkCanvas, stroke, wF, hF, inkBitmap)
-        }
-        canvas.drawBitmap(inkBitmap, 0f, 0f, null)
-        inkBitmap.recycle()
-
-        // 3. Text note boxes on top
-        drawTextNotes(context, canvas, content.notes, wF, hF)
-
-        return result
     }
 
     private fun drawCollagePhotos(
@@ -85,7 +166,10 @@ object ExportEngine {
         photos: List<CollagePhotoItem>,
         width: Float,
         height: Float
-    ) {
+    ): PageRenderReport {
+        if (photos.isEmpty()) return PageRenderReport()
+        var loadedPhotos = 0
+        var failedPhotos = 0
         CollagePhotoRenderer.drawCollagePhotos(
             canvas = canvas,
             photos = photos,
@@ -94,13 +178,25 @@ object ExportEngine {
             drawShadow = true,
             recycleAfterDraw = true
         ) { item ->
-            val geom = CollagePhotoRenderer.computePhotoGeometry(item, width, height)
-            CollagePhotoRenderer.decodeSampledBitmap(
+            val (reqW, reqH) = computeTargetPhotoDecodeSize(item, width, height)
+            val decoded = CollagePhotoRenderer.decodeSampledBitmap(
                 filePath = item.filePath,
-                reqWidth = geom.photoW.toInt().coerceAtLeast(1),
-                reqHeight = geom.photoH.toInt().coerceAtLeast(1)
+                reqWidth = reqW,
+                reqHeight = reqH
             )
+            if (decoded != null && !decoded.isRecycled) {
+                loadedPhotos++
+                decoded
+            } else {
+                failedPhotos++
+                null
+            }
         }
+        return PageRenderReport(
+            totalPhotos = photos.size,
+            loadedPhotos = loadedPhotos,
+            failedPhotos = failedPhotos
+        )
     }
 
     private fun drawTextNotes(
@@ -298,6 +394,44 @@ object ExportEngine {
         return runCatching { ResourcesCompat.getFont(context, fontRes) }.getOrNull() ?: Typeface.DEFAULT
     }
 
+    /**
+     * Cleans up expired and excess cached export files in [exportDir] while never deleting
+     * [excludeFile] (the current/in-flight export file).
+     */
+    internal fun cleanupExportCache(
+        exportDir: File,
+        excludeFile: File? = null,
+        maxRetainedFiles: Int = MAX_CACHED_EXPORT_FILES,
+        maxAgeMillis: Long = MAX_EXPORT_CACHE_AGE_MS,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int {
+        if (!exportDir.exists() || !exportDir.isDirectory) return 0
+        val excludePath = excludeFile?.canonicalPath
+        val candidates = exportDir.listFiles()
+            ?.filter { it.isFile && it.canonicalPath != excludePath }
+            ?: return 0
+
+        var deletedCount = 0
+        val retained = mutableListOf<File>()
+        for (file in candidates) {
+            val age = nowMillis - file.lastModified()
+            if (age > maxAgeMillis) {
+                if (file.delete()) deletedCount++
+            } else {
+                retained.add(file)
+            }
+        }
+
+        val limit = maxRetainedFiles.coerceAtLeast(0)
+        if (retained.size > limit) {
+            retained.sortByDescending { it.lastModified() }
+            for (i in limit until retained.size) {
+                if (retained[i].delete()) deletedCount++
+            }
+        }
+        return deletedCount
+    }
+
     suspend fun exportSinglePageImage(
         context: Context,
         fileName: String,
@@ -306,116 +440,314 @@ object ExportEngine {
         grainEnabled: Boolean,
         asPng: Boolean,
         transparentBackground: Boolean
-    ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val ext = if (asPng) "png" else "jpg"
-            val outFile = File(exportDir, "${fileName.replace(Regex("[^\\w\\u4e00-\\u9fa5-]"), "_")}.$ext")
-            val bmp = renderPageToBitmap(
+    ): Result<File> = exportSinglePageImageWithReport(
+        context = context,
+        fileName = fileName,
+        content = content,
+        template = template,
+        grainEnabled = grainEnabled,
+        asPng = asPng,
+        transparentBackground = transparentBackground
+    ).map { it.file }
+
+    suspend fun exportSinglePageImageWithReport(
+        context: Context,
+        fileName: String,
+        content: PageContent,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        asPng: Boolean,
+        transparentBackground: Boolean
+    ): Result<ExportFileResult> = withContext(Dispatchers.IO) {
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val ext = if (asPng) "png" else "jpg"
+        val safeName = fileName.replace(Regex("[^\\w\\u4e00-\\u9fa5-]"), "_").ifBlank { "InkPaper" }
+        val outFile = File(exportDir, "$safeName.$ext")
+        val tempFile = File(exportDir, ".tmp_${System.nanoTime()}_$safeName.$ext")
+        try {
+            currentCoroutineContext().ensureActive()
+            cleanupExportCache(
+                exportDir = exportDir,
+                excludeFile = outFile,
+                maxRetainedFiles = (MAX_CACHED_EXPORT_FILES - 1).coerceAtLeast(0)
+            )
+            currentCoroutineContext().ensureActive()
+
+            val rendered = renderPageToBitmapWithReport(
                 context = context,
                 content = content,
                 template = template,
                 grainEnabled = grainEnabled,
                 transparentBackground = asPng && transparentBackground
             )
-            FileOutputStream(outFile).use { fos ->
-                val format = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                bmp.compress(format, 95, fos)
+            try {
+                currentCoroutineContext().ensureActive()
+                val compressed = FileOutputStream(tempFile).use { fos ->
+                    val format = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                    rendered.bitmap.compress(format, 95, fos)
+                }
+                if (!compressed) {
+                    throw IOException("图片压缩写入失败")
+                }
+                currentCoroutineContext().ensureActive()
+                if (outFile.exists()) {
+                    outFile.delete()
+                }
+                if (!tempFile.renameTo(outFile)) {
+                    tempFile.copyTo(outFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } finally {
+                if (!rendered.bitmap.isRecycled) {
+                    rendered.bitmap.recycle()
+                }
             }
-            bmp.recycle()
-            outFile
+
+            Result.success(
+                ExportFileResult(
+                    file = outFile,
+                    totalPhotos = rendered.report.totalPhotos,
+                    failedPhotos = rendered.report.failedPhotos
+                )
+            )
+        } catch (ce: CancellationException) {
+            tempFile.delete()
+            outFile.delete()
+            throw ce
+        } catch (t: Throwable) {
+            tempFile.delete()
+            outFile.delete()
+            Result.failure(t)
+        } finally {
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
         }
     }
+
+    internal interface PdfPageHandle {
+        val canvas: Canvas
+    }
+
+    internal interface PdfDocumentSession : AutoCloseable {
+        fun startPage(width: Int, height: Int, pageNumber: Int): PdfPageHandle
+        fun finishPage(page: PdfPageHandle)
+        fun writeTo(out: FileOutputStream)
+        override fun close()
+    }
+
+    private class AndroidPdfPageHandle(val raw: PdfDocument.Page) : PdfPageHandle {
+        override val canvas: Canvas get() = raw.canvas
+    }
+
+    private class AndroidPdfDocumentSession : PdfDocumentSession {
+        private val pdf = PdfDocument()
+
+        override fun startPage(width: Int, height: Int, pageNumber: Int): PdfPageHandle {
+            val pageInfo = PdfDocument.PageInfo.Builder(width, height, pageNumber).create()
+            return AndroidPdfPageHandle(pdf.startPage(pageInfo))
+        }
+
+        override fun finishPage(page: PdfPageHandle) {
+            pdf.finishPage((page as AndroidPdfPageHandle).raw)
+        }
+
+        override fun writeTo(out: FileOutputStream) {
+            pdf.writeTo(out)
+        }
+
+        override fun close() {
+            pdf.close()
+        }
+    }
+
+    internal var pdfSessionFactory: () -> PdfDocumentSession = { AndroidPdfDocumentSession() }
 
     suspend fun exportJournalPdf(
         context: Context,
         journalTitle: String,
         pages: List<Pair<PageEntity, PageContent>>,
-        twoPageSpread: Boolean
-    ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val safeTitle = journalTitle.replace(Regex("[^\\w\\u4e00-\\u9fa5-]"), "_").ifBlank { "InkPaper" }
-            val outFile = File(exportDir, "${safeTitle}_${if (twoPageSpread) "spread" else "single"}.pdf")
+        twoPageSpread: Boolean,
+        onProgress: ((completedPages: Int, totalPages: Int) -> Unit)? = null
+    ): Result<File> = exportJournalPdfWithReport(
+        context = context,
+        journalTitle = journalTitle,
+        pages = pages,
+        twoPageSpread = twoPageSpread,
+        onProgress = onProgress
+    ).map { it.file }
 
-            val pdf = PdfDocument()
+    suspend fun exportJournalPdfWithReport(
+        context: Context,
+        journalTitle: String,
+        pages: List<Pair<PageEntity, PageContent>>,
+        twoPageSpread: Boolean,
+        onProgress: ((completedPages: Int, totalPages: Int) -> Unit)? = null
+    ): Result<ExportFileResult> = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("当前笔记本暂无可导出的画页"))
+        }
+
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeTitle = journalTitle.replace(Regex("[^\\w\\u4e00-\\u9fa5-]"), "_").ifBlank { "InkPaper" }
+        val outFile = File(exportDir, "${safeTitle}_${if (twoPageSpread) "spread" else "single"}.pdf")
+        val tempFile = File(exportDir, ".tmp_${System.nanoTime()}_${outFile.name}")
+
+        try {
+            currentCoroutineContext().ensureActive()
+            cleanupExportCache(
+                exportDir = exportDir,
+                excludeFile = outFile,
+                maxRetainedFiles = (MAX_CACHED_EXPORT_FILES - 1).coerceAtLeast(0)
+            )
+
+            val pdf = pdfSessionFactory()
             val singleW = 900
             val singleH = 1200
+            val totalPages = pages.size
+            var totalPhotos = 0
+            var failedPhotos = 0
 
-            if (!twoPageSpread) {
-                pages.forEachIndexed { idx, (entity, content) ->
-                    val pageInfo = PdfDocument.PageInfo.Builder(singleW, singleH, idx + 1).create()
-                    val pdfPage = pdf.startPage(pageInfo)
-                    val template = PaperTemplate.entries.firstOrNull { it.name == entity.paperTemplate }
-                        ?: PaperTemplate.PURE_WHITE
-                    val bmp = renderPageToBitmap(
-                        context = context,
-                        content = content,
-                        template = template,
-                        grainEnabled = entity.paperGrainEnabled,
-                        transparentBackground = false,
-                        width = singleW,
-                        height = singleH
-                    )
-                    pdfPage.canvas.drawBitmap(bmp, 0f, 0f, null)
-                    bmp.recycle()
-                    pdf.finishPage(pdfPage)
-                }
-            } else {
-                val spreadW = singleW * 2
-                var sheetNumber = 1
-                var i = 0
-                while (i < pages.size) {
-                    val pageInfo = PdfDocument.PageInfo.Builder(spreadW, singleH, sheetNumber++).create()
-                    val pdfPage = pdf.startPage(pageInfo)
-
-                    val (leftEntity, leftContent) = pages[i]
-                    val leftTemplate = PaperTemplate.entries.firstOrNull { it.name == leftEntity.paperTemplate }
-                        ?: PaperTemplate.PURE_WHITE
-                    val leftBmp = renderPageToBitmap(
-                        context, leftContent, leftTemplate, leftEntity.paperGrainEnabled,
-                        false, singleW, singleH
-                    )
-                    pdfPage.canvas.drawBitmap(leftBmp, 0f, 0f, null)
-                    leftBmp.recycle()
-
-                    if (i + 1 < pages.size) {
-                        val (rightEntity, rightContent) = pages[i + 1]
-                        val rightTemplate = PaperTemplate.entries.firstOrNull { it.name == rightEntity.paperTemplate }
+            try {
+                if (!twoPageSpread) {
+                    pages.forEachIndexed { idx, (entity, content) ->
+                        currentCoroutineContext().ensureActive()
+                        val pdfPage = pdf.startPage(singleW, singleH, idx + 1)
+                        val template = PaperTemplate.entries.firstOrNull { it.name == entity.paperTemplate }
                             ?: PaperTemplate.PURE_WHITE
-                        val rightBmp = renderPageToBitmap(
-                            context, rightContent, rightTemplate, rightEntity.paperGrainEnabled,
-                            false, singleW, singleH
-                        )
-                        pdfPage.canvas.drawBitmap(rightBmp, singleW.toFloat(), 0f, null)
-                        rightBmp.recycle()
-                    } else {
-                        // Clean matching blank facing sheet
-                        val blank = Bitmap.createBitmap(singleW, singleH, Bitmap.Config.ARGB_8888)
-                        PaperRenderer.drawPaperBackground(Canvas(blank), singleW.toFloat(), singleH.toFloat(), leftTemplate, true)
-                        pdfPage.canvas.drawBitmap(blank, singleW.toFloat(), 0f, null)
-                        blank.recycle()
+                        var renderedBitmap: Bitmap? = null
+                        try {
+                            val rendered = renderPageToBitmapWithReport(
+                                context = context,
+                                content = content,
+                                template = template,
+                                grainEnabled = entity.paperGrainEnabled,
+                                transparentBackground = false,
+                                width = singleW,
+                                height = singleH
+                            )
+                            renderedBitmap = rendered.bitmap
+                            totalPhotos += rendered.report.totalPhotos
+                            failedPhotos += rendered.report.failedPhotos
+                            pdfPage.canvas.drawBitmap(rendered.bitmap, 0f, 0f, null)
+                            pdf.finishPage(pdfPage)
+                        } finally {
+                            if (renderedBitmap != null && !renderedBitmap.isRecycled) {
+                                renderedBitmap.recycle()
+                            }
+                        }
+                        onProgress?.invoke(idx + 1, totalPages)
                     }
+                } else {
+                    val spreadW = singleW * 2
+                    var sheetNumber = 1
+                    var i = 0
+                    while (i < pages.size) {
+                        currentCoroutineContext().ensureActive()
+                        val pdfPage = pdf.startPage(spreadW, singleH, sheetNumber++)
 
-                    // Draw subtle bookbinding gutter shadow down center
-                    val gutterPaint = Paint().apply {
-                        shader = android.graphics.LinearGradient(
-                            singleW - 28f, 0f, singleW + 28f, 0f,
-                            intArrayOf(Color.TRANSPARENT, Color.argb(42, 40, 30, 20), Color.TRANSPARENT),
-                            floatArrayOf(0f, 0.5f, 1f),
-                            android.graphics.Shader.TileMode.CLAMP
-                        )
+                        val (leftEntity, leftContent) = pages[i]
+                        val leftTemplate = PaperTemplate.entries.firstOrNull { it.name == leftEntity.paperTemplate }
+                            ?: PaperTemplate.PURE_WHITE
+                        var leftBitmap: Bitmap? = null
+                        var rightBitmap: Bitmap? = null
+                        var blankBitmap: Bitmap? = null
+                        try {
+                            val leftRendered = renderPageToBitmapWithReport(
+                                context = context,
+                                content = leftContent,
+                                template = leftTemplate,
+                                grainEnabled = leftEntity.paperGrainEnabled,
+                                transparentBackground = false,
+                                width = singleW,
+                                height = singleH
+                            )
+                            leftBitmap = leftRendered.bitmap
+                            totalPhotos += leftRendered.report.totalPhotos
+                            failedPhotos += leftRendered.report.failedPhotos
+                            pdfPage.canvas.drawBitmap(leftRendered.bitmap, 0f, 0f, null)
+
+                            if (i + 1 < pages.size) {
+                                currentCoroutineContext().ensureActive()
+                                val (rightEntity, rightContent) = pages[i + 1]
+                                val rightTemplate = PaperTemplate.entries.firstOrNull { it.name == rightEntity.paperTemplate }
+                                    ?: PaperTemplate.PURE_WHITE
+                                val rightRendered = renderPageToBitmapWithReport(
+                                    context = context,
+                                    content = rightContent,
+                                    template = rightTemplate,
+                                    grainEnabled = rightEntity.paperGrainEnabled,
+                                    transparentBackground = false,
+                                    width = singleW,
+                                    height = singleH
+                                )
+                                rightBitmap = rightRendered.bitmap
+                                totalPhotos += rightRendered.report.totalPhotos
+                                failedPhotos += rightRendered.report.failedPhotos
+                                pdfPage.canvas.drawBitmap(rightRendered.bitmap, singleW.toFloat(), 0f, null)
+                            } else {
+                                // Clean matching blank facing sheet
+                                blankBitmap = Bitmap.createBitmap(singleW, singleH, Bitmap.Config.ARGB_8888)
+                                PaperRenderer.drawPaperBackground(Canvas(blankBitmap), singleW.toFloat(), singleH.toFloat(), leftTemplate, true)
+                                pdfPage.canvas.drawBitmap(blankBitmap, singleW.toFloat(), 0f, null)
+                            }
+
+                            // Draw subtle bookbinding gutter shadow down center
+                            val gutterPaint = Paint().apply {
+                                shader = android.graphics.LinearGradient(
+                                    singleW - 28f, 0f, singleW + 28f, 0f,
+                                    intArrayOf(Color.TRANSPARENT, Color.argb(42, 40, 30, 20), Color.TRANSPARENT),
+                                    floatArrayOf(0f, 0.5f, 1f),
+                                    android.graphics.Shader.TileMode.CLAMP
+                                )
+                            }
+                            pdfPage.canvas.drawRect(singleW - 28f, 0f, singleW + 28f, singleH.toFloat(), gutterPaint)
+
+                            pdf.finishPage(pdfPage)
+                        } finally {
+                            if (leftBitmap != null && !leftBitmap.isRecycled) leftBitmap.recycle()
+                            if (rightBitmap != null && !rightBitmap.isRecycled) rightBitmap.recycle()
+                            if (blankBitmap != null && !blankBitmap.isRecycled) blankBitmap.recycle()
+                        }
+                        val completed = minOf(i + 2, totalPages)
+                        onProgress?.invoke(completed, totalPages)
+                        i += 2
                     }
-                    pdfPage.canvas.drawRect(singleW - 28f, 0f, singleW + 28f, singleH.toFloat(), gutterPaint)
-
-                    pdf.finishPage(pdfPage)
-                    i += 2
                 }
+
+                currentCoroutineContext().ensureActive()
+                FileOutputStream(tempFile).use { pdf.writeTo(it) }
+                currentCoroutineContext().ensureActive()
+                if (outFile.exists()) {
+                    outFile.delete()
+                }
+                if (!tempFile.renameTo(outFile)) {
+                    tempFile.copyTo(outFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } finally {
+                pdf.close()
             }
 
-            FileOutputStream(outFile).use { pdf.writeTo(it) }
-            pdf.close()
-            outFile
+            Result.success(
+                ExportFileResult(
+                    file = outFile,
+                    totalPhotos = totalPhotos,
+                    failedPhotos = failedPhotos
+                )
+            )
+        } catch (ce: CancellationException) {
+            tempFile.delete()
+            outFile.delete()
+            throw ce
+        } catch (t: Throwable) {
+            tempFile.delete()
+            outFile.delete()
+            Result.failure(t)
+        } finally {
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
         }
     }
 }

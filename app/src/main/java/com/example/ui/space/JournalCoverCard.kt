@@ -1,5 +1,8 @@
 package com.example.ui.space
 
+import androidx.compose.ui.res.stringResource
+import com.example.R
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -155,7 +158,7 @@ fun JournalCoverCard(
                             } else null
                             AsyncImage(
                                 model = builtIn.drawableRes,
-                                contentDescription = "笔记本封面：$title",
+                                contentDescription = "${stringResource(R.string.cd_journal_cover)}：$title",
                                 placeholder = previewPainter,
                                 error = previewPainter,
                                 contentScale = ContentScale.Crop,

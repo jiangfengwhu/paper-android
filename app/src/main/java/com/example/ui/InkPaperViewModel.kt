@@ -30,8 +30,10 @@ import com.example.data.model.StylusPreset
 import com.example.engine.ExportEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -81,7 +83,15 @@ data class CanvasToolState(
 data class ExportResultEvent(
     val file: File,
     val mimeType: String,
-    val label: String
+    val label: String,
+    val failedPhotos: Int = 0
+)
+
+data class ExportProgressState(
+    val stageMessage: String,
+    val currentPage: Int = 0,
+    val totalPages: Int = 0,
+    val cancellable: Boolean = true
 )
 
 data class SnackbarEvent(
@@ -271,6 +281,12 @@ class InkPaperViewModel internal constructor(
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+    private val _exportProgress = MutableStateFlow<ExportProgressState?>(null)
+    val exportProgress: StateFlow<ExportProgressState?> = _exportProgress.asStateFlow()
+
+    private val _shareFailureExport = MutableStateFlow<ExportResultEvent?>(null)
+    val shareFailureExport: StateFlow<ExportResultEvent?> = _shareFailureExport.asStateFlow()
+
     private val _syncOperationState = MutableStateFlow<SyncOperationState?>(null)
     val syncOperationState: StateFlow<SyncOperationState?> = _syncOperationState.asStateFlow()
 
@@ -281,7 +297,50 @@ class InkPaperViewModel internal constructor(
     val pendingWebDavOverwrite: StateFlow<PendingWebDavOverwrite?> = _pendingWebDavOverwrite.asStateFlow()
 
     private var activeSyncJob: Job? = null
+    private var activeExportJob: Job? = null
     private val activeHttpCall = AtomicReference<Call?>(null)
+
+    internal var singlePageExporter: suspend (
+        fileName: String,
+        content: PageContent,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        asPng: Boolean,
+        transparentBackground: Boolean
+    ) -> Result<ExportEngine.ExportFileResult> = { fileName, content, template, grainEnabled, asPng, transparentBackground ->
+        ExportEngine.exportSinglePageImageWithReport(
+            context = getApplication(),
+            fileName = fileName,
+            content = content,
+            template = template,
+            grainEnabled = grainEnabled,
+            asPng = asPng,
+            transparentBackground = transparentBackground
+        )
+    }
+
+    internal var journalPdfExporter: suspend (
+        journalTitle: String,
+        pages: List<Pair<PageEntity, PageContent>>,
+        twoPageSpread: Boolean,
+        onProgress: ((Int, Int) -> Unit)?
+    ) -> Result<ExportEngine.ExportFileResult> = { journalTitle, pages, twoPageSpread, onProgress ->
+        ExportEngine.exportJournalPdfWithReport(
+            context = getApplication(),
+            journalTitle = journalTitle,
+            pages = pages,
+            twoPageSpread = twoPageSpread,
+            onProgress = onProgress
+        )
+    }
+
+    internal var journalPagesLoader: suspend (String) -> List<PageEntity> = { journalId ->
+        repository.getPagesOnce(journalId)
+    }
+
+    private fun refreshBusyFlag() {
+        _isBusy.value = _syncOperationState.value != null || _exportProgress.value != null
+    }
 
     private fun updateSyncOperation(
         type: SyncOperationType,
@@ -294,13 +353,43 @@ class InkPaperViewModel internal constructor(
             cancellable = cancellable,
             onCancel = if (cancellable) ({ cancelActiveSyncOperation() }) else null
         )
-        _isBusy.value = true
+        refreshBusyFlag()
     }
 
     private fun clearSyncOperation() {
         activeHttpCall.set(null)
         _syncOperationState.value = null
-        _isBusy.value = false
+        refreshBusyFlag()
+    }
+
+    private fun updateExportProgress(
+        stageMessage: String,
+        currentPage: Int = 0,
+        totalPages: Int = 0,
+        cancellable: Boolean = true
+    ) {
+        _exportProgress.value = ExportProgressState(
+            stageMessage = stageMessage,
+            currentPage = currentPage,
+            totalPages = totalPages,
+            cancellable = cancellable
+        )
+        refreshBusyFlag()
+    }
+
+    private fun clearExportProgress() {
+        _exportProgress.value = null
+        refreshBusyFlag()
+    }
+
+    fun cancelActiveExport() {
+        val hadActive = activeExportJob?.isActive == true || _exportProgress.value != null
+        activeExportJob?.cancel(CancellationException("用户已取消导出"))
+        activeExportJob = null
+        clearExportProgress()
+        if (hadActive) {
+            showSnackbar("已取消导出")
+        }
     }
 
     fun cancelActiveSyncOperation() {
@@ -309,7 +398,7 @@ class InkPaperViewModel internal constructor(
         activeSyncJob?.cancel(CancellationException("用户已取消操作"))
         activeSyncJob = null
         _syncOperationState.value = null
-        _isBusy.value = false
+        refreshBusyFlag()
         if (hadActive) {
             showSnackbar("已取消当前操作")
         }
@@ -318,6 +407,7 @@ class InkPaperViewModel internal constructor(
     override fun onCleared() {
         activeHttpCall.getAndSet(null)?.cancel()
         activeSyncJob?.cancel()
+        activeExportJob?.cancel()
         _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
         super.onCleared()
     }
@@ -1221,7 +1311,11 @@ class InkPaperViewModel internal constructor(
     // region Exports & Backups (PNG/JPG, PDF, .inkpaper ZIP, WebDAV)
 
     fun exportCurrentPage(asPng: Boolean, transparentBackground: Boolean) {
-        val page = activePageEntity.value ?: return
+        val page = activePageEntity.value
+        if (page == null) {
+            showSnackbar("当前没有可导出的画页")
+            return
+        }
         val content = _livePageContent.value
         exportSpecificPage(page, content, asPng, transparentBackground)
     }
@@ -1237,63 +1331,152 @@ class InkPaperViewModel internal constructor(
         asPng: Boolean,
         transparentBackground: Boolean
     ) {
+        if (activeExportJob?.isActive == true || activeSyncJob?.isActive == true) {
+            showSnackbar("当前已有任务正在进行，请稍候")
+            return
+        }
         val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
-        viewModelScope.launch {
-            updateSyncOperation(SyncOperationType.EXPORT_MEDIA, "正在导出图片", cancellable = false)
-            val res = ExportEngine.exportSinglePageImage(
-                context = getApplication(),
-                fileName = "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
-                content = content,
-                template = template,
-                grainEnabled = page.paperGrainEnabled,
-                asPng = asPng,
-                transparentBackground = transparentBackground
-            )
-            clearSyncOperation()
-            res.onSuccess { file ->
-                _exportEvent.tryEmit(
-                    ExportResultEvent(
-                        file = file,
-                        mimeType = if (asPng) "image/png" else "image/jpeg",
-                        label = if (asPng) "高清 PNG" else "高清 JPG"
-                    )
+        val label = if (asPng) "高清 PNG" else "高清 JPG"
+        activeExportJob = viewModelScope.launch {
+            try {
+                updateExportProgress(
+                    stageMessage = "正在生成$label…",
+                    cancellable = true
                 )
-            }.onFailure {
-                showSnackbar("导出失败：${it.message}")
+                val res = singlePageExporter(
+                    "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
+                    content,
+                    template,
+                    page.paperGrainEnabled,
+                    asPng,
+                    transparentBackground
+                )
+                res.onSuccess { exportResult ->
+                    if (exportResult.hasMissingPhotos) {
+                        showSnackbar("导出完成，但有 ${exportResult.failedPhotos} 张拼贴照片原图缺失或损坏未能加载")
+                    }
+                    _exportEvent.tryEmit(
+                        ExportResultEvent(
+                            file = exportResult.file,
+                            mimeType = if (asPng) "image/png" else "image/jpeg",
+                            label = label,
+                            failedPhotos = exportResult.failedPhotos
+                        )
+                    )
+                }.onFailure {
+                    showSnackbar("导出失败：${it.message ?: "未知错误"}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearExportProgress()
+                activeExportJob = null
             }
         }
     }
 
     fun exportJournalPdf(journal: JournalEntity, twoPageSpread: Boolean) {
-        viewModelScope.launch {
-            updateSyncOperation(SyncOperationType.EXPORT_MEDIA, "正在导出 PDF", cancellable = false)
-            val pages = repository.getPagesOnce(journal.id).map { entity ->
-                entity to repository.parsePageContent(entity.contentJson)
-            }
-            val res = ExportEngine.exportJournalPdf(
-                context = getApplication(),
-                journalTitle = journal.title,
-                pages = pages,
-                twoPageSpread = twoPageSpread
-            )
-            clearSyncOperation()
-            res.onSuccess { file ->
-                _exportEvent.tryEmit(
-                    ExportResultEvent(
-                        file = file,
-                        mimeType = "application/pdf",
-                        label = if (twoPageSpread) "双页装订 PDF" else "单页高清 PDF"
-                    )
+        if (activeExportJob?.isActive == true || activeSyncJob?.isActive == true) {
+            showSnackbar("当前已有任务正在进行，请稍候")
+            return
+        }
+        activeExportJob = viewModelScope.launch {
+            try {
+                updateExportProgress(
+                    stageMessage = "正在准备导出 PDF…",
+                    cancellable = true
                 )
-            }.onFailure {
-                showSnackbar("PDF 导出失败：${it.message}")
+                val rawPages = journalPagesLoader(journal.id)
+                if (rawPages.isEmpty()) {
+                    showSnackbar("当前笔记本暂无可导出的画页")
+                    return@launch
+                }
+                val pages = rawPages.map { entity ->
+                    entity to repository.parsePageContent(entity.contentJson)
+                }
+                updateExportProgress(
+                    stageMessage = "正在导出第 0 / ${pages.size} 页",
+                    currentPage = 0,
+                    totalPages = pages.size,
+                    cancellable = true
+                )
+                val res = journalPdfExporter(
+                    journal.title,
+                    pages,
+                    twoPageSpread
+                ) { completed, total ->
+                    updateExportProgress(
+                        stageMessage = "正在导出第 $completed / $total 页",
+                        currentPage = completed,
+                        totalPages = total,
+                        cancellable = true
+                    )
+                }
+                res.onSuccess { exportResult ->
+                    if (exportResult.hasMissingPhotos) {
+                        showSnackbar("PDF 导出完成，但有 ${exportResult.failedPhotos} 张拼贴照片原图缺失或损坏未能加载")
+                    }
+                    _exportEvent.tryEmit(
+                        ExportResultEvent(
+                            file = exportResult.file,
+                            mimeType = "application/pdf",
+                            label = if (twoPageSpread) "双页装订 PDF" else "单页高清 PDF",
+                            failedPhotos = exportResult.failedPhotos
+                        )
+                    )
+                }.onFailure {
+                    showSnackbar("PDF 导出失败：${it.message ?: "未知错误"}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearExportProgress()
+                activeExportJob = null
+            }
+        }
+    }
+
+    fun onExportShareFailed(event: ExportResultEvent) {
+        _shareFailureExport.value = event
+    }
+
+    fun dismissShareFailure() {
+        _shareFailureExport.value = null
+    }
+
+    fun retryShareFailedExport() {
+        val pending = _shareFailureExport.value ?: return
+        _shareFailureExport.value = null
+        _exportEvent.tryEmit(pending)
+    }
+
+    fun saveExportFileToStream(event: ExportResultEvent, outputStream: OutputStream) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!event.file.exists()) {
+                        throw IllegalStateException("导出文件已不存在，请重新导出")
+                    }
+                    outputStream.use { out ->
+                        event.file.inputStream().use { input ->
+                            input.copyTo(out)
+                        }
+                        out.flush()
+                    }
+                }
+            }
+            result.onSuccess {
+                _shareFailureExport.value = null
+                showSnackbar("已保存到本地：${event.file.name}")
+            }.onFailure { err ->
+                showSnackbar("保存到本地失败：${err.message ?: "未知错误"}")
             }
         }
     }
 
     fun exportInkPaperBackup(outputStream: OutputStream) {
-        if (activeSyncJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_EXPORT, "正在打包备份")
@@ -1313,7 +1496,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun importInkPaperBackup(inputStream: InputStream) {
-        if (activeSyncJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在预检备份")
@@ -1336,7 +1519,7 @@ class InkPaperViewModel internal constructor(
     fun confirmPendingRestore(strategy: RestoreConflictStrategy) {
         val pending = _pendingRestore.value ?: return
         _pendingRestore.value = null
-        if (activeSyncJob?.isActive == true) {
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             repository.discardStagedBackup(pending.staged)
             return
         }
@@ -1373,7 +1556,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun testWebDavConnection(url: String, user: String, pass: String) {
-        if (activeSyncJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.WEBDAV_TEST, "正在测试连接")
@@ -1405,7 +1588,7 @@ class InkPaperViewModel internal constructor(
         pass: String,
         forceOverwrite: Boolean = false
     ) {
-        if (activeSyncJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(
@@ -1469,7 +1652,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun syncDownloadWebDav(url: String, user: String, pass: String) {
-        if (activeSyncJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, "正在下载")
