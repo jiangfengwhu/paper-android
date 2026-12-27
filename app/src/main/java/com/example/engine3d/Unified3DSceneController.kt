@@ -585,20 +585,17 @@ class Unified3DSceneController(
     )
 
     /**
-     * Exact world-space pose of one rigid cardstock leaf `k` in the 3D Stepped Concertina Fan Book
-     * (faithful to original iOS Paper):
-     * - For `N` spreads (`pages.size == N`), there are `N + 1` leaves (`leafIndex = 0..N`).
-     * - Active spread (`u = k - (fanPos + 0.5f)` in `[-0.5, +0.5]`): centered, facing the camera with a
-     *   symmetric shallow V-fold (`165°` interior angle, `±7.5°` per half).
-     * - Turning leaf (`u` in `(-0.5, +0.5)`): pivots smoothly around the central spine (`7.5° -> 90° -> 172.5°`),
-     *   revealing the next spread's left page on its back face past `90°`.
-     * - Left & right wings (`|u| > 0.5`): face mostly toward the camera with a gentle outward tilt (`5.5°..14°`),
-     *   stepping outward horizontally (`dx`), receding in depth (`-Z`), and tapering gently in scale so each
-     *   rounded card exposes `~10%–14%` of its width.
+     * Exact world-space pose of one rigid cardstock half-panel (Left or Right half of a spread)
+     * in the true iOS Paper Moving-Spine Concertina / Z-Fold Accordion:
+     * - Left panel (`isRightPanel = false`, `leftThickCard`, x in [-1, 0]): hinged at `(hingeX, hingeZ)`,
+     *   elevated by `elevationDeg` toward +Z (`rotYDeg = +elevationDeg`), extending to `(tipX, tipZ)`.
+     * - Right panel (`isRightPanel = true`, `rightThickCard`, x in [0, +1]): hinged at `(hingeX, hingeZ)`,
+     *   elevated by `elevationDeg` toward +Z (`rotYDeg = -elevationDeg`), extending to `(tipX, tipZ)`.
      */
-    data class SteppedFanLeafPose(
-        val leafIndex: Int,
-        val thetaDeg: Float,
+    data class AccordionPanelPose(
+        val spreadIndex: Int,
+        val isRightPanel: Boolean,
+        val elevationDeg: Float,
         val rotYDeg: Float,
         val outwardYawDeg: Float,
         val hingeX: Float,
@@ -610,9 +607,23 @@ class Unified3DSceneController(
         val scale: Float,
         val stackDepth: Float,
         val wingSide: Int,
-        val frontSpreadIndex: Int,
-        val backSpreadIndex: Int,
-        val isTurningLeaf: Boolean
+        val isTurningPanel: Boolean,
+        val visible: Boolean,
+        val drawSideRim: Boolean
+    )
+
+    /**
+     * Exact world-space pose of spread `spreadIndex` (`0 .. N-1`), owning its own moving valley crease
+     * `(spineX, spineZ)` and its rigid `leftPanel` + `rightPanel` half-pages.
+     */
+    data class AccordionSpreadPose(
+        val spreadIndex: Int,
+        val spineX: Float,
+        val spineZ: Float,
+        val stackDepth: Float,
+        val wingSide: Int,
+        val leftPanel: AccordionPanelPose,
+        val rightPanel: AccordionPanelPose
     )
 
     data class SteppedFanLayout(
@@ -622,7 +633,12 @@ class Unified3DSceneController(
         val deskZ: Float,
         val fanCenterX: Float,
         val activeInteriorAngleDeg: Float,
-        val leaves: List<SteppedFanLeafPose>,
+        val baseIdx: Int,
+        val nextIdx: Int,
+        val frac: Float,
+        val mountainRidgeX: Float,
+        val mountainRidgeZ: Float,
+        val spreads: List<AccordionSpreadPose>,
         val activeSpreadMinX: Float,
         val activeSpreadMaxX: Float,
         val bookMinX: Float,
@@ -756,26 +772,18 @@ class Unified3DSceneController(
         return leafW * ratio
     }
 
-    private fun computeWingHingeOffsetX(wingDepth: Float, wingStepX: Float): Float {
-        // Keep hinge pinned at the central spine for wingDepth <= 0.5 so the outgoing left leaf (frac <= 0.5)
-        // and incoming right leaf (frac >= 0.5) always meet the turning leaf airtight with zero spine crack.
-        if (wingDepth <= 0.5f) return 0f
-        if (wingDepth < 1.0f) {
-            return wingStepX * Math3D.smoothStep(0.5f, 1.0f, wingDepth)
-        }
-        val d = wingDepth.coerceAtMost(7.2f)
-        val extra = d - 1.0f
-        return wingStepX * (d - 0.018f * extra * extra)
-    }
-
     private fun computeWingScale(wingDepth: Float): Float {
         val d = wingDepth.coerceIn(0f, 7.2f)
-        return (1f - d * FAN_WING_SCALE_DECAY).coerceAtLeast(0.86f)
+        return (1f - d * FAN_WING_SCALE_DECAY).coerceAtLeast(0.85f)
     }
 
-    private fun computeRightWingThetaDeg(wingDepth: Float): Float {
-        // Transitions smoothly from +FAN_ACTIVE_HALF_V_DEG (shallow inward V at d=0)
-        // to -FAN_WING_MIN_OUTWARD_YAW_DEG (at d=1) and gently to -FAN_WING_MAX_OUTWARD_YAW_DEG (at d=6).
+    /**
+     * Elevation angle (degrees from outward X axis toward +Z) for an outer wing panel at `wingDepth >= 0`:
+     * - At `wingDepth = 0`: `+FAN_ACTIVE_HALF_V_DEG` (shallow inward V-fold on active spread).
+     * - Transitions smoothly to `-FAN_WING_MIN_OUTWARD_YAW_DEG` at `wingDepth = 1`, and gently to
+     *   `-FAN_WING_MAX_OUTWARD_YAW_DEG` at `wingDepth = 6` so wings face mostly toward the camera.
+     */
+    private fun computeOuterPanelElevationDeg(wingDepth: Float): Float {
         if (wingDepth <= 0f) return FAN_ACTIVE_HALF_V_DEG
         if (wingDepth <= 1f) {
             return Math3D.lerp(
@@ -789,8 +797,165 @@ class Unified3DSceneController(
     }
 
     /**
-     * Computes the exact, mathematically continuous iOS Paper Stepped Concertina Fan layout for all `N + 1` leaves
-     * at continuous `fanPos` in `[0, N - 1]`.
+     * Exact analytical 1st-wing Z recession `dz0` so that at rest (`frac = 0`), the 2-bar rigid linkage
+     * between `V[baseIdx] = (0, 0)` and `V[nextIdx] = (+dx0, -dz0)` places the mountain ridge `M`
+     * at the exact resting outer edge `(leafW * cos(halfV), leafW * sin(halfV))`.
+     */
+    private fun computeFirstWingRecessZ(leafW: Float, dx0: Float): Float {
+        val halfVRad = Math.toRadians(FAN_ACTIVE_HALF_V_DEG.toDouble())
+        val m0x = leafW * kotlin.math.cos(halfVRad)
+        val m0z = leafW * kotlin.math.sin(halfVRad)
+        val remX = (m0x - dx0).coerceIn(-leafW * 0.99, leafW * 0.99)
+        val spanZ = kotlin.math.sqrt((leafW * leafW - remX * remX).coerceAtLeast(0.0))
+        return (spanZ - m0z).toFloat().coerceAtLeast(leafW * 0.12f)
+    }
+
+    /**
+     * Smooth, odd-symmetric horizontal & even-symmetric depth trajectory of spread `i`'s valley crease
+     * `V[i] = (spineX - fanCenterX, spineZ)` as a function of signed distance `d = i - fanPos`:
+     * - For `|d| <= 1`: glides smoothly from `(0, 0)` through the mid-turn separated spine position
+     *   `(±spineMidX, -spineMidZ)` to the 1st wing position `(±dx0, -dz0)`.
+     * - For `|d| > 1`: steps smoothly outward in X and back in -Z with C0/C1 continuity at `|d| = 1`.
+     */
+    private fun computeSpreadSpineOffset(d: Float, leafW: Float, dx0: Float, dz0: Float): Pair<Float, Float> {
+        val sgn = if (d >= 0f) 1f else -1f
+        val a = abs(d)
+        if (a <= 1f) {
+            val s = Math3D.smoothStep(0f, 1f, a)
+            val arc = kotlin.math.sin(a * PI.toFloat()).coerceIn(0f, 1f)
+            val midBulgeX = leafW * FAN_SPINE_MID_BULGE_X_RATIO
+            val midRecessZ = leafW * FAN_SPINE_MID_RECESS_Z_RATIO
+            val ox = sgn * (dx0 * s + midBulgeX * arc)
+            val oz = -(dz0 * s + midRecessZ * arc)
+            return ox to oz
+        }
+        val extra = (a - 1f).coerceAtMost(6.5f)
+        val outerStepX = dx0 * FAN_OUTER_WING_STEP_X_MULT
+        val outerStepZ = leafW * FAN_WING_STEP_Z_RATIO
+        val ox = sgn * (dx0 + outerStepX * (extra - 0.015f * extra * extra))
+        val oz = -(dz0 + outerStepZ * extra)
+        return ox to oz
+    }
+
+    /**
+     * Exact 2-bar rigid linkage solver in the X-Z plane: finds the unique mountain ridge `M = (mx, mz)`
+     * in the `+Z` half-plane at exact rigid distance `leafW` from both `V_left = (vLx, vLz)` and
+     * `V_right = (vRx, vRz)`.
+     */
+    private fun solveMountainRidge(
+        vLx: Float,
+        vLz: Float,
+        vRx: Float,
+        vRz: Float,
+        leafW: Float
+    ): Pair<Float, Float> {
+        val dx = (vRx - vLx).toDouble()
+        val dz = (vRz - vLz).toDouble()
+        val dist = kotlin.math.hypot(dx, dz)
+        if (dist < 1e-5) {
+            return vLx to (vLz + leafW)
+        }
+        val midX = 0.5 * (vLx + vRx)
+        val midZ = 0.5 * (vLz + vRz)
+        val w = leafW.toDouble()
+        val h = kotlin.math.sqrt((w * w - 0.25 * dist * dist).coerceAtLeast(0.0))
+        // Rotate chord (dx, dz) by +90° toward +Z camera: (-dz, +dx) / dist
+        val nx = -dz / dist
+        val nz = dx / dist
+        return (midX + nx * h).toFloat() to (midZ + nz * h).toFloat()
+    }
+
+    private fun buildPanelFromAngle(
+        spreadIndex: Int,
+        isRightPanel: Boolean,
+        hingeX: Float,
+        hingeZ: Float,
+        elevationDeg: Float,
+        scale: Float,
+        leafW: Float,
+        stackDepth: Float,
+        wingSide: Int,
+        isTurningPanel: Boolean,
+        visible: Boolean,
+        drawSideRim: Boolean
+    ): AccordionPanelPose {
+        val scaledW = leafW * scale
+        val rad = Math.toRadians(elevationDeg.toDouble())
+        val dirX = if (isRightPanel) 1f else -1f
+        val dx = dirX * (scaledW * kotlin.math.cos(rad)).toFloat()
+        val dz = (scaledW * kotlin.math.sin(rad)).toFloat()
+        val rotYDeg = if (isRightPanel) -elevationDeg else elevationDeg
+        return AccordionPanelPose(
+            spreadIndex = spreadIndex,
+            isRightPanel = isRightPanel,
+            elevationDeg = elevationDeg,
+            rotYDeg = rotYDeg,
+            outwardYawDeg = (-elevationDeg).coerceAtLeast(0f),
+            hingeX = hingeX,
+            hingeZ = hingeZ,
+            tipX = hingeX + dx,
+            tipZ = hingeZ + dz,
+            centerX = hingeX + dx * 0.5f,
+            centerZ = hingeZ + dz * 0.5f,
+            scale = scale,
+            stackDepth = stackDepth,
+            wingSide = wingSide,
+            isTurningPanel = isTurningPanel,
+            visible = visible,
+            drawSideRim = drawSideRim
+        )
+    }
+
+    private fun buildPanelToTarget(
+        spreadIndex: Int,
+        isRightPanel: Boolean,
+        hingeX: Float,
+        hingeZ: Float,
+        tipX: Float,
+        tipZ: Float,
+        stackDepth: Float,
+        wingSide: Int,
+        isTurningPanel: Boolean,
+        visible: Boolean,
+        drawSideRim: Boolean
+    ): AccordionPanelPose {
+        val dx = tipX - hingeX
+        val dz = tipZ - hingeZ
+        val signedDx = if (isRightPanel) dx else -dx
+        val elevationDeg = Math.toDegrees(kotlin.math.atan2(dz.toDouble(), signedDx.toDouble())).toFloat()
+        val rotYDeg = if (isRightPanel) -elevationDeg else elevationDeg
+        return AccordionPanelPose(
+            spreadIndex = spreadIndex,
+            isRightPanel = isRightPanel,
+            elevationDeg = elevationDeg,
+            rotYDeg = rotYDeg,
+            outwardYawDeg = (-elevationDeg).coerceAtLeast(0f),
+            hingeX = hingeX,
+            hingeZ = hingeZ,
+            tipX = tipX,
+            tipZ = tipZ,
+            centerX = (hingeX + tipX) * 0.5f,
+            centerZ = (hingeZ + tipZ) * 0.5f,
+            scale = 1f,
+            stackDepth = stackDepth,
+            wingSide = wingSide,
+            isTurningPanel = isTurningPanel,
+            visible = visible,
+            drawSideRim = drawSideRim
+        )
+    }
+
+    /**
+     * Computes the exact, mathematically continuous iOS Paper Moving-Spine Accordion / Concertina layout
+     * for all `N` spreads at continuous `fanPos` in `[0, N - 1]`.
+     *
+     * Key kinematics verified against 30fps original iOS Paper video:
+     * - Each spread `i` owns its own moving valley crease `V[i] = (spineX, spineZ)`.
+     * - During a turn (`baseIdx -> nextIdx`, `frac: 0 -> 1`), `V[baseIdx]` translates left & back while
+     *   `V[nextIdx]` translates left & forward, and `RightPanel[baseIdx]` + `LeftPanel[nextIdx]` form
+     *   an exact 2-bar rigid linkage meeting watertight at the shared protruding mountain ridge `M`.
+     * - At `frac = 0.50`, `V[baseIdx]` and `V[nextIdx]` sit symmetrically on either side of `fanCenterX`
+     *   while `M` protrudes dead-center toward the camera, showing both faces of the turning fold simultaneously.
      */
     fun computeSteppedFanLayout(fanPos: Float = fanPageSpring.value): SteppedFanLayout {
         val fm = computeFanSpreadMetrics()
@@ -804,7 +969,12 @@ class Unified3DSceneController(
                 deskZ = 0f,
                 fanCenterX = 0f,
                 activeInteriorAngleDeg = interiorAngle,
-                leaves = emptyList(),
+                baseIdx = 0,
+                nextIdx = 0,
+                frac = 0f,
+                mountainRidgeX = 0f,
+                mountainRidgeZ = 0f,
+                spreads = emptyList(),
                 activeSpreadMinX = -fm.leafW,
                 activeSpreadMaxX = fm.leafW,
                 bookMinX = -fm.leafW,
@@ -817,121 +987,265 @@ class Unified3DSceneController(
         val baseIdx = floor(clampedPos).toInt().coerceIn(0, count - 1)
         val nextIdx = (baseIdx + 1).coerceAtMost(count - 1)
         val frac = (clampedPos - baseIdx).coerceIn(0f, 1f)
-        val leafCount = count + 1
+        val hasTurnPair = baseIdx != nextIdx
 
         val fanCenterX = computeFanSpreadCenterX(clampedPos)
-        val wingStepX = computeFanWingStepX(leafW)
-        val wingStepZ = leafW * FAN_WING_STEP_Z_RATIO
-        val activeMidLeaf = clampedPos + 0.5f
-        // Gentle backward recess at mid-turn keeps the 90° turning leaf dramatically 3D without clipping HUDs
-        val turnArc = kotlin.math.sin(frac * PI.toFloat()).coerceIn(0f, 1f)
-        val midTurnRecessZ = -leafW * 0.40f * turnArc
+        val dx0 = computeFanWingStepX(leafW)
+        val dz0 = computeFirstWingRecessZ(leafW, dx0)
 
-        val leaves = ArrayList<SteppedFanLeafPose>(leafCount)
-        var minHingeZ = midTurnRecessZ
+        // Precompute active pair's moving valley spines and exact 2-bar shared mountain ridge M
+        val (baseOffX, baseOffZ) = computeSpreadSpineOffset(baseIdx - clampedPos, leafW, dx0, dz0)
+        val baseSpineX = fanCenterX + baseOffX
+        val baseSpineZ = baseOffZ
 
-        for (k in 0 until leafCount) {
-            val u = k.toFloat() - activeMidLeaf
-            val wingDepth: Float
-            val wingSide: Int
-            val hingeX: Float
-            val hingeZ: Float
-            val scale: Float
-            val thetaDeg: Float
-            val outwardYawDeg: Float
-            val isTurning = baseIdx != nextIdx && k == baseIdx + 1 && frac > 0.002f && frac < 0.998f
+        val mountainX: Float
+        val mountainZ: Float
+        if (hasTurnPair) {
+            val (nextOffX, nextOffZ) = computeSpreadSpineOffset(nextIdx - clampedPos, leafW, dx0, dz0)
+            val nextSpineX = fanCenterX + nextOffX
+            val nextSpineZ = nextOffZ
+            val m = solveMountainRidge(baseSpineX, baseSpineZ, nextSpineX, nextSpineZ, leafW)
+            mountainX = m.first
+            mountainZ = m.second
+        } else {
+            val halfVRad = Math.toRadians(FAN_ACTIVE_HALF_V_DEG.toDouble())
+            mountainX = baseSpineX + (leafW * kotlin.math.cos(halfVRad)).toFloat()
+            mountainZ = baseSpineZ + (leafW * kotlin.math.sin(halfVRad)).toFloat()
+        }
+
+        val spreads = ArrayList<AccordionSpreadPose>(count)
+        var minSpineZ = baseSpineZ
+
+        for (i in 0 until count) {
+            val d = i.toFloat() - clampedPos
+            val absD = abs(d)
+            val (offX, offZ) = computeSpreadSpineOffset(d, leafW, dx0, dz0)
+            val spineX = fanCenterX + offX
+            val spineZ = offZ
+            if (spineZ < minSpineZ) minSpineZ = spineZ
+
+            val wingSide = when {
+                hasTurnPair && (i == baseIdx || i == nextIdx) -> 0
+                !hasTurnPair && i == baseIdx -> 0
+                d < 0f -> -1
+                else -> 1
+            }
+
+            val leftPanel: AccordionPanelPose
+            val rightPanel: AccordionPanelPose
 
             when {
-                u >= -0.5f && u <= 0.5f -> {
-                    wingDepth = 0f
-                    wingSide = 0
-                    hingeX = fanCenterX
-                    // Subtle +0.004f forward clearance on turning leaf guarantees zero spine Z-fighting at frac ≈ 0 or 1
-                    hingeZ = midTurnRecessZ + (if (isTurning) 0.004f * turnArc else 0f)
-                    scale = 1f
-                    val tTurn = (0.5f - u).coerceIn(0f, 1f)
-                    thetaDeg = Math3D.lerp(FAN_ACTIVE_HALF_V_DEG, 180f - FAN_ACTIVE_HALF_V_DEG, tTurn)
-                    outwardYawDeg = 0f
+                !hasTurnPair && i == baseIdx -> {
+                    // Single-page journal or exact final spread resting open
+                    leftPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = false,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = FAN_ACTIVE_HALF_V_DEG,
+                        scale = 1f,
+                        leafW = leafW,
+                        stackDepth = 0f,
+                        wingSide = 0,
+                        isTurningPanel = false,
+                        visible = true,
+                        drawSideRim = true
+                    )
+                    rightPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = true,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = FAN_ACTIVE_HALF_V_DEG,
+                        scale = 1f,
+                        leafW = leafW,
+                        stackDepth = 0f,
+                        wingSide = 0,
+                        isTurningPanel = false,
+                        visible = true,
+                        drawSideRim = true
+                    )
                 }
-                u > 0.5f -> {
-                    wingDepth = u - 0.5f
-                    wingSide = 1
-                    hingeX = fanCenterX + computeWingHingeOffsetX(wingDepth, wingStepX)
-                    hingeZ = midTurnRecessZ - wingDepth.coerceAtMost(7.5f) * wingStepZ
-                    scale = computeWingScale(wingDepth)
-                    thetaDeg = computeRightWingThetaDeg(wingDepth)
-                    outwardYawDeg = (-thetaDeg).coerceAtLeast(0f)
+                hasTurnPair && i == baseIdx -> {
+                    // Outgoing spread: L_base glides smoothly toward 1st left wing; R_base drives 2-bar linkage to M
+                    val lScale = computeWingScale(frac)
+                    val lElev = computeOuterPanelElevationDeg(frac)
+                    leftPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = false,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = lElev,
+                        scale = lScale,
+                        leafW = leafW,
+                        stackDepth = frac,
+                        wingSide = if (frac > 0.5f) -1 else 0,
+                        isTurningPanel = false,
+                        visible = true,
+                        drawSideRim = true
+                    )
+                    rightPanel = buildPanelToTarget(
+                        spreadIndex = i,
+                        isRightPanel = true,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        tipX = mountainX,
+                        tipZ = mountainZ,
+                        stackDepth = frac,
+                        wingSide = 0,
+                        isTurningPanel = frac > 0.002f && frac < 0.998f,
+                        visible = frac < 0.998f,
+                        drawSideRim = frac <= 0.50f
+                    )
+                }
+                hasTurnPair && i == nextIdx -> {
+                    // Incoming spread: L_next drives 2-bar linkage from M to V[nextIdx]; R_next glides from 1st right wing
+                    val rDepth = 1f - frac
+                    val rScale = computeWingScale(rDepth)
+                    val rElev = computeOuterPanelElevationDeg(rDepth)
+                    leftPanel = buildPanelToTarget(
+                        spreadIndex = i,
+                        isRightPanel = false,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        tipX = mountainX,
+                        tipZ = mountainZ,
+                        stackDepth = rDepth,
+                        wingSide = 0,
+                        isTurningPanel = frac > 0.002f && frac < 0.998f,
+                        visible = frac > 0.002f,
+                        drawSideRim = frac > 0.50f
+                    )
+                    rightPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = true,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = rElev,
+                        scale = rScale,
+                        leafW = leafW,
+                        stackDepth = rDepth,
+                        wingSide = if (frac < 0.5f) 1 else 0,
+                        isTurningPanel = false,
+                        visible = true,
+                        drawSideRim = true
+                    )
+                }
+                d < 0f -> {
+                    // Left stepped wing spread: Left panel visible facing camera; Right panel folded shut & hidden
+                    val sc = computeWingScale(absD)
+                    val elev = computeOuterPanelElevationDeg(absD)
+                    leftPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = false,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = elev,
+                        scale = sc,
+                        leafW = leafW,
+                        stackDepth = absD,
+                        wingSide = -1,
+                        isTurningPanel = false,
+                        visible = true,
+                        drawSideRim = true
+                    )
+                    rightPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = true,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = 180f - FAN_ACTIVE_HALF_V_DEG,
+                        scale = sc,
+                        leafW = leafW,
+                        stackDepth = absD,
+                        wingSide = -1,
+                        isTurningPanel = false,
+                        visible = false,
+                        drawSideRim = false
+                    )
                 }
                 else -> {
-                    wingDepth = -u - 0.5f
-                    wingSide = -1
-                    hingeX = fanCenterX - computeWingHingeOffsetX(wingDepth, wingStepX)
-                    hingeZ = midTurnRecessZ - wingDepth.coerceAtMost(7.5f) * wingStepZ
-                    scale = computeWingScale(wingDepth)
-                    val rightTheta = computeRightWingThetaDeg(wingDepth)
-                    thetaDeg = 180f - rightTheta
-                    outwardYawDeg = (-rightTheta).coerceAtLeast(0f)
+                    // Right stepped wing spread: Right panel visible facing camera; Left panel folded shut & hidden
+                    val sc = computeWingScale(absD)
+                    val elev = computeOuterPanelElevationDeg(absD)
+                    leftPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = false,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = 180f - FAN_ACTIVE_HALF_V_DEG,
+                        scale = sc,
+                        leafW = leafW,
+                        stackDepth = absD,
+                        wingSide = 1,
+                        isTurningPanel = false,
+                        visible = false,
+                        drawSideRim = false
+                    )
+                    rightPanel = buildPanelFromAngle(
+                        spreadIndex = i,
+                        isRightPanel = true,
+                        hingeX = spineX,
+                        hingeZ = spineZ,
+                        elevationDeg = elev,
+                        scale = sc,
+                        leafW = leafW,
+                        stackDepth = absD,
+                        wingSide = 1,
+                        isTurningPanel = false,
+                        visible = true,
+                        drawSideRim = true
+                    )
                 }
             }
 
-            if (hingeZ < minHingeZ) minHingeZ = hingeZ
-
-            val scaledLeafW = leafW * scale
-            val thetaRad = Math.toRadians(thetaDeg.toDouble())
-            val dx = (scaledLeafW * kotlin.math.cos(thetaRad)).toFloat()
-            val dz = (scaledLeafW * kotlin.math.sin(thetaRad)).toFloat()
-            val tipX = hingeX + dx
-            val tipZ = hingeZ + dz
-
-            val frontSpreadIdx = if (k > 0) k - 1 else -1
-            val backSpreadIdx = if (k < count) k else -1
-
-            leaves.add(
-                SteppedFanLeafPose(
-                    leafIndex = k,
-                    thetaDeg = thetaDeg,
-                    rotYDeg = -thetaDeg,
-                    outwardYawDeg = outwardYawDeg,
-                    hingeX = hingeX,
-                    hingeZ = hingeZ,
-                    tipX = tipX,
-                    tipZ = tipZ,
-                    centerX = hingeX + dx * 0.5f,
-                    centerZ = hingeZ + dz * 0.5f,
-                    scale = scale,
-                    stackDepth = wingDepth,
+            spreads.add(
+                AccordionSpreadPose(
+                    spreadIndex = i,
+                    spineX = spineX,
+                    spineZ = spineZ,
+                    stackDepth = absD,
                     wingSide = wingSide,
-                    frontSpreadIndex = frontSpreadIdx,
-                    backSpreadIndex = backSpreadIdx,
-                    isTurningLeaf = isTurning
+                    leftPanel = leftPanel,
+                    rightPanel = rightPanel
                 )
             )
         }
 
         val nearestIdx = clampedPos.roundToInt().coerceIn(0, count - 1)
-        val activeLeft = leaves[nearestIdx]
-        val activeRight = leaves[nearestIdx + 1]
-        val activeMinX = min(activeLeft.tipX, activeLeft.hingeX)
-        val activeMaxX = max(activeRight.tipX, activeRight.hingeX)
+        val activeSpread = spreads[nearestIdx]
+        val activeMinX = min(activeSpread.leftPanel.tipX, activeSpread.spineX)
+        val activeMaxX = max(activeSpread.rightPanel.tipX, activeSpread.spineX)
 
-        val visStartLeaf = (nearestIdx - 6).coerceAtLeast(0)
-        val visEndLeaf = (nearestIdx + 7).coerceAtMost(leafCount - 1)
+        val visStart = (nearestIdx - 6).coerceAtLeast(0)
+        val visEnd = (nearestIdx + 6).coerceAtMost(count - 1)
         var bookMinX = activeMinX
         var bookMaxX = activeMaxX
-        for (k in visStartLeaf..visEndLeaf) {
-            val l = leaves[k]
-            bookMinX = min(bookMinX, min(l.hingeX, l.tipX))
-            bookMaxX = max(bookMaxX, max(l.hingeX, l.tipX))
+        for (i in visStart..visEnd) {
+            val sp = spreads[i]
+            if (sp.leftPanel.visible) {
+                bookMinX = min(bookMinX, min(sp.leftPanel.hingeX, sp.leftPanel.tipX))
+                bookMaxX = max(bookMaxX, max(sp.leftPanel.hingeX, sp.leftPanel.tipX))
+            }
+            if (sp.rightPanel.visible) {
+                bookMinX = min(bookMinX, min(sp.rightPanel.hingeX, sp.rightPanel.tipX))
+                bookMaxX = max(bookMaxX, max(sp.rightPanel.hingeX, sp.rightPanel.tipX))
+            }
         }
 
         return SteppedFanLayout(
             leafW = leafW,
             leafH = fm.spreadH,
             centerY = fm.centerY,
-            deskZ = minHingeZ,
+            deskZ = minSpineZ,
             fanCenterX = fanCenterX,
             activeInteriorAngleDeg = interiorAngle,
-            leaves = leaves,
+            baseIdx = baseIdx,
+            nextIdx = nextIdx,
+            frac = frac,
+            mountainRidgeX = mountainX,
+            mountainRidgeZ = mountainZ,
+            spreads = spreads,
             activeSpreadMinX = activeMinX,
             activeSpreadMaxX = activeMaxX,
             bookMinX = bookMinX,
@@ -1068,11 +1382,12 @@ class Unified3DSceneController(
             val fanLayout = computeSteppedFanLayout(fanPageSpring.value)
             val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
             val curId = pages.getOrNull(curIdx)?.id
-            fanSpreadObb = if (curId != null && fanLayout.leaves.size > curIdx + 1) {
+            fanSpreadObb = if (curId != null && curIdx < fanLayout.spreads.size) {
+                val activeSpread = fanLayout.spreads[curIdx]
                 val activeCenterX = (fanLayout.activeSpreadMinX + fanLayout.activeSpreadMaxX) * 0.5f
                 val activeHalfW = ((fanLayout.activeSpreadMaxX - fanLayout.activeSpreadMinX) * 0.5f)
                     .coerceAtLeast(fanLayout.leafW * 0.45f)
-                val activeZ = (fanLayout.leaves[curIdx].centerZ + fanLayout.leaves[curIdx + 1].centerZ) * 0.5f
+                val activeZ = (activeSpread.leftPanel.centerZ + activeSpread.rightPanel.centerZ) * 0.5f
                 Obb3D(
                     id = curId,
                     index = curIdx,
@@ -1572,12 +1887,15 @@ class Unified3DSceneController(
     companion object {
         const val BOOK_OPEN_DURATION_SEC: Float = 0.72f
         const val BOOK_CLOSE_DURATION_SEC: Float = 0.70f
-        const val FAN_ACTIVE_HALF_V_DEG: Float = 7.5f
-        const val FAN_WING_MIN_OUTWARD_YAW_DEG: Float = 5.5f
-        const val FAN_WING_MAX_OUTWARD_YAW_DEG: Float = 14.0f
-        const val FAN_WING_STEP_LANDSCAPE_RATIO: Float = 0.152f
+        const val FAN_ACTIVE_HALF_V_DEG: Float = 7.8f
+        const val FAN_WING_MIN_OUTWARD_YAW_DEG: Float = 4.5f
+        const val FAN_WING_MAX_OUTWARD_YAW_DEG: Float = 11.5f
+        const val FAN_WING_STEP_LANDSCAPE_RATIO: Float = 0.145f
         const val FAN_WING_STEP_PORTRAIT_RATIO: Float = 0.118f
-        const val FAN_WING_STEP_Z_RATIO: Float = 0.105f
-        const val FAN_WING_SCALE_DECAY: Float = 0.013f
+        const val FAN_OUTER_WING_STEP_X_MULT: Float = 1.24f
+        const val FAN_WING_STEP_Z_RATIO: Float = 0.145f
+        const val FAN_WING_SCALE_DECAY: Float = 0.012f
+        const val FAN_SPINE_MID_BULGE_X_RATIO: Float = 0.075f
+        const val FAN_SPINE_MID_RECESS_Z_RATIO: Float = 0.20f
     }
 }

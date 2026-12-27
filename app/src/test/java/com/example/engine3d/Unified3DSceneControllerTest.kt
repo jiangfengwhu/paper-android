@@ -256,7 +256,7 @@ class Unified3DSceneControllerTest {
     }
 
     @Test
-    fun `stepped concertina fan keeps active spread shallow V and wings facing camera with stepped overlap`() {
+    fun `moving-spine concertina fan keeps active spread shallow V and wings facing camera with stepped overlap`() {
         val controller = createController()
         controller.setViewport(2400, 1080)
 
@@ -275,81 +275,94 @@ class Unified3DSceneControllerTest {
             val focusIndices = listOf(0, pageCount / 2, pageCount - 1).distinct()
             for (focusIdx in focusIndices) {
                 val layout = controller.computeSteppedFanLayout(focusIdx.toFloat())
-                assertEquals("Should emit N+1 leaves for N=$pageCount spreads", pageCount + 1, layout.leaves.size)
+                assertEquals("Should emit N spreads for N=$pageCount", pageCount, layout.spreads.size)
                 assertTrue(
                     "Active spread interior V-angle (${layout.activeInteriorAngleDeg}°) must be in 160°..168°",
                     layout.activeInteriorAngleDeg in 160f..168f
                 )
 
-                val activeLeft = layout.leaves[focusIdx]
-                val activeRight = layout.leaves[focusIdx + 1]
+                val activeSpread = layout.spreads[focusIdx]
+                val activeLeft = activeSpread.leftPanel
+                val activeRight = activeSpread.rightPanel
                 // Active spread is always symmetric regardless of whether we are on page 0, middle, or last page
                 assertEquals(
-                    "Active left leaf should sit at 180° - halfV",
-                    180f - Unified3DSceneController.FAN_ACTIVE_HALF_V_DEG,
-                    activeLeft.thetaDeg,
+                    "Active left panel should sit at +halfV",
+                    Unified3DSceneController.FAN_ACTIVE_HALF_V_DEG,
+                    activeLeft.elevationDeg,
                     0.05f
                 )
                 assertEquals(
-                    "Active right leaf should sit at +halfV",
+                    "Active right panel should sit at +halfV",
                     Unified3DSceneController.FAN_ACTIVE_HALF_V_DEG,
-                    activeRight.thetaDeg,
+                    activeRight.elevationDeg,
                     0.05f
                 )
-                assertEquals("Active left leaf hinges at fanCenterX", layout.fanCenterX, activeLeft.hingeX, 1e-4f)
-                assertEquals("Active right leaf hinges at fanCenterX", layout.fanCenterX, activeRight.hingeX, 1e-4f)
-                assertEquals("Active leaves have unit scale", 1f, activeLeft.scale, 1e-4f)
-                assertEquals("Active leaves have unit scale", 1f, activeRight.scale, 1e-4f)
+                assertEquals("Active spread spine sits at fanCenterX at rest", layout.fanCenterX, activeSpread.spineX, 1e-4f)
+                assertEquals("Active left panel has unit scale", 1f, activeLeft.scale, 1e-4f)
+                assertEquals("Active right panel has unit scale", 1f, activeRight.scale, 1e-4f)
 
-                // Verify rigid scaled leaf length for all leaves
-                for (leaf in layout.leaves) {
-                    val len = kotlin.math.hypot((leaf.tipX - leaf.hingeX).toDouble(), (leaf.tipZ - leaf.hingeZ).toDouble()).toFloat()
-                    assertEquals("Leaf ${leaf.leafIndex} length must equal leafW * scale", layout.leafW * leaf.scale, len, 1e-3f)
+                // Verify rigid scaled panel length for all visible panels
+                for (spread in layout.spreads) {
+                    for (panel in listOf(spread.leftPanel, spread.rightPanel)) {
+                        if (!panel.visible) continue
+                        val len = kotlin.math.hypot(
+                            (panel.tipX - panel.hingeX).toDouble(),
+                            (panel.tipZ - panel.hingeZ).toDouble()
+                        ).toFloat()
+                        assertEquals(
+                            "Spread ${spread.spreadIndex} panel length must equal leafW * scale",
+                            layout.leafW * panel.scale,
+                            len,
+                            1e-3f
+                        )
+                    }
                 }
 
-                // Verify right wing cards (if present): gentle outward yaw (5°..18°), strictly receding Z, stepped tipX
+                // Verify right wing spreads (if present): gentle outward yaw, strictly receding Z, stepped tipX
                 var prevRightTipX = activeRight.tipX
-                var prevRightZ = activeRight.hingeZ
+                var prevRightZ = activeSpread.spineZ
                 var prevRightScale = activeRight.scale
-                for (k in (focusIdx + 2)..minOf(pageCount, focusIdx + 7)) {
-                    val wing = layout.leaves[k]
+                for (i in (focusIdx + 1)..minOf(pageCount - 1, focusIdx + 6)) {
+                    val wingSpread = layout.spreads[i]
+                    val wing = wingSpread.rightPanel
                     assertEquals("Right wing side should be +1", 1, wing.wingSide)
                     assertTrue(
-                        "Right wing $k outward yaw (${wing.outwardYawDeg}°) must stay within 5°..18° (never edge-on slivers)",
-                        wing.outwardYawDeg in 5f..18f
+                        "Right wing $i outward yaw (${wing.outwardYawDeg}°) must stay within 4°..16°",
+                        wing.outwardYawDeg in 4f..16f
                     )
-                    assertTrue("Right wing $k must recede strictly in -Z", wing.hingeZ < prevRightZ - 0.05f)
-                    assertTrue("Right wing $k scale must taper gently", wing.scale < prevRightScale)
+                    assertTrue("Right wing $i must recede strictly in -Z", wingSpread.spineZ < prevRightZ - 0.05f)
+                    assertTrue("Right wing $i scale must taper gently", wing.scale < prevRightScale)
                     val exposedRatio = (wing.tipX - prevRightTipX) / layout.leafW
                     assertTrue(
-                        "Right wing $k exposed strip ratio ($exposedRatio) must be clearly visible (~8%..16%)",
-                        exposedRatio in 0.08f..0.16f
+                        "Right wing $i exposed strip ratio ($exposedRatio) must be clearly visible (~8%..20%)",
+                        exposedRatio in 0.08f..0.20f
                     )
                     prevRightTipX = wing.tipX
-                    prevRightZ = wing.hingeZ
+                    prevRightZ = wingSpread.spineZ
                     prevRightScale = wing.scale
                 }
 
-                // Verify left wing cards (if present): mirror-symmetric gentle outward yaw, strictly receding Z, stepped tipX
+                // Verify left wing spreads (if present): mirror-symmetric gentle outward yaw, strictly receding Z, stepped tipX
                 var prevLeftTipX = activeLeft.tipX
-                var prevLeftZ = activeLeft.hingeZ
+                var prevLeftZ = activeSpread.spineZ
                 var prevLeftScale = activeLeft.scale
-                for (k in (focusIdx - 1) downTo maxOf(0, focusIdx - 6)) {
-                    val wing = layout.leaves[k]
+                for (i in (focusIdx - 1) downTo maxOf(0, focusIdx - 6)) {
+                    val wingSpread = layout.spreads[i]
+                    val wing = wingSpread.leftPanel
                     assertEquals("Left wing side should be -1", -1, wing.wingSide)
                     assertTrue(
-                        "Left wing $k outward yaw (${wing.outwardYawDeg}°) must stay within 5°..18°",
-                        wing.outwardYawDeg in 5f..18f
+                        "Left wing $i outward yaw (${wing.outwardYawDeg}°) must stay within 4°..16°",
+                        wing.outwardYawDeg in 4f..16f
                     )
-                    assertTrue("Left wing $k must recede strictly in -Z", wing.hingeZ < prevLeftZ - 0.05f)
-                    assertTrue("Left wing $k scale must taper gently", wing.scale < prevLeftScale)
+                    assertTrue("Left wing $i must recede strictly in -Z", wingSpread.spineZ < prevLeftZ - 0.05f)
+                    assertTrue("Left wing $i scale must taper gently", wing.scale < prevLeftScale)
                     val exposedRatio = (prevLeftTipX - wing.tipX) / layout.leafW
                     assertTrue(
-                        "Left wing $k exposed strip ratio ($exposedRatio) must be clearly visible (~8%..16%)",
-                        exposedRatio in 0.08f..0.16f
+                        "Left wing $i exposed strip ratio ($exposedRatio) must be clearly visible (~8%..20%)",
+                        exposedRatio in 0.08f..0.20f
                     )
                     prevLeftTipX = wing.tipX
-                    prevLeftZ = wing.hingeZ
+                    prevLeftZ = wingSpread.spineZ
                     prevLeftScale = wing.scale
                 }
             }
@@ -357,7 +370,7 @@ class Unified3DSceneControllerTest {
     }
 
     @Test
-    fun `stepped concertina page turn pivots turning leaf around central spine while shifting wings smoothly`() {
+    fun `moving-spine accordion page turn translates valley spines symmetrically and preserves watertight 2-bar ridge`() {
         val controller = createController()
         val pages10 = samplePages("j-0", 10)
         controller.updateData(
@@ -371,60 +384,105 @@ class Unified3DSceneControllerTest {
         settlePhysics(controller)
 
         // Forward turn from spread 3 -> spread 4
-        var prevTurningTheta = -1f
-        var prevRightWingHingeX = Float.POSITIVE_INFINITY
-        var prevLeftWingHingeX = Float.POSITIVE_INFINITY
+        var prevRightTurnElev = -1f
+        var prevMountainRelX = Float.POSITIVE_INFINITY
+        var prevRightWingRelX = Float.POSITIVE_INFINITY
+        var prevLeftWingRelX = Float.POSITIVE_INFINITY
         val steps = 20
         for (step in 0..steps) {
-            val pos = 3f + step.toFloat() / steps
-            val frac = step.toFloat() / steps
+            val frac = if (step == steps) 0.999f else step.toFloat() / steps
+            val pos = 3f + frac
             val layout = controller.computeSteppedFanLayout(pos)
-            val turningLeaf = layout.leaves[4]
-            val outgoingLeft = layout.leaves[3]
-            val incomingRight = layout.leaves[5]
-            val farRightWing = layout.leaves[6]
-            val farLeftWing = layout.leaves[2]
+            val baseSpread = layout.spreads[3]
+            val nextSpread = layout.spreads[4]
+            val turnRight = baseSpread.rightPanel
+            val turnLeft = nextSpread.leftPanel
+            val farRightWing = layout.spreads[6]
+            val farLeftWing = layout.spreads[1]
 
-            assertEquals("Turning leaf hinge must remain anchored at central spine", layout.fanCenterX, turningLeaf.hingeX, 1e-4f)
-            assertEquals("Turning leaf must maintain unit scale", 1f, turningLeaf.scale, 1e-4f)
-            assertTrue("Turning leaf theta must increase monotonically from right to left at pos=$pos", turningLeaf.thetaDeg >= prevTurningTheta - 1e-4f)
-            if (prevTurningTheta >= 0f) {
+            // Exact watertight 2-bar linkage: R[baseIdx] and L[nextIdx] always meet at mountainRidge (Mx, Mz)
+            assertEquals("R[base] tipX must equal mountainRidgeX at pos=$pos", layout.mountainRidgeX, turnRight.tipX, 1e-4f)
+            assertEquals("R[base] tipZ must equal mountainRidgeZ at pos=$pos", layout.mountainRidgeZ, turnRight.tipZ, 1e-4f)
+            assertEquals("L[next] tipX must equal mountainRidgeX at pos=$pos", layout.mountainRidgeX, turnLeft.tipX, 1e-4f)
+            assertEquals("L[next] tipZ must equal mountainRidgeZ at pos=$pos", layout.mountainRidgeZ, turnLeft.tipZ, 1e-4f)
+
+            // Rigid bar length == leafW on both turning panels
+            val lenR = kotlin.math.hypot((turnRight.tipX - turnRight.hingeX).toDouble(), (turnRight.tipZ - turnRight.hingeZ).toDouble()).toFloat()
+            val lenL = kotlin.math.hypot((turnLeft.tipX - turnLeft.hingeX).toDouble(), (turnLeft.tipZ - turnLeft.hingeZ).toDouble()).toFloat()
+            assertEquals("R[base] must maintain exact rigid length leafW", layout.leafW, lenR, 1e-3f)
+            assertEquals("L[next] must maintain exact rigid length leafW", layout.leafW, lenL, 1e-3f)
+
+            // Moving valley spines: during mid-turn, base spine shifts strictly left of fanCenterX and next spine stays right
+            if (frac in 0.1f..0.9f) {
                 assertTrue(
-                    "Turning leaf angle step must be smooth without jumps (delta=${turningLeaf.thetaDeg - prevTurningTheta})",
-                    abs(turningLeaf.thetaDeg - prevTurningTheta) < 11f
+                    "Outgoing valley spine must move LEFT of fanCenterX (baseSpineX=${baseSpread.spineX}, center=${layout.fanCenterX})",
+                    baseSpread.spineX < layout.fanCenterX - layout.leafW * 0.02f
+                )
+                assertTrue(
+                    "Incoming valley spine must approach from RIGHT of fanCenterX (nextSpineX=${nextSpread.spineX}, center=${layout.fanCenterX})",
+                    nextSpread.spineX > layout.fanCenterX + layout.leafW * 0.02f
                 )
             }
 
-            // Airtight central spine: exposed adjacent leaf stays locked at fanCenterX (zero dark crack)
-            if (frac <= 0.5f) {
-                assertEquals("Outgoing left leaf stays airtight at spine for frac <= 0.5", layout.fanCenterX, outgoingLeft.hingeX, 1e-4f)
-            }
-            if (frac >= 0.5f) {
-                assertEquals("Incoming right leaf arrives airtight at spine for frac >= 0.5", layout.fanCenterX, incomingRight.hingeX, 1e-4f)
-            }
+            // Mountain ridge sweeps monotonically from right to left across the turn
+            val mountainRelX = layout.mountainRidgeX - layout.fanCenterX
+            assertTrue("Mountain ridge must sweep monotonically leftward at pos=$pos", mountainRelX <= prevMountainRelX + 1e-4f)
+            assertTrue("R[base] elevation must increase monotonically at pos=$pos", turnRight.elevationDeg >= prevRightTurnElev - 1e-3f)
 
-            // Wing stacks glide smoothly 1 step toward the left as spread advances
-            assertTrue("Right wing must glide smoothly inward (decreasing relative X)", farRightWing.hingeX - layout.fanCenterX <= prevRightWingHingeX + 1e-4f)
-            assertTrue("Left wing must glide smoothly outward (decreasing relative X)", farLeftWing.hingeX - layout.fanCenterX <= prevLeftWingHingeX + 1e-4f)
+            // Wing stacks glide smoothly leftward
+            assertTrue("Right wing must glide inward", farRightWing.spineX - layout.fanCenterX <= prevRightWingRelX + 1e-4f)
+            assertTrue("Left wing must glide outward", farLeftWing.spineX - layout.fanCenterX <= prevLeftWingRelX + 1e-4f)
 
-            prevTurningTheta = turningLeaf.thetaDeg
-            prevRightWingHingeX = farRightWing.hingeX - layout.fanCenterX
-            prevLeftWingHingeX = farLeftWing.hingeX - layout.fanCenterX
+            prevRightTurnElev = turnRight.elevationDeg
+            prevMountainRelX = mountainRelX
+            prevRightWingRelX = farRightWing.spineX - layout.fanCenterX
+            prevLeftWingRelX = farLeftWing.spineX - layout.fanCenterX
         }
 
-        // At midpoint (pos = 3.5), turning leaf stands upright at 90° toward +Z and all three central leaves meet airtight
+        // At exact midpoint (pos = 3.5): mountain ridge sits dead-center, spines sit symmetrically apart,
+        // and BOTH turning faces have identical elevation (< 90°) so both are simultaneously visible!
         val midLayout = controller.computeSteppedFanLayout(3.5f)
-        val midTurningLeaf = midLayout.leaves[4]
-        assertTrue("Midpoint turning leaf should be marked as turning", midTurningLeaf.isTurningLeaf)
-        assertEquals("Turning leaf at midpoint must stand at 90°", 90f, midTurningLeaf.thetaDeg, 0.05f)
-        assertTrue("Turning leaf tip should extend strongly forward toward +Z", midTurningLeaf.tipZ > midTurningLeaf.hingeZ + midLayout.leafW * 0.98f)
-        assertEquals("Outgoing left leaf meets spine at midpoint", midLayout.fanCenterX, midLayout.leaves[3].hingeX, 1e-4f)
-        assertEquals("Incoming right leaf meets spine at midpoint", midLayout.fanCenterX, midLayout.leaves[5].hingeX, 1e-4f)
+        val midBase = midLayout.spreads[3]
+        val midNext = midLayout.spreads[4]
+        assertEquals("Mountain ridge must sit dead-center at midpoint", midLayout.fanCenterX, midLayout.mountainRidgeX, 1e-4f)
+        assertTrue(
+            "Mountain ridge must protrude strongly toward +Z at midpoint",
+            midLayout.mountainRidgeZ > midBase.spineZ + midLayout.leafW * 0.95f
+        )
+        val baseRelX = midBase.spineX - midLayout.fanCenterX
+        val nextRelX = midNext.spineX - midLayout.fanCenterX
+        assertEquals("Outgoing and incoming spines must be symmetric around fanCenterX at midpoint", -baseRelX, nextRelX, 1e-4f)
+        assertTrue("Spines must be separated by at least 0.20*leafW at midpoint", nextRelX - baseRelX >= midLayout.leafW * 0.20f)
+        assertEquals("Midpoint spine depths must match", midBase.spineZ, midNext.spineZ, 1e-4f)
+        assertEquals("Both turning panels must share identical elevation at midpoint", midBase.rightPanel.elevationDeg, midNext.leftPanel.elevationDeg, 0.05f)
+        assertTrue(
+            "Midpoint turning panels must be < 88° so both faces remain camera-visible (actual=${midBase.rightPanel.elevationDeg}°)",
+            midBase.rightPanel.elevationDeg in 74f..86f
+        )
 
-        // Reverse turn symmetry: pos = 3.25 and pos = 3.75 are mirror images of turning angle around 90°
-        val q1 = controller.computeSteppedFanLayout(3.25f).leaves[4]
-        val q3 = controller.computeSteppedFanLayout(3.75f).leaves[4]
-        assertEquals("Forward and reverse quarter-turn angles must be symmetric around 90°", 180f, q1.thetaDeg + q3.thetaDeg, 0.05f)
+        // Forward / reverse symmetry: pos = 3.25 and pos = 3.75 are exact mirror images
+        val q1 = controller.computeSteppedFanLayout(3.25f)
+        val q3 = controller.computeSteppedFanLayout(3.75f)
+        assertEquals("Quarter-turn R[base](0.25) must mirror L[next](0.75)", q1.spreads[3].rightPanel.elevationDeg, q3.spreads[4].leftPanel.elevationDeg, 0.05f)
+        assertEquals("Quarter-turn L[next](0.25) must mirror R[base](0.75)", q1.spreads[4].leftPanel.elevationDeg, q3.spreads[3].rightPanel.elevationDeg, 0.05f)
+        assertEquals(
+            "Quarter-turn mountain ridge X must mirror across fanCenterX",
+            -(q1.mountainRidgeX - q1.fanCenterX),
+            q3.mountainRidgeX - q3.fanCenterX,
+            1e-3f
+        )
+        assertEquals("Quarter-turn mountain ridge Z must match", q1.mountainRidgeZ, q3.mountainRidgeZ, 1e-3f)
+
+        // Integer-boundary continuity: crossing pos = 2.999 -> 3.000 -> 3.001 must have zero jumps
+        val before = controller.computeSteppedFanLayout(2.999f)
+        val exact = controller.computeSteppedFanLayout(3.000f)
+        val after = controller.computeSteppedFanLayout(3.001f)
+        for (i in 0 until 10) {
+            assertEquals("Spread $i spineX continuous before->exact", before.spreads[i].spineX, exact.spreads[i].spineX, 0.015f)
+            assertEquals("Spread $i spineX continuous exact->after", exact.spreads[i].spineX, after.spreads[i].spineX, 0.015f)
+            assertEquals("Spread $i spineZ continuous before->exact", before.spreads[i].spineZ, exact.spreads[i].spineZ, 0.015f)
+            assertEquals("Spread $i spineZ continuous exact->after", exact.spreads[i].spineZ, after.spreads[i].spineZ, 0.015f)
+        }
     }
 
     @Test
