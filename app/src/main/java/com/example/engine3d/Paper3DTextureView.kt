@@ -61,16 +61,26 @@ class Paper3DTextureView(
         anchorRightEdge = true,
         cornerRadiusNorm = FAN_HALF_CARD_CORNER_RADIUS_X,
         cornerSegments = 6,
-        cornerRadiusYNorm = UNIFIED_CARD_CORNER_RADIUS_Y
+        aspectRatio = FAN_CARD_MESH_ASPECT_RATIO
     )
     private val rightThickCard = RoundedThickCardMesh(
         anchorRightEdge = false,
         cornerRadiusNorm = FAN_HALF_CARD_CORNER_RADIUS_X,
         cornerSegments = 6,
-        cornerRadiusYNorm = UNIFIED_CARD_CORNER_RADIUS_Y
+        aspectRatio = FAN_CARD_MESH_ASPECT_RATIO
     )
-    private val bookBoardMesh = RoundedThickCardMesh(anchorRightEdge = false, cornerRadiusNorm = 0.062f, cornerSegments = 6)
-    private val paperBlockMesh = RoundedThickCardMesh(anchorRightEdge = false, cornerRadiusNorm = 0.052f, cornerSegments = 6)
+    private val bookBoardMesh = RoundedThickCardMesh(
+        anchorRightEdge = false,
+        cornerRadiusNorm = 0.062f,
+        cornerSegments = 6,
+        aspectRatio = BOOK_MESH_ASPECT_RATIO
+    )
+    private val paperBlockMesh = RoundedThickCardMesh(
+        anchorRightEdge = false,
+        cornerRadiusNorm = 0.052f,
+        cornerSegments = 6,
+        aspectRatio = BOOK_MESH_ASPECT_RATIO
+    )
 
     val lodTextures = LodTextureManager(
         context = context.applicationContext,
@@ -94,6 +104,8 @@ class Paper3DTextureView(
 
     // Reusable matrices on GL thread (zero per-frame allocations)
     private val modelMatrix = FloatArray(16)
+    private val invModelMatrix = FloatArray(16)
+    private val normalMatrix = FloatArray(9)
     private val mvpMatrix = FloatArray(16)
     private val bookRootMatrix = FloatArray(16)
     private val localMatrix = FloatArray(16)
@@ -1100,7 +1112,7 @@ class Paper3DTextureView(
         val bookSlot = controller.computeShelfSlot(openingBookIdx)
         val bookW = bookSlot.width * bookSlot.scale * 1.055f
         val bookH = bookSlot.height * bookSlot.scale * 1.055f
-        val bookOriginX = 0f
+        val bookOriginX = computeMorphDealBookOriginX(bookSlot)
         val bookOriginY = bookSlot.bottomY + bookH * 0.5f + 0.06f
         val bookOriginZ = bookSlot.z + 0.32f + bookSlot.depth * bookSlot.scale * 0.48f
         val bookOriginW = Math3D.lerp(bookW * 1.94f, bookW * 1.08f, gridFan)
@@ -1251,7 +1263,7 @@ class Paper3DTextureView(
             val dealSizeT = Math3D.easeOutQuint(rawDeal)
             val dealArcEnv = sin(rawDeal * PI.toFloat())
 
-            val dealSideDir = if (targetX >= 0f) 1f else -1f
+            val dealSideDir = if (targetX >= bookOriginX) 1f else -1f
             val dealLateralArc = if (isLandscape) 0.12f else 0.20f
             val dealCtrlX = Math3D.lerp(bookOriginX, targetX, 0.44f) + dealSideDir * (dealLateralArc + (i % 2) * 0.04f)
             val dealCtrlY = Math3D.lerp(bookOriginY, targetY, 0.58f) + (if (isLandscape) 0.14f else 0.20f)
@@ -1931,10 +1943,12 @@ class Paper3DTextureView(
         cornerAspect: Float = 1f
     ) {
         Matrix.multiplyMM(mvpMatrix, 0, controller.viewProjMatrix, 0, modelMatrix, 0)
+        computeNormalMatrix(modelMatrix, invModelMatrix, normalMatrix)
 
         GLES30.glUseProgram(shaders.studioProgram)
         GLES30.glUniformMatrix4fv(shaders.uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES30.glUniformMatrix4fv(shaders.uModelMatrix, 1, false, modelMatrix, 0)
+        GLES30.glUniformMatrix3fv(shaders.uNormalMatrix, 1, false, normalMatrix, 0)
         GLES30.glUniform1i(shaders.uUseBackTex, if (useBackTex) 1 else 0)
         GLES30.glUniform1f(shaders.uAlpha, alpha)
         GLES30.glUniform1i(shaders.uMaterialType, materialType)
@@ -2034,9 +2048,70 @@ class Paper3DTextureView(
         internal const val SURFACE_UNAVAILABLE_ERROR_MESSAGE = "3D 画布尚未准备就绪，请稍后重试。"
         internal const val UNIFIED_CARD_CORNER_RADIUS_Y = 0.046f
         internal const val FAN_HALF_CARD_CORNER_RADIUS_X = UNIFIED_CARD_CORNER_RADIUS_Y * 1.5f
+        internal const val BOOK_MESH_ASPECT_RATIO = 0.72f
+        internal const val FAN_CARD_MESH_ASPECT_RATIO = 0.715f
         private val FULL_UV = floatArrayOf(0f, 0f, 1f, 1f)
         private val LEFT_HALF_UV = floatArrayOf(0f, 0f, 0.5f, 1f)
         private val RIGHT_HALF_UV = floatArrayOf(0.5f, 0f, 0.5f, 1f)
+
+        /**
+         * Computes the column-major 3x3 inverse-transpose normal matrix from [modelMatrix] into
+         * pre-allocated [outNormalMatrix] using [scratchInvMatrix] (zero heap allocations).
+         * Falls back to the 3x3 identity matrix when [modelMatrix] is singular or produces non-finite
+         * entries, preventing NaN normals in `STUDIO_VERT`.
+         */
+        internal fun computeNormalMatrix(
+            modelMatrix: FloatArray,
+            scratchInvMatrix: FloatArray,
+            outNormalMatrix: FloatArray
+        ): Boolean {
+            var inputsFinite = true
+            for (i in 0 until 16) {
+                if (!modelMatrix[i].isFinite()) {
+                    inputsFinite = false
+                    break
+                }
+            }
+            if (inputsFinite && Matrix.invertM(scratchInvMatrix, 0, modelMatrix, 0)) {
+                // Transpose of upper-left 3x3 of column-major 4x4 inverse matrix:
+                // out[col * 3 + row] = inv[row * 4 + col]
+                val n0 = scratchInvMatrix[0]
+                val n1 = scratchInvMatrix[4]
+                val n2 = scratchInvMatrix[8]
+                val n3 = scratchInvMatrix[1]
+                val n4 = scratchInvMatrix[5]
+                val n5 = scratchInvMatrix[9]
+                val n6 = scratchInvMatrix[2]
+                val n7 = scratchInvMatrix[6]
+                val n8 = scratchInvMatrix[10]
+                if (n0.isFinite() && n1.isFinite() && n2.isFinite() &&
+                    n3.isFinite() && n4.isFinite() && n5.isFinite() &&
+                    n6.isFinite() && n7.isFinite() && n8.isFinite()
+                ) {
+                    outNormalMatrix[0] = n0
+                    outNormalMatrix[1] = n1
+                    outNormalMatrix[2] = n2
+                    outNormalMatrix[3] = n3
+                    outNormalMatrix[4] = n4
+                    outNormalMatrix[5] = n5
+                    outNormalMatrix[6] = n6
+                    outNormalMatrix[7] = n7
+                    outNormalMatrix[8] = n8
+                    return true
+                }
+            }
+            outNormalMatrix[0] = 1f; outNormalMatrix[1] = 0f; outNormalMatrix[2] = 0f
+            outNormalMatrix[3] = 0f; outNormalMatrix[4] = 1f; outNormalMatrix[5] = 0f
+            outNormalMatrix[6] = 0f; outNormalMatrix[7] = 0f; outNormalMatrix[8] = 1f
+            return false
+        }
+
+        /**
+         * Derives the horizontal card-dealing origin for the Shelf -> Grid morph directly from the
+         * opening book's actual shelf slot center so non-centered books never jump horizontally to X = 0.
+         */
+        internal fun computeMorphDealBookOriginX(bookSlot: Unified3DSceneController.ShelfBookSlot): Float =
+            bookSlot.centerX
 
         /**
          * Coordinates the Shelf -> Fan Spread book-open handoff so `drawShelfBooks` remains 100% opaque

@@ -263,17 +263,28 @@ class RoundedThickCardMesh(
     private val anchorRightEdge: Boolean = false,
     private val cornerRadiusNorm: Float = 0.068f,
     private val cornerSegments: Int = 6,
-    private val cornerRadiusYNorm: Float = cornerRadiusNorm
+    private val aspectRatio: Float = 1f,
+    private val cornerRadiusYNorm: Float? = null
 ) {
+    internal data class PerimeterProfile(
+        val x: FloatArray,
+        val y: FloatArray,
+        val nx: FloatArray,
+        val ny: FloatArray,
+        val rx: Float,
+        val ry: Float
+    )
+
     private var frontVao = 0; private var frontVbo = 0; private var frontIbo = 0; private var frontIndexCount = 0
     private var backVao = 0; private var backVbo = 0; private var backIbo = 0; private var backIndexCount = 0
     private var rimVao = 0; private var rimVbo = 0; private var rimIbo = 0; private var rimIndexCount = 0
     private var spineVao = 0; private var spineVbo = 0; private var spineIbo = 0; private var spineIndexCount = 0
 
-    fun init() {
+    internal fun buildPerimeterProfile(): PerimeterProfile {
         // Build CCW 2D perimeter profile in XY plane (starting at spine bottom -> outer bottom -> rounded corners -> outer top -> spine top)
+        val safeAspect = aspectRatio.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.25f, 4.0f) ?: 1f
         val rx = cornerRadiusNorm.coerceIn(0.01f, 0.22f)
-        val ry = cornerRadiusYNorm.coerceIn(0.01f, 0.22f)
+        val ry = (cornerRadiusYNorm ?: (rx * safeAspect)).coerceIn(0.01f, 0.22f)
         val perimX = ArrayList<Float>(cornerSegments * 2 + 6)
         val perimY = ArrayList<Float>(cornerSegments * 2 + 6)
         val perimNx = ArrayList<Float>(cornerSegments * 2 + 6)
@@ -328,6 +339,23 @@ class RoundedThickCardMesh(
             // Spine bottom (0, -0.5)
             perimX.add(0f); perimY.add(-0.5f); perimNx.add(0f); perimNy.add(-1f)
         }
+
+        return PerimeterProfile(
+            x = perimX.toFloatArray(),
+            y = perimY.toFloatArray(),
+            nx = perimNx.toFloatArray(),
+            ny = perimNy.toFloatArray(),
+            rx = rx,
+            ry = ry
+        )
+    }
+
+    fun init() {
+        val profile = buildPerimeterProfile()
+        val perimX = profile.x
+        val perimY = profile.y
+        val perimNx = profile.nx
+        val perimNy = profile.ny
 
         val n = perimX.size
         val centerX = if (!anchorRightEdge) 0.5f else -0.5f

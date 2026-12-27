@@ -95,6 +95,7 @@ class GlShaderPrograms internal constructor(
     // Studio mesh uniforms
     var uMvpMatrix = -1
     var uModelMatrix = -1
+    var uNormalMatrix = -1
     var uFrontTex = -1
     var uBackTex = -1
     var uUseBackTex = -1
@@ -146,6 +147,7 @@ class GlShaderPrograms internal constructor(
 
         uMvpMatrix = glOps.getUniformLocation(studioProgram, "uMvpMatrix")
         uModelMatrix = glOps.getUniformLocation(studioProgram, "uModelMatrix")
+        uNormalMatrix = glOps.getUniformLocation(studioProgram, "uNormalMatrix")
         uFrontTex = glOps.getUniformLocation(studioProgram, "uFrontTex")
         uBackTex = glOps.getUniformLocation(studioProgram, "uBackTex")
         uUseBackTex = glOps.getUniformLocation(studioProgram, "uUseBackTex")
@@ -256,7 +258,7 @@ class GlShaderPrograms internal constructor(
             }
         """.trimIndent()
 
-        private val STUDIO_VERT = """
+        internal val STUDIO_VERT = """
             #version 300 es
             layout(location = 0) in vec3 aPos;
             layout(location = 1) in vec3 aNormal;
@@ -264,6 +266,7 @@ class GlShaderPrograms internal constructor(
 
             uniform mat4 uMvpMatrix;
             uniform mat4 uModelMatrix;
+            uniform mat3 uNormalMatrix;
 
             out vec3 vWorldNormal;
             out vec2 vUv;
@@ -272,7 +275,7 @@ class GlShaderPrograms internal constructor(
             void main() {
                 vec4 worldPos = uModelMatrix * vec4(aPos, 1.0);
                 vWorldPos = worldPos.xyz;
-                vWorldNormal = normalize(mat3(uModelMatrix) * aNormal);
+                vWorldNormal = normalize(uNormalMatrix * aNormal);
                 vUv = aUv;
                 gl_Position = uMvpMatrix * vec4(aPos, 1.0);
             }
