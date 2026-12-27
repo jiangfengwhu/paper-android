@@ -903,10 +903,11 @@ class Paper3DTextureView(
             // Frustum cull far offscreen grid cards only when settled in pure Grid
             if (!isDragCard && gridFan > 0.98f && openP > 0.98f && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) continue
 
-            // --- A. Compute exact 3D Stepped Concertina Fan target pose for spread `i` (1:1 aligned with drawSteppedFanBook!) ---
+            // --- A. Compute exact 3D Moving-Spine Accordion Fan target pose for spread `i` (1:1 aligned with drawSteppedFanBook!) ---
             val deltaFromFocus = i - focusIdx
-            val leftLeaf = fanLayout.leaves.getOrNull(i)
-            val rightLeaf = fanLayout.leaves.getOrNull(i + 1)
+            val spreadPose = fanLayout.spreads.getOrNull(i)
+            val leftPanel = spreadPose?.leftPanel
+            val rightPanel = spreadPose?.rightPanel
             val fanTargetX: Float
             val fanTargetY: Float = fm.centerY
             val fanTargetZ: Float
@@ -918,32 +919,32 @@ class Paper3DTextureView(
             val fanLeftRound: Float
 
             when {
-                deltaFromFocus == 0 && leftLeaf != null && rightLeaf != null -> {
-                    fanTargetX = (leftLeaf.tipX + rightLeaf.tipX) * 0.5f
-                    fanTargetZ = (leftLeaf.centerZ + rightLeaf.centerZ) * 0.5f
-                    fanTargetW = (rightLeaf.tipX - leftLeaf.tipX).coerceAtLeast(fm.leafW)
+                deltaFromFocus == 0 && leftPanel != null && rightPanel != null -> {
+                    fanTargetX = (leftPanel.tipX + rightPanel.tipX) * 0.5f
+                    fanTargetZ = (leftPanel.centerZ + rightPanel.centerZ) * 0.5f
+                    fanTargetW = (rightPanel.tipX - leftPanel.tipX).coerceAtLeast(fm.leafW)
                     fanTargetH = fm.spreadH
                     fanTargetRotY = 0f
                     fanTargetAlpha = 1f
                     fanUvRect = FULL_UV
                     fanLeftRound = 1.0f
                 }
-                deltaFromFocus in -6..-1 && leftLeaf != null -> {
-                    fanTargetX = leftLeaf.centerX
-                    fanTargetZ = leftLeaf.centerZ
-                    fanTargetW = fm.leafW * leftLeaf.scale
-                    fanTargetH = fm.spreadH * leftLeaf.scale
-                    fanTargetRotY = 180f - leftLeaf.thetaDeg
+                deltaFromFocus in -6..-1 && leftPanel != null -> {
+                    fanTargetX = leftPanel.centerX
+                    fanTargetZ = leftPanel.centerZ
+                    fanTargetW = fm.leafW * leftPanel.scale
+                    fanTargetH = fm.spreadH * leftPanel.scale
+                    fanTargetRotY = leftPanel.rotYDeg
                     fanTargetAlpha = 1f
                     fanUvRect = LEFT_HALF_UV
                     fanLeftRound = 2.0f
                 }
-                deltaFromFocus in 1..6 && rightLeaf != null -> {
-                    fanTargetX = rightLeaf.centerX
-                    fanTargetZ = rightLeaf.centerZ
-                    fanTargetW = fm.leafW * rightLeaf.scale
-                    fanTargetH = fm.spreadH * rightLeaf.scale
-                    fanTargetRotY = rightLeaf.rotYDeg
+                deltaFromFocus in 1..6 && rightPanel != null -> {
+                    fanTargetX = rightPanel.centerX
+                    fanTargetZ = rightPanel.centerZ
+                    fanTargetW = fm.leafW * rightPanel.scale
+                    fanTargetH = fm.spreadH * rightPanel.scale
+                    fanTargetRotY = rightPanel.rotYDeg
                     fanTargetAlpha = 1f
                     fanUvRect = RIGHT_HALF_UV
                     fanLeftRound = 0.0f
@@ -1174,14 +1175,13 @@ class Paper3DTextureView(
     }
 
     /**
-     * Renders original iOS Paper's True 3D Stepped Concertina Fan Book:
-     * - Active spread is centered facing the camera with a natural shallow V-fold (~165° interior angle)
-     *   and soft central spine gutter shadow (zero rigid 1px line).
-     * - Left & right wings face mostly toward the camera (gentle 5.5°..14° outward yaw), stepping horizontally
-     *   (`dx`), receding in depth (`-Z`), and tapering gently in scale so each rounded cardstock leaf exposes
-     *   ~10%–14% of its artwork with soft inter-card contact shadows.
-     * - Flipping pivots the turning leaf smoothly around the central spine (7.5° -> 90° -> 172.5°), revealing
-     *   its back face past 90° while both wing groups glide continuously by 1 step with zero jump or Z-fighting.
+     * Renders original iOS Paper's True 3D Moving-Spine Concertina / Z-Fold Accordion Book:
+     * - Each spread `i` owns its own moving valley crease `V[i] = (spineX, spineZ)` and rigid
+     *   `leftPanel` (`leftThickCard` + `LEFT_HALF_UV`) + `rightPanel` (`rightThickCard` + `RIGHT_HALF_UV`).
+     * - During a turn (`baseIdx -> nextIdx`, `frac: 0 -> 1`), `V[baseIdx]` glides left & back while
+     *   `V[nextIdx]` glides left & forward, and `R[baseIdx]` + `L[nextIdx]` meet watertight at the
+     *   protruding mountain ridge `M` — eliminating the fixed-spine "traditional hardcover book" feel.
+     * - Back-face culling + depth buffer cleanly cull folded-back wing panels with zero Z-fighting.
      * - Exact edge-to-edge Canvas entry zoom morphing cleanly to full screen with zero overshoot!
      */
     private fun drawSteppedFanBook(alpha: Float) {
@@ -1190,11 +1190,11 @@ class Paper3DTextureView(
 
         val fanPos = controller.fanPageSpring.value.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
         val layout = controller.computeSteppedFanLayout(fanPos)
-        if (layout.leaves.isEmpty()) return
+        if (layout.spreads.isEmpty()) return
 
-        val baseIdx = floor(fanPos).toInt().coerceIn(0, pages.lastIndex)
-        val nextIdx = (baseIdx + 1).coerceAtMost(pages.lastIndex)
-        val frac = (fanPos - baseIdx).coerceIn(0f, 1f)
+        val baseIdx = layout.baseIdx
+        val nextIdx = layout.nextIdx
+        val frac = layout.frac
         val zoomP = controller.canvasZoomSpring.value.coerceIn(0f, 1f)
         val zoomEase = Math3D.easeOutCubic(zoomP)
         val bgFade = (1f - Math3D.smoothStep(0f, 0.48f, zoomP)).coerceIn(0f, 1f)
@@ -1203,9 +1203,9 @@ class Paper3DTextureView(
         val leafW = layout.leafW
         val leafH = layout.leafH
         val cy = layout.centerY
-        val cardDepth = 0.016f
+        val cardDepth = 0.014f
 
-        // 1. Soft Studio Desk Shadow grounded beneath the entire stepped fan book silhouette
+        // 1. Soft Studio Desk Shadow grounded beneath the entire concertina silhouette
         if (bgFade > 0.01f) {
             val shadowCenterX = (layout.bookMinX + layout.bookMaxX) * 0.5f
             val shadowW = ((layout.bookMaxX - layout.bookMinX) * 1.04f).coerceAtLeast(leafW * 2.08f)
@@ -1225,11 +1225,10 @@ class Paper3DTextureView(
             GLES30.glDisable(GLES30.GL_CULL_FACE)
             val activeIdx = if (frac >= 0.5f) nextIdx else baseIdx
             val activeTex = lodTextures.getPageTexture(pages[activeIdx], requestHighRes = true)
-            val activeLeft = layout.leaves[activeIdx]
-            val activeRight = layout.leaves[activeIdx + 1]
-            val startCx = (activeLeft.tipX + activeRight.tipX) * 0.5f
-            val startW = (activeRight.tipX - activeLeft.tipX).coerceAtLeast(leafW * 1.5f)
-            val startZ = (activeLeft.centerZ + activeRight.centerZ) * 0.5f
+            val activeSpread = layout.spreads[activeIdx]
+            val startCx = (activeSpread.leftPanel.tipX + activeSpread.rightPanel.tipX) * 0.5f
+            val startW = (activeSpread.rightPanel.tipX - activeSpread.leftPanel.tipX).coerceAtLeast(leafW * 1.5f)
+            val startZ = (activeSpread.leftPanel.centerZ + activeSpread.rightPanel.centerZ) * 0.5f
 
             val activeW = Math3D.lerp(startW, fullVisW, zoomEase)
             val activeH = Math3D.lerp(leafH, fullVisH, zoomEase)
@@ -1258,126 +1257,113 @@ class Paper3DTextureView(
             return
         }
 
-        // Enable back-face culling + depth buffer so every watertight 3D leaf composes cleanly!
+        // Enable back-face culling + depth buffer so folded-back panels & protruding mountain ridge compose cleanly
         GLES30.glEnable(GLES30.GL_CULL_FACE)
         GLES30.glCullFace(GLES30.GL_BACK)
 
-        fun drawSteppedLeaf(leaf: Unified3DSceneController.SteppedFanLeafPose) {
-            val s = leaf.stackDepth
+        fun drawAccordionPanel(panel: Unified3DSceneController.AccordionPanelPose) {
+            if (!panel.visible) return
+            val s = panel.stackDepth
             val edgeFade = if (s > 5.8f) (1f - (s - 5.8f) / 1.0f).coerceIn(0f, 1f) else 1f
             val finalA = alpha * edgeFade
             if (finalA <= 0.01f) return
 
-            val highRes = s < 1.8f || leaf.isTurningLeaf
-            val frontPage = pages.getOrNull(leaf.frontSpreadIndex)
-            val backPage = pages.getOrNull(leaf.backSpreadIndex)
-            val frontTex = if (frontPage != null) lodTextures.getPageTexture(frontPage, requestHighRes = highRes) else lodTextures.whiteFallbackTex
-            val backTex = if (backPage != null) lodTextures.getPageTexture(backPage, requestHighRes = highRes) else lodTextures.whiteFallbackTex
+            val page = pages.getOrNull(panel.spreadIndex) ?: return
+            val highRes = s < 1.8f || panel.isTurningPanel
+            val pageTex = lodTextures.getPageTexture(page, requestHighRes = highRes)
+            val mesh = if (panel.isRightPanel) rightThickCard else leftThickCard
+            val uvRect = if (panel.isRightPanel) RIGHT_HALF_UV else LEFT_HALF_UV
+            val leftRoundMode = if (panel.isRightPanel) 0.0f else 2.0f
 
-            val stackShade = (1f - s * 0.024f).coerceIn(0.82f, 1f)
-            // Soft inter-card contact shadow on stepped wing cards so each overlapping rounded edge reads crisply
-            val wingShadowStrength = Math3D.smoothStep(0.35f, 1.0f, s) * 0.82f
-            // Soft gutter crease shadow on active spread & turning leaf (gentle, never a harsh 1px line)
-            val activeGutter = if (leaf.isTurningLeaf) {
-                0.38f + 0.16f * sin(Math.toRadians(leaf.thetaDeg.toDouble())).toFloat().coerceIn(0f, 1f)
+            val stackShade = (1f - s * 0.022f).coerceIn(0.83f, 1f)
+            // Soft inter-card contact shadow on stepped wing panels (never darkening the active/turning fold)
+            val wingShadowStrength = if (panel.isTurningPanel) {
+                0f
+            } else {
+                Math3D.smoothStep(0.35f, 1.0f, s) * 0.80f
+            }
+            // Dynamic valley crease AO along each spread's moving spine, deepening naturally as the fold closes
+            val elevRad = Math.toRadians(panel.elevationDeg.coerceIn(0f, 90f).toDouble())
+            val foldBoost = sin(elevRad).toFloat().coerceIn(0f, 1f)
+            val gutterAo = if (panel.isTurningPanel) {
+                0.42f + 0.24f * foldBoost
             } else {
                 Math3D.lerp(0.42f, 0.22f, (s / 2.0f).coerceIn(0f, 1f))
             }
 
             Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, leaf.hingeX, cy, leaf.hingeZ)
-            if (abs(leaf.rotYDeg) > 0.01f) {
-                Matrix.rotateM(modelMatrix, 0, leaf.rotYDeg, 0f, 1f, 0f)
+            Matrix.translateM(modelMatrix, 0, panel.hingeX, cy, panel.hingeZ)
+            if (abs(panel.rotYDeg) > 0.01f) {
+                Matrix.rotateM(modelMatrix, 0, panel.rotYDeg, 0f, 1f, 0f)
             }
-            Matrix.scaleM(modelMatrix, 0, leafW * leaf.scale, leafH * leaf.scale, cardDepth)
+            Matrix.scaleM(modelMatrix, 0, leafW * panel.scale, leafH * panel.scale, cardDepth)
 
             if (finalA < 0.99f) GLES30.glDepthMask(false)
 
-            // 1. Front face (visible on right side / < 90°: Spread k-1 Right Page)
-            val frontGutter = if (frontPage != null) activeGutter else 0.20f
-            val frontTintR = if (frontPage != null) stackShade else stackShade * 0.96f
-            val frontTintG = if (frontPage != null) stackShade else stackShade * 0.95f
-            val frontTintB = if (frontPage != null) stackShade else stackShade * 0.93f
+            // 1. Front page artwork face (back-face culled automatically when folded past 90°!)
             drawStudioMesh(
-                meshDraw = { rightThickCard.drawFrontFace() },
-                frontTex = frontTex,
-                backTex = frontTex,
+                meshDraw = { mesh.drawFrontFace() },
+                frontTex = pageTex,
+                backTex = pageTex,
                 useBackTex = false,
-                frontUvRect = if (frontPage != null) RIGHT_HALF_UV else FULL_UV,
-                backUvRect = if (frontPage != null) RIGHT_HALF_UV else FULL_UV,
+                frontUvRect = uvRect,
+                backUvRect = uvRect,
                 materialType = 0,
-                gutterStrength = frontGutter,
+                gutterStrength = gutterAo,
                 cornerRadius = 0f,
-                leftRound = 0.0f,
+                leftRound = leftRoundMode,
                 selectedBorder = 0f,
                 alpha = finalA,
-                tintR = frontTintR, tintG = frontTintG, tintB = frontTintB,
+                tintR = stackShade, tintG = stackShade, tintB = stackShade,
                 wingShadow = wingShadowStrength
             )
 
-            // 2. Back face (visible on left side / > 90°: Spread k Left Page)
-            val backGutter = if (backPage != null) activeGutter else 0.20f
-            val backTintR = if (backPage != null) stackShade else stackShade * 0.96f
-            val backTintG = if (backPage != null) stackShade else stackShade * 0.95f
-            val backTintB = if (backPage != null) stackShade else stackShade * 0.93f
-            drawStudioMesh(
-                meshDraw = { rightThickCard.drawBackFace() },
-                frontTex = backTex,
-                backTex = backTex,
-                useBackTex = false,
-                frontUvRect = if (backPage != null) LEFT_HALF_UV else FULL_UV,
-                backUvRect = if (backPage != null) LEFT_HALF_UV else FULL_UV,
-                materialType = 0,
-                gutterStrength = backGutter,
-                cornerRadius = 0f,
-                leftRound = 2.0f,
-                selectedBorder = 0f,
-                alpha = finalA,
-                tintR = backTintR, tintG = backTintG, tintB = backTintB,
-                wingShadow = wingShadowStrength
-            )
-
-            // 3. Crisp 3D rounded cardstock outer rim separating every stepped wing card & turning leaf
-            val rimBright = (0.99f - s * 0.015f).coerceIn(0.86f, 0.99f)
-            drawStudioMesh(
-                meshDraw = { rightThickCard.drawSideRim() },
-                frontTex = lodTextures.whiteFallbackTex,
-                backTex = lodTextures.whiteFallbackTex,
-                useBackTex = false,
-                frontUvRect = FULL_UV,
-                backUvRect = FULL_UV,
-                materialType = 2,
-                gutterStrength = 0f,
-                cornerRadius = 0f,
-                leftRound = 0f,
-                selectedBorder = 0f,
-                alpha = finalA,
-                tintR = rimBright, tintG = rimBright * 0.995f, tintB = rimBright * 0.980f
-            )
+            // 2. Crisp 3D rounded cardstock outer rim (drawn once at the shared mountain ridge to avoid Z-fighting)
+            if (panel.drawSideRim) {
+                val rimBright = (0.99f - s * 0.015f).coerceIn(0.86f, 0.99f)
+                drawStudioMesh(
+                    meshDraw = { mesh.drawSideRim() },
+                    frontTex = lodTextures.whiteFallbackTex,
+                    backTex = lodTextures.whiteFallbackTex,
+                    useBackTex = false,
+                    frontUvRect = FULL_UV,
+                    backUvRect = FULL_UV,
+                    materialType = 2,
+                    gutterStrength = 0f,
+                    cornerRadius = 0f,
+                    leftRound = 0f,
+                    selectedBorder = 0f,
+                    alpha = finalA,
+                    tintR = rimBright, tintG = rimBright * 0.995f, tintB = rimBright * 0.980f
+                )
+            }
 
             if (finalA < 0.99f) GLES30.glDepthMask(true)
         }
 
-        // Draw outer stepped wing leaves from back-to-front first, then active/adjacent leaves, then turning leaf last
-        val leafCount = layout.leaves.size
-        val minVisLeaf = (baseIdx - 7).coerceAtLeast(0)
-        val maxVisLeaf = (nextIdx + 8).coerceAtMost(leafCount - 1)
+        // Draw outer stepped wing spreads back-to-front first, then active pair outer panels, then turning ridge panels
+        val spreadCount = layout.spreads.size
+        val minVis = (baseIdx - 7).coerceAtLeast(0)
+        val maxVis = (nextIdx + 7).coerceAtMost(spreadCount - 1)
 
-        for (k in minVisLeaf until baseIdx) {
-            drawSteppedLeaf(layout.leaves[k])
+        for (i in minVis until baseIdx) {
+            drawAccordionPanel(layout.spreads[i].leftPanel)
         }
-        for (k in maxVisLeaf downTo (nextIdx + 2).coerceAtMost(leafCount - 1)) {
-            if (k > nextIdx + 1) {
-                drawSteppedLeaf(layout.leaves[k])
-            }
+        for (i in maxVis downTo (nextIdx + 1)) {
+            drawAccordionPanel(layout.spreads[i].rightPanel)
         }
-        // Active spread leaves & turning leaf on top
-        drawSteppedLeaf(layout.leaves[baseIdx])
-        if (nextIdx + 1 < leafCount && nextIdx != baseIdx) {
-            drawSteppedLeaf(layout.leaves[nextIdx + 1])
-        }
-        if (baseIdx + 1 < leafCount) {
-            drawSteppedLeaf(layout.leaves[baseIdx + 1])
+
+        // Active pair outer panels (L[baseIdx] and R[nextIdx])
+        val baseSpread = layout.spreads[baseIdx]
+        drawAccordionPanel(baseSpread.leftPanel)
+        if (nextIdx != baseIdx) {
+            val nextSpread = layout.spreads[nextIdx]
+            drawAccordionPanel(nextSpread.rightPanel)
+            // Turning 2-bar ridge panels (R[baseIdx] and L[nextIdx]) meeting watertight at M
+            drawAccordionPanel(baseSpread.rightPanel)
+            drawAccordionPanel(nextSpread.leftPanel)
+        } else {
+            drawAccordionPanel(baseSpread.rightPanel)
         }
 
         GLES30.glDisable(GLES30.GL_CULL_FACE)
