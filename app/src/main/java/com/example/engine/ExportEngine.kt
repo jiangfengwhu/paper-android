@@ -335,6 +335,77 @@ object ExportEngine {
                     canvas.restore()
                     cursorY += layout.height + rowSpacing
                 }
+            } else if (blockStyle == NoteBlockStyle.BULLET) {
+                val items = PaperNoteFormatter.parseBulletItems(note.text)
+                if (items.isEmpty()) {
+                    canvas.restore()
+                    continue
+                }
+                val dotRadius = (effectiveSizePx * 0.16f).coerceIn(2.6f * scale, 5.2f * scale)
+                val dotGap = (effectiveSizePx * 0.85f).coerceIn(14f * scale, 28f * scale)
+                val maxItemTextW = (width * 0.72f - dotGap).toInt().coerceAtLeast(80)
+                val rowSpacing = 5f * scale
+
+                val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = note.colorArgb.toInt()
+                    textSize = effectiveSizePx
+                    typeface = resolvedTypeface
+                }
+                val layouts = items.map { item ->
+                    StaticLayout.Builder
+                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(3f * scale, 1.14f)
+                        .build()
+                }
+
+                val maxLineW = layouts.maxOfOrNull { layout ->
+                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
+                } ?: 0f
+                val contentW = dotGap + maxLineW
+                val totalH = layouts.sumOf { layout -> layout.height.toDouble() }.toFloat() +
+                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
+
+                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = note.backgroundTintArgb.toInt()
+                        style = Paint.Style.FILL
+                    }
+                    val pad = 10f * scale
+                    canvas.drawRoundRect(
+                        RectF(-pad, -pad * 0.6f, contentW + pad, totalH + pad * 0.6f),
+                        10f * scale,
+                        10f * scale,
+                        bgPaint
+                    )
+                }
+
+                val bulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(
+                        (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
+                        Color.red(note.colorArgb.toInt()),
+                        Color.green(note.colorArgb.toInt()),
+                        Color.blue(note.colorArgb.toInt())
+                    )
+                    style = Paint.Style.FILL
+                }
+
+                var cursorY = 0f
+                for (layout in layouts) {
+                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                    } else {
+                        effectiveSizePx * 0.5f
+                    })
+                    val cx = dotRadius + 2f * scale
+                    canvas.drawCircle(cx, firstLineCenterY, dotRadius, bulletDotPaint)
+
+                    canvas.save()
+                    canvas.translate(dotGap, cursorY)
+                    layout.draw(canvas)
+                    canvas.restore()
+                    cursorY += layout.height + rowSpacing
+                }
             } else {
                 val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = note.colorArgb.toInt()

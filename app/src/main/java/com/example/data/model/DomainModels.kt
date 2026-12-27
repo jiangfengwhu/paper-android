@@ -60,6 +60,7 @@ enum class NoteFontStyle(val label: String) {
 enum class NoteBlockStyle(val label: String) {
     BODY("正文"),
     HEADING("标题"),
+    BULLET("项目符号"),
     CHECKLIST("清单")
 }
 
@@ -69,26 +70,47 @@ data class ChecklistLineItem(
     val checked: Boolean
 )
 
+data class BulletLineItem(
+    val lineIndex: Int,
+    val text: String
+)
+
 /**
  * Shared Paper 3.0 text note formatting & checklist helper guaranteeing 1:1 WYSIWYG parity
  * across 2D Canvas, 3D book offscreen textures, and ExportEngine PNG/JPG/PDF rendering.
  */
 object PaperNoteFormatter {
-    private val checkedPrefixRegex = Regex("^\\s*(?:[-*•]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
-    private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•]\\s*)?\\[\\s?\\]\\s*(.*)$")
+    private val checkedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
+    private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[\\s?\\]\\s*(.*)$")
+    private val bulletPrefixRegex = Regex("^\\s*(?:[•·●▪◦]|[-*])\\s+(.*)$")
 
     fun resolveBlockStyle(raw: String?): NoteBlockStyle {
         return NoteBlockStyle.entries.firstOrNull { it.name == raw } ?: NoteBlockStyle.BODY
     }
 
+    fun cycleBlockStyle(current: NoteBlockStyle, forward: Boolean = true): NoteBlockStyle {
+        val styles = NoteBlockStyle.entries
+        val idx = styles.indexOf(current).coerceAtLeast(0)
+        val delta = if (forward) 1 else -1
+        val nextIdx = (idx + delta + styles.size) % styles.size
+        return styles[nextIdx]
+    }
+
     fun effectiveFontSizeSp(baseFontSizeSp: Float, blockStyle: NoteBlockStyle): Float {
         return when (blockStyle) {
             NoteBlockStyle.HEADING -> (baseFontSizeSp * 1.38f).coerceIn(26f, 48f)
-            NoteBlockStyle.BODY, NoteBlockStyle.CHECKLIST -> baseFontSizeSp.coerceIn(12f, 40f)
+            NoteBlockStyle.BODY, NoteBlockStyle.BULLET, NoteBlockStyle.CHECKLIST -> baseFontSizeSp.coerceIn(12f, 40f)
         }
     }
 
     fun isBold(blockStyle: NoteBlockStyle): Boolean = blockStyle == NoteBlockStyle.HEADING
+
+    private fun stripLinePrefix(line: String): String {
+        checkedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        uncheckedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        bulletPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        return line
+    }
 
     fun parseChecklistItems(text: String): List<ChecklistLineItem> {
         if (text.isBlank()) return emptyList()
@@ -106,7 +128,24 @@ object PaperNoteFormatter {
                 items.add(ChecklistLineItem(idx, uncheckedMatch.groupValues[1], checked = false))
                 return@forEachIndexed
             }
+            val bulletMatch = bulletPrefixRegex.matchEntire(rawLine)
+            if (bulletMatch != null) {
+                items.add(ChecklistLineItem(idx, bulletMatch.groupValues[1].trim(), checked = false))
+                return@forEachIndexed
+            }
             items.add(ChecklistLineItem(idx, rawLine.trim(), checked = false))
+        }
+        return items
+    }
+
+    fun parseBulletItems(text: String): List<BulletLineItem> {
+        if (text.isBlank()) return emptyList()
+        val lines = text.split("\n")
+        val items = mutableListOf<BulletLineItem>()
+        lines.forEachIndexed { idx, rawLine ->
+            if (rawLine.isBlank()) return@forEachIndexed
+            val cleaned = stripLinePrefix(rawLine).trim()
+            items.add(BulletLineItem(idx, cleaned))
         }
         return items
     }
@@ -125,7 +164,7 @@ object PaperNoteFormatter {
             lines[targetLineIndex] = "- [x] ${uncheckedMatch.groupValues[1]}"
             return lines.joinToString("\n")
         }
-        lines[targetLineIndex] = "- [x] ${line.trim()}"
+        lines[targetLineIndex] = "- [x] ${stripLinePrefix(line).trim()}"
         return lines.joinToString("\n")
     }
 
@@ -139,13 +178,18 @@ object PaperNoteFormatter {
                 } else if (checkedPrefixRegex.matches(line) || uncheckedPrefixRegex.matches(line)) {
                     line
                 } else {
-                    "- [ ] ${line.trim()}"
+                    "- [ ] ${stripLinePrefix(line).trim()}"
+                }
+            }
+            NoteBlockStyle.BULLET -> lines.joinToString("\n") { line ->
+                if (line.isBlank()) {
+                    line
+                } else {
+                    "• ${stripLinePrefix(line).trim()}"
                 }
             }
             NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> lines.joinToString("\n") { line ->
-                checkedPrefixRegex.matchEntire(line)?.groupValues?.get(1)
-                    ?: uncheckedPrefixRegex.matchEntire(line)?.groupValues?.get(1)
-                    ?: line
+                stripLinePrefix(line)
             }
         }
     }

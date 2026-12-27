@@ -12,12 +12,16 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
+import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
 import com.example.engine.ExportEngine
@@ -351,5 +355,298 @@ class PaperTextNoteChecklistTest {
         val outFile = exportResult.getOrThrow()
         assertTrue("Exported PNG file should exist and be non-empty", outFile.exists() && outFile.length() > 0L)
         outFile.delete()
+    }
+
+    @Test
+    fun noteTextColorResolution_usesActivePaletteFavoritesAndAdaptiveContrast() {
+        val customFav = 0xFF123456L
+        val customPageColor = 0xFFABCDEF0L and 0xFFFFFFFFL
+        val activeJapanesePalette = PaletteCatalog.curatedGroups[1].colors
+        val options = resolveNoteTextColorOptions(
+            activePaletteIndex = 1,
+            activeColorArgb = activeJapanesePalette[1],
+            favoriteColors = listOf(customFav),
+            customPalettePages = listOf(listOf(customPageColor))
+        )
+        assertTrue("High-contrast dark ink must be available", options.contains(0xFF1F1C19L))
+        assertTrue("High-contrast white ink must be available", options.contains(0xFFFFFFFFL))
+        assertTrue("Active palette colors must be included", options.containsAll(activeJapanesePalette))
+        assertTrue("Favorite colors must be included", options.contains(customFav))
+        assertTrue("Custom palette page colors must be included", options.contains(customPageColor))
+        assertEquals("Color options should be deduplicated", options.size, options.distinct().size)
+
+        // Adaptive contrast on dark crimson page vs light paper
+        val darkCrimsonPaper = 0xFFC9262FL.toInt()
+        val darkInk = 0xFF1F1C19L
+        val whitePaper = 0xFFFAF5EAL.toInt()
+        val coralInk = 0xFFD45D44L
+        assertEquals(
+            "Sufficiently contrasting active brush color should be used directly on light paper",
+            coralInk,
+            resolveDefaultNoteTextColor(coralInk, whitePaper)
+        )
+        assertEquals(
+            "Low-contrast dark ink on dark rainbow page should adapt to white",
+            0xFFFFFFFFL,
+            resolveDefaultNoteTextColor(darkInk, darkCrimsonPaper)
+        )
+    }
+
+    @Test
+    fun canvasScreen_inlineEditorEditsInPlaceWithBulletStyleAndFullPaletteAndAutoSavesOnBackdropTap() {
+        val customFavColor = 0xFF3A7D44L
+        var content by mutableStateOf(
+            PageContent(
+                notes = listOf(
+                    CanvasTextNote(
+                        id = "note_inline",
+                        text = "第一条想法\n第二条想法",
+                        x = 0.14f,
+                        y = 0.24f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.BODY.name
+                    )
+                )
+            )
+        )
+        var savedStyle: NoteBlockStyle? = null
+        var savedColor: Long? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1 / 1",
+                    content = content,
+                    toolState = CanvasToolState(
+                        activePaletteIndex = 1,
+                        activeColorArgb = PaletteCatalog.curatedGroups[1].colors[1]
+                    ),
+                    settings = StudioSettings(favoriteColors = listOf(customFavColor)),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> },
+                    onSaveTextNoteWithStyle = { id, text, style, color, sizeSp, bg, blockStyle ->
+                        savedStyle = blockStyle
+                        savedColor = color
+                        content = content.copy(
+                            notes = content.notes.map { n ->
+                                if (n.id == id) {
+                                    n.copy(
+                                        text = text,
+                                        fontStyle = style.name,
+                                        colorArgb = color,
+                                        fontSizeSp = sizeSp,
+                                        backgroundTintArgb = bg,
+                                        blockStyle = blockStyle.name
+                                    )
+                                } else n
+                            }
+                        )
+                    }
+                )
+            }
+        }
+
+        // Tap note to activate frameless inline editor directly on canvas
+        composeRule.onNodeWithTag("floating_text_note_note_inline").performClick()
+        composeRule.onNodeWithTag("inline_note_editor_overlay").assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_note_toolbar").assertIsDisplayed()
+
+        // Switch to BULLET style and pick user favorite color from full palette bar
+        composeRule.onNodeWithTag("inline_note_style_BULLET").performClick()
+        composeRule.onNodeWithTag("inline_note_color_toggle").performClick()
+        composeRule.onNodeWithTag("inline_note_color_${customFavColor.toString(16)}").performScrollTo().performClick()
+
+        // Tap blank canvas backdrop to auto-save & exit
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(NoteBlockStyle.BULLET, savedStyle)
+        assertEquals(customFavColor, savedColor)
+        assertEquals("• 第一条想法\n• 第二条想法", content.notes.first().text)
+        composeRule.onNodeWithTag("bullet_item_text_note_inline_0", useUnmergedTree = true).assertTextContains("第一条想法")
+    }
+
+    @Test
+    fun canvasScreen_horizontalSwipeOnFloatingNote_cyclesBlockStyle() {
+        var content by mutableStateOf(
+            PageContent(
+                notes = listOf(
+                    CanvasTextNote(
+                        id = "note_swipe",
+                        text = "滑切样式测试",
+                        x = 0.14f,
+                        y = 0.24f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.BODY.name
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1 / 1",
+                    content = content,
+                    toolState = CanvasToolState(),
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> },
+                    onSaveTextNoteWithStyle = { id, text, style, color, sizeSp, bg, blockStyle ->
+                        content = content.copy(
+                            notes = content.notes.map { n ->
+                                if (n.id == id) {
+                                    n.copy(
+                                        text = text,
+                                        fontStyle = style.name,
+                                        colorArgb = color,
+                                        fontSizeSp = sizeSp,
+                                        backgroundTintArgb = bg,
+                                        blockStyle = blockStyle.name
+                                    )
+                                } else n
+                            }
+                        )
+                    }
+                )
+            }
+        }
+
+        // Swipe right: BODY -> HEADING -> BULLET -> CHECKLIST
+        composeRule.onNodeWithTag("floating_text_note_note_swipe").performTouchInput {
+            swipeRight(startX = centerX, endX = centerX + 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals(NoteBlockStyle.HEADING.name, content.notes.first().blockStyle)
+
+        composeRule.onNodeWithTag("floating_text_note_note_swipe").performTouchInput {
+            swipeRight(startX = centerX, endX = centerX + 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals(NoteBlockStyle.BULLET.name, content.notes.first().blockStyle)
+        assertEquals("• 滑切样式测试", content.notes.first().text)
+
+        composeRule.onNodeWithTag("floating_text_note_note_swipe").performTouchInput {
+            swipeRight(startX = centerX, endX = centerX + 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals(NoteBlockStyle.CHECKLIST.name, content.notes.first().blockStyle)
+        assertEquals("- [ ] 滑切样式测试", content.notes.first().text)
+
+        // Swipe left: CHECKLIST -> BULLET
+        composeRule.onNodeWithTag("floating_text_note_note_swipe").performTouchInput {
+            swipeLeft(startX = centerX, endX = centerX - 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals(NoteBlockStyle.BULLET.name, content.notes.first().blockStyle)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun exportEngine_rendersBulletListConsistentlyWithoutCrash() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val content = PageContent(
+            notes = listOf(
+                CanvasTextNote(
+                    id = "n_bullet",
+                    text = "• 极简圆点列表第一项\n• 支持底色与导出一致",
+                    x = 0.08f,
+                    y = 0.16f,
+                    colorArgb = 0xFF1F1C19L,
+                    fontStyle = NoteFontStyle.SANS.name,
+                    fontSizeSp = 20f,
+                    backgroundTintArgb = 0xDDE8F0E6L,
+                    blockStyle = NoteBlockStyle.BULLET.name
+                )
+            )
+        )
+
+        val bmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = content,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = 600,
+            height = 800
+        )
+        val paperBase = PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
+        var nonPaperPixels = 0
+        for (y in 0 until bmp.height step 4) {
+            for (x in 0 until bmp.width step 4) {
+                val pixel = bmp.getPixel(x, y)
+                if (pixel != paperBase && Color.alpha(pixel) > 0) {
+                    nonPaperPixels++
+                }
+            }
+        }
+        assertTrue("Expected exported bitmap to contain rendered bullet note pixels", nonPaperPixels > 40)
+        bmp.recycle()
     }
 }
