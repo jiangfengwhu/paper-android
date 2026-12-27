@@ -201,6 +201,10 @@ class LodTextureManager internal constructor(
         private set
     var coverBadgeTex: Int = 0
         private set
+    var selectRingBadgeTex: Int = 0
+        private set
+    var selectCheckedBadgeTex: Int = 0
+        private set
 
     val currentMaxL1Capacity: Int
         get() = effectiveMaxL1Capacity
@@ -290,6 +294,8 @@ class LodTextureManager internal constructor(
         paperEdgeTex = uploadBitmapToGl(CoverBitmapFactory.createPaperBlockEdgeBitmap(256), recycle = true)
         endpaperTex = uploadBitmapToGl(CoverBitmapFactory.createEndpaperBitmap(256), recycle = true)
         coverBadgeTex = uploadBitmapToGl(CoverBitmapFactory.createCoverBadgeBitmap(160), recycle = true)
+        selectRingBadgeTex = uploadBitmapToGl(CoverBitmapFactory.createSelectRingBadgeBitmap(128), recycle = true)
+        selectCheckedBadgeTex = uploadBitmapToGl(CoverBitmapFactory.createSelectCheckedBadgeBitmap(128), recycle = true)
     }
 
     /**
@@ -829,6 +835,8 @@ class LodTextureManager internal constructor(
         deleteTex(paperEdgeTex); paperEdgeTex = 0
         deleteTex(endpaperTex); endpaperTex = 0
         deleteTex(coverBadgeTex); coverBadgeTex = 0
+        deleteTex(selectRingBadgeTex); selectRingBadgeTex = 0
+        deleteTex(selectCheckedBadgeTex); selectCheckedBadgeTex = 0
     }
 
     /**

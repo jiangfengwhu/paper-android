@@ -57,6 +57,7 @@ class Unified3DSceneController(
     private val onRequestFrame: () -> Unit,
     private val onFocusedCoverBadgeTapped: (journalId: String) -> Unit = {},
     private val onGridPageReordered: (journalId: String, pageId: String, targetIndex: Int) -> Unit = { _, _, _ -> },
+    private val onShelfJournalReordered: (journalId: String, targetIndex: Int) -> Unit = { _, _ -> },
     private val onRequestCreateNewPage: (journalId: String, insertAfterIndex: Int?) -> Unit = { _, _ -> }
 ) {
     // Scene datasets (mutated safely via synchronized lock from UI thread, read on GL thread)
@@ -102,7 +103,8 @@ class Unified3DSceneController(
         val dragCardVelX: Float,
         val dragCardVelY: Float,
         val isDraggingFan: Boolean,
-        val isFastFlippingFan: Boolean = false
+        val isFastFlippingFan: Boolean = false,
+        val draggingJournalId: String? = null
     )
 
     // Reusable matrices (GL thread)
@@ -122,11 +124,17 @@ class Unified3DSceneController(
     val canvasZoomSpring = SpringScalar(0f, stiffness = 230f, damping = 30.0f) // Critically damped: 0 = Pages, 1 = Exact Full-Screen Canvas
     val touchCurlBiasY = SpringScalar(0f, stiffness = 180f, damping = 24f)
 
-    // 3D Grid Drag-and-Drop Reorder State
+    // 3D Grid & Shelf Drag-and-Drop Reorder State
     @Volatile var draggingPageId: String? = null
         private set
     val isDraggingGridCard: Boolean
         get() = draggingPageId != null
+    @Volatile var draggingJournalId: String? = null
+        private set
+    val isDraggingShelfBook: Boolean
+        get() = draggingJournalId != null
+    val isDraggingReorderItem: Boolean
+        get() = draggingPageId != null || draggingJournalId != null
     var dragCardWorldX: Float = 0f
         private set
     var dragCardWorldY: Float = 0f
@@ -140,6 +148,7 @@ class Unified3DSceneController(
     private var dragEdgeScrollDir: Float = 0f
     private val gridReorderOffsetX = HashMap<String, Float>()
     private val gridReorderOffsetY = HashMap<String, Float>()
+    private val shelfReorderOffsetX = HashMap<String, Float>()
 
     // Target page when zooming into Canvas
     var zoomingPageId: String? = null
@@ -276,7 +285,9 @@ class Unified3DSceneController(
         pageCounts: Map<String, Int> = emptyMap()
     ) {
         synchronized(lock) {
-            journals = newJournals
+            if (draggingJournalId == null) {
+                journals = newJournals
+            }
             if (draggingPageId == null) {
                 pages = newPages
             }
@@ -285,15 +296,17 @@ class Unified3DSceneController(
                 journalPageCounts = pageCounts
             }
 
-            if (!didInitialFocus && newJournals.isNotEmpty()) {
-                val idx2025 = newJournals.indexOfFirst { it.id == SeedContentFactory.FEATURED_2025_JOURNAL_ID }
-                val startIdx = if (idx2025 >= 0) idx2025 else (newJournals.size / 2)
-                shelfScroll.snapTo(startIdx.toFloat())
-                lastHapticBookIndex = startIdx
-                didInitialFocus = true
-            } else if (newJournals.isNotEmpty()) {
-                val clamped = shelfScroll.target.coerceIn(0f, (newJournals.size - 1).toFloat())
-                shelfScroll.target = clamped
+            if (draggingJournalId == null) {
+                if (!didInitialFocus && newJournals.isNotEmpty()) {
+                    val idx2025 = newJournals.indexOfFirst { it.id == SeedContentFactory.FEATURED_2025_JOURNAL_ID }
+                    val startIdx = if (idx2025 >= 0) idx2025 else (newJournals.size / 2)
+                    shelfScroll.snapTo(startIdx.toFloat())
+                    lastHapticBookIndex = startIdx
+                    didInitialFocus = true
+                } else if (newJournals.isNotEmpty()) {
+                    val clamped = shelfScroll.target.coerceIn(0f, (newJournals.size - 1).toFloat())
+                    shelfScroll.target = clamped
+                }
             }
 
             if (newPages.isNotEmpty()) {
@@ -688,12 +701,35 @@ class Unified3DSceneController(
                 }
             }
 
+            if (shelfReorderOffsetX.isNotEmpty()) {
+                val offsetDecay = exp(-17f * dtSec)
+                val sIter = shelfReorderOffsetX.entries.iterator()
+                while (sIter.hasNext()) {
+                    val e = sIter.next()
+                    val v = e.value * offsetDecay
+                    if (abs(v) < 0.0005f) sIter.remove() else e.setValue(v)
+                }
+                if (shelfReorderOffsetX.isNotEmpty()) {
+                    keepAnimating = true
+                }
+            }
+
             if (draggingPageId != null && abs(dragEdgeScrollDir) > 0.01f) {
                 val maxScroll = computeMaxGridScroll()
                 val nextScroll = (gridScrollSpring.value + dragEdgeScrollDir * 3.8f * dtSec).coerceIn(0f, maxScroll)
                 if (abs(nextScroll - gridScrollSpring.value) > 0.0001f) {
                     gridScrollSpring.snapTo(nextScroll)
                     evaluateHoveredReorderSlotLocked()
+                    keepAnimating = true
+                }
+            }
+
+            if (draggingJournalId != null && abs(dragEdgeScrollDir) > 0.01f && journals.size >= 2) {
+                val maxIdx = (journals.size - 1).toFloat()
+                val nextScroll = (shelfScroll.value + dragEdgeScrollDir * 2.4f * dtSec).coerceIn(0f, maxIdx)
+                if (abs(nextScroll - shelfScroll.value) > 0.0001f) {
+                    shelfScroll.snapTo(nextScroll)
+                    evaluateHoveredShelfReorderSlotLocked()
                     keepAnimating = true
                 }
             }
@@ -745,7 +781,8 @@ class Unified3DSceneController(
                 dragCardVelX = dragCardVelX,
                 dragCardVelY = dragCardVelY,
                 isDraggingFan = isDragging && isDraggingFan,
-                isFastFlippingFan = accordionFlipActive && abs(fanPageSpring.velocity) > 2.2f
+                isFastFlippingFan = accordionFlipActive && abs(fanPageSpring.velocity) > 2.2f,
+                draggingJournalId = draggingJournalId
             )
         }
 
@@ -753,7 +790,7 @@ class Unified3DSceneController(
             onCanvasAligned(jId, pId)
         }
 
-        val active = keepAnimating || isDragging || isPinching || draggingPageId != null
+        val active = keepAnimating || isDragging || isPinching || isDraggingReorderItem
         return active to snapshot
     }
 
@@ -787,6 +824,12 @@ class Unified3DSceneController(
     fun getGridReorderOffset(pageId: String): Pair<Float, Float> {
         synchronized(lock) {
             return (gridReorderOffsetX[pageId] ?: 0f) to (gridReorderOffsetY[pageId] ?: 0f)
+        }
+    }
+
+    fun getShelfReorderOffsetX(journalId: String): Float {
+        synchronized(lock) {
+            return shelfReorderOffsetX[journalId] ?: 0f
         }
     }
 
@@ -1753,7 +1796,7 @@ class Unified3DSceneController(
     fun onSingleTap(screenX: Float, screenY: Float) {
         var badgeTappedJournalId: String? = null
         synchronized(lock) {
-            if (draggingPageId != null) return
+            if (isDraggingReorderItem) return
             updateRaycastObbTables()
             val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
 
@@ -1825,60 +1868,159 @@ class Unified3DSceneController(
     }
 
     /**
-     * Long-press any card in normal Grid mode to lift it into 3D space and immediately drag-reorder it!
-     * (Multi-select mode is controlled cleanly via the bottom circular button.)
+     * Long-press any notebook on the 3D Shelf or any card in normal 3D Grid mode to lift it into 3D space
+     * and immediately drag-reorder it with smooth neighbor displacement!
+     * (Multi-select mode in Grid is controlled cleanly via the bottom circular button.)
      */
     fun onLongPress(screenX: Float, screenY: Float) {
         synchronized(lock) {
-            if (mode != SceneMode.GRID || isMultiSelectMode || pages.size < 2) return
-            if (bookOpenSpring.value < 0.92f || gridFanSpring.value < 0.92f) return
-            updateRaycastObbTables()
-            val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
-            val hit = pickClosest(ray, gridObbList) ?: return
+            when (mode) {
+                SceneMode.SHELF -> {
+                    if (journals.size < 2 || bookOpenSpring.value >= 0.08f) return
+                    updateRaycastObbTables()
+                    val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+                    val hit = pickClosest(ray, shelfObbList) ?: return
 
-            val slot = computeGridCardSlot(hit.index)
-            isDragging = false
-            draggingPageId = hit.id
-            dragTargetIndex = hit.index
-            dragCardWorldX = slot.cx
-            dragCardWorldY = slot.cy
-            dragCardVelX = 0f
-            dragCardVelY = 0f
-            dragEdgeScrollDir = 0f
-            dragLiftSpring.snapTo(0f)
-            dragLiftSpring.target = 1f
-            onHapticTick()
+                    val slot = computeShelfSlot(hit.index)
+                    isDragging = false
+                    draggingPageId = null
+                    draggingJournalId = hit.id
+                    dragTargetIndex = hit.index
+                    dragCardWorldX = slot.centerX
+                    dragCardWorldY = slot.bottomY + slot.height * slot.scale * 0.5f
+                    dragCardVelX = 0f
+                    dragCardVelY = 0f
+                    dragEdgeScrollDir = 0f
+                    dragLiftSpring.snapTo(0f)
+                    dragLiftSpring.target = 1f
+                    onHapticTick()
+                }
+                SceneMode.GRID -> {
+                    if (isMultiSelectMode || pages.size < 2) return
+                    if (bookOpenSpring.value < 0.92f || gridFanSpring.value < 0.92f) return
+                    updateRaycastObbTables()
+                    val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+                    val hit = pickClosest(ray, gridObbList) ?: return
+
+                    val slot = computeGridCardSlot(hit.index)
+                    isDragging = false
+                    draggingJournalId = null
+                    draggingPageId = hit.id
+                    dragTargetIndex = hit.index
+                    dragCardWorldX = slot.cx
+                    dragCardWorldY = slot.cy
+                    dragCardVelX = 0f
+                    dragCardVelY = 0f
+                    dragEdgeScrollDir = 0f
+                    dragLiftSpring.snapTo(0f)
+                    dragLiftSpring.target = 1f
+                    onHapticTick()
+                }
+                else -> return
+            }
         }
         onRequestFrame()
     }
 
     fun onReorderDragMove(screenX: Float, screenY: Float) {
         synchronized(lock) {
-            if (draggingPageId == null) return
-            val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
-            val planeZ = 0.36f
-            val denom = if (abs(ray.dir.z) > 1e-5f) ray.dir.z else -1f
-            val t = (planeZ - ray.origin.z) / denom
-            val wx = ray.origin.x + ray.dir.x * t
-            val wy = ray.origin.y + ray.dir.y * t
+            when {
+                draggingJournalId != null -> {
+                    val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+                    val planeZ = SHELF_FOCUSED_Z + 0.34f
+                    val denom = if (abs(ray.dir.z) > 1e-5f) ray.dir.z else -1f
+                    val t = (planeZ - ray.origin.z) / denom
+                    val wx = ray.origin.x + ray.dir.x * t
+                    val wy = ray.origin.y + ray.dir.y * t
 
-            dragCardVelX = (dragCardVelX * 0.55f + (wx - dragCardWorldX) * 42f * 0.45f).coerceIn(-12f, 12f)
-            dragCardVelY = (dragCardVelY * 0.55f + (wy - dragCardWorldY) * 42f * 0.45f).coerceIn(-12f, 12f)
-            dragCardWorldX = wx
-            dragCardWorldY = wy
+                    dragCardVelX = (dragCardVelX * 0.55f + (wx - dragCardWorldX) * 42f * 0.45f).coerceIn(-12f, 12f)
+                    dragCardVelY = (dragCardVelY * 0.55f + (wy - dragCardWorldY) * 42f * 0.45f).coerceIn(-12f, 12f)
+                    dragCardWorldX = wx
+                    dragCardWorldY = wy
 
-            // Smooth edge auto-scroll when dragging near top or bottom of Grid viewport
-            val topZone = viewportH * (pagesSafeTopRatio + 0.08f)
-            val botZone = viewportH * (1f - pagesSafeBottomRatio - 0.08f)
-            dragEdgeScrollDir = when {
-                screenY < topZone -> -1f
-                screenY > botZone -> 1f
-                else -> 0f
+                    // Smooth horizontal edge auto-scroll when dragging near left or right edge of Shelf viewport
+                    val leftZone = viewportW * 0.14f
+                    val rightZone = viewportW * 0.86f
+                    dragEdgeScrollDir = when {
+                        screenX < leftZone -> -1f
+                        screenX > rightZone -> 1f
+                        else -> 0f
+                    }
+
+                    evaluateHoveredShelfReorderSlotLocked()
+                }
+                draggingPageId != null -> {
+                    val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
+                    val planeZ = 0.36f
+                    val denom = if (abs(ray.dir.z) > 1e-5f) ray.dir.z else -1f
+                    val t = (planeZ - ray.origin.z) / denom
+                    val wx = ray.origin.x + ray.dir.x * t
+                    val wy = ray.origin.y + ray.dir.y * t
+
+                    dragCardVelX = (dragCardVelX * 0.55f + (wx - dragCardWorldX) * 42f * 0.45f).coerceIn(-12f, 12f)
+                    dragCardVelY = (dragCardVelY * 0.55f + (wy - dragCardWorldY) * 42f * 0.45f).coerceIn(-12f, 12f)
+                    dragCardWorldX = wx
+                    dragCardWorldY = wy
+
+                    // Smooth edge auto-scroll when dragging near top or bottom of Grid viewport
+                    val topZone = viewportH * (pagesSafeTopRatio + 0.08f)
+                    val botZone = viewportH * (1f - pagesSafeBottomRatio - 0.08f)
+                    dragEdgeScrollDir = when {
+                        screenY < topZone -> -1f
+                        screenY > botZone -> 1f
+                        else -> 0f
+                    }
+
+                    evaluateHoveredReorderSlotLocked()
+                }
+                else -> return
             }
-
-            evaluateHoveredReorderSlotLocked()
         }
         onRequestFrame()
+    }
+
+    private fun evaluateHoveredShelfReorderSlotLocked() {
+        val dragId = draggingJournalId ?: return
+        if (journals.size < 2) return
+
+        var closestIdx = dragTargetIndex.coerceIn(0, journals.lastIndex)
+        var bestDist = Float.POSITIVE_INFINITY
+        for (i in journals.indices) {
+            val s = computeShelfSlot(i)
+            val dist = abs(dragCardWorldX - s.centerX)
+            if (dist < bestDist) {
+                bestDist = dist
+                closestIdx = i
+            }
+        }
+
+        val currentIdx = journals.indexOfFirst { it.id == dragId }
+        if (currentIdx >= 0 && closestIdx != currentIdx && closestIdx in journals.indices) {
+            // Snapshot every book's current visual world X so displaced books glide smoothly instead of snapping!
+            val oldVisualX = HashMap<String, Float>(journals.size)
+            for (i in journals.indices) {
+                val jId = journals[i].id
+                val s = computeShelfSlot(i)
+                val ox = shelfReorderOffsetX[jId] ?: 0f
+                oldVisualX[jId] = s.centerX + ox
+            }
+
+            val reordered = journals.toMutableList()
+            val moved = reordered.removeAt(currentIdx)
+            reordered.add(closestIdx, moved)
+            journals = reordered
+            dragTargetIndex = closestIdx
+
+            for (i in journals.indices) {
+                val jId = journals[i].id
+                if (jId == dragId) continue
+                val newSlot = computeShelfSlot(i)
+                val oldX = oldVisualX[jId] ?: continue
+                shelfReorderOffsetX[jId] = oldX - newSlot.centerX
+            }
+            onHapticTick()
+            emitHudIfChanged(force = true)
+        }
     }
 
     private fun evaluateHoveredReorderSlotLocked() {
@@ -1929,24 +2071,50 @@ class Unified3DSceneController(
     }
 
     fun onReorderDragEnd() {
-        var commitTriple: Triple<String, String, Int>? = null
+        var commitGridTriple: Triple<String, String, Int>? = null
+        var commitShelfPair: Pair<String, Int>? = null
         synchronized(lock) {
-            val dragId = draggingPageId ?: return
-            val finalIdx = pages.indexOfFirst { it.id == dragId }.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-            val targetSlot = computeGridCardSlot(finalIdx)
-            // Seed offset so the dropped card glides smoothly from finger release point into its final grid slot!
-            gridReorderOffsetX[dragId] = dragCardWorldX - targetSlot.cx
-            gridReorderOffsetY[dragId] = dragCardWorldY - targetSlot.cy
-            draggingPageId = null
-            dragTargetIndex = -1
-            dragEdgeScrollDir = 0f
-            dragLiftSpring.target = 0f
-            val jId = activeJournalId
-            if (jId != null) {
-                commitTriple = Triple(jId, dragId, finalIdx)
+            val dragJournalId = draggingJournalId
+            val dragPageId = draggingPageId
+            when {
+                dragJournalId != null -> {
+                    val finalIdx = journals.indexOfFirst { it.id == dragJournalId }
+                        .coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+                    val targetSlot = computeShelfSlot(finalIdx)
+                    // Seed offset so the dropped book glides smoothly from finger release point into its final slot!
+                    shelfReorderOffsetX[dragJournalId] = dragCardWorldX - targetSlot.centerX
+                    shelfScroll.target = finalIdx.toFloat()
+                    lastHapticBookIndex = finalIdx
+                    draggingJournalId = null
+                    dragTargetIndex = -1
+                    dragEdgeScrollDir = 0f
+                    dragLiftSpring.target = 0f
+                    commitShelfPair = dragJournalId to finalIdx
+                    emitHudIfChanged(force = true)
+                }
+                dragPageId != null -> {
+                    val finalIdx = pages.indexOfFirst { it.id == dragPageId }
+                        .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                    val targetSlot = computeGridCardSlot(finalIdx)
+                    // Seed offset so the dropped card glides smoothly from finger release point into its final grid slot!
+                    gridReorderOffsetX[dragPageId] = dragCardWorldX - targetSlot.cx
+                    gridReorderOffsetY[dragPageId] = dragCardWorldY - targetSlot.cy
+                    draggingPageId = null
+                    dragTargetIndex = -1
+                    dragEdgeScrollDir = 0f
+                    dragLiftSpring.target = 0f
+                    val jId = activeJournalId
+                    if (jId != null) {
+                        commitGridTriple = Triple(jId, dragPageId, finalIdx)
+                    }
+                }
+                else -> return
             }
         }
-        commitTriple?.let { (jId, pId, idx) ->
+        commitShelfPair?.let { (jId, idx) ->
+            onShelfJournalReordered(jId, idx)
+        }
+        commitGridTriple?.let { (jId, pId, idx) ->
             onGridPageReordered(jId, pId, idx)
         }
         onRequestFrame()
@@ -2176,6 +2344,9 @@ class Unified3DSceneController(
     }
 
     fun onPinchBegin(focusX: Float, focusY: Float) {
+        if (isDraggingReorderItem) {
+            onReorderDragEnd()
+        }
         synchronized(lock) {
             isPinching = true
             isDragging = false

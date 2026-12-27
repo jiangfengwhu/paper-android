@@ -367,4 +367,103 @@ class Paper3DTextureViewTouchTest {
         down.recycle()
         up.recycle()
     }
+
+    @Test
+    fun `shelf long press routes move and release through unified reorder state and commits order`() {
+        var reorderedResult: Pair<String, Int>? = null
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onShelfJournalReordered = { id, idx -> reorderedResult = id to idx }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0"
+        )
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+
+        val view = Paper3DTextureView(
+            context = context,
+            controller = controller,
+            parsePageContent = { PageContent() }
+        )
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainSingleEvent(downTime, downTime, MotionEvent.ACTION_DOWN, 540f, 960f)
+        view.onTouchEvent(down)
+
+        // Simulate long-press trigger on focused shelf journal j-1
+        controller.onLongPress(540f, 960f)
+        assertEquals("j-1", controller.draggingJournalId)
+        assertTrue(controller.isDraggingReorderItem)
+
+        val move = obtainSingleEvent(downTime, downTime + 40L, MotionEvent.ACTION_MOVE, 980f, 960f)
+        val up = obtainSingleEvent(downTime, downTime + 80L, MotionEvent.ACTION_UP, 980f, 960f)
+        view.onTouchEvent(move)
+        assertEquals("Shelf drag should move j-1 to slot 2", "j-1", controller.journals[2].id)
+
+        view.onTouchEvent(up)
+        assertNull("draggingJournalId must clear on ACTION_UP", controller.draggingJournalId)
+        assertEquals("j-1" to 2, reorderedResult)
+
+        down.recycle()
+        move.recycle()
+        up.recycle()
+    }
+
+    @Test
+    fun `shelf reorder drag safely lands and commits on ACTION_CANCEL`() {
+        var reorderedResult: Pair<String, Int>? = null
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onShelfJournalReordered = { id, idx -> reorderedResult = id to idx }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0"
+        )
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+
+        val view = Paper3DTextureView(
+            context = context,
+            controller = controller,
+            parsePageContent = { PageContent() }
+        )
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainSingleEvent(downTime, downTime, MotionEvent.ACTION_DOWN, 540f, 960f)
+        view.onTouchEvent(down)
+        controller.onLongPress(540f, 960f)
+        assertEquals("j-1", controller.draggingJournalId)
+
+        val move = obtainSingleEvent(downTime, downTime + 30L, MotionEvent.ACTION_MOVE, 120f, 960f)
+        val cancel = obtainSingleEvent(downTime, downTime + 50L, MotionEvent.ACTION_CANCEL, 120f, 960f)
+        view.onTouchEvent(move)
+        view.onTouchEvent(cancel)
+
+        assertNull("ACTION_CANCEL must clear draggingJournalId", controller.draggingJournalId)
+        assertEquals(0f, controller.dragLiftSpring.target, 1e-4f)
+        assertNotNull("ACTION_CANCEL must commit reordered journal position", reorderedResult)
+
+        down.recycle()
+        move.recycle()
+        cancel.recycle()
+    }
 }

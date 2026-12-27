@@ -239,6 +239,68 @@ object CoverBitmapFactory {
         return bmp
     }
 
+    /**
+     * High-DPI anti-aliased unselected circular ring badge for 3D Grid multi-select cards:
+     * translucent charcoal fill (#661C202E) with crisp white outer ring stroke.
+     */
+    fun createSelectRingBadgeBitmap(size: Int = 128): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val cx = size * 0.5f
+        val cy = size * 0.5f
+        val strokeW = size * 0.085f
+        val radius = size * 0.44f - strokeW * 0.5f
+
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.style = Paint.Style.FILL
+        p.color = Color.argb(102, 28, 32, 46)
+        canvas.drawCircle(cx, cy, radius, p)
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = strokeW
+        p.color = Color.WHITE
+        canvas.drawCircle(cx, cy, radius, p)
+
+        return bmp
+    }
+
+    /**
+     * High-DPI anti-aliased selected circular check badge for 3D Grid multi-select cards:
+     * vivid iOS Paper green fill (#34C759) with crisp white outer ring stroke and centered white checkmark.
+     */
+    fun createSelectCheckedBadgeBitmap(size: Int = 128): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val cx = size * 0.5f
+        val cy = size * 0.5f
+        val strokeW = size * 0.085f
+        val radius = size * 0.44f - strokeW * 0.5f
+
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.style = Paint.Style.FILL
+        p.color = Color.parseColor("#34C759")
+        canvas.drawCircle(cx, cy, radius, p)
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = strokeW
+        p.color = Color.WHITE
+        canvas.drawCircle(cx, cy, radius, p)
+
+        val checkPath = Path().apply {
+            moveTo(size * 0.30f, size * 0.51f)
+            lineTo(size * 0.44f, size * 0.65f)
+            lineTo(size * 0.71f, size * 0.36f)
+        }
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = size * 0.105f
+        p.strokeCap = Paint.Cap.ROUND
+        p.strokeJoin = Paint.Join.ROUND
+        p.color = Color.WHITE
+        canvas.drawPath(checkPath, p)
+
+        return bmp
+    }
+
     private fun drawCenterCropBitmap(canvas: Canvas, src: Bitmap, dstW: Float, dstH: Float) {
         val scale = maxOf(dstW / src.width.toFloat(), dstH / src.height.toFloat())
         val drawW = src.width * scale

@@ -2003,4 +2003,210 @@ class Unified3DSceneControllerTest {
             aoTurningRaised > aoTurningAtRest + 0.05f
         )
     }
+
+    @Test
+    fun `shelf long press lifts journal drags across slots displaces neighbors and commits order on release`() {
+        var hapticTicks = 0
+        var reorderedResult: Pair<String, Int>? = null
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = { hapticTicks++ },
+            onRequestFrame = {},
+            onShelfJournalReordered = { journalId, targetIndex ->
+                reorderedResult = journalId to targetIndex
+            }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(4),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 3, "j-2" to 2, "j-3" to 5)
+        )
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+
+        val ticksBefore = hapticTicks
+        // Long-press the focused center book (j-1) at screen center
+        controller.onLongPress(540f, 960f)
+        assertEquals("Long-press on shelf should pick up focused journal j-1", "j-1", controller.draggingJournalId)
+        assertTrue("isDraggingShelfBook should be true", controller.isDraggingShelfBook)
+        assertTrue("isDraggingReorderItem should be true", controller.isDraggingReorderItem)
+        assertEquals("dragLiftSpring.target should be 1f", 1f, controller.dragLiftSpring.target, 1e-4f)
+        assertTrue("Long-press should trigger haptic tick", hapticTicks > ticksBefore)
+
+        // updateData during active shelf drag must NOT overwrite in-flight journals order
+        controller.updateData(
+            newJournals = sampleJournals(4).reversed(),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0"
+        )
+        assertEquals("j-1", controller.journals[1].id)
+
+        // Advance physics so book lifts and drag horizontally to the right slot (index 2)
+        repeat(20) { controller.stepPhysics(1f / 60f) }
+        val (_, snapWhileDragging) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        assertEquals("j-1", snapWhileDragging.draggingJournalId)
+        assertTrue("dragLift should rise toward 1f", snapWhileDragging.dragLift > 0.5f)
+
+        // Drag far right so j-1 crosses over j-2
+        controller.onReorderDragMove(960f, 960f)
+        val newIndexOfJ1 = controller.journals.indexOfFirst { it.id == "j-1" }
+        assertTrue("j-1 should have moved right past index 1 (actual=$newIndexOfJ1)", newIndexOfJ1 >= 2)
+        assertTrue(
+            "Displaced neighbor j-2 should have a non-zero smooth glide offset",
+            abs(controller.getShelfReorderOffsetX("j-2")) > 0.01f
+        )
+
+        // Release and verify smooth settle + callback
+        controller.onReorderDragEnd()
+        assertEquals("draggingJournalId must clear on release", null, controller.draggingJournalId)
+        assertFalse("isDraggingReorderItem must be false after release", controller.isDraggingReorderItem)
+        assertEquals("dragLiftSpring.target must return to 0f", 0f, controller.dragLiftSpring.target, 1e-4f)
+        assertEquals("onShelfJournalReordered must report moved journal and final index", "j-1" to newIndexOfJ1, reorderedResult)
+
+        // Physics settles reorder offsets smoothly back to 0
+        settlePhysics(controller, 120)
+        assertEquals(0f, controller.getShelfReorderOffsetX("j-1"), 1e-3f)
+        assertEquals(0f, controller.getShelfReorderOffsetX("j-2"), 1e-3f)
+    }
+
+    @Test
+    fun `shelf long press is ignored when only one journal or during book open transition`() {
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(1),
+            newPages = samplePages("j-0", 3),
+            currentJournalId = "j-0"
+        )
+        settlePhysics(controller)
+
+        // Case 1: Only 1 journal on shelf -> ignore long press
+        controller.onLongPress(540f, 960f)
+        assertEquals("Single-journal shelf must ignore long press", null, controller.draggingJournalId)
+        assertFalse(controller.isDraggingReorderItem)
+
+        // Case 2: Multiple journals, but bookOpenSpring >= 0.08f (opening transition in progress) -> ignore long press
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 3),
+            currentJournalId = "j-0"
+        )
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+        controller.bookOpenSpring.snapTo(0.15f)
+        controller.onLongPress(540f, 960f)
+        assertEquals("Book-open transition must ignore shelf long press", null, controller.draggingJournalId)
+        assertFalse(controller.isDraggingReorderItem)
+    }
+
+    @Test
+    fun `pinch begin during shelf drag safely lands journal and commits order`() {
+        var reorderedResult: Pair<String, Int>? = null
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onShelfJournalReordered = { journalId, targetIndex ->
+                reorderedResult = journalId to targetIndex
+            }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 3),
+            currentJournalId = "j-0"
+        )
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+
+        controller.onLongPress(540f, 960f)
+        assertEquals("j-1", controller.draggingJournalId)
+        controller.onReorderDragMove(960f, 960f)
+
+        // Interrupt with pinch -> must land and commit cleanly
+        controller.onPinchBegin(540f, 960f)
+        assertEquals("Pinch interruption must clear draggingJournalId", null, controller.draggingJournalId)
+        assertFalse("isDraggingReorderItem must be false after pinch interruption", controller.isDraggingReorderItem)
+        assertEquals("dragLiftSpring.target must reset to 0f", 0f, controller.dragLiftSpring.target, 1e-4f)
+        assertTrue("onShelfJournalReordered must be committed on pinch interruption", reorderedResult != null)
+    }
+
+    @Test
+    fun `accordion current page counter clamps out-of-bounds indices and handles empty journals`() {
+        assertEquals(
+            "0 页",
+            com.example.ui.formatPagesCounterLabel(
+                isMultiSelectMode = false,
+                isGridMode = false,
+                selectedCount = 0,
+                currentPageIndex = 0,
+                totalPages = 0
+            )
+        )
+        assertEquals(
+            "第 1 / 5 页",
+            com.example.ui.formatPagesCounterLabel(
+                isMultiSelectMode = false,
+                isGridMode = false,
+                selectedCount = 0,
+                currentPageIndex = -2,
+                totalPages = 5
+            )
+        )
+        assertEquals(
+            "第 3 / 5 页",
+            com.example.ui.formatPagesCounterLabel(
+                isMultiSelectMode = false,
+                isGridMode = false,
+                selectedCount = 0,
+                currentPageIndex = 2,
+                totalPages = 5
+            )
+        )
+        assertEquals(
+            "第 5 / 5 页",
+            com.example.ui.formatPagesCounterLabel(
+                isMultiSelectMode = false,
+                isGridMode = false,
+                selectedCount = 0,
+                currentPageIndex = 99,
+                totalPages = 5
+            )
+        )
+        assertEquals(
+            "5 页",
+            com.example.ui.formatPagesCounterLabel(
+                isMultiSelectMode = false,
+                isGridMode = true,
+                selectedCount = 0,
+                currentPageIndex = 2,
+                totalPages = 5
+            )
+        )
+        assertEquals(
+            "已选 2/5 页",
+            com.example.ui.formatPagesCounterLabel(
+                isMultiSelectMode = true,
+                isGridMode = true,
+                selectedCount = 2,
+                currentPageIndex = 2,
+                totalPages = 5
+            )
+        )
+    }
 }

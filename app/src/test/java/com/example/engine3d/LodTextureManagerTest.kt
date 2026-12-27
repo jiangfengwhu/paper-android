@@ -1018,4 +1018,34 @@ class LodTextureManagerTest {
         assertEquals("Settled frames must trigger 0 extra renders", rendersAfterWarmup, renderCalls)
         assertEquals("Settled frames must trigger 0 extra GL uploads", uploadsAfterWarmup, fakeGl.uploadedIds.size)
     }
+
+    @Test
+    fun `initSystemTextures uploads multi-select circular badge textures and releaseOnGlThread deletes them`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+
+        manager.initSystemTextures()
+        val ringTex = manager.selectRingBadgeTex
+        val checkedTex = manager.selectCheckedBadgeTex
+        assertTrue("selectRingBadgeTex must be uploaded", ringTex > 0)
+        assertTrue("selectCheckedBadgeTex must be uploaded", checkedTex > 0)
+        assertNotEquals("Ring and checked badge textures must be distinct GL handles", ringTex, checkedTex)
+        assertTrue(fakeGl.uploadedIds.contains(ringTex))
+        assertTrue(fakeGl.uploadedIds.contains(checkedTex))
+
+        manager.releaseOnGlThread()
+        assertEquals("selectRingBadgeTex must reset to 0 after release", 0, manager.selectRingBadgeTex)
+        assertEquals("selectCheckedBadgeTex must reset to 0 after release", 0, manager.selectCheckedBadgeTex)
+        assertTrue("selectRingBadgeTex must be deleted on GL thread", fakeGl.deletedIds.contains(ringTex))
+        assertTrue("selectCheckedBadgeTex must be deleted on GL thread", fakeGl.deletedIds.contains(checkedTex))
+    }
 }

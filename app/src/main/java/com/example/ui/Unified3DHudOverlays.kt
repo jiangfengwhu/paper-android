@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -241,7 +242,7 @@ fun SpaceHudOverlay(
             onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
         }
 
-        // TOP MINIMAL PAPER HEADER (Paper Store top-left, Centered Journal Title + ✓ N 页 subtitle, Translucent Utility Circles top-right)
+        // TOP MINIMAL PAPER HEADER (Symmetric left spacer in landscape, Centered Journal Title + ✓ N 页 subtitle, Translucent Utility Circles top-right)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -261,28 +262,9 @@ fun SpaceHudOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    modifier = Modifier.padding(start = 4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.90f),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    if (!isCompactLandscape) {
-                        Text(
-                            text = "Paper Store",
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 14.sp,
-                            letterSpacing = 0.2.sp,
-                            color = Color.White.copy(alpha = 0.90f)
-                        )
-                    }
-                }
+                // Symmetric transparent spacer matching the 3 right-hand IconButtons (3 * 48dp + 2 * 2dp = 148dp)
+                // in landscape single-row mode so the centered journal title & page count stay strictly centered.
+                Spacer(modifier = Modifier.width(if (isCompactLandscape) 148.dp else 1.dp))
 
                 // In landscape, place Title + ✓ N 页 right in the center of the single top row!
                 if (isCompactLandscape && focusedJournal != null) {
@@ -827,6 +809,24 @@ fun SpaceHudOverlay(
  * Completely transparent in the center viewport so all 3D card raycasts, scrolling, 24x2 curling
  * leaf drags, and 2-finger pinches pass seamlessly to Paper3DTextureView!
  */
+internal fun formatPagesCounterLabel(
+    isMultiSelectMode: Boolean,
+    isGridMode: Boolean,
+    selectedCount: Int,
+    currentPageIndex: Int,
+    totalPages: Int
+): String {
+    val safeTotal = totalPages.coerceAtLeast(0)
+    return when {
+        isMultiSelectMode -> "已选 ${selectedCount.coerceAtLeast(0)}/$safeTotal 页"
+        !isGridMode && safeTotal > 0 -> {
+            val currentPage = (currentPageIndex + 1).coerceIn(1, safeTotal)
+            "第 $currentPage / $safeTotal 页"
+        }
+        else -> "$safeTotal 页"
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PagesHudOverlay(
@@ -942,11 +942,13 @@ fun PagesHudOverlay(
             onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
         }
 
-        val pageCounterLabel = if (isMultiSelectMode) {
-            "已选 ${selectedPageIds.size}/${pages.size} 页"
-        } else {
-            "${pages.size} 页"
-        }
+        val pageCounterLabel = formatPagesCounterLabel(
+            isMultiSelectMode = isMultiSelectMode,
+            isGridMode = isGridMode,
+            selectedCount = selectedPageIds.size,
+            currentPageIndex = hud.currentPageIndex,
+            totalPages = pages.size
+        )
 
         // TOP CHROME: SINGLE COMPACT LINE IN LANDSCAPE/ACCORDION; CLEAN STACKED HEADER IN PORTRAIT GRID
         Column(
