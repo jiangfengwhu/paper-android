@@ -336,7 +336,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private val loupeOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 22f
-        setShadowLayer(14f, 0f, 6f, Color.argb(80, 0, 0, 0))
     }
 
     private val loupeRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -345,9 +344,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         strokeWidth = 4f
     }
 
+    private val eyedropperCenterDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         isFocusable = true
+        val initDensity = resources.displayMetrics.density.coerceAtLeast(1f)
+        loupeOuterPaint.setShadowLayer(6f * initDensity, 0f, 3f * initDensity, Color.argb(80, 0, 0, 0))
         scheduleProceduralGrainWarmUpIfNeeded()
     }
 
@@ -1094,17 +1099,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
             drawCircularZoomLoupe(canvas, wF, hF)
         }
 
-        // Layer 6: Paper's Iconic Floating Circular Eyedropper Loupe Ring (screen-space, unscaled)
+        // Layer 6: Paper's Iconic Floating Circular Eyedropper Loupe Ring (screen-space, density-scaled)
         eyedropperPoint?.let { ep ->
-            val loupeRadius = 64f
-            val loupeCy = (ep.y - 110f).coerceAtLeast(loupeRadius + 24f)
+            val metrics = computeEyedropperLoupeMetrics(resources.displayMetrics.density)
+            val loupeCy = (ep.y - metrics.verticalOffsetPx).coerceAtLeast(metrics.ringRadiusPx + metrics.topMarginPx)
             loupeOuterPaint.color = eyedropperSampledColor
-            canvas.drawCircle(ep.x, loupeCy, loupeRadius, loupeOuterPaint)
-            canvas.drawCircle(ep.x, loupeCy, loupeRadius - 12f, loupeRimPaint)
-            canvas.drawCircle(ep.x, loupeCy, loupeRadius + 12f, loupeRimPaint)
+            loupeOuterPaint.strokeWidth = metrics.ringStrokeWidthPx
+            loupeRimPaint.strokeWidth = metrics.rimStrokeWidthPx
+            canvas.drawCircle(ep.x, loupeCy, metrics.ringRadiusPx, loupeOuterPaint)
+            canvas.drawCircle(ep.x, loupeCy, metrics.ringRadiusPx - metrics.rimHalfGapPx, loupeRimPaint)
+            canvas.drawCircle(ep.x, loupeCy, metrics.ringRadiusPx + metrics.rimHalfGapPx, loupeRimPaint)
             // Tiny sample crosshair dot right under finger
-            canvas.drawCircle(ep.x, ep.y, 7f, loupeRimPaint)
-            canvas.drawCircle(ep.x, ep.y, 5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = eyedropperSampledColor })
+            canvas.drawCircle(ep.x, ep.y, metrics.crosshairOuterRadiusPx, loupeRimPaint)
+            eyedropperCenterDotPaint.color = eyedropperSampledColor
+            canvas.drawCircle(ep.x, ep.y, metrics.crosshairInnerRadiusPx, eyedropperCenterDotPaint)
         }
     }
 
@@ -1157,8 +1165,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         // Layer 3: Selected Lasso strokes highlight (or live dragged/scaled/rotated transform)
+        // Use an isolated offscreen saveLayer while dragging so any CLEAR/DST_OUT mode can never punch through paper/photos.
         if (selectedLassoIds.isNotEmpty()) {
-            canvas.save()
+            val saveCount = if (isDraggingLasso) {
+                canvas.saveLayer(0f, 0f, wF, hF, null)
+            } else {
+                canvas.save()
+            }
             if (isDraggingLasso) {
                 val pivotPxX = lassoPivotX * wF
                 val pivotPxY = lassoPivotY * hF
@@ -1192,7 +1205,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     16f, 16f, lassoOutlinePaint
                 )
             }
-            canvas.restore()
+            canvas.restoreToCount(saveCount)
         }
 
         // Layer 4: Live Wet-Ink current stroke
@@ -1419,10 +1432,30 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 gestureSawStylus = downIsStylus
 
                 if (palmRejectionEnabled && !downIsStylus && activeTool != BrushTool.SMUDGE) {
-                    isMultiTouchTransforming = true
-                    prevFocusX = event.getX(downIndex)
-                    prevFocusY = event.getY(downIndex)
-                    return true
+                    val downX = event.getX(downIndex)
+                    val downY = event.getY(downIndex)
+                    val loupeHitZone = if (loupeState.active && width > 0 && height > 0) {
+                        hitTestCurrentLoupe(downX, downY)
+                    } else {
+                        CanvasZoomMath.LoupeHitZone.OUTSIDE
+                    }
+                    val hitsLoupeBezel = loupeHitZone == CanvasZoomMath.LoupeHitZone.BEZEL_DRAG
+                    val hitsSelectedLasso = if (!hitsLoupeBezel &&
+                        activeTool == BrushTool.CUT_LASSO &&
+                        selectedLassoIds.isNotEmpty()
+                    ) {
+                        val useLoupeForHit = loupeHitZone == CanvasZoomMath.LoupeHitZone.INSIDE_DRAW
+                        val downNorm = toNormalizedPoint(event, downIndex, false, useLoupeForHit)
+                        isNearSelectedLasso(downNorm.x, downNorm.y)
+                    } else {
+                        false
+                    }
+                    if (!hitsLoupeBezel && !hitsSelectedLasso) {
+                        isMultiTouchTransforming = true
+                        prevFocusX = downX
+                        prevFocusY = downY
+                        return true
+                    }
                 }
 
                 startStrokeOrInteractionAtPointer(
@@ -1724,9 +1757,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val strokeIndex = findActiveStrokePointerIndex(event)
                     if (strokeIndex < 0) return true
                     val strokeIsStylus = isActiveStrokeStylus || isStylusAtIndex(event, strokeIndex)
-                    val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
 
                     if (smartShapeApplied) {
+                        val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
                         lastMovementX = event.getX(strokeIndex)
                         lastMovementY = event.getY(strokeIndex)
                         updateSmartShapeAdjustment(cur)
@@ -1736,9 +1769,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                     val histSize = event.historySize
                     for (h in 0 until histSize) {
+                        val hxScreen = event.getHistoricalX(strokeIndex, h)
+                        val hyScreen = event.getHistoricalY(strokeIndex, h)
+                        if (strokeStartedInLoupe) {
+                            autoFollowLoupeForTouch(hxScreen, hyScreen)
+                        }
                         val (hCanvasX, hCanvasY) = screenToCanvasCoords(
-                            event.getHistoricalX(strokeIndex, h),
-                            event.getHistoricalY(strokeIndex, h),
+                            hxScreen,
+                            hyScreen,
                             strokeStartedInLoupe
                         )
                         val hx = hCanvasX / width.toFloat().coerceAtLeast(1f)
@@ -1750,6 +1788,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             StrokePoint(hx, hy, hp, hTilt, hOrient, event.getHistoricalEventTime(h))
                         )
                     }
+
+                    val curScreenX = event.getX(strokeIndex)
+                    val curScreenY = event.getY(strokeIndex)
+                    if (strokeStartedInLoupe) {
+                        autoFollowLoupeForTouch(curScreenX, curScreenY)
+                    }
+                    val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
                     activePoints.add(cur)
 
                     if (smartShapeEnabled && activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS && strokes.isNotEmpty()) {
@@ -1763,8 +1808,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         liveSnapPreviewAnchors = emptyList()
                     }
 
-                    val curScreenX = event.getX(strokeIndex)
-                    val curScreenY = event.getY(strokeIndex)
                     if (hypot(curScreenX - lastMovementX, curScreenY - lastMovementY) > smartShapeHoldTolerancePx()) {
                         lastMovementX = curScreenX
                         lastMovementY = curScreenY
@@ -2110,7 +2153,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (finalPts.isEmpty()) return
         if (activeDrawingTool == BrushTool.CUT_LASSO) {
             val selected = strokes.filter { s ->
-                s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
+                s.tool != BrushTool.ERASER.name &&
+                    s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
             }.map { it.id }.toSet()
             onLassoSelectionChanged?.invoke(selected)
         } else {
@@ -2250,13 +2294,48 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return CanvasZoomMath.hitTestLoupe(touchX, touchY, loupeCx, loupeCy, radiusPx, density)
     }
 
+    private fun autoFollowLoupeForTouch(touchX: Float, touchY: Float) {
+        if (!loupeState.active || width <= 0 || height <= 0) return
+        val wF = width.toFloat()
+        val hF = height.toFloat()
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+        val (nextCxNorm, nextCyNorm) = computeLoupeAutoFollowCenterNorm(
+            touchX = touchX,
+            touchY = touchY,
+            currentCxNorm = loupeState.centerXNorm,
+            currentCyNorm = loupeState.centerYNorm,
+            radiusPx = radiusPx,
+            viewWidth = wF,
+            viewHeight = hF
+        )
+        if (abs(nextCxNorm - loupeState.centerXNorm) > 0.0001f ||
+            abs(nextCyNorm - loupeState.centerYNorm) > 0.0001f
+        ) {
+            loupeState = loupeState.copy(centerXNorm = nextCxNorm, centerYNorm = nextCyNorm)
+        }
+    }
+
     private fun screenToCanvasCoords(screenX: Float, screenY: Float, useLoupeMapping: Boolean): Pair<Float, Float> {
         if (useLoupeMapping && loupeState.active && width > 0 && height > 0) {
-            val loupeCx = loupeState.centerXNorm * width.toFloat()
-            val loupeCy = loupeState.centerYNorm * height.toFloat()
+            val wF = width.toFloat()
+            val hF = height.toFloat()
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val loupeRadius = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+            val loupeCx = loupeState.centerXNorm * wF
+            val loupeCy = loupeState.centerYNorm * hF
+            val dx = screenX - loupeCx
+            val dy = screenY - loupeCy
+            val dist = hypot(dx, dy)
+            val (mappedX, mappedY) = if (dist > loupeRadius && dist > 0.001f) {
+                val ratio = loupeRadius / dist
+                (loupeCx + dx * ratio) to (loupeCy + dy * ratio)
+            } else {
+                screenX to screenY
+            }
             return CanvasZoomMath.mapLoupeTouchToCanvas(
-                touchX = screenX,
-                touchY = screenY,
+                touchX = mappedX,
+                touchY = mappedY,
                 loupeCx = loupeCx,
                 loupeCy = loupeCy,
                 viewScale = viewScale,
@@ -2363,7 +2442,72 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val REWIND_LOCK_OUT_SPAN_RATIO = 0.18f
         internal const val REWIND_STEP_THRESHOLD_RAD = 0.34f
         internal const val SMART_SHAPE_HOLD_TOLERANCE_DP = 8f
+        internal const val LOUPE_AUTO_FOLLOW_TRIGGER_RATIO = 0.78f
+        private const val LOUPE_AUTO_FOLLOW_INNER_DAMPING = 0.35f
+        private const val LOUPE_AUTO_FOLLOW_TARGET_EDGE_RATIO = 0.88f
         private const val REWIND_DIRECTION_EPSILON = 0.0005f
+
+        internal data class EyedropperLoupeMetrics(
+            val ringRadiusPx: Float,
+            val verticalOffsetPx: Float,
+            val topMarginPx: Float,
+            val ringStrokeWidthPx: Float,
+            val rimStrokeWidthPx: Float,
+            val rimHalfGapPx: Float,
+            val crosshairOuterRadiusPx: Float,
+            val crosshairInnerRadiusPx: Float
+        )
+
+        internal fun computeEyedropperLoupeMetrics(density: Float): EyedropperLoupeMetrics {
+            val d = density.coerceAtLeast(1f)
+            return EyedropperLoupeMetrics(
+                ringRadiusPx = 32f * d,
+                verticalOffsetPx = 56f * d,
+                topMarginPx = 12f * d,
+                ringStrokeWidthPx = 11f * d,
+                rimStrokeWidthPx = 2f * d,
+                rimHalfGapPx = 6f * d,
+                crosshairOuterRadiusPx = 3.5f * d,
+                crosshairInnerRadiusPx = 2.5f * d
+            )
+        }
+
+        internal fun computeLoupeAutoFollowCenterNorm(
+            touchX: Float,
+            touchY: Float,
+            currentCxNorm: Float,
+            currentCyNorm: Float,
+            radiusPx: Float,
+            viewWidth: Float,
+            viewHeight: Float
+        ): Pair<Float, Float> {
+            if (viewWidth <= 0f || viewHeight <= 0f || radiusPx <= 0f) {
+                return currentCxNorm to currentCyNorm
+            }
+            val loupeCx = currentCxNorm * viewWidth
+            val loupeCy = currentCyNorm * viewHeight
+            val dx = touchX - loupeCx
+            val dy = touchY - loupeCy
+            val dist = hypot(dx, dy)
+            val triggerRadius = radiusPx * LOUPE_AUTO_FOLLOW_TRIGGER_RATIO
+            if (dist <= triggerRadius || dist <= 0.001f) {
+                return currentCxNorm to currentCyNorm
+            }
+            val shiftPx = if (dist > radiusPx) {
+                (dist - radiusPx * LOUPE_AUTO_FOLLOW_TARGET_EDGE_RATIO).coerceAtLeast(0f)
+            } else {
+                (dist - triggerRadius) * LOUPE_AUTO_FOLLOW_INNER_DAMPING
+            }
+            val nextCxNorm = (loupeCx + (dx / dist) * shiftPx) / viewWidth
+            val nextCyNorm = (loupeCy + (dy / dist) * shiftPx) / viewHeight
+            return CanvasZoomMath.clampLoupeCenterNorm(
+                cxNorm = nextCxNorm,
+                cyNorm = nextCyNorm,
+                radiusPx = radiusPx,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight
+            )
+        }
         private val SMART_SHAPE_TOOLS = setOf(
             BrushTool.FOUNTAIN_PEN,
             BrushTool.PENCIL,
