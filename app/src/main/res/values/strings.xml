@@ -16,9 +16,12 @@
     <string name="action_back_to_space">返回书架</string>
     <string name="action_spread_toggle">双页摊开</string>
     <string name="action_palm_rejection">防误触模式</string>
+    <string name="action_ruler">直尺</string>
     <string name="action_color_mixer">物理调色碗</string>
     <string name="action_hide_tray">收起工具托盘</string>
     <string name="action_show_tray">展开工具托盘</string>
+    <string name="cd_ruler_show">显示实体直尺</string>
+    <string name="cd_ruler_hide">收起实体直尺</string>
     <string name="cd_journal_cover">笔记本封面</string>
     <string name="cd_page_preview">画页预览</string>
     <string name="cd_collage_photo">拼贴照片</string>
