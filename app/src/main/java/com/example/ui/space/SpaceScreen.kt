@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -31,9 +32,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -65,7 +69,10 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.RestoreFromTrash
@@ -89,6 +96,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -106,13 +115,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -803,57 +820,128 @@ internal fun FrostedTopCircle(
 }
 
 @Composable
-internal fun WhiteActionCircleButton(
-    icon: ImageVector,
+internal fun DockCircleButton(
     contentDescription: String,
     testTag: String,
-    onClick: () -> Unit
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.91f else 1f,
+        targetValue = if (enabled && isPressed) 0.91f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
         ),
         label = "dockButtonPressScale"
     )
+    val effectiveElevation = when {
+        !enabled -> 2.dp
+        isPressed -> 5.dp
+        else -> 10.dp
+    }
 
-    Surface(
-        onClick = onClick,
-        interactionSource = interactionSource,
-        shape = CircleShape,
-        color = Color.White,
-        shadowElevation = if (isPressed) 5.dp else 10.dp,
+    Box(
         modifier = Modifier
-            .size(46.dp)
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-            }
-            .shadow(
-                elevation = if (isPressed) 4.dp else 10.dp,
-                shape = CircleShape,
-                ambientColor = Color(0x38101428),
-                spotColor = Color(0x52101428)
+            .minimumInteractiveComponentSize()
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick
             )
             .semantics {
                 this.contentDescription = contentDescription
                 this.role = Role.Button
             }
-            .testTag(testTag)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = PaperDockIconCharcoal,
-                modifier = Modifier.size(21.dp)
-            )
+        Surface(
+            shape = CircleShape,
+            color = Color.White,
+            shadowElevation = effectiveElevation,
+            modifier = Modifier
+                .size(46.dp)
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                    alpha = if (enabled) 1f else 0.42f
+                }
+                .shadow(
+                    elevation = if (!enabled) 2.dp else if (isPressed) 4.dp else 10.dp,
+                    shape = CircleShape,
+                    ambientColor = Color(0x38101428),
+                    spotColor = Color(0x52101428)
+                )
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                content()
+            }
         }
     }
 }
+
+@Composable
+internal fun WhiteActionCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    testTag: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    DockCircleButton(
+        contentDescription = contentDescription,
+        testTag = testTag,
+        enabled = enabled,
+        onClick = onClick
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = PaperDockIconCharcoal.copy(alpha = if (enabled) 1f else 0.55f),
+            modifier = Modifier.size(21.dp)
+        )
+    }
+}
+
+internal fun buildHighlightedQueryText(
+    source: String,
+    query: String,
+    highlightColor: Color = TerracottaPrimary
+): AnnotatedString {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty() || source.isEmpty()) return AnnotatedString(source)
+    return buildAnnotatedString {
+        var cursor = 0
+        while (cursor < source.length) {
+            val matchIndex = source.indexOf(trimmed, startIndex = cursor, ignoreCase = true)
+            if (matchIndex < 0) {
+                append(source.substring(cursor))
+                break
+            }
+            if (matchIndex > cursor) {
+                append(source.substring(cursor, matchIndex))
+            }
+            withStyle(
+                SpanStyle(
+                    color = highlightColor,
+                    fontWeight = FontWeight.SemiBold,
+                    background = highlightColor.copy(alpha = 0.14f)
+                )
+            ) {
+                append(source.substring(matchIndex, matchIndex + trimmed.length))
+            }
+            cursor = matchIndex + trimmed.length
+        }
+    }
+}
+
+private const val GLOBAL_SEARCH_PAGE_BATCH_SIZE = 12
 
 @Composable
 internal fun GlobalSearchDialog(
@@ -867,6 +955,8 @@ internal fun GlobalSearchDialog(
     var query by remember { mutableStateOf("") }
     val trimmed = query.trim()
     val journalById = remember(journals) { journals.associateBy { it.id } }
+    var visiblePageCount by remember(trimmed) { mutableStateOf(GLOBAL_SEARCH_PAGE_BATCH_SIZE) }
+    val maxListHeight = (LocalConfiguration.current.screenHeightDp * 0.48f).dp.coerceAtLeast(180.dp)
 
     LaunchedEffect(trimmed) {
         onSearchQueryChanged(trimmed)
@@ -885,6 +975,10 @@ internal fun GlobalSearchDialog(
     val matchingPages = remember(searchResults, trimmed) {
         if (trimmed.isEmpty()) emptyList() else searchResults
     }
+    val displayedPages = remember(matchingPages, visiblePageCount) {
+        matchingPages.take(visiblePageCount)
+    }
+    val remainingPages = (matchingPages.size - displayedPages.size).coerceAtLeast(0)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -894,66 +988,138 @@ internal fun GlobalSearchDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("输入年份、月份或便签关键词…") },
+                    placeholder = { Text("输入笔记本名、画页标题或便签关键词…") },
                     singleLine = true,
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(
+                                onClick = { query = "" },
+                                modifier = Modifier.testTag("global_search_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "清空搜索关键词",
+                                    tint = InkMuted
+                                )
+                            }
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("global_search_input")
                 )
 
-                if (matchingJournals.isNotEmpty()) {
-                    Text("笔记本", style = MaterialTheme.typography.labelLarge, color = InkMuted)
-                    matchingJournals.forEach { j ->
-                        Surface(
-                            onClick = { onSelectJournal(j.id) },
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.White,
-                            border = BorderStroke(1.dp, StudioTrayBorder),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxListHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (matchingJournals.isNotEmpty()) {
+                        Text(
+                            text = if (trimmed.isEmpty()) {
+                                "全部笔记本（${matchingJournals.size}）"
+                            } else {
+                                "笔记本（共 ${matchingJournals.size} 本）"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = InkMuted
+                        )
+                        matchingJournals.forEach { j ->
+                            Surface(
+                                onClick = { onSelectJournal(j.id) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, StudioTrayBorder),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.AutoMirrored.Outlined.LibraryBooks, null, tint = InkCharcoal, modifier = Modifier.size(18.dp))
-                                Text(j.title, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.LibraryBooks, null, tint = InkCharcoal, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = if (trimmed.isEmpty()) AnnotatedString(j.title) else buildHighlightedQueryText(j.title, trimmed),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = InkCharcoal
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                if (matchingPages.isNotEmpty()) {
-                    Text("匹配画页", style = MaterialTheme.typography.labelLarge, color = InkMuted)
-                    matchingPages.forEach { p ->
-                        val parentTitle = journalById[p.journalId]?.title ?: "手帐"
-                        Surface(
-                            onClick = { onSelectPage(p.journalId, p.id) },
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.White,
-                            border = BorderStroke(1.dp, StudioTrayBorder),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                Text(p.title, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-                                Text(
-                                    "$parentTitle · 第 ${p.pageIndex + 1} 页",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = InkMuted
-                                )
+                    if (matchingPages.isNotEmpty()) {
+                        Text(
+                            text = "匹配画页（共 ${matchingPages.size} 条）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = InkMuted,
+                            modifier = Modifier.testTag("global_search_pages_header")
+                        )
+                        displayedPages.forEach { p ->
+                            val parentTitle = journalById[p.journalId]?.title ?: "手帐"
+                            Surface(
+                                onClick = { onSelectPage(p.journalId, p.id) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, StudioTrayBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("global_search_page_item_${p.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = buildHighlightedQueryText(p.title, trimmed),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = InkCharcoal
+                                    )
+                                    Text(
+                                        text = "$parentTitle · 第 ${p.pageIndex + 1} 页",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = InkMuted
+                                    )
+                                    if (!p.matchedNoteSnippet.isNullOrBlank()) {
+                                        Text(
+                                            text = buildHighlightedQueryText(p.matchedNoteSnippet, trimmed),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = InkCharcoal.copy(alpha = 0.86f),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("global_search_snippet_${p.id}")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (remainingPages > 0) {
+                            OutlinedButton(
+                                onClick = { visiblePageCount += GLOBAL_SEARCH_PAGE_BATCH_SIZE },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("global_search_show_more_button")
+                            ) {
+                                Text("展开更多（剩余 $remainingPages 条）")
                             }
                         }
                     }
-                }
 
-                if (matchingJournals.isEmpty() && matchingPages.isEmpty()) {
-                    Text("未找到与「$trimmed」匹配的内容", color = InkMuted)
+                    if (matchingJournals.isEmpty() && matchingPages.isEmpty()) {
+                        Text(
+                            text = if (trimmed.isEmpty()) "暂无可搜索的笔记本" else "未找到与「$trimmed」匹配的内容",
+                            color = InkMuted
+                        )
+                    }
                 }
             }
         },
@@ -1418,6 +1584,11 @@ internal fun JournalCoverStudioSheet(
     }
 }
 
+private enum class StudioSettingsTab(val label: String, val testTag: String) {
+    STYLUS("手写笔与手势", "settings_tab_stylus"),
+    BACKUP("备份与同步", "settings_tab_backup")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun StudioSettingsSheet(
@@ -1434,6 +1605,8 @@ internal fun StudioSettingsSheet(
     onDownloadWebDav: (String, String, String) -> Unit,
     onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
+    var selectedTab by remember { mutableStateOf(StudioSettingsTab.STYLUS) }
+    var webDavExpanded by remember { mutableStateOf(settings.webDavUrl.isNotBlank()) }
     var webDavUrl by remember(settings.webDavUrl) { mutableStateOf(settings.webDavUrl) }
     var webDavUser by remember(settings.webDavUser) { mutableStateOf(settings.webDavUser) }
     var webDavPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
@@ -1448,172 +1621,298 @@ internal fun StudioSettingsSheet(
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = StudioCardSurface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("手写笔、手势与数据安全", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+            Text("工作室设置", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
 
-            SettingSwitchRow(
-                title = "手写笔防误触模式",
-                subtitle = "开启后手写笔专注绘制，手指负责缩放平移与涂抹",
-                checked = settings.palmRejectionEnabled,
-                onCheckedChange = onTogglePalmRejection
-            )
-            SettingSwitchRow(
-                title = "双指画圈时光倒流（Rewind）",
-                subtitle = "双指逆时针旋转连续撤回，顺时针连续恢复",
-                checked = settings.rewindGestureEnabled,
-                onCheckedChange = onToggleRewind
-            )
-            SettingSwitchRow(
-                title = "智能图形规整（停顿 0.4s）",
-                subtitle = "画完直线、圆、矩形或箭头后停顿自动平滑校正",
-                checked = settings.smartShapeEnabled,
-                onCheckedChange = onToggleSmartShape
-            )
-            SettingSwitchRow(
-                title = "手写笔侧键临时切橡皮擦",
-                subtitle = "按住 S-Pen / M-Pencil 侧键即刻擦除",
-                checked = settings.stylusBarrelEraser,
-                onCheckedChange = onToggleBarrelEraser
-            )
-
-            Text("主流安卓手写笔压感曲线调校", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                StylusPreset.entries.forEach { preset ->
-                    val selected = preset == settings.stylusPreset
-                    Surface(
-                        onClick = { onSelectStylusPreset(preset) },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
-                        border = BorderStroke(
-                            width = if (selected) 1.8.dp else 1.dp,
-                            color = if (selected) TerracottaPrimary else StudioTrayBorder
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = preset.label,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = InkCharcoal,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        )
+            // Two-segment switcher: Stylus & Gestures (default) vs Backup & Sync
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.White,
+                border = BorderStroke(1.dp, StudioTrayBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    StudioSettingsTab.entries.forEach { tab ->
+                        val active = selectedTab == tab
+                        Surface(
+                            onClick = { selectedTab = tab },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (active) InkCharcoal else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag(tab.testTag)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = tab.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (active) Color.White else InkMuted
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
-            Text("本地 .inkpaper 整库备份", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Button(
-                    onClick = onTriggerBackupExport,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
-                ) {
-                    Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("导出备份包")
-                }
-                OutlinedButton(
-                    onClick = onTriggerBackupImport,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("导入恢复")
-                }
-            }
+                when (selectedTab) {
+                    StudioSettingsTab.STYLUS -> {
+                        SettingSwitchRow(
+                            title = "手写笔防误触模式",
+                            subtitle = "开启后手写笔专注绘制，手指负责缩放平移与涂抹",
+                            checked = settings.palmRejectionEnabled,
+                            onCheckedChange = onTogglePalmRejection
+                        )
+                        SettingSwitchRow(
+                            title = "双指画圈时光倒流（Rewind）",
+                            subtitle = "双指逆时针旋转连续撤回，顺时针连续恢复",
+                            checked = settings.rewindGestureEnabled,
+                            onCheckedChange = onToggleRewind
+                        )
+                        SettingSwitchRow(
+                            title = "智能图形规整（停顿 0.4s）",
+                            subtitle = "画完直线、圆、矩形或箭头后停顿自动平滑校正",
+                            checked = settings.smartShapeEnabled,
+                            onCheckedChange = onToggleSmartShape
+                        )
+                        SettingSwitchRow(
+                            title = "手写笔侧键临时切橡皮擦",
+                            subtitle = "按住 S-Pen / M-Pencil 侧键即刻擦除",
+                            checked = settings.stylusBarrelEraser,
+                            onCheckedChange = onToggleBarrelEraser
+                        )
 
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("WebDAV 私有云同步（坚果云 / NAS）", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-                Text(lastSyncLabel, style = MaterialTheme.typography.labelSmall, color = InkMuted)
-            }
-            OutlinedTextField(
-                value = webDavUrl,
-                onValueChange = { webDavUrl = it },
-                label = { Text("WebDAV 目录地址") },
-                placeholder = { Text("https://dav.jianguoyun.com/dav/InkPaper/") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = webDavUser,
-                    onValueChange = { webDavUser = it },
-                    label = { Text("账号") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = webDavPass,
-                    onValueChange = { webDavPass = it },
-                    label = { Text("应用密码") },
-                    singleLine = true,
-                    visualTransformation = if (webDavPassVisible) {
-                        androidx.compose.ui.text.input.VisualTransformation.None
-                    } else {
-                        androidx.compose.ui.text.input.PasswordVisualTransformation()
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Password
-                    ),
-                    trailingIcon = {
-                        IconButton(onClick = { webDavPassVisible = !webDavPassVisible }) {
-                            Icon(
-                                imageVector = if (webDavPassVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                contentDescription = if (webDavPassVisible) "隐藏密码" else "显示密码"
-                            )
+                        Text("主流安卓手写笔压感曲线调校", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            StylusPreset.entries.forEach { preset ->
+                                val selected = preset == settings.stylusPreset
+                                Surface(
+                                    onClick = { onSelectStylusPreset(preset) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
+                                    border = BorderStroke(
+                                        width = if (selected) 1.8.dp else 1.dp,
+                                        color = if (selected) TerracottaPrimary else StudioTrayBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = InkCharcoal,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                    )
+                                }
+                            }
                         }
-                    },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            OutlinedButton(
-                onClick = { onTestWebDav(webDavUrl, webDavUser, webDavPass) },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("测试连接并加密保存凭据")
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { onUploadWebDav(webDavUrl, webDavUser, webDavPass) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("上传同步")
-                }
-                OutlinedButton(
-                    onClick = { onDownloadWebDav(webDavUrl, webDavUser, webDavPass) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("拉取恢复")
+                    }
+
+                    StudioSettingsTab.BACKUP -> {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("本地 .inkpaper 整库备份", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                                Text(
+                                    text = "将所有笔记本、画页与拼贴照片打包为单个本地文件，随时离线迁移或恢复。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkMuted
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = onTriggerBackupExport,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+                                    ) {
+                                        Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("导出备份包")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onTriggerBackupImport,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("导入恢复")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Collapsible WebDAV Private Cloud Sync card
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { webDavExpanded = !webDavExpanded }
+                                        .padding(14.dp)
+                                        .testTag("settings_webdav_toggle"),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "WebDAV 私有云同步（坚果云 / NAS）",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = InkCharcoal
+                                        )
+                                        Text(
+                                            text = lastSyncLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = InkMuted
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = if (webDavExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = if (webDavExpanded) "收起 WebDAV 配置" else "展开 WebDAV 配置",
+                                        tint = InkMuted
+                                    )
+                                }
+
+                                AnimatedVisibility(visible = webDavExpanded) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = webDavUrl,
+                                            onValueChange = { webDavUrl = it },
+                                            label = { Text("WebDAV 目录地址") },
+                                            placeholder = { Text("https://dav.jianguoyun.com/dav/InkPaper/") },
+                                            singleLine = true,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_webdav_url_input")
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedTextField(
+                                                value = webDavUser,
+                                                onValueChange = { webDavUser = it },
+                                                label = { Text("账号") },
+                                                singleLine = true,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("settings_webdav_user_input")
+                                            )
+                                            OutlinedTextField(
+                                                value = webDavPass,
+                                                onValueChange = { webDavPass = it },
+                                                label = { Text("应用密码") },
+                                                singleLine = true,
+                                                visualTransformation = if (webDavPassVisible) {
+                                                    VisualTransformation.None
+                                                } else {
+                                                    PasswordVisualTransformation()
+                                                },
+                                                keyboardOptions = KeyboardOptions(
+                                                    keyboardType = KeyboardType.Password
+                                                ),
+                                                trailingIcon = {
+                                                    IconButton(
+                                                        onClick = { webDavPassVisible = !webDavPassVisible },
+                                                        modifier = Modifier.testTag("settings_webdav_password_visibility_toggle")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (webDavPassVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                                            contentDescription = if (webDavPassVisible) "隐藏密码" else "显示密码"
+                                                        )
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("settings_webdav_password_input")
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onTestWebDav(webDavUrl, webDavUser, webDavPass) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) {
+                                            Text("测试连接并加密保存凭据")
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { onUploadWebDav(webDavUrl, webDavUser, webDavPass) },
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("上传同步")
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onDownloadWebDav(webDavUrl, webDavUser, webDavPass) },
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("拉取恢复")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

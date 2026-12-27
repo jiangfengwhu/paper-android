@@ -109,7 +109,7 @@ interface InkPaperDao {
 
     @Query(
         """
-        SELECT p.id, p.journalId, p.pageIndex, p.title
+        SELECT p.id, p.journalId, p.pageIndex, p.title, p.updatedAt
         FROM pages p
         INNER JOIN journals j ON p.journalId = j.id
         WHERE j.deletedAt IS NULL
@@ -118,10 +118,12 @@ interface InkPaperDao {
               OR INSTR(LOWER(p.contentJson), LOWER(:query)) > 0
           )
         ORDER BY p.updatedAt DESC
-        LIMIT :limit
         """
     )
-    suspend fun searchActivePages(query: String, limit: Int = 12): List<PageSearchResult>
+    suspend fun searchActivePageCandidates(query: String): List<PageSearchCandidate>
+
+    @Query("SELECT id, contentJson FROM pages WHERE id IN (:pageIds)")
+    suspend fun getPageContentsByIds(pageIds: List<String>): List<PageContentProjection>
 
     @Query("DELETE FROM pages")
     suspend fun deleteAllPages()
@@ -135,9 +137,23 @@ data class JournalPageCount(
     val pageCount: Int
 )
 
+data class PageSearchCandidate(
+    val id: String,
+    val journalId: String,
+    val pageIndex: Int,
+    val title: String,
+    val updatedAt: Long
+)
+
+data class PageContentProjection(
+    val id: String,
+    val contentJson: String
+)
+
 data class PageSearchResult(
     val id: String,
     val journalId: String,
     val pageIndex: Int,
-    val title: String
+    val title: String,
+    val matchedNoteSnippet: String? = null
 )

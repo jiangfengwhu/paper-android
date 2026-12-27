@@ -186,11 +186,65 @@ class InkPaperRepository(
     fun observePage(pageId: String): Flow<PageEntity?> =
         dao.observePage(pageId)
 
+    private data class CachedPageNotes(
+        val updatedAt: Long,
+        val noteTexts: List<String>
+    )
+
+    private val noteTextCache = java.util.concurrent.ConcurrentHashMap<String, CachedPageNotes>()
+
+    internal fun clearNoteTextSearchCacheForTest() {
+        noteTextCache.clear()
+    }
+
+    internal fun cachedNoteTextsForTest(pageId: String): Pair<Long, List<String>>? {
+        return noteTextCache[pageId]?.let { it.updatedAt to it.noteTexts }
+    }
+
     suspend fun searchPages(query: String, limit: Int = 12): List<PageSearchResult> {
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.isEmpty() || limit <= 0) return emptyList()
         return withContext(Dispatchers.IO) {
-            dao.searchActivePages(trimmed, limit)
+            val candidates = dao.searchActivePageCandidates(trimmed)
+            if (candidates.isEmpty()) return@withContext emptyList()
+
+            val uncachedCandidates = candidates.filter { candidate ->
+                val cached = noteTextCache[candidate.id]
+                cached == null || cached.updatedAt != candidate.updatedAt
+            }
+            if (uncachedCandidates.isNotEmpty()) {
+                val updatedAtById = uncachedCandidates.associate { it.id to it.updatedAt }
+                uncachedCandidates
+                    .map { it.id }
+                    .chunked(SQLITE_DELETE_CHUNK_SIZE)
+                    .forEach { chunk ->
+                        dao.getPageContentsByIds(chunk).forEach { row ->
+                            val version = updatedAtById[row.id] ?: return@forEach
+                            val extracted = PageNoteTextExtractor.extractNoteTexts(row.contentJson)
+                            noteTextCache[row.id] = CachedPageNotes(version, extracted)
+                        }
+                    }
+            }
+
+            val verified = ArrayList<PageSearchResult>(minOf(candidates.size, limit))
+            for (candidate in candidates) {
+                val noteTexts = noteTextCache[candidate.id]?.noteTexts.orEmpty()
+                val titleMatched = candidate.title.contains(trimmed, ignoreCase = true)
+                val noteSnippet = PageNoteTextExtractor.buildSnippet(noteTexts, trimmed)
+                if (titleMatched || noteSnippet != null) {
+                    verified.add(
+                        PageSearchResult(
+                            id = candidate.id,
+                            journalId = candidate.journalId,
+                            pageIndex = candidate.pageIndex,
+                            title = candidate.title,
+                            matchedNoteSnippet = noteSnippet
+                        )
+                    )
+                    if (verified.size >= limit) break
+                }
+            }
+            verified
         }
     }
 

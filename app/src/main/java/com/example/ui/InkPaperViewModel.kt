@@ -185,7 +185,7 @@ class InkPaperViewModel internal constructor(
 
     internal var searchDebounceMillis: Long = 180L
     internal var pageSearcher: suspend (String) -> List<PageSearchResult> = { query ->
-        repository.searchPages(query)
+        repository.searchPages(query, limit = Int.MAX_VALUE)
     }
 
     val searchResults: StateFlow<List<PageSearchResult>> = _searchQuery
