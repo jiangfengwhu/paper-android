@@ -73,7 +73,12 @@ class PageSaveDebounceAndSerializationTest {
     }
 
     private fun createViewModel(httpClient: OkHttpClient = InkPaperRepository.defaultHttpClient()): InkPaperViewModel {
-        return InkPaperViewModel(application, autoSeed = false, httpClient = httpClient).apply {
+        return InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            httpClient = httpClient,
+            parseDispatcher = testDispatcher
+        ).apply {
             lastLocationSaver = { _, _ -> }
             flushFallbackDispatcher = testDispatcher
         }
