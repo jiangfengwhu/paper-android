@@ -126,6 +126,7 @@ import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.engine.PaperRenderer
+import com.example.engine3d.FanBoundaryAction
 import com.example.engine3d.SceneHudSnapshot
 import com.example.ui.pages.PageActionDropdown
 import com.example.ui.space.FrostedTopCircle
@@ -1075,6 +1076,61 @@ fun PagesHudOverlay(
                             color = Color.White.copy(alpha = 0.84f)
                         )
                     }
+                }
+            }
+        }
+
+        // BOUNDARY OVERSCROLL HINT PILL IN ACCORDION MODE (First-page right-pull to close, Last-page left-pull to add page)
+        val showBoundaryHint = !isGridMode &&
+            hud.fanBoundaryAction != FanBoundaryAction.NONE &&
+            hud.fanBoundaryPullProgress > 0.04f &&
+            chromeAlpha > 0.1f
+        AnimatedVisibility(
+            visible = showBoundaryHint,
+            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
+            exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = if (isCompactHeader) 58.dp else 104.dp)
+                .testTag("fan_boundary_hint_pill")
+        ) {
+            val isCloseAction = hud.fanBoundaryAction == FanBoundaryAction.CLOSE_TO_SHELF
+            val reached = hud.fanBoundaryThresholdReached
+            val label = when {
+                isCloseAction && reached -> "松手合书返回书架"
+                isCloseAction -> "继续右滑合书返回书架"
+                reached -> "松手新建空白画页"
+                else -> "继续左滑新建画页"
+            }
+            val accentColor = if (reached) TerracottaPrimary else Color.White.copy(alpha = 0.86f)
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (reached) Color(0xF0252C40) else Color(0xD81D2335),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (reached) TerracottaPrimary.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.18f)
+                ),
+                shadowElevation = 8.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isCloseAction) Icons.AutoMirrored.Outlined.LibraryBooks else Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = label,
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = if (reached) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = if (reached) 0.98f else 0.88f)
+                    )
                 }
             }
         }

@@ -20,6 +20,12 @@ enum class SceneMode {
     CANVAS_HANDOFF
 }
 
+enum class FanBoundaryAction {
+    NONE,
+    CLOSE_TO_SHELF,
+    CREATE_NEW_PAGE
+}
+
 data class SceneHudSnapshot(
     val mode: SceneMode = SceneMode.SHELF,
     val focusedJournalIndex: Int = 0,
@@ -31,7 +37,10 @@ data class SceneHudSnapshot(
     val isMultiSelectMode: Boolean = false,
     val selectedPageIds: Set<String> = emptySet(),
     val focusedCoverBadgeNormX: Float = 0.68f,
-    val focusedCoverBadgeNormY: Float = 0.28f
+    val focusedCoverBadgeNormY: Float = 0.28f,
+    val fanBoundaryAction: FanBoundaryAction = FanBoundaryAction.NONE,
+    val fanBoundaryPullProgress: Float = 0f,
+    val fanBoundaryThresholdReached: Boolean = false
 )
 
 /**
@@ -47,7 +56,8 @@ class Unified3DSceneController(
     private val onHapticTick: () -> Unit,
     private val onRequestFrame: () -> Unit,
     private val onFocusedCoverBadgeTapped: (journalId: String) -> Unit = {},
-    private val onGridPageReordered: (journalId: String, pageId: String, targetIndex: Int) -> Unit = { _, _, _ -> }
+    private val onGridPageReordered: (journalId: String, pageId: String, targetIndex: Int) -> Unit = { _, _, _ -> },
+    private val onRequestCreateNewPage: (journalId: String, insertAfterIndex: Int?) -> Unit = { _, _ -> }
 ) {
     // Scene datasets (mutated safely via synchronized lock from UI thread, read on GL thread)
     private val lock = Any()
@@ -91,7 +101,8 @@ class Unified3DSceneController(
         val dragCardWorldY: Float,
         val dragCardVelX: Float,
         val dragCardVelY: Float,
-        val isDraggingFan: Boolean
+        val isDraggingFan: Boolean,
+        val isFastFlippingFan: Boolean = false
     )
 
     // Reusable matrices (GL thread)
@@ -158,6 +169,9 @@ class Unified3DSceneController(
     private var accordionFlipElapsed = 0f
     private var accordionFlipDuration = 0.44f
     private var accordionFlipInitSlope = 0f
+    private var boundaryThresholdHapticFired = false
+    private var pendingAutoFlipPageId: String? = null
+    private var pendingAutoFlipNewPageFromCount: Int = -1
     private var lastBadgeNormX = 0.68f
     private var lastBadgeNormY = 0.28f
     private var bookOpenAnimActive = false
@@ -292,8 +306,26 @@ class Unified3DSceneController(
                         pendingReturnPageId = null
                     }
                 }
-                fanPageSpring.target = fanPageSpring.target.coerceIn(0f, (newPages.size - 1).toFloat())
-                fanPageSpring.value = fanPageSpring.value.coerceIn(0f, (newPages.size - 1).toFloat())
+                val autoFlipId = pendingAutoFlipPageId
+                if (autoFlipId != null) {
+                    val autoIdx = newPages.indexOfFirst { it.id == autoFlipId }
+                    if (autoIdx >= 0) {
+                        pendingAutoFlipPageId = null
+                        pendingAutoFlipNewPageFromCount = -1
+                        if (mode == SceneMode.FAN_SPREAD) {
+                            launchAccordionFlipTo(autoIdx.toFloat(), initialSpeed = 0f)
+                        }
+                    }
+                } else if (pendingAutoFlipNewPageFromCount >= 0 && newPages.size > pendingAutoFlipNewPageFromCount) {
+                    pendingAutoFlipNewPageFromCount = -1
+                    if (mode == SceneMode.FAN_SPREAD) {
+                        launchAccordionFlipTo(newPages.lastIndex.toFloat(), initialSpeed = 0f)
+                    }
+                }
+                if (!(isDragging && isDraggingFan)) {
+                    fanPageSpring.target = fanPageSpring.target.coerceIn(0f, (newPages.size - 1).toFloat())
+                    fanPageSpring.value = fanPageSpring.value.coerceIn(0f, (newPages.size - 1).toFloat())
+                }
                 if (accordionFlipActive) {
                     accordionFlipTarget = accordionFlipTarget.coerceIn(0f, (newPages.size - 1).toFloat())
                 }
@@ -331,6 +363,10 @@ class Unified3DSceneController(
             canvasZoomSpring.snapTo(0f)
             gridScrollSpring.snapTo(0f)
             fanPageSpring.snapTo(0f)
+            lastHapticPageIndex = 0
+            boundaryThresholdHapticFired = false
+            pendingAutoFlipPageId = null
+            pendingAutoFlipNewPageFromCount = -1
             mode = if (preferGrid) SceneMode.GRID else SceneMode.FAN_SPREAD
             gridFanSpring.snapTo(if (preferGrid) 1f else 0f)
             launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
@@ -342,16 +378,48 @@ class Unified3DSceneController(
 
     fun backToShelf() {
         synchronized(lock) {
-            isMultiSelectMode = false
-            selectedPageIds = emptySet()
-            zoomingPageId = null
-            canvasAlignedNotified = false
-            canvasZoomSpring.target = 0f
-            mode = SceneMode.SHELF
-            launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
-            emitHudIfChanged(force = true)
+            backToShelfLocked()
         }
         onReturnedToShelf()
+        onRequestFrame()
+    }
+
+    private fun backToShelfLocked() {
+        isMultiSelectMode = false
+        selectedPageIds = emptySet()
+        zoomingPageId = null
+        canvasAlignedNotified = false
+        accordionFlipActive = false
+        accordionFlipInitSlope = 0f
+        boundaryThresholdHapticFired = false
+        pendingAutoFlipPageId = null
+        pendingAutoFlipNewPageFromCount = -1
+        fanDragTargetPage = fanPageSpring.value.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
+        fanPageSpring.target = fanDragTargetPage
+        canvasZoomSpring.target = 0f
+        mode = SceneMode.SHELF
+        launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
+        emitHudIfChanged(force = true)
+    }
+
+    /**
+     * Called once the ViewModel finishes creating a new page requested via last-page overscroll pull.
+     * Smoothly flips the accordion to the newly created page immediately if already in [pages],
+     * or arms [pendingAutoFlipPageId] so [updateData] flips to it as soon as the list arrives.
+     */
+    fun onNewPageCreatedForFan(pageId: String) {
+        synchronized(lock) {
+            if (mode != SceneMode.FAN_SPREAD) return
+            val matchIdx = pages.indexOfFirst { it.id == pageId }
+            if (matchIdx >= 0) {
+                pendingAutoFlipPageId = null
+                pendingAutoFlipNewPageFromCount = -1
+                launchAccordionFlipTo(matchIdx.toFloat(), initialSpeed = 0f)
+                emitHudIfChanged(force = true)
+            } else {
+                pendingAutoFlipPageId = pageId
+            }
+        }
         onRequestFrame()
     }
 
@@ -423,9 +491,15 @@ class Unified3DSceneController(
         accordionFlipStart = start
         accordionFlipTarget = targetPage
         accordionFlipElapsed = 0f
-        // Fast decisive flip across 90° + silky weighted settle (shorter when already past halfway or flicked swiftly)
-        val speedBoost = (abs(initialSpeed) * 0.032f).coerceIn(0f, 0.14f)
-        accordionFlipDuration = (0.30f + dist.coerceAtMost(1.5f) * 0.20f - speedBoost).coerceIn(0.24f, 0.54f)
+        // Fast decisive flip for single-page step, or smooth cascading deceleration for multi-page inertia fling
+        accordionFlipDuration = if (dist <= 1.05f) {
+            val speedBoost = (abs(initialSpeed) * 0.032f).coerceIn(0f, 0.14f)
+            (0.30f + dist * 0.20f - speedBoost).coerceIn(0.24f, 0.54f)
+        } else {
+            val extraDist = (dist - 1f).coerceAtMost(FAN_MAX_MULTI_PAGE_SPAN.toFloat())
+            val speedBoost = (abs(initialSpeed) * 0.014f).coerceIn(0f, 0.12f)
+            (0.44f + extraDist * 0.175f - speedBoost).coerceIn(0.46f, 1.35f)
+        }
         // Compute normalized C1 initial slope du/dt = (initialSpeed * duration) / signedDist when moving toward target
         val rawSlope = (initialSpeed * accordionFlipDuration) / signedDist
         accordionFlipInitSlope = if (rawSlope > 0.05f) rawSlope.coerceIn(0f, 2.80f) else 0f
@@ -670,7 +744,8 @@ class Unified3DSceneController(
                 dragCardWorldY = dragCardWorldY,
                 dragCardVelX = dragCardVelX,
                 dragCardVelY = dragCardVelY,
-                isDraggingFan = isDragging && isDraggingFan
+                isDraggingFan = isDragging && isDraggingFan,
+                isFastFlippingFan = accordionFlipActive && abs(fanPageSpring.velocity) > 2.2f
             )
         }
 
@@ -1193,20 +1268,26 @@ class Unified3DSceneController(
         }
 
         val leafW = fm.leafW
-        val clampedPos = fanPos.coerceIn(0f, (count - 1).toFloat())
+        val maxPageIdx = (count - 1).toFloat()
+        val clampedPos = fanPos.coerceIn(0f, maxPageIdx)
+        val boundaryOverscroll = (fanPos - clampedPos).coerceIn(-FAN_BOUNDARY_MAX_OVERSCROLL, FAN_BOUNDARY_MAX_OVERSCROLL)
         val baseIdx = floor(clampedPos).toInt().coerceIn(0, count - 1)
         val nextIdx = (baseIdx + 1).coerceAtMost(count - 1)
         val frac = (clampedPos - baseIdx).coerceIn(0f, 1f)
         val hasTurnPair = baseIdx != nextIdx
 
-        val fanCenterX = computeFanSpreadCenterX(clampedPos) * unfold
+        val overscrollShiftX = -boundaryOverscroll * leafW * 0.55f * unfold
+        val fanCenterX = computeFanSpreadCenterX(clampedPos) * unfold + overscrollShiftX
         val dx0 = computeFanWingStepX(leafW)
         val dz0 = computeFirstWingRecessZ(leafW, dx0)
         // During direct cover-to-fan unfold (unfold < 1), hand off cleanly from the opened hardcover spread
         // (matching BOOK_OPEN_HANDOFF_ELEV_DEG V-fold) with side wings tucked neatly behind in -Z so wings fan out with ZERO clipping!
         val unfoldSpineScale = Math3D.lerp(0.28f, 1f, unfold)
         val unfoldClosedElevDeg = BOOK_OPEN_HANDOFF_ELEV_DEG
-        val activeHalfV = Math3D.lerp(unfoldClosedElevDeg, FAN_ACTIVE_HALF_V_DEG, unfold)
+        val closePullFoldBoostDeg = if (boundaryOverscroll < 0f) {
+            (abs(boundaryOverscroll) / FAN_BOUNDARY_MAX_OVERSCROLL).coerceIn(0f, 1f) * 14f * unfold
+        } else 0f
+        val activeHalfV = Math3D.lerp(unfoldClosedElevDeg, FAN_ACTIVE_HALF_V_DEG, unfold) + closePullFoldBoostDeg
 
         // Precompute active pair's moving valley spines and exact 2-bar shared mountain ridge M
         val (rawBaseOffX, rawBaseOffZ) = computeSpreadSpineOffset(baseIdx - clampedPos, leafW, dx0, dz0)
@@ -1871,16 +1952,54 @@ class Unified3DSceneController(
         onRequestFrame()
     }
 
+    /**
+     * Immediately interrupts any in-progress accordion inertia flip on finger touchdown so the user can
+     * brake a fast multi-page fling at any instant with zero jump or continued coasting.
+     * Returns true if an active flip was interrupted.
+     */
+    fun interruptActiveFanFlip(): Boolean {
+        val interrupted = synchronized(lock) {
+            if (mode == SceneMode.FAN_SPREAD && (accordionFlipActive || abs(fanPageSpring.velocity) > 0.35f)) {
+                accordionFlipActive = false
+                accordionFlipInitSlope = 0f
+                fanPageSpring.snapTo(fanPageSpring.value)
+                fanDragTargetPage = fanPageSpring.value
+                dragStartFanPos = fanPageSpring.value
+                smoothedDragOmega = 0f
+                emitHudIfChanged(force = false)
+                true
+            } else {
+                false
+            }
+        }
+        if (interrupted) onRequestFrame()
+        return interrupted
+    }
+
+    /** Settles the accordion cleanly to the nearest legal integer page (e.g. after a touch-down brake without drag). */
+    fun settleFanPageToNearest() {
+        synchronized(lock) {
+            if (mode == SceneMode.FAN_SPREAD) {
+                settleFanPageToNearestLocked()
+                emitHudIfChanged(force = true)
+            }
+        }
+        onRequestFrame()
+    }
+
     fun onDragStart(startScreenX: Float, startScreenY: Float) {
         synchronized(lock) {
             isDragging = true
             isDraggingFan = (mode == SceneMode.FAN_SPREAD)
             accordionFlipActive = false
             accordionFlipInitSlope = 0f
+            fanPageSpring.velocity = 0f
+            fanPageSpring.target = fanPageSpring.value
             dragStartScreenX = startScreenX
             dragStartFanPos = fanPageSpring.value
             fanDragTargetPage = fanPageSpring.value
             smoothedDragOmega = 0f
+            boundaryThresholdHapticFired = false
             updateTouchCurlBiasY(startScreenY)
         }
     }
@@ -1916,16 +2035,30 @@ class Unified3DSceneController(
                 SceneMode.FAN_SPREAD -> {
                     val fm = computeFanSpreadMetrics()
                     val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
-                    // 1:1 Direct horizontal Z-fold strip tracking: target updates on touch, VSYNC-paced
-                    // in stepPhysics() to eliminate touch-to-GL sampling beat jitter!
+                    // 1:1 Direct horizontal Z-fold strip tracking inside [0, maxPage], with progressive
+                    // rubber-band elastic damping beyond first/last page boundaries.
                     val spreadSpanPx = (fm.spreadW / visW.coerceAtLeast(0.1f)) * viewportW * 0.82f
                     val totalDeltaPages = -(curScreenX - dragStartScreenX) / spreadSpanPx.coerceAtLeast(120f)
-                    val next = (dragStartFanPos + totalDeltaPages).coerceIn(0f, maxPage)
+                    val rawNext = dragStartFanPos + totalDeltaPages
+                    val next = applyFanBoundaryDamping(rawNext, maxPage)
                     val stepDelta = next - fanDragTargetPage
                     smoothedDragOmega = smoothedDragOmega * 0.65f + (stepDelta * 55f) * 0.35f
 
                     fanDragTargetPage = next
                     fanPageSpring.target = next
+
+                    val overscrollMag = when {
+                        next < 0f -> -next
+                        next > maxPage -> next - maxPage
+                        else -> 0f
+                    }
+                    val reachedThreshold = overscrollMag >= FAN_BOUNDARY_TRIGGER_THRESHOLD
+                    if (reachedThreshold && !boundaryThresholdHapticFired) {
+                        boundaryThresholdHapticFired = true
+                        onHapticTick()
+                    } else if (!reachedThreshold) {
+                        boundaryThresholdHapticFired = false
+                    }
                     updateTouchCurlBiasY(curScreenY)
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
@@ -1941,9 +2074,12 @@ class Unified3DSceneController(
     }
 
     fun onDragEnd(velXPxPerSec: Float, velYPxPerSec: Float) {
+        var didReturnToShelf = false
+        var createNewPageRequest: Pair<String, Int?>? = null
         synchronized(lock) {
             isDragging = false
             isDraggingFan = false
+            boundaryThresholdHapticFired = false
             touchCurlBiasY.target = 0f
             val (visW, visH) = visibleWorldSizeAtZ0()
             when (mode) {
@@ -1970,20 +2106,59 @@ class Unified3DSceneController(
                     clampGridScroll(snap = false)
                 }
                 SceneMode.FAN_SPREAD -> {
-                    val fm = computeFanSpreadMetrics()
-                    val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
-                    val rawPageVel = -worldVelX / (fm.spreadW * 0.85f).coerceAtLeast(0.5f)
-                    val pageVel = if (abs(rawPageVel) > 0.08f) rawPageVel else smoothedDragOmega
+                    val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
                     val cur = fanPageSpring.value
-                    val targetIdx = when {
-                        pageVel > 0.55f -> ceil(cur).toInt()
-                        pageVel < -0.55f -> floor(cur).toInt()
-                        else -> cur.roundToInt()
-                    }.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-                    launchAccordionFlipTo(targetIdx.toFloat(), initialSpeed = pageVel)
+                    val boundaryPos = if (fanDragTargetPage < 0f || fanDragTargetPage > maxPage) {
+                        fanDragTargetPage
+                    } else {
+                        cur
+                    }
+                    when {
+                        boundaryPos <= -FAN_BOUNDARY_TRIGGER_THRESHOLD -> {
+                            backToShelfLocked()
+                            didReturnToShelf = true
+                        }
+                        boundaryPos < 0f -> {
+                            fanDragTargetPage = 0f
+                            launchAccordionFlipTo(0f, initialSpeed = 0f)
+                        }
+                        boundaryPos >= maxPage + FAN_BOUNDARY_TRIGGER_THRESHOLD -> {
+                            fanDragTargetPage = maxPage
+                            launchAccordionFlipTo(maxPage, initialSpeed = 0f)
+                            val jId = activeJournalId ?: focusedJournal()?.id
+                            if (jId != null) {
+                                pendingAutoFlipPageId = null
+                                pendingAutoFlipNewPageFromCount = pages.size
+                                createNewPageRequest = jId to pages.lastIndex.takeIf { it >= 0 }
+                            }
+                        }
+                        boundaryPos > maxPage -> {
+                            fanDragTargetPage = maxPage
+                            launchAccordionFlipTo(maxPage, initialSpeed = 0f)
+                        }
+                        else -> {
+                            val fm = computeFanSpreadMetrics()
+                            val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
+                            val rawPageVel = -worldVelX / (fm.spreadW * 0.85f).coerceAtLeast(0.5f)
+                            val pageVel = if (abs(rawPageVel) > 0.08f) rawPageVel else smoothedDragOmega
+                            val targetIdx = computeFanInertiaTargetPage(
+                                currentPos = cur,
+                                pageVel = pageVel,
+                                pageCount = pages.size
+                            )
+                            launchAccordionFlipTo(targetIdx.toFloat(), initialSpeed = pageVel)
+                        }
+                    }
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
             }
+            emitHudIfChanged(force = false)
+        }
+        if (didReturnToShelf) {
+            onReturnedToShelf()
+        }
+        createNewPageRequest?.let { (journalId, insertAfterIdx) ->
+            onRequestCreateNewPage(journalId, insertAfterIdx)
         }
         onRequestFrame()
     }
@@ -2163,6 +2338,28 @@ class Unified3DSceneController(
             lastBadgeNormY = badgeNy
         }
 
+        var boundaryAction = FanBoundaryAction.NONE
+        var boundaryProgress = 0f
+        var boundaryReached = false
+        if (mode == SceneMode.FAN_SPREAD && isDragging && isDraggingFan) {
+            val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
+            val pos = fanDragTargetPage
+            when {
+                pos < -0.005f -> {
+                    boundaryAction = FanBoundaryAction.CLOSE_TO_SHELF
+                    val rawRatio = (-pos / FAN_BOUNDARY_TRIGGER_THRESHOLD).coerceIn(0f, 1f)
+                    boundaryProgress = (rawRatio * 50f).roundToInt() / 50f
+                    boundaryReached = -pos >= FAN_BOUNDARY_TRIGGER_THRESHOLD
+                }
+                pos > maxPage + 0.005f -> {
+                    boundaryAction = FanBoundaryAction.CREATE_NEW_PAGE
+                    val rawRatio = ((pos - maxPage) / FAN_BOUNDARY_TRIGGER_THRESHOLD).coerceIn(0f, 1f)
+                    boundaryProgress = (rawRatio * 50f).roundToInt() / 50f
+                    boundaryReached = (pos - maxPage) >= FAN_BOUNDARY_TRIGGER_THRESHOLD
+                }
+            }
+        }
+
         val snap = SceneHudSnapshot(
             mode = mode,
             focusedJournalIndex = jIdx,
@@ -2174,7 +2371,10 @@ class Unified3DSceneController(
             isMultiSelectMode = isMultiSelectMode,
             selectedPageIds = selectedPageIds,
             focusedCoverBadgeNormX = badgeNx,
-            focusedCoverBadgeNormY = badgeNy
+            focusedCoverBadgeNormY = badgeNy,
+            fanBoundaryAction = boundaryAction,
+            fanBoundaryPullProgress = boundaryProgress,
+            fanBoundaryThresholdReached = boundaryReached
         )
         if (force || snap != lastEmittedHud) {
             lastEmittedHud = snap
@@ -2206,5 +2406,73 @@ class Unified3DSceneController(
         const val FAN_SPINE_MID_RECESS_Z_RATIO: Float = 0.14f
         const val GRID_OVERSCROLL_LIMIT_RATIO: Float = 0.14f
         const val GRID_OVERSCROLL_BASE_RESISTANCE: Float = 0.35f
+        const val FAN_SINGLE_FLICK_MIN_VEL: Float = 0.55f
+        const val FAN_MULTI_PAGE_FLING_MIN_VEL: Float = 3.20f
+        const val FAN_MULTI_PAGE_VEL_STEP: Float = 1.65f
+        const val FAN_MAX_MULTI_PAGE_SPAN: Int = 6
+        const val FAN_BOUNDARY_MAX_OVERSCROLL: Float = 0.42f
+        const val FAN_BOUNDARY_TRIGGER_THRESHOLD: Float = 0.24f
+        const val FAN_BOUNDARY_BASE_RESISTANCE: Float = 0.45f
+
+        /**
+         * Maps horizontal page fling velocity (pages/sec) in `FAN_SPREAD` to a target integer page index:
+         * - Below [FAN_SINGLE_FLICK_MIN_VEL]: snaps to nearest integer page.
+         * - Between [FAN_SINGLE_FLICK_MIN_VEL] and [FAN_MULTI_PAGE_FLING_MIN_VEL]: single-page step.
+         * - At or above [FAN_MULTI_PAGE_FLING_MIN_VEL]: multi-page cascading inertia capped at [FAN_MAX_MULTI_PAGE_SPAN].
+         */
+        internal fun computeFanInertiaTargetPage(
+            currentPos: Float,
+            pageVel: Float,
+            pageCount: Int
+        ): Int {
+            if (pageCount <= 1) return 0
+            val maxIdx = pageCount - 1
+            val absVel = abs(pageVel)
+            if (absVel < FAN_SINGLE_FLICK_MIN_VEL) {
+                return currentPos.roundToInt().coerceIn(0, maxIdx)
+            }
+            val forward = pageVel > 0f
+            val baseTarget = if (forward) {
+                if (currentPos - floor(currentPos) < 0.02f) {
+                    floor(currentPos).toInt() + 1
+                } else {
+                    ceil(currentPos).toInt()
+                }
+            } else {
+                if (ceil(currentPos) - currentPos < 0.02f) {
+                    ceil(currentPos).toInt() - 1
+                } else {
+                    floor(currentPos).toInt()
+                }
+            }
+            if (absVel < FAN_MULTI_PAGE_FLING_MIN_VEL) {
+                return baseTarget.coerceIn(0, maxIdx)
+            }
+            val extraPages = ((absVel - FAN_MULTI_PAGE_FLING_MIN_VEL) / FAN_MULTI_PAGE_VEL_STEP).toInt() + 1
+            val rawTarget = if (forward) {
+                (baseTarget + extraPages).coerceAtMost(floor(currentPos).toInt() + FAN_MAX_MULTI_PAGE_SPAN)
+            } else {
+                (baseTarget - extraPages).coerceAtLeast(ceil(currentPos).toInt() - FAN_MAX_MULTI_PAGE_SPAN)
+            }
+            return rawTarget.coerceIn(0, maxIdx)
+        }
+
+        /**
+         * Applies progressive asymptotic rubber-band damping beyond `[0, maxPage]` in `FAN_SPREAD`,
+         * bounded strictly within `[-FAN_BOUNDARY_MAX_OVERSCROLL, maxPage + FAN_BOUNDARY_MAX_OVERSCROLL]`.
+         */
+        internal fun applyFanBoundaryDamping(rawPos: Float, maxPage: Float): Float {
+            if (rawPos in 0f..maxPage) return rawPos
+            val maxOver = FAN_BOUNDARY_MAX_OVERSCROLL
+            return if (rawPos < 0f) {
+                val excess = -rawPos
+                val damped = maxOver * (1f - exp(-excess * FAN_BOUNDARY_BASE_RESISTANCE / maxOver))
+                -damped
+            } else {
+                val excess = rawPos - maxPage
+                val damped = maxOver * (1f - exp(-excess * FAN_BOUNDARY_BASE_RESISTANCE / maxOver))
+                maxPage + damped
+            }
+        }
     }
 }

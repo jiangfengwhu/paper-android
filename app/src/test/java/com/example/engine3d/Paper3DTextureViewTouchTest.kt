@@ -325,4 +325,46 @@ class Paper3DTextureViewTouchTest {
         moveDrag.recycle()
         up.recycle()
     }
+
+    @Test
+    fun `touching down during active fan multi-page flip brakes immediately without opening canvas`() {
+        var alignedPageId: String? = null
+        val (controller, view) = createTestHarness(onCanvasAligned = { _, pageId -> alignedPageId = pageId })
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        // Launch a multi-page fling across the 8-page journal
+        controller.onDragStart(820f, 960f)
+        controller.onDragMove(680f, 960f, -140f, 0f)
+        controller.stepPhysics(1f / 60f)
+        controller.onDragEnd(velXPxPerSec = -5000f, velYPxPerSec = 0f)
+        repeat(10) { controller.stepPhysics(1f / 60f) }
+
+        val posAtTouchDown = controller.fanPageSpring.value
+        assertTrue("Flip should be mid-flight before touch-down brake", posAtTouchDown > 0.3f)
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainSingleEvent(downTime, downTime, MotionEvent.ACTION_DOWN, 540f, 960f)
+        val up = obtainSingleEvent(downTime, downTime + 35L, MotionEvent.ACTION_UP, 540f, 960f)
+
+        view.onTouchEvent(down)
+        assertEquals("ACTION_DOWN must immediately zero flip velocity", 0f, controller.fanPageSpring.velocity, 1e-4f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        assertEquals("Must not coast while finger is held down", posAtTouchDown, controller.fanPageSpring.value, 1e-4f)
+
+        // Lifting finger without dragging settles to nearest page and must NOT open Canvas
+        view.onTouchEvent(up)
+        settlePhysics(controller)
+        assertEquals("Braking tap must stay in FAN_SPREAD", SceneMode.FAN_SPREAD, controller.mode)
+        assertNull("Braking tap must not open Canvas", alignedPageId)
+        assertEquals(
+            "Must settle to nearest integer page after braking tap",
+            kotlin.math.round(posAtTouchDown).coerceIn(0f, 7f),
+            controller.fanPageSpring.value,
+            1e-3f
+        )
+
+        down.recycle()
+        up.recycle()
+    }
 }
