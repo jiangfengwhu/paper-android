@@ -165,6 +165,53 @@ object CoverBitmapFactory {
         }.getOrNull()
     }
 
+    internal fun calculateCoverInSampleSize(
+        srcWidth: Int,
+        srcHeight: Int,
+        reqWidth: Int,
+        reqHeight: Int
+    ): Int {
+        if (srcWidth <= 0 || srcHeight <= 0 || reqWidth <= 0 || reqHeight <= 0) return 1
+        var sampleSize = 1
+        val halfW = srcWidth / 2
+        val halfH = srcHeight / 2
+        while (halfW / sampleSize >= reqWidth && halfH / sampleSize >= reqHeight) {
+            sampleSize *= 2
+        }
+        // Guard against extreme aspect ratios (e.g. ultra-wide panoramas) causing memory spikes.
+        val maxAllowedDim = maxOf(reqWidth, reqHeight) * 4
+        val longest = maxOf(srcWidth, srcHeight)
+        while (longest / sampleSize > maxAllowedDim) {
+            sampleSize *= 2
+        }
+        return sampleSize.coerceAtLeast(1)
+    }
+
+    internal fun decodeDownsampledBitmapForSize(
+        file: File,
+        reqWidth: Int,
+        reqHeight: Int
+    ): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return@runCatching null
+            }
+            val sampleSize = calculateCoverInSampleSize(
+                srcWidth = bounds.outWidth,
+                srcHeight = bounds.outHeight,
+                reqWidth = reqWidth.coerceAtLeast(1),
+                reqHeight = reqHeight.coerceAtLeast(1)
+            )
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull()
+    }
+
     fun renderJournalCover(
         context: Context,
         journal: JournalEntity,
@@ -176,11 +223,19 @@ object CoverBitmapFactory {
         val w = width.toFloat()
         val h = height.toFloat()
 
+        val spineW = w * 0.095f
+        val panelLeft = spineW
+        val panelW = w - spineW
+
         val isCustomPhoto = journal.coverType == "CUSTOM_PHOTO"
         val customPhoto: Bitmap? = if (isCustomPhoto && journal.coverValue.isNotBlank()) {
             val file = File(journal.coverValue)
             if (file.exists() && file.isFile) {
-                runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+                decodeDownsampledBitmapForSize(
+                    file = file,
+                    reqWidth = panelW.toInt().coerceAtLeast(1),
+                    reqHeight = height.coerceAtLeast(1)
+                )
             } else {
                 null
             }
@@ -194,10 +249,6 @@ object CoverBitmapFactory {
             isCustomPhoto -> FALLBACK_CUSTOM_SPINE_COLOR
             else -> builtIn!!.spineColor.toArgb()
         }
-
-        val spineW = w * 0.095f
-        val panelLeft = spineW
-        val panelW = w - spineW
 
         // 1. Clean Matte Cloth Spine Strip with subtle cylindrical wrap highlight & tactile hinge groove
         val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = resolvedSpineColor }

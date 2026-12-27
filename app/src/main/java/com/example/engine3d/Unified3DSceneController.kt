@@ -105,7 +105,9 @@ class Unified3DSceneController(
         val dragCardVelY: Float,
         val isDraggingFan: Boolean,
         val isFastFlippingFan: Boolean = false,
-        val draggingJournalId: String? = null
+        val draggingJournalId: String? = null,
+        val settlingDragPageId: String? = null,
+        val settlingDragJournalId: String? = null
     )
 
     // Reusable matrices (GL thread)
@@ -136,6 +138,10 @@ class Unified3DSceneController(
         get() = draggingJournalId != null
     val isDraggingReorderItem: Boolean
         get() = draggingPageId != null || draggingJournalId != null
+    @Volatile var settlingDragPageId: String? = null
+        private set
+    @Volatile var settlingDragJournalId: String? = null
+        private set
     var dragCardWorldX: Float = 0f
         private set
     var dragCardWorldY: Float = 0f
@@ -888,6 +894,16 @@ class Unified3DSceneController(
 
             // 3D Grid drag-and-drop card lift spring, displaced card glide offsets, & edge auto-scroll
             keepAnimating = dragLiftSpring.step(dtSec) or keepAnimating
+            if (mode != SceneMode.SHELF) settlingDragJournalId = null
+            if (mode != SceneMode.GRID) settlingDragPageId = null
+            if (draggingJournalId == null && draggingPageId == null &&
+                (settlingDragJournalId != null || settlingDragPageId != null) &&
+                dragLiftSpring.target == 0f &&
+                dragLiftSpring.value < DRAG_SETTLE_CLEAR_THRESHOLD
+            ) {
+                settlingDragJournalId = null
+                settlingDragPageId = null
+            }
             val velDecay = exp(-14f * dtSec)
             dragCardVelX *= velDecay
             dragCardVelY *= velDecay
@@ -992,7 +1008,9 @@ class Unified3DSceneController(
                 dragCardVelY = dragCardVelY,
                 isDraggingFan = isDragging && isDraggingFan,
                 isFastFlippingFan = accordionFlipActive && abs(fanPageSpring.velocity) > 2.2f,
-                draggingJournalId = draggingJournalId
+                draggingJournalId = draggingJournalId,
+                settlingDragPageId = settlingDragPageId,
+                settlingDragJournalId = settlingDragJournalId
             )
         }
 
@@ -2145,6 +2163,8 @@ class Unified3DSceneController(
                     isDragging = false
                     draggingPageId = null
                     draggingJournalId = hit.id
+                    settlingDragPageId = null
+                    settlingDragJournalId = null
                     dragTargetIndex = hit.index
                     dragCardWorldX = slot.centerX
                     dragCardWorldY = slot.bottomY + slot.height * slot.scale * 0.5f
@@ -2166,6 +2186,8 @@ class Unified3DSceneController(
                     isDragging = false
                     draggingJournalId = null
                     draggingPageId = hit.id
+                    settlingDragPageId = null
+                    settlingDragJournalId = null
                     dragTargetIndex = hit.index
                     dragCardWorldX = slot.cx
                     dragCardWorldY = slot.cy
@@ -2340,9 +2362,17 @@ class Unified3DSceneController(
                 dragJournalId != null -> {
                     val finalIdx = journals.indexOfFirst { it.id == dragJournalId }
                         .coerceIn(0, (journals.size - 1).coerceAtLeast(0))
-                    val targetSlot = computeShelfSlot(finalIdx)
-                    // Seed offset so the dropped book glides smoothly from finger release point into its final slot!
-                    shelfReorderOffsetX[dragJournalId] = dragCardWorldX - targetSlot.centerX
+                    val keepSettling = dragLiftSpring.value >= DRAG_SETTLE_CLEAR_THRESHOLD
+                    if (keepSettling) {
+                        // Visual pose (X/Y/Z lift, scale, tilt, shadow) settles smoothly via dragLiftSpring -> 0.
+                        shelfReorderOffsetX.remove(dragJournalId)
+                        settlingDragJournalId = dragJournalId
+                        settlingDragPageId = null
+                    } else {
+                        val targetSlot = computeShelfSlot(finalIdx)
+                        shelfReorderOffsetX[dragJournalId] = dragCardWorldX - targetSlot.centerX
+                        settlingDragJournalId = null
+                    }
                     shelfScroll.target = finalIdx.toFloat()
                     lastHapticBookIndex = finalIdx
                     draggingJournalId = null
@@ -2355,10 +2385,19 @@ class Unified3DSceneController(
                 dragPageId != null -> {
                     val finalIdx = pages.indexOfFirst { it.id == dragPageId }
                         .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-                    val targetSlot = computeGridCardSlot(finalIdx)
-                    // Seed offset so the dropped card glides smoothly from finger release point into its final grid slot!
-                    gridReorderOffsetX[dragPageId] = dragCardWorldX - targetSlot.cx
-                    gridReorderOffsetY[dragPageId] = dragCardWorldY - targetSlot.cy
+                    val keepSettling = dragLiftSpring.value >= DRAG_SETTLE_CLEAR_THRESHOLD
+                    if (keepSettling) {
+                        // Visual pose (X/Y/Z lift, scale, tilt, shadow) settles smoothly via dragLiftSpring -> 0.
+                        gridReorderOffsetX.remove(dragPageId)
+                        gridReorderOffsetY.remove(dragPageId)
+                        settlingDragPageId = dragPageId
+                        settlingDragJournalId = null
+                    } else {
+                        val targetSlot = computeGridCardSlot(finalIdx)
+                        gridReorderOffsetX[dragPageId] = dragCardWorldX - targetSlot.cx
+                        gridReorderOffsetY[dragPageId] = dragCardWorldY - targetSlot.cy
+                        settlingDragPageId = null
+                    }
                     draggingPageId = null
                     dragTargetIndex = -1
                     dragEdgeScrollDir = 0f
@@ -2446,7 +2485,11 @@ class Unified3DSceneController(
                     val (_, _, spacing) = computeShelfMetrics()
                     val deltaBooks = -worldDx / spacing.coerceAtLeast(0.5f)
                     val maxIdx = (journals.size - 1).coerceAtLeast(0).toFloat()
-                    val next = (shelfScroll.value + deltaBooks).coerceIn(-0.35f, maxIdx + 0.35f)
+                    val next = applyShelfOverscrollDamping(
+                        cur = shelfScroll.value,
+                        delta = deltaBooks,
+                        maxIdx = maxIdx
+                    )
                     shelfScroll.snapTo(next)
                 }
                 SceneMode.GRID -> {
@@ -2514,8 +2557,14 @@ class Unified3DSceneController(
             when (mode) {
                 SceneMode.SHELF -> {
                     val (_, _, spacing) = computeShelfMetrics()
+                    val maxIdx = (journals.size - 1).coerceAtLeast(0).toFloat()
                     val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
-                    val bookVel = -worldVelX / spacing.coerceAtLeast(0.5f)
+                    var bookVel = -worldVelX / spacing.coerceAtLeast(0.5f)
+                    if ((shelfScroll.value < 0f && bookVel < 0f) ||
+                        (shelfScroll.value > maxIdx && bookVel > 0f)
+                    ) {
+                        bookVel *= 0.25f
+                    }
                     val projected = shelfScroll.value + bookVel * 0.18f
                     val snapped = projected.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
                     shelfScroll.velocity = bookVel
@@ -2939,6 +2988,9 @@ class Unified3DSceneController(
         const val FAN_SPINE_MID_RECESS_Z_RATIO: Float = 0.14f
         const val GRID_OVERSCROLL_LIMIT_RATIO: Float = 0.14f
         const val GRID_OVERSCROLL_BASE_RESISTANCE: Float = 0.35f
+        const val SHELF_MAX_OVERSCROLL: Float = 0.42f
+        const val SHELF_OVERSCROLL_BASE_RESISTANCE: Float = 0.45f
+        const val DRAG_SETTLE_CLEAR_THRESHOLD: Float = 0.01f
         const val FAN_SINGLE_FLICK_MIN_VEL: Float = 0.55f
         const val FAN_MULTI_PAGE_FLING_MIN_VEL: Float = 3.20f
         const val FAN_MULTI_PAGE_VEL_STEP: Float = 1.65f
@@ -2988,6 +3040,60 @@ class Unified3DSceneController(
                 (baseTarget - extraPages).coerceAtLeast(ceil(currentPos).toInt() - FAN_MAX_MULTI_PAGE_SPAN)
             }
             return rawTarget.coerceIn(0, maxIdx)
+        }
+
+        /**
+         * Applies progressive asymptotic rubber-band damping beyond `[0, maxIdx]` in `SHELF`,
+         * strictly monotonic with diminishing marginal displacement as overscroll grows and
+         * strictly bounded within `[-maxOverscroll, maxIdx + maxOverscroll]`.
+         */
+        internal fun applyShelfOverscrollDamping(
+            cur: Float,
+            delta: Float,
+            maxIdx: Float,
+            maxOverscroll: Float = SHELF_MAX_OVERSCROLL
+        ): Float {
+            val safeMaxIdx = maxIdx.coerceAtLeast(0f)
+            if (maxOverscroll <= 0f) {
+                return (cur + delta).coerceIn(0f, safeMaxIdx)
+            }
+            val minBound = -maxOverscroll
+            val maxBound = safeMaxIdx + maxOverscroll
+            if (delta == 0f) {
+                return cur.coerceIn(minBound, maxBound)
+            }
+            val k = SHELF_OVERSCROLL_BASE_RESISTANCE
+            val rawNext = cur + delta
+            return when {
+                // Pulling further left past first book
+                cur < 0f && delta < 0f -> {
+                    val over = (-cur).coerceIn(0f, maxOverscroll)
+                    val excess = -delta
+                    val nextOver = maxOverscroll - (maxOverscroll - over) * exp(-k * excess / maxOverscroll)
+                    (-nextOver).coerceIn(minBound, 0f)
+                }
+                // Pulling further right past last book
+                cur > safeMaxIdx && delta > 0f -> {
+                    val over = (cur - safeMaxIdx).coerceIn(0f, maxOverscroll)
+                    val excess = delta
+                    val nextOver = maxOverscroll - (maxOverscroll - over) * exp(-k * excess / maxOverscroll)
+                    (safeMaxIdx + nextOver).coerceIn(safeMaxIdx, maxBound)
+                }
+                // Crossing below 0 from inside [0, safeMaxIdx] (or overshooting from right)
+                rawNext < 0f -> {
+                    val excess = -rawNext
+                    val nextOver = maxOverscroll * (1f - exp(-k * excess / maxOverscroll))
+                    (-nextOver).coerceIn(minBound, 0f)
+                }
+                // Crossing above safeMaxIdx from inside [0, safeMaxIdx] (or overshooting from left)
+                rawNext > safeMaxIdx -> {
+                    val excess = rawNext - safeMaxIdx
+                    val nextOver = maxOverscroll * (1f - exp(-k * excess / maxOverscroll))
+                    (safeMaxIdx + nextOver).coerceIn(safeMaxIdx, maxBound)
+                }
+                // Inside valid shelf range or returning smoothly back toward [0, safeMaxIdx]
+                else -> rawNext.coerceIn(minBound, maxBound)
+            }
         }
 
         /**

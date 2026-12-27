@@ -671,7 +671,8 @@ class Paper3DTextureView(
         val journals = controller.journals
         if (journals.isEmpty()) return
         val openingId = snap.activeJournalId ?: controller.focusedJournal()?.id
-        val draggingJournalId = snap.draggingJournalId
+        val activeDraggingJournalId = snap.draggingJournalId
+        val draggingJournalId = activeDraggingJournalId ?: snap.settlingDragJournalId
         val dragLift = snap.dragLift
         val (visW, _) = controller.visibleWorldSizeAtZ0()
         val openingPage = resolveShelfOpeningPage(
@@ -1045,11 +1046,12 @@ class Paper3DTextureView(
                 tintR = 0.975f, tintG = 0.965f, tintB = 0.945f
             )
 
-            // 6. Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform (hidden while dragging)
-            val badgeAlpha = if (isDraggedBook || draggingJournalId != null) {
-                0f
-            } else {
-                bookAlpha * Math3D.smoothStep(0.48f, 0.92f, slot.focusAmount) * (1f - Math3D.smoothStep(0.0f, 0.10f, openP))
+            // 6. Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform (hidden while dragging, fades in smoothly on settle)
+            val baseBadgeAlpha = bookAlpha * Math3D.smoothStep(0.48f, 0.92f, slot.focusAmount) * (1f - Math3D.smoothStep(0.0f, 0.10f, openP))
+            val badgeAlpha = when {
+                activeDraggingJournalId != null -> 0f
+                isDraggedBook -> baseBadgeAlpha * (1f - dragLift).coerceIn(0f, 1f)
+                else -> baseBadgeAlpha
             }
             if (badgeAlpha > 0.02f && lodTextures.coverBadgeTex != 0) {
                 val badgeScale = Math3D.lerp(0.78f, 1.0f, Math3D.easeOutCubic(badgeAlpha))
@@ -1109,7 +1111,7 @@ class Paper3DTextureView(
         val (_, visH) = controller.visibleWorldSizeAtZ0()
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)
         val zoomId = snap.zoomingPageId
-        val dragId = snap.draggingPageId
+        val dragId = snap.draggingPageId ?: snap.settlingDragPageId
         val dragLift = snap.dragLift
         val zoomP = snap.canvasZoom
         val zoomEase = Math3D.easeOutCubic(zoomP)
@@ -1442,10 +1444,10 @@ class Paper3DTextureView(
 
                 if (zoomP < 0.85f) {
                     val wingShadowFade = if (item.deltaFromFocus == 0) 1f else Math3D.smoothStep(0.08f, 0.45f, item.gfEase)
-                    val cardShadowOffsetY = if (item.isDragCard) (-0.05f - 0.11f * dragLift) else -0.045f
+                    val cardShadowOffsetY = if (item.isDragCard) (-0.045f - 0.115f * dragLift) else -0.045f
                     val cardShadowZ = if (item.isDragCard) (item.cz - 0.22f * dragLift - 0.04f) else (item.cz - 0.04f)
-                    val cardShadowSoft = if (item.isDragCard) (0.20f + 0.10f * dragLift) else 0.19f
-                    val cardShadowAlpha = (if (item.isDragCard) 0.38f else 0.28f) * item.finalAlpha * (1f - zoomP) * wingShadowFade
+                    val cardShadowSoft = if (item.isDragCard) (0.19f + 0.11f * dragLift) else 0.19f
+                    val cardShadowAlpha = (if (item.isDragCard) Math3D.lerp(0.28f, 0.38f, dragLift) else 0.28f) * item.finalAlpha * (1f - zoomP) * wingShadowFade
                     drawSoftShadow(
                         cx = item.cx,
                         cy = item.cy + cardShadowOffsetY,

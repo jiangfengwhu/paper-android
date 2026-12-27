@@ -2,8 +2,11 @@ package com.example.ui
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
@@ -224,5 +227,198 @@ class Unified3DHudOverlaysTest {
         }
 
         composeRule.onNodeWithText("已选 2/4 页").assertIsDisplayed()
+    }
+
+    @Test
+    fun pagesHudOverlay_emptyJournalInFanAndGridShowsGuidanceCardAndCreatesFirstPage() {
+        val journal = sampleJournal()
+        var createdCalls = 0
+        var focusedCreatedPageId: String? = null
+        var currentMode = SceneMode.FAN_SPREAD
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = currentMode,
+                        focusedJournalIndex = 0,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = if (currentMode == SceneMode.GRID) 1f else 0f,
+                        canvasZoomProgress = 0f,
+                        isMultiSelectMode = false
+                    ),
+                    journal = journal,
+                    pages = emptyList(),
+                    allJournals = listOf(journal),
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { insertAfter, onCreated ->
+                        createdCalls++
+                        assertEquals(null, insertAfter)
+                        onCreated(samplePages(journal.id, count = 1).first())
+                    },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> },
+                    onFocusPageWhenAvailable = { focusedCreatedPageId = it }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("pages_empty_hint_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("pages_empty_create_first_page_button").assertIsDisplayed().performClick()
+        assertEquals(1, createdCalls)
+        assertEquals("j-1-p-0", focusedCreatedPageId)
+    }
+
+    @Test
+    fun pagesHudOverlay_emptyJournalInGridShowsGuidanceCardAndNonEmptyHidesIt() {
+        val journal = sampleJournal()
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.GRID,
+                        focusedJournalIndex = 0,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 1f,
+                        canvasZoomProgress = 0f,
+                        isMultiSelectMode = false
+                    ),
+                    journal = journal,
+                    pages = emptyList(),
+                    allJournals = listOf(journal),
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("pages_empty_hint_card").assertIsDisplayed()
+        composeRule.onNodeWithText("新建第一页").assertIsDisplayed()
+    }
+
+    @Test
+    fun pagesHudOverlay_nonEmptyJournalDoesNotShowEmptyGuidanceCard() {
+        val journal = sampleJournal()
+        val pages = samplePages(journal.id, count = 2)
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.FAN_SPREAD,
+                        focusedJournalIndex = 0,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 0f,
+                        canvasZoomProgress = 0f
+                    ),
+                    journal = journal,
+                    pages = pages,
+                    allJournals = listOf(journal),
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithTag("pages_empty_hint_card").fetchSemanticsNodes().size
+        )
     }
 }
