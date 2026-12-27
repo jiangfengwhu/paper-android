@@ -324,6 +324,11 @@ class InkPaperViewModel internal constructor(
     private val _toolState = MutableStateFlow(CanvasToolState())
     val toolState: StateFlow<CanvasToolState> = _toolState.asStateFlow()
 
+    @Volatile private var hasUserModifiedTool = false
+    @Volatile private var hasUserModifiedColor = false
+    @Volatile private var hasUserModifiedPaletteIndex = false
+    @Volatile private var hasUserModifiedEraserSoftness = false
+
     private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
     val snackbarEvent = _snackbarEvent.asSharedFlow()
 
@@ -473,6 +478,9 @@ class InkPaperViewModel internal constructor(
 
     init {
         viewModelScope.launch {
+            restorePersistedToolState()
+        }
+        viewModelScope.launch {
             for (command in pageWriteChannel) {
                 when (command) {
                     is PageWriteCommand.Save -> {
@@ -491,6 +499,18 @@ class InkPaperViewModel internal constructor(
                     attemptColdStartRestoreIfNeeded()
                 }
             }
+        }
+    }
+
+    internal suspend fun restorePersistedToolState() {
+        val persisted = runCatching { preferencesRepository.getPersistedToolState() }.getOrNull() ?: return
+        _toolState.update { current ->
+            current.copy(
+                activeTool = if (hasUserModifiedTool) current.activeTool else persisted.activeTool,
+                activeColorArgb = if (hasUserModifiedColor) current.activeColorArgb else persisted.activeColorArgb,
+                activePaletteIndex = if (hasUserModifiedPaletteIndex) current.activePaletteIndex else persisted.activePaletteIndex,
+                eraserSoftness = if (hasUserModifiedEraserSoftness) current.eraserSoftness else persisted.eraserSoftness
+            )
         }
     }
 
@@ -1501,27 +1521,45 @@ class InkPaperViewModel internal constructor(
 
     // Tool Tray & Color State
     fun selectTool(tool: BrushTool) {
+        hasUserModifiedTool = true
         _toolState.update { state ->
             val nextSelection = if (tool != BrushTool.CUT_LASSO) emptySet() else state.selectedLassoStrokeIds
             state.copy(activeTool = tool, selectedLassoStrokeIds = nextSelection)
         }
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setActiveTool(tool) }
+        }
     }
 
     fun toggleEraserSoftness() {
+        hasUserModifiedEraserSoftness = true
+        var nextSoftness = EraserSoftness.SOFT
         _toolState.update {
-            val next = if (it.eraserSoftness == EraserSoftness.SOFT) EraserSoftness.HARD else EraserSoftness.SOFT
-            it.copy(eraserSoftness = next)
+            nextSoftness = if (it.eraserSoftness == EraserSoftness.SOFT) EraserSoftness.HARD else EraserSoftness.SOFT
+            it.copy(eraserSoftness = nextSoftness)
+        }
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setEraserSoftness(nextSoftness) }
         }
     }
 
     fun selectColor(argb: Long) {
+        hasUserModifiedColor = true
         _toolState.update { it.copy(activeColorArgb = argb) }
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setActiveColorArgb(argb) }
+        }
     }
 
     fun selectPaletteGroup(index: Int) {
+        hasUserModifiedPaletteIndex = true
         val customPageCount = maxOf(1, settings.value.customPalettePages.size)
         val maxIndex = PaletteCatalog.curatedGroups.size + customPageCount - 1
-        _toolState.update { it.copy(activePaletteIndex = index.coerceIn(0, maxIndex)) }
+        val clamped = index.coerceIn(0, maxIndex)
+        _toolState.update { it.copy(activePaletteIndex = clamped) }
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setActivePaletteIndex(clamped) }
+        }
     }
 
     fun setTrayExpanded(expanded: Boolean) {
@@ -1605,7 +1643,9 @@ class InkPaperViewModel internal constructor(
     fun createCustomPalettePage() = viewModelScope.launch {
         val newCustomIndex = preferencesRepository.createCustomPalettePage()
         val targetPaletteIndex = PaletteCatalog.curatedGroups.size + newCustomIndex
+        hasUserModifiedPaletteIndex = true
         _toolState.update { it.copy(activePaletteIndex = targetPaletteIndex) }
+        runCatching { preferencesRepository.setActivePaletteIndex(targetPaletteIndex) }
         showSnackbar("已新建「自定义色卡 ${newCustomIndex + 1}」")
     }
 
@@ -1613,7 +1653,13 @@ class InkPaperViewModel internal constructor(
         val hadMultiple = settings.value.customPalettePages.size > 1
         val remainingCount = preferencesRepository.deleteCustomPalettePage(customPageIndex)
         val maxIndex = PaletteCatalog.curatedGroups.size + maxOf(1, remainingCount) - 1
-        _toolState.update { it.copy(activePaletteIndex = it.activePaletteIndex.coerceIn(0, maxIndex)) }
+        hasUserModifiedPaletteIndex = true
+        var clamped = 0
+        _toolState.update {
+            clamped = it.activePaletteIndex.coerceIn(0, maxIndex)
+            it.copy(activePaletteIndex = clamped)
+        }
+        runCatching { preferencesRepository.setActivePaletteIndex(clamped) }
         showSnackbar(if (hadMultiple) "已删除自定义色卡页" else "已清空「自定义色卡」")
     }
 

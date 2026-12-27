@@ -6,9 +6,13 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
+import com.example.data.model.BrushTool
+import com.example.data.model.EraserSoftness
+import com.example.data.model.PaletteCatalog
 import com.example.data.model.StylusPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -41,6 +45,20 @@ internal val DEFAULT_FAVORITE_COLORS: List<Long> = listOf(
 internal fun defaultCustomPalettePages(colors: List<Long>): List<List<Long>> {
     if (colors.isEmpty()) return listOf(emptyList())
     return colors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+}
+
+internal val DEFAULT_ACTIVE_COLOR_ARGB: Long = PaletteCatalog.curatedGroups[0].colors[0]
+
+data class PersistedToolState(
+    val activeTool: BrushTool = BrushTool.FOUNTAIN_PEN,
+    val activeColorArgb: Long = DEFAULT_ACTIVE_COLOR_ARGB,
+    val activePaletteIndex: Int = 0,
+    val eraserSoftness: EraserSoftness = EraserSoftness.SOFT
+)
+
+internal fun sanitizePersistedColorArgb(raw: Long?): Long {
+    if (raw == null) return DEFAULT_ACTIVE_COLOR_ARGB
+    return if (raw in 0x01000000L..0xFFFFFFFFL) raw else DEFAULT_ACTIVE_COLOR_ARGB
 }
 
 data class StudioSettings(
@@ -89,6 +107,10 @@ class PreferencesRepository(
         val JOURNAL_LAST_PAGES = stringPreferencesKey("journal_last_pages_v1")
         val INITIAL_SEED_COMPLETED = booleanPreferencesKey("initial_seed_completed_v1")
         val SHOWCASE_SEEDED = booleanPreferencesKey("showcase_journal_seeded_v1")
+        val ACTIVE_TOOL = stringPreferencesKey("active_tool_v1")
+        val ACTIVE_COLOR_ARGB = longPreferencesKey("active_color_argb_v1")
+        val ACTIVE_PALETTE_INDEX = intPreferencesKey("active_palette_index_v1")
+        val ERASER_SOFTNESS = stringPreferencesKey("eraser_softness_v1")
     }
 
     private fun decodeCustomPalettePages(raw: String): List<List<Long>> {
@@ -454,6 +476,76 @@ class PreferencesRepository(
     suspend fun markShowcaseJournalSeeded() {
         dataStore.edit { prefs ->
             prefs[Keys.SHOWCASE_SEEDED] = true
+        }
+    }
+
+    suspend fun getPersistedToolState(): PersistedToolState {
+        val prefs = dataStore.data.first()
+        val tool = prefs[Keys.ACTIVE_TOOL]?.let { raw ->
+            BrushTool.entries.firstOrNull { it.name == raw }
+        } ?: BrushTool.FOUNTAIN_PEN
+        val colorArgb = sanitizePersistedColorArgb(prefs[Keys.ACTIVE_COLOR_ARGB])
+        val customPageCount = maxOf(1, resolveCustomPalettePages(prefs).size)
+        val maxPaletteIndex = PaletteCatalog.curatedGroups.size + customPageCount - 1
+        val paletteIndex = (prefs[Keys.ACTIVE_PALETTE_INDEX] ?: 0).coerceIn(0, maxPaletteIndex)
+        val eraserSoftness = prefs[Keys.ERASER_SOFTNESS]?.let { raw ->
+            EraserSoftness.entries.firstOrNull { it.name == raw }
+        } ?: EraserSoftness.SOFT
+        return PersistedToolState(
+            activeTool = tool,
+            activeColorArgb = colorArgb,
+            activePaletteIndex = paletteIndex,
+            eraserSoftness = eraserSoftness
+        )
+    }
+
+    suspend fun setActiveTool(tool: BrushTool) {
+        dataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_TOOL] = tool.name
+        }
+    }
+
+    suspend fun setActiveColorArgb(argb: Long) {
+        val safeArgb = sanitizePersistedColorArgb(argb)
+        dataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_COLOR_ARGB] = safeArgb
+        }
+    }
+
+    suspend fun setActivePaletteIndex(index: Int) {
+        dataStore.edit { prefs ->
+            val customPageCount = maxOf(1, resolveCustomPalettePages(prefs).size)
+            val maxPaletteIndex = PaletteCatalog.curatedGroups.size + customPageCount - 1
+            prefs[Keys.ACTIVE_PALETTE_INDEX] = index.coerceIn(0, maxPaletteIndex)
+        }
+    }
+
+    suspend fun setEraserSoftness(softness: EraserSoftness) {
+        dataStore.edit { prefs ->
+            prefs[Keys.ERASER_SOFTNESS] = softness.name
+        }
+    }
+
+    internal suspend fun writeRawToolStateForTest(
+        toolName: String? = null,
+        colorArgb: Long? = null,
+        paletteIndex: Int? = null,
+        eraserSoftnessName: String? = null
+    ) {
+        dataStore.edit { prefs ->
+            if (toolName != null) prefs[Keys.ACTIVE_TOOL] = toolName else prefs.remove(Keys.ACTIVE_TOOL)
+            if (colorArgb != null) prefs[Keys.ACTIVE_COLOR_ARGB] = colorArgb else prefs.remove(Keys.ACTIVE_COLOR_ARGB)
+            if (paletteIndex != null) prefs[Keys.ACTIVE_PALETTE_INDEX] = paletteIndex else prefs.remove(Keys.ACTIVE_PALETTE_INDEX)
+            if (eraserSoftnessName != null) prefs[Keys.ERASER_SOFTNESS] = eraserSoftnessName else prefs.remove(Keys.ERASER_SOFTNESS)
+        }
+    }
+
+    internal suspend fun clearToolStateForTest() {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.ACTIVE_TOOL)
+            prefs.remove(Keys.ACTIVE_COLOR_ARGB)
+            prefs.remove(Keys.ACTIVE_PALETTE_INDEX)
+            prefs.remove(Keys.ERASER_SOFTNESS)
         }
     }
 }
