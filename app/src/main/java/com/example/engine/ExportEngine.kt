@@ -16,8 +16,10 @@ import com.example.R
 import com.example.data.local.PageEntity
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
+import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -112,39 +114,178 @@ object ExportEngine {
         for (note in notes) {
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
-            val typeface = resolveTypeface(context, noteFontStyle)
-            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = note.colorArgb.toInt()
-                textSize = note.fontSizeSp * scale
-                this.typeface = typeface
+            val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+            val baseTypeface = resolveTypeface(context, noteFontStyle)
+            val effectiveSizePx = PaperNoteFormatter.effectiveFontSizeSp(note.fontSizeSp, blockStyle) * scale
+            val isBold = PaperNoteFormatter.isBold(blockStyle)
+            val resolvedTypeface = if (isBold) {
+                Typeface.create(baseTypeface, Typeface.BOLD)
+            } else {
+                baseTypeface
             }
-            val maxTextW = (width * 0.76f).toInt().coerceAtLeast(100)
-            val layout = StaticLayout.Builder
-                .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(4f * scale, 1.15f)
-                .build()
 
             val x = note.x * width
             val y = note.y * height
             canvas.save()
             canvas.translate(x, y)
-            if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = note.backgroundTintArgb.toInt()
+
+            if (blockStyle == NoteBlockStyle.CHECKLIST) {
+                val items = PaperNoteFormatter.parseChecklistItems(note.text)
+                if (items.isEmpty()) {
+                    canvas.restore()
+                    continue
+                }
+                val circleRadius = (effectiveSizePx * 0.34f).coerceIn(5f * scale, 11f * scale)
+                val circleGap = circleRadius * 2.8f
+                val maxItemTextW = (width * 0.72f - circleGap).toInt().coerceAtLeast(80)
+                val rowSpacing = 6f * scale
+
+                val layouts = items.map { item ->
+                    val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = if (item.checked) {
+                            blendCheckedTextColor(note.colorArgb.toInt())
+                        } else {
+                            note.colorArgb.toInt()
+                        }
+                        textSize = effectiveSizePx
+                        typeface = resolvedTypeface
+                        if (item.checked) {
+                            flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
+                        }
+                    }
+                    val layout = StaticLayout.Builder
+                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(3f * scale, 1.12f)
+                        .build()
+                    item to layout
+                }
+
+                val maxLineW = layouts.maxOfOrNull { (_, layout) ->
+                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
+                } ?: 0f
+                val contentW = circleGap + maxLineW
+                val totalH = layouts.sumOf { (_, layout) -> layout.height.toDouble() }.toFloat() +
+                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
+
+                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = note.backgroundTintArgb.toInt()
+                        style = Paint.Style.FILL
+                    }
+                    val pad = 10f * scale
+                    canvas.drawRoundRect(
+                        RectF(-pad, -pad * 0.6f, contentW + pad, totalH + pad * 0.6f),
+                        10f * scale,
+                        10f * scale,
+                        bgPaint
+                    )
+                }
+
+                val uncheckedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(
+                        170,
+                        Color.red(note.colorArgb.toInt()),
+                        Color.green(note.colorArgb.toInt()),
+                        Color.blue(note.colorArgb.toInt())
+                    )
+                    style = Paint.Style.STROKE
+                    strokeWidth = (1.6f * scale).coerceAtLeast(1.2f)
+                }
+                val checkedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#C85D3E")
                     style = Paint.Style.FILL
                 }
-                val pad = 10f * scale
-                canvas.drawRoundRect(
-                    RectF(-pad, -pad * 0.6f, layout.width + pad, layout.height + pad * 0.6f),
-                    10f * scale,
-                    10f * scale,
-                    bgPaint
-                )
+                val checkMarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    style = Paint.Style.STROKE
+                    strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+
+                var cursorY = 0f
+                for ((item, layout) in layouts) {
+                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                    } else {
+                        effectiveSizePx * 0.5f
+                    })
+                    val cx = circleRadius + 1f * scale
+                    if (item.checked) {
+                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, checkedFillPaint)
+                        val r = circleRadius * 0.52f
+                        canvas.drawLine(
+                            cx - r * 0.85f,
+                            firstLineCenterY + r * 0.05f,
+                            cx - r * 0.15f,
+                            firstLineCenterY + r * 0.72f,
+                            checkMarkPaint
+                        )
+                        canvas.drawLine(
+                            cx - r * 0.15f,
+                            firstLineCenterY + r * 0.72f,
+                            cx + r * 0.90f,
+                            firstLineCenterY - r * 0.58f,
+                            checkMarkPaint
+                        )
+                    } else {
+                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, uncheckedRingPaint)
+                    }
+
+                    canvas.save()
+                    canvas.translate(circleGap, cursorY)
+                    layout.draw(canvas)
+                    canvas.restore()
+                    cursorY += layout.height + rowSpacing
+                }
+            } else {
+                val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = note.colorArgb.toInt()
+                    textSize = effectiveSizePx
+                    typeface = resolvedTypeface
+                    isFakeBoldText = isBold
+                    if (blockStyle == NoteBlockStyle.HEADING) {
+                        letterSpacing = -0.015f
+                    }
+                }
+                val maxTextW = (width * 0.76f).toInt().coerceAtLeast(100)
+                val layout = StaticLayout.Builder
+                    .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(4f * scale, if (blockStyle == NoteBlockStyle.HEADING) 1.08f else 1.15f)
+                    .build()
+
+                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = note.backgroundTintArgb.toInt()
+                        style = Paint.Style.FILL
+                    }
+                    val pad = 10f * scale
+                    val maxLineW = (0 until layout.lineCount)
+                        .maxOfOrNull { line -> layout.getLineWidth(line) }
+                        ?: layout.width.toFloat()
+                    canvas.drawRoundRect(
+                        RectF(-pad, -pad * 0.6f, maxLineW + pad, layout.height + pad * 0.6f),
+                        10f * scale,
+                        10f * scale,
+                        bgPaint
+                    )
+                }
+                layout.draw(canvas)
             }
-            layout.draw(canvas)
             canvas.restore()
         }
+    }
+
+    private fun blendCheckedTextColor(baseColor: Int): Int {
+        val alpha = (Color.alpha(baseColor) * 0.48f).toInt().coerceIn(96, 150)
+        return Color.argb(
+            alpha,
+            (Color.red(baseColor) * 0.55f + 130f * 0.45f).toInt().coerceIn(0, 255),
+            (Color.green(baseColor) * 0.55f + 126f * 0.45f).toInt().coerceIn(0, 255),
+            (Color.blue(baseColor) * 0.55f + 120f * 0.45f).toInt().coerceIn(0, 255)
+        )
     }
 
     private fun resolveTypeface(context: Context, style: NoteFontStyle): Typeface {

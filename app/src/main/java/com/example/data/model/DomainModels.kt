@@ -57,6 +57,100 @@ enum class NoteFontStyle(val label: String) {
     MONO("等宽手打")
 }
 
+enum class NoteBlockStyle(val label: String) {
+    BODY("正文"),
+    HEADING("标题"),
+    CHECKLIST("清单")
+}
+
+data class ChecklistLineItem(
+    val lineIndex: Int,
+    val text: String,
+    val checked: Boolean
+)
+
+/**
+ * Shared Paper 3.0 text note formatting & checklist helper guaranteeing 1:1 WYSIWYG parity
+ * across 2D Canvas, 3D book offscreen textures, and ExportEngine PNG/JPG/PDF rendering.
+ */
+object PaperNoteFormatter {
+    private val checkedPrefixRegex = Regex("^\\s*(?:[-*•]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
+    private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•]\\s*)?\\[\\s?\\]\\s*(.*)$")
+
+    fun resolveBlockStyle(raw: String?): NoteBlockStyle {
+        return NoteBlockStyle.entries.firstOrNull { it.name == raw } ?: NoteBlockStyle.BODY
+    }
+
+    fun effectiveFontSizeSp(baseFontSizeSp: Float, blockStyle: NoteBlockStyle): Float {
+        return when (blockStyle) {
+            NoteBlockStyle.HEADING -> (baseFontSizeSp * 1.38f).coerceIn(26f, 48f)
+            NoteBlockStyle.BODY, NoteBlockStyle.CHECKLIST -> baseFontSizeSp.coerceIn(12f, 40f)
+        }
+    }
+
+    fun isBold(blockStyle: NoteBlockStyle): Boolean = blockStyle == NoteBlockStyle.HEADING
+
+    fun parseChecklistItems(text: String): List<ChecklistLineItem> {
+        if (text.isBlank()) return emptyList()
+        val lines = text.split("\n")
+        val items = mutableListOf<ChecklistLineItem>()
+        lines.forEachIndexed { idx, rawLine ->
+            if (rawLine.isBlank()) return@forEachIndexed
+            val checkedMatch = checkedPrefixRegex.matchEntire(rawLine)
+            if (checkedMatch != null) {
+                items.add(ChecklistLineItem(idx, checkedMatch.groupValues[1], checked = true))
+                return@forEachIndexed
+            }
+            val uncheckedMatch = uncheckedPrefixRegex.matchEntire(rawLine)
+            if (uncheckedMatch != null) {
+                items.add(ChecklistLineItem(idx, uncheckedMatch.groupValues[1], checked = false))
+                return@forEachIndexed
+            }
+            items.add(ChecklistLineItem(idx, rawLine.trim(), checked = false))
+        }
+        return items
+    }
+
+    fun toggleChecklistItem(text: String, targetLineIndex: Int): String {
+        val lines = text.split("\n").toMutableList()
+        if (targetLineIndex !in lines.indices) return text
+        val line = lines[targetLineIndex]
+        val checkedMatch = checkedPrefixRegex.matchEntire(line)
+        if (checkedMatch != null) {
+            lines[targetLineIndex] = "- [ ] ${checkedMatch.groupValues[1]}"
+            return lines.joinToString("\n")
+        }
+        val uncheckedMatch = uncheckedPrefixRegex.matchEntire(line)
+        if (uncheckedMatch != null) {
+            lines[targetLineIndex] = "- [x] ${uncheckedMatch.groupValues[1]}"
+            return lines.joinToString("\n")
+        }
+        lines[targetLineIndex] = "- [x] ${line.trim()}"
+        return lines.joinToString("\n")
+    }
+
+    fun convertTextForBlockStyle(text: String, targetStyle: NoteBlockStyle): String {
+        if (text.isBlank()) return text
+        val lines = text.split("\n")
+        return when (targetStyle) {
+            NoteBlockStyle.CHECKLIST -> lines.joinToString("\n") { line ->
+                if (line.isBlank()) {
+                    line
+                } else if (checkedPrefixRegex.matches(line) || uncheckedPrefixRegex.matches(line)) {
+                    line
+                } else {
+                    "- [ ] ${line.trim()}"
+                }
+            }
+            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> lines.joinToString("\n") { line ->
+                checkedPrefixRegex.matchEntire(line)?.groupValues?.get(1)
+                    ?: uncheckedPrefixRegex.matchEntire(line)?.groupValues?.get(1)
+                    ?: line
+            }
+        }
+    }
+}
+
 @JsonClass(generateAdapter = true)
 data class StrokePoint(
     val x: Float,
@@ -100,7 +194,8 @@ data class CanvasTextNote(
     val colorArgb: Long = 0xFF1F1C19L,
     val fontStyle: String = NoteFontStyle.HANDWRITING.name,
     val fontSizeSp: Float = 22f,
-    val backgroundTintArgb: Long = 0x00000000L
+    val backgroundTintArgb: Long = 0x00000000L,
+    val blockStyle: String = NoteBlockStyle.BODY.name
 )
 
 @JsonClass(generateAdapter = true)

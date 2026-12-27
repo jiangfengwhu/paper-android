@@ -20,8 +20,10 @@ import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.EraserSoftness
+import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
+import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
@@ -1015,38 +1017,63 @@ class InkPaperViewModel internal constructor(
         fontStyle: NoteFontStyle,
         colorArgb: Long,
         fontSizeSp: Float,
-        backgroundTintArgb: Long
+        backgroundTintArgb: Long,
+        blockStyle: NoteBlockStyle = NoteBlockStyle.BODY
     ) {
         if (text.isBlank()) {
             if (existingId != null) deleteTextNote(existingId)
             return
         }
+        val normalizedText = PaperNoteFormatter.convertTextForBlockStyle(text, blockStyle)
         val current = _livePageContent.value
         val updatedNotes = if (existingId == null) {
             current.notes + CanvasTextNote(
                 id = "nt_${UUID.randomUUID()}",
-                text = text,
+                text = normalizedText,
                 x = 0.16f,
                 y = 0.28f,
                 colorArgb = colorArgb,
                 fontStyle = fontStyle.name,
                 fontSizeSp = fontSizeSp,
-                backgroundTintArgb = backgroundTintArgb
+                backgroundTintArgb = backgroundTintArgb,
+                blockStyle = blockStyle.name
             )
         } else {
             current.notes.map {
                 if (it.id == existingId) {
                     it.copy(
-                        text = text,
+                        text = normalizedText,
                         fontStyle = fontStyle.name,
                         colorArgb = colorArgb,
                         fontSizeSp = fontSizeSp,
-                        backgroundTintArgb = backgroundTintArgb
+                        backgroundTintArgb = backgroundTintArgb,
+                        blockStyle = blockStyle.name
                     )
                 } else it
             }
         }
         commitContentMutation(current.copy(notes = updatedNotes))
+    }
+
+    fun toggleChecklistNoteItem(noteId: String, lineIndex: Int) {
+        val current = _livePageContent.value
+        var changed = false
+        val updatedNotes = current.notes.map { note ->
+            if (note.id == noteId) {
+                val toggled = PaperNoteFormatter.toggleChecklistItem(note.text, lineIndex)
+                if (toggled != note.text) {
+                    changed = true
+                    note.copy(text = toggled, blockStyle = NoteBlockStyle.CHECKLIST.name)
+                } else {
+                    note
+                }
+            } else {
+                note
+            }
+        }
+        if (changed) {
+            commitContentMutation(current.copy(notes = updatedNotes))
+        }
     }
 
     fun moveTextNote(noteId: String, newX: Float, newY: Float) {
