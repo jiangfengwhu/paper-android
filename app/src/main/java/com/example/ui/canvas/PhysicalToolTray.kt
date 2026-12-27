@@ -1795,19 +1795,38 @@ private fun PaperInstrumentItem(
 ) {
     val haptic = LocalHapticFeedback.current
     val verticalOffset by animateDpAsState(
-        targetValue = if (isSelected) 0.dp else 16.dp,
-        animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (isSelected) (-1).dp else 16.dp,
+        animationSpec = spring(dampingRatio = 0.56f, stiffness = Spring.StiffnessMediumLow),
         label = "instrumentRise"
     )
+    val itemScale by animateFloatAsState(
+        targetValue = if (isSelected) 1.04f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.60f, stiffness = Spring.StiffnessMediumLow),
+        label = "instrumentScale"
+    )
     val shadowAlpha by animateFloatAsState(
-        targetValue = if (isSelected) 0.44f else 0.16f,
+        targetValue = if (isSelected) 0.52f else 0.18f,
         animationSpec = spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMediumLow),
         label = "instrumentShadowAlpha"
     )
     val shadowShift by animateFloatAsState(
-        targetValue = if (isSelected) 5.5f else 2.5f,
+        targetValue = if (isSelected) 6.5f else 2.5f,
         animationSpec = spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMediumLow),
         label = "instrumentShadowShift"
+    )
+
+    // Pre-computed luminance-aware ink highlight/shade for live dipped nibs & bands
+    val inkLight = Color(
+        red = (inkColor.red + (1f - inkColor.red) * 0.34f).coerceIn(0f, 1f),
+        green = (inkColor.green + (1f - inkColor.green) * 0.34f).coerceIn(0f, 1f),
+        blue = (inkColor.blue + (1f - inkColor.blue) * 0.34f).coerceIn(0f, 1f),
+        alpha = 1f
+    )
+    val inkDeep = Color(
+        red = (inkColor.red * 0.62f).coerceIn(0f, 1f),
+        green = (inkColor.green * 0.62f).coerceIn(0f, 1f),
+        blue = (inkColor.blue * 0.62f).coerceIn(0f, 1f),
+        alpha = 1f
     )
 
     Box(
@@ -1828,210 +1847,385 @@ private fun PaperInstrumentItem(
                 .width(38.dp)
                 .height(72.dp)
                 .offset(y = verticalOffset)
+                .graphicsLayer {
+                    scaleX = itemScale
+                    scaleY = itemScale
+                }
         ) {
             val w = size.width
             val h = size.height
             val cx = w * 0.5f
 
-            // Soft layered elevation shadow cast onto the dark matte tray
+            // Multi-layered soft ambient & directional contact shadow cast onto the matte charcoal tray
             drawOval(
-                color = Color.Black.copy(alpha = shadowAlpha * 0.55f),
-                topLeft = Offset(cx - w * 0.30f + shadowShift, h * 0.18f),
-                size = Size(w * 0.62f, h * 0.86f)
+                color = Color.Black.copy(alpha = shadowAlpha * 0.35f),
+                topLeft = Offset(cx - w * 0.34f + shadowShift * 1.15f, h * 0.16f),
+                size = Size(w * 0.70f, h * 0.90f)
+            )
+            drawOval(
+                color = Color.Black.copy(alpha = shadowAlpha * 0.65f),
+                topLeft = Offset(cx - w * 0.27f + shadowShift * 0.85f, h * 0.20f),
+                size = Size(w * 0.58f, h * 0.84f)
             )
             drawOval(
                 color = Color.Black.copy(alpha = shadowAlpha),
-                topLeft = Offset(cx - w * 0.24f + shadowShift * 0.7f, h * 0.22f),
-                size = Size(w * 0.52f, h * 0.80f)
+                topLeft = Offset(cx - w * 0.21f + shadowShift * 0.45f, h * 0.25f),
+                size = Size(w * 0.46f, h * 0.76f)
             )
 
             when (tool) {
                 BrushTool.FOUNTAIN_PEN -> {
+                    // Sculpted iridium steel nib with cylindrical specular reflection
                     val nib = Path().apply {
-                        moveTo(cx, 2f)
-                        cubicTo(cx + w * 0.10f, h * 0.14f, cx + w * 0.24f, h * 0.28f, cx + w * 0.22f, h * 0.40f)
+                        moveTo(cx, 1.5f)
+                        cubicTo(cx + w * 0.10f, h * 0.13f, cx + w * 0.25f, h * 0.27f, cx + w * 0.22f, h * 0.40f)
                         lineTo(cx + w * 0.14f, h * 0.46f)
                         lineTo(cx - w * 0.14f, h * 0.46f)
                         lineTo(cx - w * 0.22f, h * 0.40f)
-                        cubicTo(cx - w * 0.24f, h * 0.28f, cx - w * 0.10f, h * 0.14f, cx, 2f)
+                        cubicTo(cx - w * 0.25f, h * 0.27f, cx - w * 0.10f, h * 0.13f, cx, 1.5f)
                         close()
                     }
                     drawPath(
                         nib,
                         Brush.horizontalGradient(
-                            0.0f to Color(0xFFB3B6BE),
-                            0.38f to Color(0xFFF3F4F7),
-                            0.70f to Color(0xFFC5C8D0),
-                            1.0f to Color(0xFF838791)
+                            0.0f to Color(0xFF9EA2AC),
+                            0.28f to Color(0xFFE7E9F0),
+                            0.46f to Color(0xFFFFFFFF),
+                            0.72f to Color(0xFFB8BCC6),
+                            1.0f to Color(0xFF727680)
                         )
                     )
-                    drawLine(Color(0xFF1F2024), Offset(cx, 3f), Offset(cx, h * 0.25f), strokeWidth = 1.4f)
-                    drawCircle(Color(0xFF1F2024), radius = 2.2f, center = Offset(cx, h * 0.26f))
-                    drawRect(
-                        Brush.horizontalGradient(listOf(Color(0xFF8D909A), Color(0xFFE7E9EF), Color(0xFF6B6E78))),
-                        Offset(cx - w * 0.23f, h * 0.45f),
-                        Size(w * 0.46f, 4.5f)
+                    // Subtle engraved shoulder lines on nib wings
+                    drawLine(Color(0x5542454E), Offset(cx - w * 0.14f, h * 0.34f), Offset(cx - w * 0.06f, h * 0.20f), strokeWidth = 1f)
+                    drawLine(Color(0x5542454E), Offset(cx + w * 0.14f, h * 0.34f), Offset(cx + w * 0.06f, h * 0.20f), strokeWidth = 1f)
+                    // Real-time dipped wet ink glistening at the very tip of the nib
+                    val inkTip = Path().apply {
+                        moveTo(cx, 1.5f)
+                        cubicTo(cx + w * 0.06f, h * 0.08f, cx + w * 0.10f, h * 0.14f, cx + w * 0.09f, h * 0.17f)
+                        lineTo(cx - w * 0.09f, h * 0.17f)
+                        cubicTo(cx - w * 0.10f, h * 0.14f, cx - w * 0.06f, h * 0.08f, cx, 1.5f)
+                        close()
+                    }
+                    drawPath(
+                        inkTip,
+                        Brush.verticalGradient(
+                            0.0f to inkLight,
+                            0.45f to inkColor,
+                            1.0f to inkDeep
+                        )
                     )
+                    // Ink slit & breather hole
+                    drawLine(Color(0xFF1A1B1F), Offset(cx, 3f), Offset(cx, h * 0.26f), strokeWidth = 1.3f)
+                    drawCircle(inkDeep, radius = 2.5f, center = Offset(cx, h * 0.27f))
+                    drawCircle(Color(0xFF1A1B1F), radius = 1.7f, center = Offset(cx, h * 0.27f))
+                    // Brushed metallic double-bevel collar ring
+                    drawRect(
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xFF7A7E88),
+                            0.32f to Color(0xFFF4F6FA),
+                            0.65f to Color(0xFFAEB2BC),
+                            1.0f to Color(0xFF5A5D66)
+                        ),
+                        Offset(cx - w * 0.24f, h * 0.445f),
+                        Size(w * 0.48f, 5.5f)
+                    )
+                    drawLine(Color(0x66000000), Offset(cx - w * 0.24f, h * 0.445f + 5.5f), Offset(cx + w * 0.24f, h * 0.445f + 5.5f), strokeWidth = 1f)
+                    // Cylindrical satin-lacquer barrel
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            0.0f to Color(0xFF2D2E34),
-                            0.34f to Color(0xFF5A5C66),
-                            0.72f to Color(0xFF33353C),
-                            1.0f to Color(0xFF1B1C20)
+                            0.0f to Color(0xFF26272D),
+                            0.26f to Color(0xFF565964),
+                            0.42f to Color(0xFF6A6D7A),
+                            0.74f to Color(0xFF2F3138),
+                            1.0f to Color(0xFF17181C)
                         ),
-                        topLeft = Offset(cx - w * 0.26f, h * 0.49f),
-                        size = Size(w * 0.52f, h * 0.65f),
+                        topLeft = Offset(cx - w * 0.26f, h * 0.50f),
+                        size = Size(w * 0.52f, h * 0.64f),
                         cornerRadius = CornerRadius(4f, 4f)
                     )
-                    drawRect(inkColor, Offset(cx - w * 0.26f, h * 0.60f), Size(w * 0.52f, 6f))
+                    // Curved cylindrical live ink-color band with metallic trim hairlines
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to inkDeep,
+                            0.34f to inkLight,
+                            0.68f to inkColor,
+                            1.0f to inkDeep
+                        ),
+                        topLeft = Offset(cx - w * 0.26f, h * 0.60f),
+                        size = Size(w * 0.52f, 7f)
+                    )
+                    drawLine(Color(0x88E5E7EE), Offset(cx - w * 0.26f, h * 0.60f), Offset(cx + w * 0.26f, h * 0.60f), strokeWidth = 1f)
+                    drawLine(Color(0x88E5E7EE), Offset(cx - w * 0.26f, h * 0.60f + 7f), Offset(cx + w * 0.26f, h * 0.60f + 7f), strokeWidth = 1f)
                 }
 
                 BrushTool.PENCIL -> {
+                    // Turned warm cedar wood cone with cylindrical light falloff
                     val wood = Path().apply {
-                        moveTo(cx, 4f)
-                        lineTo(cx + w * 0.22f, h * 0.36f)
-                        lineTo(cx - w * 0.22f, h * 0.36f)
+                        moveTo(cx, 3.5f)
+                        lineTo(cx + w * 0.23f, h * 0.37f)
+                        lineTo(cx - w * 0.23f, h * 0.37f)
                         close()
                     }
                     drawPath(
                         wood,
-                        Brush.horizontalGradient(listOf(Color(0xFFD5B186), Color(0xFFF3DEC6), Color(0xFFC0966B)))
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xFFC59B6D),
+                            0.32f to Color(0xFFF7E5CE),
+                            0.68f to Color(0xFFDAB488),
+                            1.0f to Color(0xFFA77D52)
+                        )
                     )
+                    // Sharp live-colored graphite lead tip with specular micro-glint
                     val lead = Path().apply {
-                        moveTo(cx, 4f)
-                        lineTo(cx + w * 0.08f, h * 0.16f)
-                        lineTo(cx - w * 0.08f, h * 0.16f)
+                        moveTo(cx, 3.5f)
+                        lineTo(cx + w * 0.088f, h * 0.165f)
+                        lineTo(cx - w * 0.088f, h * 0.165f)
                         close()
                     }
-                    drawPath(lead, inkColor)
-                    val bodyTop = h * 0.35f
-                    drawRect(Color(0xFF7B7772), Offset(cx - w * 0.22f, bodyTop), Size(w * 0.15f, h * 0.75f))
-                    drawRect(Color(0xFF97928B), Offset(cx - w * 0.07f, bodyTop), Size(w * 0.14f, h * 0.75f))
-                    drawRect(Color(0xFF5D5954), Offset(cx + w * 0.07f, bodyTop), Size(w * 0.15f, h * 0.75f))
-                    drawRect(inkColor.copy(alpha = 0.90f), Offset(cx - w * 0.22f, h * 0.72f), Size(w * 0.44f, 5f))
+                    drawPath(
+                        lead,
+                        Brush.horizontalGradient(
+                            0.0f to inkDeep,
+                            0.36f to inkLight,
+                            0.72f to inkColor,
+                            1.0f to inkDeep
+                        )
+                    )
+                    drawLine(
+                        Color.White.copy(alpha = 0.45f),
+                        Offset(cx - w * 0.018f, 6.5f),
+                        Offset(cx - w * 0.042f, h * 0.145f),
+                        strokeWidth = 1.1f,
+                        cap = StrokeCap.Round
+                    )
+                    // 3-facet hexagonal lacquered barrel with scalloped wood junction & crisp facet ridges
+                    val bodyTop = h * 0.36f
+                    drawRect(Color(0xFF7D7872), Offset(cx - w * 0.23f, bodyTop), Size(w * 0.15f, h * 0.74f))
+                    drawRect(Color(0xFFA29C94), Offset(cx - w * 0.08f, bodyTop - 1.5f), Size(w * 0.16f, h * 0.755f))
+                    drawRect(Color(0xFF595550), Offset(cx + w * 0.08f, bodyTop), Size(w * 0.15f, h * 0.74f))
+                    // Subtle vertical specular bevel highlights between hexagonal facets
+                    drawLine(Color(0x55FFFFFF), Offset(cx - w * 0.08f, bodyTop), Offset(cx - w * 0.08f, h * 1.05f), strokeWidth = 1f)
+                    drawLine(Color(0x38000000), Offset(cx + w * 0.08f, bodyTop), Offset(cx + w * 0.08f, h * 1.05f), strokeWidth = 1f)
+                    // Cylindrical live ink band + gold foil stamp line
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to inkDeep,
+                            0.36f to inkLight,
+                            0.72f to inkColor,
+                            1.0f to inkDeep
+                        ),
+                        topLeft = Offset(cx - w * 0.23f, h * 0.70f),
+                        size = Size(w * 0.46f, 6.5f)
+                    )
+                    drawLine(Color(0x99E5C98B), Offset(cx - w * 0.23f, h * 0.70f), Offset(cx + w * 0.23f, h * 0.70f), strokeWidth = 1f)
                 }
 
                 BrushTool.MARKER -> {
+                    // Architectural 35° angled chisel felt nib saturated with live inkColor
                     val nib = Path().apply {
                         moveTo(cx - w * 0.17f, 12f)
-                        lineTo(cx + w * 0.17f, 4f)
+                        lineTo(cx + w * 0.17f, 3.5f)
                         lineTo(cx + w * 0.18f, h * 0.26f)
                         lineTo(cx - w * 0.18f, h * 0.26f)
                         close()
                     }
-                    drawPath(nib, inkColor)
-                    drawLine(Color.Black.copy(alpha = 0.22f), Offset(cx - w * 0.17f, 12f), Offset(cx + w * 0.17f, 4f), strokeWidth = 2f)
+                    drawPath(
+                        nib,
+                        Brush.horizontalGradient(
+                            0.0f to inkDeep,
+                            0.34f to inkLight,
+                            0.70f to inkColor,
+                            1.0f to inkDeep
+                        )
+                    )
+                    // Crisp top bevel edge highlight along chisel slope
+                    drawLine(inkLight.copy(alpha = 0.85f), Offset(cx - w * 0.16f, 12f), Offset(cx + w * 0.16f, 4f), strokeWidth = 1.6f)
+                    drawLine(Color.Black.copy(alpha = 0.22f), Offset(cx - w * 0.17f, 13.5f), Offset(cx + w * 0.17f, 5.5f), strokeWidth = 1.2f)
+                    // Stepped satin collar
                     val collar = Path().apply {
                         moveTo(cx - w * 0.20f, h * 0.26f)
                         lineTo(cx + w * 0.20f, h * 0.26f)
-                        lineTo(cx + w * 0.28f, h * 0.40f)
-                        lineTo(cx - w * 0.28f, h * 0.40f)
+                        lineTo(cx + w * 0.29f, h * 0.40f)
+                        lineTo(cx - w * 0.29f, h * 0.40f)
                         close()
                     }
-                    drawPath(collar, Brush.horizontalGradient(listOf(Color(0xFFC5C2BC), Color(0xFFECEAE5), Color(0xFFAEABA4))))
+                    drawPath(
+                        collar,
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xFFB5B2AC),
+                            0.34f to Color(0xFFF6F5F1),
+                            0.70f to Color(0xFFD6D3CC),
+                            1.0f to Color(0xFF98958F)
+                        )
+                    )
+                    drawLine(Color(0x40000000), Offset(cx - w * 0.29f, h * 0.40f), Offset(cx + w * 0.29f, h * 0.40f), strokeWidth = 1.2f)
+                    // Cylindrical glossy warm-white studio marker barrel
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            0.0f to Color(0xFFD5D2CB),
-                            0.32f to Color(0xFFFCFBFA),
-                            0.72f to Color(0xFFE7E4DC),
-                            1.0f to Color(0xFFC2BFB7)
+                            0.0f to Color(0xFFC8C5BE),
+                            0.28f to Color(0xFFFFFFFF),
+                            0.55f to Color(0xFFF0EDE7),
+                            0.82f to Color(0xFFD2CFC8),
+                            1.0f to Color(0xFFB0ADA6)
                         ),
-                        topLeft = Offset(cx - w * 0.30f, h * 0.39f),
+                        topLeft = Offset(cx - w * 0.30f, h * 0.40f),
                         size = Size(w * 0.60f, h * 0.72f),
                         cornerRadius = CornerRadius(5f, 5f)
                     )
-                    drawRect(inkColor, Offset(cx - w * 0.30f, h * 0.52f), Size(w * 0.60f, 10f))
+                    // Cylindrical live ink wrap band with glossy highlight
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to inkDeep,
+                            0.30f to inkLight,
+                            0.65f to inkColor,
+                            1.0f to inkDeep
+                        ),
+                        topLeft = Offset(cx - w * 0.30f, h * 0.51f),
+                        size = Size(w * 0.60f, 11f)
+                    )
+                    drawLine(Color(0x55FFFFFF), Offset(cx - w * 0.14f, h * 0.43f), Offset(cx - w * 0.14f, h * 1.02f), strokeWidth = 1.6f)
                 }
 
                 BrushTool.WATERCOLOR -> {
+                    // Sculpted kolinsky sable teardrop tuft richly dipped in live inkColor
                     val bristle = Path().apply {
                         moveTo(cx, 1f)
-                        cubicTo(cx + w * 0.26f, h * 0.15f, cx + w * 0.24f, h * 0.33f, cx + w * 0.17f, h * 0.41f)
-                        lineTo(cx - w * 0.17f, h * 0.41f)
-                        cubicTo(cx - w * 0.24f, h * 0.33f, cx - w * 0.26f, h * 0.15f, cx, 1f)
+                        cubicTo(cx + w * 0.27f, h * 0.15f, cx + w * 0.24f, h * 0.33f, cx + w * 0.18f, h * 0.41f)
+                        lineTo(cx - w * 0.18f, h * 0.41f)
+                        cubicTo(cx - w * 0.24f, h * 0.33f, cx - w * 0.27f, h * 0.15f, cx, 1f)
                         close()
                     }
                     drawPath(
                         bristle,
                         Brush.verticalGradient(
-                            0.0f to inkColor,
-                            0.55f to inkColor.copy(alpha = 0.86f),
-                            1.0f to Color(0xFF3E3128)
+                            0.0f to inkLight,
+                            0.36f to inkColor,
+                            0.74f to inkDeep,
+                            1.0f to Color(0xFF3A2C23)
                         )
                     )
+                    // Wet glistening specular highlight & delicate bristle strands
                     drawLine(
-                        Color.White.copy(alpha = 0.38f),
-                        Offset(cx - w * 0.06f, h * 0.10f),
-                        Offset(cx - w * 0.09f, h * 0.28f),
-                        strokeWidth = 2f,
+                        Color.White.copy(alpha = 0.46f),
+                        Offset(cx - w * 0.055f, h * 0.09f),
+                        Offset(cx - w * 0.095f, h * 0.27f),
+                        strokeWidth = 2.0f,
                         cap = StrokeCap.Round
                     )
+                    drawLine(
+                        Color.Black.copy(alpha = 0.22f),
+                        Offset(cx + w * 0.05f, h * 0.16f),
+                        Offset(cx + w * 0.08f, h * 0.36f),
+                        strokeWidth = 1.1f,
+                        cap = StrokeCap.Round
+                    )
+                    // Brushed silver ferrule with embossed double crimp grooves
                     drawRect(
                         Brush.horizontalGradient(
-                            0.0f to Color(0xFF9C9993),
-                            0.35f to Color(0xFFF5F4F0),
-                            0.65f to Color(0xFFC9C6C0),
-                            1.0f to Color(0xFF7D7A74)
+                            0.0f to Color(0xFF8C8983),
+                            0.30f to Color(0xFFFAF9F6),
+                            0.62f to Color(0xFFC2BFB9),
+                            1.0f to Color(0xFF6B6862)
                         ),
                         Offset(cx - w * 0.20f, h * 0.40f),
                         Size(w * 0.40f, h * 0.19f)
                     )
+                    drawLine(Color(0x55000000), Offset(cx - w * 0.20f, h * 0.46f), Offset(cx + w * 0.20f, h * 0.46f), strokeWidth = 1.2f)
+                    drawLine(Color(0x55000000), Offset(cx - w * 0.20f, h * 0.53f), Offset(cx + w * 0.20f, h * 0.53f), strokeWidth = 1.2f)
+                    // Lacquered walnut handle with cylindrical highlight & ink accent ring
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            0.0f to Color(0xFF4D3B30),
-                            0.35f to Color(0xFF7D604E),
-                            1.0f to Color(0xFF362820)
+                            0.0f to Color(0xFF423127),
+                            0.30f to Color(0xFF896854),
+                            0.64f to Color(0xFF5C4436),
+                            1.0f to Color(0xFF2D211A)
                         ),
                         topLeft = Offset(cx - w * 0.22f, h * 0.59f),
-                        size = Size(w * 0.44f, h * 0.52f),
+                        size = Size(w * 0.44f, h * 0.53f),
                         cornerRadius = CornerRadius(4f, 4f)
                     )
+                    drawRect(inkColor.copy(alpha = 0.92f), Offset(cx - w * 0.22f, h * 0.67f), Size(w * 0.44f, 4.5f))
                 }
 
                 BrushTool.FILL -> {
+                    // Plush paint-soaked roller cylinder dipped in live inkColor with curved top-to-bottom shading
                     drawRoundRect(
-                        brush = Brush.horizontalGradient(
-                            0.0f to inkColor.copy(alpha = 0.85f),
-                            0.35f to inkColor,
-                            1.0f to inkColor.copy(alpha = 0.75f)
+                        brush = Brush.verticalGradient(
+                            0.0f to inkLight,
+                            0.38f to inkColor,
+                            0.85f to inkDeep,
+                            1.0f to inkDeep
                         ),
-                        topLeft = Offset(cx - w * 0.28f, 8f),
-                        size = Size(w * 0.56f, h * 0.25f),
+                        topLeft = Offset(cx - w * 0.29f, 7f),
+                        size = Size(w * 0.58f, h * 0.26f),
                         cornerRadius = CornerRadius(8f, 8f)
                     )
-                    drawRect(
-                        Brush.horizontalGradient(listOf(Color(0xFF908D87), Color(0xFFDEDCD6), Color(0xFF7B7872))),
-                        Offset(cx - w * 0.08f, h * 0.33f),
-                        Size(w * 0.16f, h * 0.14f)
-                    )
+                    // Wet glossy specular sheen across roller nap
                     drawRoundRect(
-                        brush = Brush.horizontalGradient(listOf(Color(0xFF3E3E44), Color(0xFF63636D), Color(0xFF2B2B30))),
-                        topLeft = Offset(cx - w * 0.24f, h * 0.46f),
-                        size = Size(w * 0.48f, h * 0.64f),
+                        color = Color.White.copy(alpha = 0.26f),
+                        topLeft = Offset(cx - w * 0.23f, 10.5f),
+                        size = Size(w * 0.46f, 4f),
+                        cornerRadius = CornerRadius(3f, 3f)
+                    )
+                    // Metallic axle neck & bracket collar
+                    drawRect(
+                        Brush.horizontalGradient(listOf(Color(0xFF7D7A74), Color(0xFFECEAE4), Color(0xFF66635E))),
+                        Offset(cx - w * 0.085f, h * 0.33f),
+                        Size(w * 0.17f, h * 0.14f)
+                    )
+                    drawRect(
+                        Brush.horizontalGradient(listOf(Color(0xFF8E909A), Color(0xFFE7E9F0), Color(0xFF656872))),
+                        Offset(cx - w * 0.24f, h * 0.45f),
+                        Size(w * 0.48f, 4f)
+                    )
+                    // Ergonomic matte dark-graphite contoured handle
+                    drawRoundRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to Color(0xFF33333A),
+                            0.32f to Color(0xFF676773),
+                            0.72f to Color(0xFF3A3A42),
+                            1.0f to Color(0xFF222227)
+                        ),
+                        topLeft = Offset(cx - w * 0.24f, h * 0.49f),
+                        size = Size(w * 0.48f, h * 0.63f),
                         cornerRadius = CornerRadius(5f, 5f)
                     )
                 }
 
                 BrushTool.CUT_LASSO -> {
-                    // 1:1 Iconic Crisp Pure-White Double-Loop Paper Artist Scissors (00:29–00:42)!
+                    // 1:1 Iconic Crisp Pure-White Double-Loop Paper Artist Scissors with metallic blade bevels
                     val leftBlade = Path().apply {
-                        moveTo(cx - w * 0.20f, 5f)
-                        lineTo(cx - w * 0.04f, 9f)
+                        moveTo(cx - w * 0.20f, 4.5f)
+                        lineTo(cx - w * 0.04f, 8.5f)
                         lineTo(cx + w * 0.13f, h * 0.64f)
                         lineTo(cx + w * 0.01f, h * 0.64f)
                         close()
                     }
                     val rightBlade = Path().apply {
-                        moveTo(cx + w * 0.20f, 5f)
-                        lineTo(cx + w * 0.04f, 9f)
+                        moveTo(cx + w * 0.20f, 4.5f)
+                        lineTo(cx + w * 0.04f, 8.5f)
                         lineTo(cx - w * 0.13f, h * 0.64f)
                         lineTo(cx - w * 0.01f, h * 0.64f)
                         close()
                     }
-                    drawPath(leftBlade, Brush.linearGradient(listOf(Color(0xFFFAFAFC), Color(0xFFD0D2DA))))
-                    drawPath(rightBlade, Brush.linearGradient(listOf(Color.White, Color(0xFFDCDDE4))))
-                    // Metallic pivot screw
-                    drawCircle(Color(0xFF8C909C), radius = 3.2f, center = Offset(cx, h * 0.42f))
+                    drawPath(leftBlade, Brush.linearGradient(listOf(Color(0xFFFDFDFF), Color(0xFFC4C7D2))))
+                    drawPath(rightBlade, Brush.linearGradient(listOf(Color.White, Color(0xFFD5D7E0))))
+                    // Metallic pivot screw with bright specular center
+                    drawCircle(Color(0xFF6B6F7B), radius = 3.8f, center = Offset(cx, h * 0.42f))
+                    drawCircle(Color(0xFFE9EBF2), radius = 1.9f, center = Offset(cx - 0.6f, h * 0.42f - 0.6f))
+                    // Subtle inner shadow behind loops for crisp 3D lift
+                    drawOval(
+                        color = Color.Black.copy(alpha = 0.28f),
+                        topLeft = Offset(cx - w * 0.41f, h * 0.64f),
+                        size = Size(w * 0.40f, h * 0.34f),
+                        style = Stroke(width = 5.5f)
+                    )
+                    drawOval(
+                        color = Color.Black.copy(alpha = 0.28f),
+                        topLeft = Offset(cx + w * 0.03f, h * 0.64f),
+                        size = Size(w * 0.40f, h * 0.34f),
+                        style = Stroke(width = 5.5f)
+                    )
                     // Bright crisp pure-white double finger loops standing out cleanly on dark charcoal!
                     drawOval(
                         color = Color.White,
@@ -2048,8 +2242,9 @@ private fun PaperInstrumentItem(
                 }
 
                 BrushTool.SMUDGE -> {
+                    // Tightly rolled parchment paper blending stump (tortillon)
                     val stump = Path().apply {
-                        moveTo(cx, 5f)
+                        moveTo(cx, 4.5f)
                         lineTo(cx + w * 0.23f, h * 0.48f)
                         lineTo(cx + w * 0.23f, h * 1.1f)
                         lineTo(cx - w * 0.23f, h * 1.1f)
@@ -2059,27 +2254,39 @@ private fun PaperInstrumentItem(
                     drawPath(
                         stump,
                         Brush.horizontalGradient(
-                            0.0f to Color(0xFFD5CFC4),
-                            0.38f to Color(0xFFF7F3EB),
-                            1.0f to Color(0xFFC2BBAE)
+                            0.0f to Color(0xFFCEC7BA),
+                            0.34f to Color(0xFFFAF6EE),
+                            0.68f to Color(0xFFE3DDD1),
+                            1.0f to Color(0xFFB7AFA0)
                         )
                     )
+                    // Softly pigment-smudged tip tinted subtly by current inkColor
                     val tip = Path().apply {
-                        moveTo(cx, 5f)
-                        lineTo(cx + w * 0.09f, h * 0.20f)
-                        lineTo(cx - w * 0.09f, h * 0.20f)
+                        moveTo(cx, 4.5f)
+                        lineTo(cx + w * 0.10f, h * 0.22f)
+                        lineTo(cx - w * 0.10f, h * 0.22f)
                         close()
                     }
-                    drawPath(tip, Color(0x554A443E))
-                    drawLine(Color(0xFFBBB2A3), Offset(cx - w * 0.20f, h * 0.56f), Offset(cx + w * 0.20f, h * 0.64f), strokeWidth = 1.5f)
-                    drawLine(Color(0xFFBBB2A3), Offset(cx - w * 0.20f, h * 0.72f), Offset(cx + w * 0.20f, h * 0.80f), strokeWidth = 1.5f)
+                    drawPath(
+                        tip,
+                        Brush.verticalGradient(
+                            0.0f to inkColor.copy(alpha = 0.58f),
+                            0.65f to Color(0x554A443E),
+                            1.0f to Color.Transparent
+                        )
+                    )
+                    // Spiral rolled-paper wrap seams
+                    drawLine(Color(0xFFACA394), Offset(cx - w * 0.21f, h * 0.54f), Offset(cx + w * 0.21f, h * 0.62f), strokeWidth = 1.4f)
+                    drawLine(Color(0x55FFFFFF), Offset(cx - w * 0.21f, h * 0.56f), Offset(cx + w * 0.21f, h * 0.64f), strokeWidth = 0.9f)
+                    drawLine(Color(0xFFACA394), Offset(cx - w * 0.21f, h * 0.72f), Offset(cx + w * 0.21f, h * 0.80f), strokeWidth = 1.4f)
+                    drawLine(Color(0x55FFFFFF), Offset(cx - w * 0.21f, h * 0.74f), Offset(cx + w * 0.21f, h * 0.82f), strokeWidth = 0.9f)
                 }
 
                 BrushTool.ERASER -> {
-                    // Iconic angled soft eraser on far left of dark charcoal tray
+                    // Iconic beveled art-gum eraser block with crisp top cut-plane highlight
                     val rubber = Path().apply {
                         moveTo(cx - w * 0.26f, 13f)
-                        lineTo(cx + w * 0.26f, 6f)
+                        lineTo(cx + w * 0.26f, 5.5f)
                         lineTo(cx + w * 0.26f, h * 0.45f)
                         lineTo(cx - w * 0.26f, h * 0.45f)
                         close()
@@ -2087,22 +2294,34 @@ private fun PaperInstrumentItem(
                     drawPath(
                         rubber,
                         Brush.horizontalGradient(
-                            0.0f to inkColor.copy(alpha = 0.88f),
-                            0.40f to Color(0xFFF6DCD6),
-                            1.0f to inkColor
+                            0.0f to inkColor.copy(alpha = 0.86f),
+                            0.36f to Color(0xFFFAE5E0),
+                            0.70f to inkColor,
+                            1.0f to inkDeep.copy(alpha = 0.92f)
                         )
                     )
+                    // Crisp beveled edge catch-light along angled eraser top
+                    drawLine(Color(0xAAFFFFFF), Offset(cx - w * 0.25f, 13f), Offset(cx + w * 0.25f, 5.8f), strokeWidth = 1.5f)
+                    // Brushed aluminum ferrule strip separating rubber & sleeve
+                    drawRect(
+                        Brush.horizontalGradient(listOf(Color(0xFF8B8E98), Color(0xFFECEEF4), Color(0xFF686B74))),
+                        Offset(cx - w * 0.285f, h * 0.415f),
+                        Size(w * 0.57f, 4.5f)
+                    )
+                    // Matte dark-graphite ribbed sleeve
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            0.0f to Color(0xFF3E3E44),
-                            0.35f to Color(0xFF5D5D66),
-                            1.0f to Color(0xFF2C2C32)
+                            0.0f to Color(0xFF34343B),
+                            0.32f to Color(0xFF62626E),
+                            0.72f to Color(0xFF383840),
+                            1.0f to Color(0xFF232329)
                         ),
-                        topLeft = Offset(cx - w * 0.29f, h * 0.42f),
-                        size = Size(w * 0.58f, h * 0.70f),
+                        topLeft = Offset(cx - w * 0.29f, h * 0.46f),
+                        size = Size(w * 0.58f, h * 0.66f),
                         cornerRadius = CornerRadius(4f, 4f)
                     )
-                    drawLine(Color(0x45FFFFFF), Offset(cx - w * 0.20f, h * 0.56f), Offset(cx + w * 0.20f, h * 0.56f), strokeWidth = 1.6f)
+                    drawLine(Color(0x45FFFFFF), Offset(cx - w * 0.20f, h * 0.57f), Offset(cx + w * 0.20f, h * 0.57f), strokeWidth = 1.5f)
+                    drawLine(Color(0x28FFFFFF), Offset(cx - w * 0.20f, h * 0.65f), Offset(cx + w * 0.20f, h * 0.65f), strokeWidth = 1.2f)
                 }
             }
         }
