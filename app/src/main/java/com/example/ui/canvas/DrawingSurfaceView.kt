@@ -118,6 +118,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
     internal var totalDryInkStrokesRenderedForTest: Int = 0
         private set
+    internal var updateStateCallCountForTest: Int = 0
+        private set
+    internal val isDryInkDirtyForTest: Boolean
+        get() = dryInkDirty
 
     // Bounded in-memory collage photo bitmap cache & background async decoder
     private data class PhotoBitmapEntry(
@@ -348,12 +352,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeActive: Boolean = false,
         loupeMagnification: Float = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
     ) {
+        updateStateCallCountForTest++
         if (strokes !== this.strokes) {
-            val strokesChanged = !isSameStrokeList(this.strokes, strokes)
             this.strokes = strokes
-            if (strokesChanged) {
-                dryInkDirty = true
-            }
+            dryInkDirty = true
         }
         val photosChanged = if (photos !== this.photos) {
             val changed = this.photos != photos
@@ -760,17 +762,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isSoftEraser = eraserSoftness == EraserSoftness.SOFT
         )
         wetInkHasContent = true
-    }
-
-    private fun isSameStrokeList(a: List<CanvasStroke>, b: List<CanvasStroke>): Boolean {
-        if (a === b) return true
-        if (a.size != b.size) return false
-        for (i in a.indices) {
-            val sA = a[i]
-            val sB = b[i]
-            if (sA !== sB && sA != sB) return false
-        }
-        return true
     }
 
     private fun findCommonPrefixLength(

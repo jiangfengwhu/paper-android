@@ -76,6 +76,8 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -140,6 +142,31 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+@Stable
+internal class CanvasViewportState(
+    initialScale: Float = 1f,
+    initialOffsetX: Float = 0f,
+    initialOffsetY: Float = 0f
+) {
+    var scale by mutableFloatStateOf(initialScale)
+    var offsetX by mutableFloatStateOf(initialOffsetX)
+    var offsetY by mutableFloatStateOf(initialOffsetY)
+    var isTransforming by mutableStateOf(false)
+
+    fun update(scale: Float, offsetX: Float, offsetY: Float) {
+        this.scale = scale
+        this.offsetX = offsetX
+        this.offsetY = offsetY
+    }
+
+    fun reset() {
+        scale = 1f
+        offsetX = 0f
+        offsetY = 0f
+        isTransforming = false
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -243,10 +270,7 @@ fun CanvasScreen(
         }
     }
 
-    var viewScale by remember { mutableFloatStateOf(1f) }
-    var viewOffsetX by remember { mutableFloatStateOf(0f) }
-    var viewOffsetY by remember { mutableFloatStateOf(0f) }
-    var isViewportTransforming by remember { mutableStateOf(false) }
+    val viewportState = remember { CanvasViewportState() }
 
     val drawingSurfaceViewRef = remember { arrayOfNulls<DrawingSurfaceView>(1) }
     DisposableEffect(Unit) {
@@ -257,10 +281,7 @@ fun CanvasScreen(
 
     LaunchedEffect(page?.id) {
         drawingSurfaceViewRef[0]?.resetViewport()
-        viewScale = 1f
-        viewOffsetX = 0f
-        viewOffsetY = 0f
-        isViewportTransforming = false
+        viewportState.reset()
         rewindDialAngleDeg = 0f
         isRewindActive = false
         isRewindingBack = true
@@ -329,21 +350,6 @@ fun CanvasScreen(
         if (uri != null) onAddCollagePhoto(uri)
     }
 
-    // 1:1 Paper behavior: top corner chrome dissolves gently when drawing, zooming, or pinching to close
-    val shouldHideChrome = toolState.isDrawingActive || isViewportTransforming || viewScale < 0.98f
-    val topBarAlpha by animateFloatAsState(
-        targetValue = if (shouldHideChrome) 0f else 1f,
-        animationSpec = tween(durationMillis = if (shouldHideChrome) 140 else 220),
-        label = "paperChromeDissolve"
-    )
-    // Smoothly retract tool tray while pinching out to return to Pages
-    val pinchOutProgress = ((1f - viewScale) / 0.28f).coerceIn(0f, 1f)
-    val trayPinchAlpha by animateFloatAsState(
-        targetValue = (1f - pinchOutProgress * 1.15f).coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 120),
-        label = "trayPinchFade"
-    )
-
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -394,12 +400,10 @@ fun CanvasScreen(
                         onLassoTransformCommitted(ids, dx, dy, sc, rot, px, py, aspectRatio)
                     }
                     this.onViewportChanged = { sc, ox, oy ->
-                        viewScale = sc
-                        viewOffsetX = ox
-                        viewOffsetY = oy
+                        viewportState.update(sc, ox, oy)
                     }
                     this.onViewportTransformingChanged = { transforming ->
-                        isViewportTransforming = transforming
+                        viewportState.isTransforming = transforming
                     }
                 }
             },
@@ -440,9 +444,7 @@ fun CanvasScreen(
                         isSelected = selectedPhotoId == photo.id,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
-                        viewScale = viewScale,
-                        viewOffsetX = viewOffsetX,
-                        viewOffsetY = viewOffsetY,
+                        viewportState = viewportState,
                         onSelect = { selectedPhotoId = photo.id },
                         onPreviewChange = { preview -> previewPhotoOverride = preview },
                         onUpdate = { updated ->
@@ -458,9 +460,7 @@ fun CanvasScreen(
                         item = selectedDisplayPhoto,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
-                        viewScale = viewScale,
-                        viewOffsetX = viewOffsetX,
-                        viewOffsetY = viewOffsetY,
+                        viewportState = viewportState,
                         onCycleCropShape = {
                             val nextShape = when (selectedDisplayPhoto.cropShape) {
                                 "RECT" -> "ROUNDED"
@@ -486,9 +486,7 @@ fun CanvasScreen(
                 note = note,
                 containerWidthPx = containerWidthPx,
                 containerHeightPx = containerHeightPx,
-                viewScale = viewScale,
-                viewOffsetX = viewOffsetX,
-                viewOffsetY = viewOffsetY,
+                viewportState = viewportState,
                 onEdit = { editingNote = note },
                 onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
                 onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) }
@@ -519,224 +517,36 @@ fun CanvasScreen(
 
         // 1:1 Ultra-Minimal Canvas Top Bar:
         // Left: `×` Close | Center: adaptive Zoom Reset Pill & Loupe Controls | Right: Loupe + `↶ ↷` Undo/Redo
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .alpha(topBarAlpha),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            IconButton(
-                onClick = onBackToPages,
-                enabled = !shouldHideChrome,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(chromePillBg)
-                    .testTag("canvas_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = stringResource(R.string.action_back_to_pages),
-                    tint = chromeTint.copy(alpha = 0.80f),
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AnimatedVisibility(
-                        visible = viewScale > CanvasZoomMath.ZOOM_PILL_VISIBLE_THRESHOLD,
-                        enter = fadeIn(tween(150)),
-                        exit = fadeOut(tween(150))
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = adaptiveBadgeBg,
-                            border = BorderStroke(1.dp, adaptiveBadgeBorder),
-                            shadowElevation = 2.dp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable(enabled = !shouldHideChrome) {
-                                    drawingSurfaceViewRef[0]?.animateViewportBackToIdentity()
-                                }
-                                .testTag("canvas_zoom_reset_pill")
-                        ) {
-                            Text(
-                                text = CanvasZoomMath.formatZoomPercentage(viewScale),
-                                fontFamily = JetBrainsMonoFont,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 12.sp,
-                                color = chromeTint.copy(alpha = 0.90f),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(
-                        visible = content.photos.isNotEmpty() && !isPhotoEditMode,
-                        enter = fadeIn(tween(150)),
-                        exit = fadeOut(tween(150))
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = adaptiveBadgeBg,
-                            border = BorderStroke(1.dp, adaptiveBadgeBorder),
-                            shadowElevation = 2.dp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable(enabled = !shouldHideChrome) {
-                                    enterPhotoEditMode()
-                                }
-                                .testTag("canvas_edit_photos_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PhotoLibrary,
-                                    contentDescription = stringResource(R.string.cd_collage_photo),
-                                    tint = chromeTint.copy(alpha = 0.86f),
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "编辑照片",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = chromeTint.copy(alpha = 0.90f)
-                                )
-                            }
-                        }
-                    }
-
-                    AnimatedVisibility(
-                        visible = isLoupeActive,
-                        enter = fadeIn(tween(150)),
-                        exit = fadeOut(tween(150))
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = adaptiveBadgeBg,
-                            border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.35f)),
-                            shadowElevation = 2.dp,
-                            modifier = Modifier.testTag("canvas_loupe_controls")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
-                            ) {
-                                Text(
-                                    text = CanvasZoomMath.formatLoupeMagnification(loupeMagnification),
-                                    fontFamily = JetBrainsMonoFont,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 12.sp,
-                                    color = TerracottaPrimary,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable(enabled = !shouldHideChrome) {
-                                            loupeMagnification = CanvasZoomMath.nextLoupeMagnification(loupeMagnification)
-                                        }
-                                        .padding(horizontal = 4.dp, vertical = 2.dp)
-                                        .testTag("loupe_magnification_button")
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .clickable(enabled = !shouldHideChrome) {
-                                            isLoupeActive = false
-                                        }
-                                        .testTag("loupe_close_button"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "关闭放大镜",
-                                        tint = chromeTint.copy(alpha = 0.78f),
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
+        CanvasTopBar(
+            isDrawingActive = toolState.isDrawingActive,
+            viewportState = viewportState,
+            hasPhotos = content.photos.isNotEmpty(),
+            isPhotoEditMode = isPhotoEditMode,
+            isLoupeActive = isLoupeActive,
+            loupeMagnification = loupeMagnification,
+            canUndo = canUndo,
+            canRedo = canRedo,
+            chromeTint = chromeTint,
+            chromePillBg = chromePillBg,
+            adaptiveBadgeBg = adaptiveBadgeBg,
+            adaptiveBadgeBorder = adaptiveBadgeBorder,
+            onBackToPages = onBackToPages,
+            onResetZoom = { drawingSurfaceViewRef[0]?.animateViewportBackToIdentity() },
+            onEnterPhotoEditMode = { enterPhotoEditMode() },
+            onCycleLoupeMagnification = {
+                loupeMagnification = CanvasZoomMath.nextLoupeMagnification(loupeMagnification)
+            },
+            onCloseLoupe = { isLoupeActive = false },
+            onToggleLoupe = {
+                if (!isLoupeActive) {
+                    isEyedropperActive = false
+                    exitPhotoEditMode()
                 }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                IconButton(
-                    onClick = {
-                        if (!isLoupeActive) {
-                            isEyedropperActive = false
-                            exitPhotoEditMode()
-                        }
-                        isLoupeActive = !isLoupeActive
-                    },
-                    enabled = !shouldHideChrome,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isLoupeActive) TerracottaPrimary.copy(alpha = 0.18f) else chromePillBg
-                        )
-                        .testTag("canvas_loupe_toggle_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ZoomIn,
-                        contentDescription = if (isLoupeActive) "关闭放大镜" else "开启放大镜",
-                        tint = if (isLoupeActive) TerracottaPrimary else chromeTint.copy(alpha = 0.80f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                IconButton(
-                    onClick = onUndo,
-                    enabled = canUndo && !shouldHideChrome,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(if (canUndo) chromePillBg else Color.Transparent)
-                        .testTag("canvas_undo_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Undo,
-                        contentDescription = stringResource(R.string.action_undo),
-                        tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.24f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                IconButton(
-                    onClick = onRedo,
-                    enabled = canRedo && !shouldHideChrome,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(if (canRedo) chromePillBg else Color.Transparent)
-                        .testTag("canvas_redo_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Redo,
-                        contentDescription = stringResource(R.string.action_redo),
-                        tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.24f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-        }
+                isLoupeActive = !isLoupeActive
+            },
+            onUndo = onUndo,
+            onRedo = onRedo
+        )
 
         // Unified Top-Center Floating Mode Arbitration (strictly at most one banner at top = 56.dp)
         val showEyedropperBanner = isEyedropperActive
@@ -1130,7 +940,8 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .graphicsLayer {
-                    alpha = trayPinchAlpha
+                    val pinchOutProgress = ((1f - viewportState.scale) / 0.28f).coerceIn(0f, 1f)
+                    alpha = (1f - pinchOutProgress * 1.15f).coerceIn(0f, 1f)
                     translationY = pinchOutProgress * 48f
                 }
         )
@@ -1343,6 +1154,275 @@ fun CanvasScreen(
     }
 }
 
+@Composable
+private fun CanvasTopBar(
+    isDrawingActive: Boolean,
+    viewportState: CanvasViewportState,
+    hasPhotos: Boolean,
+    isPhotoEditMode: Boolean,
+    isLoupeActive: Boolean,
+    loupeMagnification: Float,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    chromeTint: Color,
+    chromePillBg: Color,
+    adaptiveBadgeBg: Color,
+    adaptiveBadgeBorder: Color,
+    onBackToPages: () -> Unit,
+    onResetZoom: () -> Unit,
+    onEnterPhotoEditMode: () -> Unit,
+    onCycleLoupeMagnification: () -> Unit,
+    onCloseLoupe: () -> Unit,
+    onToggleLoupe: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit
+) {
+    val isPinchedOut by remember(viewportState) {
+        derivedStateOf { viewportState.scale < 0.98f }
+    }
+    val shouldHideChrome = isDrawingActive || viewportState.isTransforming || isPinchedOut
+    val topBarAlphaState = animateFloatAsState(
+        targetValue = if (shouldHideChrome) 0f else 1f,
+        animationSpec = tween(durationMillis = if (shouldHideChrome) 140 else 220),
+        label = "paperChromeDissolve"
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .graphicsLayer { alpha = topBarAlphaState.value },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        IconButton(
+            onClick = onBackToPages,
+            enabled = !shouldHideChrome,
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(chromePillBg)
+                .testTag("canvas_back_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = stringResource(R.string.action_back_to_pages),
+                tint = chromeTint.copy(alpha = 0.80f),
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CanvasZoomResetPill(
+                    viewportState = viewportState,
+                    enabled = !shouldHideChrome,
+                    chromeTint = chromeTint,
+                    adaptiveBadgeBg = adaptiveBadgeBg,
+                    adaptiveBadgeBorder = adaptiveBadgeBorder,
+                    onReset = onResetZoom
+                )
+
+                AnimatedVisibility(
+                    visible = hasPhotos && !isPhotoEditMode,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(150))
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = adaptiveBadgeBg,
+                        border = BorderStroke(1.dp, adaptiveBadgeBorder),
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(enabled = !shouldHideChrome) {
+                                onEnterPhotoEditMode()
+                            }
+                            .testTag("canvas_edit_photos_button")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoLibrary,
+                                contentDescription = stringResource(R.string.cd_collage_photo),
+                                tint = chromeTint.copy(alpha = 0.86f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "编辑照片",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = chromeTint.copy(alpha = 0.90f)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = isLoupeActive,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(150))
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = adaptiveBadgeBg,
+                        border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.35f)),
+                        shadowElevation = 2.dp,
+                        modifier = Modifier.testTag("canvas_loupe_controls")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                        ) {
+                            Text(
+                                text = CanvasZoomMath.formatLoupeMagnification(loupeMagnification),
+                                fontFamily = JetBrainsMonoFont,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                color = TerracottaPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !shouldHideChrome) {
+                                        onCycleLoupeMagnification()
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    .testTag("loupe_magnification_button")
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !shouldHideChrome) {
+                                        onCloseLoupe()
+                                    }
+                                    .testTag("loupe_close_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "关闭放大镜",
+                                    tint = chromeTint.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            IconButton(
+                onClick = onToggleLoupe,
+                enabled = !shouldHideChrome,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isLoupeActive) TerracottaPrimary.copy(alpha = 0.18f) else chromePillBg
+                    )
+                    .testTag("canvas_loupe_toggle_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ZoomIn,
+                    contentDescription = if (isLoupeActive) "关闭放大镜" else "开启放大镜",
+                    tint = if (isLoupeActive) TerracottaPrimary else chromeTint.copy(alpha = 0.80f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            IconButton(
+                onClick = onUndo,
+                enabled = canUndo && !shouldHideChrome,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (canUndo) chromePillBg else Color.Transparent)
+                    .testTag("canvas_undo_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Undo,
+                    contentDescription = stringResource(R.string.action_undo),
+                    tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.24f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            IconButton(
+                onClick = onRedo,
+                enabled = canRedo && !shouldHideChrome,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (canRedo) chromePillBg else Color.Transparent)
+                    .testTag("canvas_redo_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Redo,
+                    contentDescription = stringResource(R.string.action_redo),
+                    tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.24f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CanvasZoomResetPill(
+    viewportState: CanvasViewportState,
+    enabled: Boolean,
+    chromeTint: Color,
+    adaptiveBadgeBg: Color,
+    adaptiveBadgeBorder: Color,
+    onReset: () -> Unit
+) {
+    val isVisible by remember(viewportState) {
+        derivedStateOf { viewportState.scale > CanvasZoomMath.ZOOM_PILL_VISIBLE_THRESHOLD }
+    }
+    AnimatedVisibility(
+        visible = isVisible,
+        enter = fadeIn(tween(150)),
+        exit = fadeOut(tween(150))
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = adaptiveBadgeBg,
+            border = BorderStroke(1.dp, adaptiveBadgeBorder),
+            shadowElevation = 2.dp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(enabled = enabled) {
+                    onReset()
+                }
+                .testTag("canvas_zoom_reset_pill")
+        ) {
+            Text(
+                text = CanvasZoomMath.formatZoomPercentage(viewportState.scale),
+                fontFamily = JetBrainsMonoFont,
+                fontWeight = FontWeight.Medium,
+                fontSize = 12.sp,
+                color = chromeTint.copy(alpha = 0.90f),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+    }
+}
+
 /**
  * 1:1 Paper Iconic Translucent Circular Rewind Dial with 24 delicate radial clock ticks
  * and a live rotating indicator needle matching your two-finger rotation angle.
@@ -1476,13 +1556,14 @@ private fun PhotoEditSelectionOverlay(
     isSelected: Boolean,
     containerWidthPx: Float,
     containerHeightPx: Float,
-    viewScale: Float,
-    viewOffsetX: Float,
-    viewOffsetY: Float,
+    viewportState: CanvasViewportState,
     onSelect: () -> Unit,
     onPreviewChange: (CollagePhotoItem?) -> Unit,
     onUpdate: (CollagePhotoItem) -> Unit
 ) {
+    val viewScale = viewportState.scale
+    val viewOffsetX = viewportState.offsetX
+    val viewOffsetY = viewportState.offsetY
     var localCx by remember(item.id, item.centerX) { mutableFloatStateOf(item.centerX) }
     var localCy by remember(item.id, item.centerY) { mutableFloatStateOf(item.centerY) }
     var localWidth by remember(item.id, item.widthNorm) { mutableFloatStateOf(item.widthNorm) }
@@ -1680,12 +1761,13 @@ private fun PhotoEditFloatingCapsule(
     item: CollagePhotoItem,
     containerWidthPx: Float,
     containerHeightPx: Float,
-    viewScale: Float,
-    viewOffsetX: Float,
-    viewOffsetY: Float,
+    viewportState: CanvasViewportState,
     onCycleCropShape: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val viewScale = viewportState.scale
+    val viewOffsetX = viewportState.offsetX
+    val viewOffsetY = viewportState.offsetY
     val density = LocalDensity.current
     val fallbackCapsuleW = with(density) { 96.dp.toPx() }
     val fallbackCapsuleH = with(density) { 48.dp.toPx() }
@@ -1761,13 +1843,14 @@ private fun FloatingTextNoteItem(
     note: CanvasTextNote,
     containerWidthPx: Float,
     containerHeightPx: Float,
-    viewScale: Float,
-    viewOffsetX: Float,
-    viewOffsetY: Float,
+    viewportState: CanvasViewportState,
     onEdit: () -> Unit,
     onMove: (Float, Float) -> Unit,
     onToggleChecklistItem: (Int) -> Unit
 ) {
+    val viewScale = viewportState.scale
+    val viewOffsetX = viewportState.offsetX
+    val viewOffsetY = viewportState.offsetY
     var nx by remember(note.id, note.x) { mutableFloatStateOf(note.x) }
     var ny by remember(note.id, note.y) { mutableFloatStateOf(note.y) }
 
