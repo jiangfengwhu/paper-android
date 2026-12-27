@@ -104,11 +104,14 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -128,6 +131,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -159,6 +163,17 @@ import com.example.ui.theme.PlusJakartaSansFont
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
+
+internal val LocalHudRecompositionTracker = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+private fun computeSpaceChromeAlpha(hud: SceneHudSnapshot): Float =
+    (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
+
+private fun computePagesChromeAlpha(hud: SceneHudSnapshot): Float {
+    val openFade = ((hud.openProgress - 0.42f) / 0.52f).coerceIn(0f, 1f)
+    val zoomFade = (1f - hud.canvasZoomProgress * 2.2f).coerceIn(0f, 1f)
+    return (openFade * zoomFade).coerceIn(0f, 1f)
+}
 
 /**
  * Layer 3 Transparent Compose HUD for Bookshelf (Space).
@@ -206,6 +221,91 @@ fun SpaceHudOverlay(
     onRequestJournalPages: (String) -> Unit = {},
     onRenderPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
 ) {
+    val latestHud = rememberUpdatedState(hud)
+    SpaceHudOverlay(
+        hudProvider = remember(latestHud) { { latestHud.value } },
+        coverMenuRequestToken = coverMenuRequestToken,
+        journals = journals,
+        trashedJournals = trashedJournals,
+        journalPageCounts = journalPageCounts,
+        settings = settings,
+        searchResults = searchResults,
+        onSearchQueryChanged = onSearchQueryChanged,
+        onSelectJournalFromSearch = onSelectJournalFromSearch,
+        onOpenFocusedJournalGrid = onOpenFocusedJournalGrid,
+        onOpenPageDirect = onOpenPageDirect,
+        onCreateJournal = onCreateJournal,
+        onCreatePageWithPhotoInJournal = onCreatePageWithPhotoInJournal,
+        onCreatePageWithNoteInJournal = onCreatePageWithNoteInJournal,
+        onUpdateJournal = onUpdateJournal,
+        onDuplicateJournal = onDuplicateJournal,
+        onExportJournalPdf = onExportJournalPdf,
+        onMoveJournalOrder = onMoveJournalOrder,
+        onTrashJournal = onTrashJournal,
+        onRestoreJournal = onRestoreJournal,
+        onPermanentDeleteJournal = onPermanentDeleteJournal,
+        onImportCustomCover = onImportCustomCover,
+        onReportSafeAreaRatios = onReportSafeAreaRatios,
+        onTogglePalmRejection = onTogglePalmRejection,
+        onToggleRewind = onToggleRewind,
+        onToggleSmartShape = onToggleSmartShape,
+        onToggleBarrelEraser = onToggleBarrelEraser,
+        onSelectStylusPreset = onSelectStylusPreset,
+        onTriggerBackupExport = onTriggerBackupExport,
+        onTriggerBackupImport = onTriggerBackupImport,
+        onUploadWebDav = onUploadWebDav,
+        onDownloadWebDav = onDownloadWebDav,
+        onTestWebDav = onTestWebDav,
+        onUpdateJournalWithTemplate = onUpdateJournalWithTemplate,
+        editingJournalPages = editingJournalPages,
+        onRequestJournalPages = onRequestJournalPages,
+        onRenderPageAsCover = onRenderPageAsCover
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SpaceHudOverlay(
+    hudProvider: () -> SceneHudSnapshot,
+    coverMenuRequestToken: Int = 0,
+    journals: List<JournalEntity>,
+    trashedJournals: List<JournalEntity>,
+    journalPageCounts: Map<String, Int>,
+    settings: StudioSettings,
+    searchResults: List<PageSearchResult> = emptyList(),
+    onSearchQueryChanged: (String) -> Unit = {},
+    onSelectJournalFromSearch: (String) -> Unit,
+    onOpenFocusedJournalGrid: (String) -> Unit,
+    onOpenPageDirect: (journalId: String, pageId: String) -> Unit,
+    onCreateJournal: (title: String, coverType: String, coverValue: String, template: PaperTemplate) -> Unit,
+    onCreatePageWithPhotoInJournal: (journalId: String, uri: Uri) -> Unit,
+    onCreatePageWithNoteInJournal: (journalId: String, text: String, style: NoteFontStyle) -> Unit,
+    onUpdateJournal: (JournalEntity, String, String, String) -> Unit,
+    onDuplicateJournal: (JournalEntity) -> Unit,
+    onExportJournalPdf: (JournalEntity, twoPageSpread: Boolean) -> Unit,
+    onMoveJournalOrder: (String, Int) -> Unit,
+    onTrashJournal: (JournalEntity) -> Unit,
+    onRestoreJournal: (JournalEntity) -> Unit,
+    onPermanentDeleteJournal: (JournalEntity) -> Unit,
+    onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
+    onReportSafeAreaRatios: (topRatio: Float, bottomRatio: Float) -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onToggleRewind: (Boolean) -> Unit,
+    onToggleSmartShape: (Boolean) -> Unit,
+    onToggleBarrelEraser: (Boolean) -> Unit,
+    onSelectStylusPreset: (StylusPreset) -> Unit,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit,
+    onUploadWebDav: (String, String, String) -> Unit,
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
+    onUpdateJournalWithTemplate: ((JournalEntity, String, String, String, PaperTemplate) -> Unit)? = null,
+    editingJournalPages: List<PageEntity> = emptyList(),
+    onRequestJournalPages: (String) -> Unit = {},
+    onRenderPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
+) {
+    LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
+
     var showCreateSheet by remember { mutableStateOf(false) }
     var showQuickNoteDialog by remember { mutableStateOf(false) }
     var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
@@ -218,16 +318,12 @@ fun SpaceHudOverlay(
     var showJournalMenu by remember { mutableStateOf(false) }
     var showTopUtilityMenu by remember { mutableStateOf(false) }
 
-    val rawChromeAlpha = (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
-    val chromeAlpha by animateFloatAsState(
-        targetValue = rawChromeAlpha,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "spaceChromeSpring"
-    )
-    val focusedJournal = journals.getOrNull(hud.focusedJournalIndex.coerceIn(0, (journals.size - 1).coerceAtLeast(0)))
+    val focusedJournalIndex by remember(hudProvider, journals.size) {
+        derivedStateOf {
+            hudProvider().focusedJournalIndex.coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+        }
+    }
+    val focusedJournal = journals.getOrNull(focusedJournalIndex)
     val focusedPageCount = focusedJournal?.let { journalPageCounts[it.id] ?: 0 } ?: 0
 
     LaunchedEffect(coverMenuRequestToken) {
@@ -268,6 +364,7 @@ fun SpaceHudOverlay(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .graphicsLayer {
+                    val chromeAlpha = computeSpaceChromeAlpha(hudProvider())
                     alpha = chromeAlpha
                     translationY = (1f - chromeAlpha) * -18f
                 },
@@ -448,104 +545,29 @@ fun SpaceHudOverlay(
         // The dark-translucent circular sliders badge is rendered directly inside OpenGL ES on the
         // FrontCover matrix (0-frame lag, 0px jitter) and hit-tested via 3D OBB raycast.
         // Compose mounts only a tiny invisible menu anchor here while the DropdownMenu is expanded.
-        if (showJournalMenu && focusedJournal != null && chromeAlpha > 0.08f) {
-            val maxWpx = with(density) { maxWidth.toPx() }
-            val maxHpx = with(density) { maxHeight.toPx() }
-            val anchorNormX = hud.focusedCoverBadgeNormX.coerceIn(0.15f, 0.88f)
-            val anchorNormY = hud.focusedCoverBadgeNormY.coerceIn(0.12f, 0.82f)
-            val offsetX = (anchorNormX * maxWpx).roundToInt()
-            val offsetY = (anchorNormY * maxHpx).roundToInt()
-            val idx = hud.focusedJournalIndex.coerceIn(0, (journals.size - 1).coerceAtLeast(0))
-
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(offsetX, offsetY) }
-                    .size(1.dp)
-            ) {
-                DropdownMenu(
-                    expanded = showJournalMenu,
-                    onDismissRequest = { showJournalMenu = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("自定义封面与名称") },
-                        leadingIcon = { Icon(Icons.Outlined.Edit, null) },
-                        onClick = {
-                            showJournalMenu = false
-                            editingJournal = focusedJournal
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("导出整本高清 PDF") },
-                        leadingIcon = { Icon(Icons.Outlined.IosShare, null) },
-                        onClick = {
-                            showJournalMenu = false
-                            exportingJournal = focusedJournal
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("复制当前笔记本") },
-                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                        onClick = {
-                            showJournalMenu = false
-                            onDuplicateJournal(focusedJournal)
-                        }
-                    )
-                    if (idx > 0) {
-                        DropdownMenuItem(
-                            text = { Text("向左移动位置") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null) },
-                            onClick = {
-                                showJournalMenu = false
-                                onMoveJournalOrder(focusedJournal.id, -1)
-                            }
-                        )
-                    }
-                    if (idx < journals.lastIndex) {
-                        DropdownMenuItem(
-                            text = { Text("向右移动位置") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
-                            onClick = {
-                                showJournalMenu = false
-                                onMoveJournalOrder(focusedJournal.id, 1)
-                            }
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("移至回收站", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
-                        },
-                        onClick = {
-                            showJournalMenu = false
-                            confirmingTrashJournal = focusedJournal
-                        }
-                    )
-                }
-            }
+        if (showJournalMenu && focusedJournal != null) {
+            SpaceCoverBadgeMenuAnchor(
+                hudProvider = hudProvider,
+                focusedJournal = focusedJournal,
+                focusedIndex = focusedJournalIndex,
+                journalsCount = journals.size,
+                maxWidthPx = with(density) { maxWidth.toPx() },
+                maxHeightPx = with(density) { maxHeight.toPx() },
+                onDismiss = { showJournalMenu = false },
+                onEdit = { editingJournal = focusedJournal },
+                onExport = { exportingJournal = focusedJournal },
+                onDuplicate = { onDuplicateJournal(focusedJournal) },
+                onMoveOrder = { delta -> onMoveJournalOrder(focusedJournal.id, delta) },
+                onTrash = { confirmingTrashJournal = focusedJournal }
+            )
         }
 
         // EMPTY SHELF GUIDANCE PILL
-        if (focusedJournal == null && chromeAlpha > 0.1f) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = Color(0xD81D2335),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 28.dp)
-                    .graphicsLayer { alpha = chromeAlpha }
-                    .testTag("space_empty_hint")
-            ) {
-                Text(
-                    text = "书架暂无笔记本，点击右下角 + 新建一本开始创作",
-                    fontFamily = PlusJakartaSansFont,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 14.sp,
-                    color = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
-                )
-            }
+        if (focusedJournal == null) {
+            SpaceEmptyShelfHintPill(
+                hudProvider = hudProvider,
+                modifier = Modifier.align(Alignment.Center)
+            )
         }
 
         // BOTTOM FLOATING DOCK: 4 UNIFORM PURE-WHITE CIRCULAR BUTTONS [4-dot Grid] [Image] [T] [+]
@@ -556,6 +578,7 @@ fun SpaceHudOverlay(
                 .navigationBarsPadding()
                 .padding(bottom = if (isCompactLandscape) 12.dp else 20.dp, top = 6.dp)
                 .graphicsLayer {
+                    val chromeAlpha = computeSpaceChromeAlpha(hudProvider())
                     alpha = chromeAlpha
                     translationY = (1f - chromeAlpha) * 26f
                     val s = 0.94f + 0.06f * chromeAlpha
@@ -867,6 +890,129 @@ fun SpaceHudOverlay(
     }
 }
 
+@Composable
+private fun SpaceCoverBadgeMenuAnchor(
+    hudProvider: () -> SceneHudSnapshot,
+    focusedJournal: JournalEntity,
+    focusedIndex: Int,
+    journalsCount: Int,
+    maxWidthPx: Float,
+    maxHeightPx: Float,
+    onDismiss: () -> Unit,
+    onEdit: () -> Unit,
+    onExport: () -> Unit,
+    onDuplicate: () -> Unit,
+    onMoveOrder: (Int) -> Unit,
+    onTrash: () -> Unit
+) {
+    val isChromeVisible by remember(hudProvider) {
+        derivedStateOf { computeSpaceChromeAlpha(hudProvider()) > 0.08f }
+    }
+    if (!isChromeVisible) return
+
+    Box(
+        modifier = Modifier
+            .offset {
+                val snap = hudProvider()
+                val anchorNormX = snap.focusedCoverBadgeNormX.coerceIn(0.15f, 0.88f)
+                val anchorNormY = snap.focusedCoverBadgeNormY.coerceIn(0.12f, 0.82f)
+                IntOffset((anchorNormX * maxWidthPx).roundToInt(), (anchorNormY * maxHeightPx).roundToInt())
+            }
+            .size(1.dp)
+    ) {
+        DropdownMenu(
+            expanded = true,
+            onDismissRequest = onDismiss
+        ) {
+            DropdownMenuItem(
+                text = { Text("自定义封面与名称") },
+                leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                onClick = {
+                    onDismiss()
+                    onEdit()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("导出整本高清 PDF") },
+                leadingIcon = { Icon(Icons.Outlined.IosShare, null) },
+                onClick = {
+                    onDismiss()
+                    onExport()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("复制当前笔记本") },
+                leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+                onClick = {
+                    onDismiss()
+                    onDuplicate()
+                }
+            )
+            if (focusedIndex > 0) {
+                DropdownMenuItem(
+                    text = { Text("向左移动位置") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null) },
+                    onClick = {
+                        onDismiss()
+                        onMoveOrder(-1)
+                    }
+                )
+            }
+            if (focusedIndex < journalsCount - 1) {
+                DropdownMenuItem(
+                    text = { Text("向右移动位置") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
+                    onClick = {
+                        onDismiss()
+                        onMoveOrder(1)
+                    }
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("移至回收站", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = {
+                    Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
+                },
+                onClick = {
+                    onDismiss()
+                    onTrash()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpaceEmptyShelfHintPill(
+    hudProvider: () -> SceneHudSnapshot,
+    modifier: Modifier = Modifier
+) {
+    val isVisible by remember(hudProvider) {
+        derivedStateOf { computeSpaceChromeAlpha(hudProvider()) > 0.1f }
+    }
+    if (!isVisible) return
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xD81D2335),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+        shadowElevation = 8.dp,
+        modifier = modifier
+            .padding(horizontal = 28.dp)
+            .graphicsLayer { alpha = computeSpaceChromeAlpha(hudProvider()) }
+            .testTag("space_empty_hint")
+    ) {
+        Text(
+            text = "书架暂无笔记本，点击右下角 + 新建一本开始创作",
+            fontFamily = PlusJakartaSansFont,
+            fontWeight = FontWeight.Medium,
+            fontSize = 14.sp,
+            color = Color.White.copy(alpha = 0.92f),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+        )
+    }
+}
+
 /**
  * Layer 3 Transparent Compose HUD for Open Pages (3D Plane Grid <-> 3D Fan Spread).
  * Completely transparent in the center viewport so all 3D card raycasts, scrolling, 24x2 curling
@@ -937,10 +1083,116 @@ fun PagesHudOverlay(
     onFocusPageWhenAvailable: (String) -> Unit = {},
     onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null
 ) {
-    val isGridMode = hud.gridFanBlend >= 0.5f
-    val isMultiSelectMode = hud.isMultiSelectMode
-    val selectedPageIds = hud.selectedPageIds
-    val currentIdx = hud.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+    val latestHud = rememberUpdatedState(hud)
+    PagesHudOverlay(
+        hudProvider = remember(latestHud) { { latestHud.value } },
+        journal = journal,
+        pages = pages,
+        allJournals = allJournals,
+        settings = settings,
+        searchResults = searchResults,
+        onSearchQueryChanged = onSearchQueryChanged,
+        parsePageContent = parsePageContent,
+        onBackToShelf = onBackToShelf,
+        onToggleGridAndFan = onToggleGridAndFan,
+        onSetMultiSelect = onSetMultiSelect,
+        onScrollToFanPage = onScrollToFanPage,
+        onOpenJournal = onOpenJournal,
+        onOpenPageDirect = onOpenPageDirect,
+        onCreatePageAfter = onCreatePageAfter,
+        onCreatePageWithPhoto = onCreatePageWithPhoto,
+        onCreatePageWithNote = onCreatePageWithNote,
+        onDuplicatePage = onDuplicatePage,
+        onDuplicatePages = onDuplicatePages,
+        onDeletePage = onDeletePage,
+        onDeletePages = onDeletePages,
+        onReorderPage = onReorderPage,
+        onMovePageToJournal = onMovePageToJournal,
+        onMovePagesToJournal = onMovePagesToJournal,
+        onApplyTemplate = onApplyTemplate,
+        onToggleGrain = onToggleGrain,
+        onSetPageTint = onSetPageTint,
+        onExportPageImage = onExportPageImage,
+        onExportPdf = onExportPdf,
+        onReportSafeAreaRatios = onReportSafeAreaRatios,
+        onTogglePalmRejection = onTogglePalmRejection,
+        onToggleRewind = onToggleRewind,
+        onToggleSmartShape = onToggleSmartShape,
+        onToggleBarrelEraser = onToggleBarrelEraser,
+        onSelectStylusPreset = onSelectStylusPreset,
+        onTriggerBackupExport = onTriggerBackupExport,
+        onTriggerBackupImport = onTriggerBackupImport,
+        onUploadWebDav = onUploadWebDav,
+        onDownloadWebDav = onDownloadWebDav,
+        onTestWebDav = onTestWebDav,
+        onDuplicatePageWithCallback = onDuplicatePageWithCallback,
+        onFocusPageWhenAvailable = onFocusPageWhenAvailable,
+        onSetPageAsJournalCover = onSetPageAsJournalCover
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PagesHudOverlay(
+    hudProvider: () -> SceneHudSnapshot,
+    journal: JournalEntity?,
+    pages: List<PageEntity>,
+    allJournals: List<JournalEntity>,
+    settings: StudioSettings,
+    searchResults: List<PageSearchResult> = emptyList(),
+    onSearchQueryChanged: (String) -> Unit = {},
+    parsePageContent: suspend (String) -> PageContent,
+    onBackToShelf: () -> Unit,
+    onToggleGridAndFan: () -> Unit,
+    onSetMultiSelect: (Boolean) -> Unit,
+    onScrollToFanPage: (Int) -> Unit,
+    onOpenJournal: (String) -> Unit,
+    onOpenPageDirect: (journalId: String, pageId: String) -> Unit,
+    onCreatePageAfter: (insertAfterIndex: Int?, onCreated: (PageEntity) -> Unit) -> Unit,
+    onCreatePageWithPhoto: (Uri) -> Unit,
+    onCreatePageWithNote: (text: String, style: NoteFontStyle) -> Unit,
+    onDuplicatePage: (PageEntity) -> Unit,
+    onDuplicatePages: (List<PageEntity>) -> Unit,
+    onDeletePage: (PageEntity) -> Unit,
+    onDeletePages: (List<PageEntity>) -> Unit,
+    onReorderPage: (String, Int) -> Unit,
+    onMovePageToJournal: (PageEntity, JournalEntity) -> Unit,
+    onMovePagesToJournal: (List<PageEntity>, JournalEntity) -> Unit,
+    onApplyTemplate: (String, PaperTemplate, Boolean) -> Unit,
+    onToggleGrain: (String, Boolean) -> Unit,
+    onSetPageTint: (String, Long?) -> Unit,
+    onExportPageImage: (PageEntity, Boolean, Boolean) -> Unit,
+    onExportPdf: (JournalEntity, Boolean) -> Unit,
+    onReportSafeAreaRatios: (topRatio: Float, bottomRatio: Float) -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onToggleRewind: (Boolean) -> Unit,
+    onToggleSmartShape: (Boolean) -> Unit,
+    onToggleBarrelEraser: (Boolean) -> Unit,
+    onSelectStylusPreset: (StylusPreset) -> Unit,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit,
+    onUploadWebDav: (String, String, String) -> Unit,
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
+    onDuplicatePageWithCallback: ((PageEntity, (PageEntity) -> Unit) -> Unit)? = null,
+    onFocusPageWhenAvailable: (String) -> Unit = {},
+    onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null
+) {
+    LocalHudRecompositionTracker.current?.invoke("PagesHudOverlay")
+
+    val isGridMode by remember(hudProvider) {
+        derivedStateOf { hudProvider().gridFanBlend >= 0.5f }
+    }
+    val isMultiSelectMode by remember(hudProvider) {
+        derivedStateOf { hudProvider().isMultiSelectMode }
+    }
+    val selectedPageIds by remember(hudProvider) {
+        derivedStateOf { hudProvider().selectedPageIds }
+    }
+    val currentPageIndex by remember(hudProvider) {
+        derivedStateOf { hudProvider().currentPageIndex }
+    }
+    val currentIdx = currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
     val focusedPage = pages.getOrNull(currentIdx)
     val selectedPagesList = remember(pages, selectedPageIds) {
         pages.filter { it.id in selectedPageIds }
@@ -968,18 +1220,6 @@ fun PagesHudOverlay(
             onBackToShelf()
         }
     }
-
-    val openFade = ((hud.openProgress - 0.42f) / 0.52f).coerceIn(0f, 1f)
-    val zoomFade = (1f - hud.canvasZoomProgress * 2.2f).coerceIn(0f, 1f)
-    val rawChromeAlpha = openFade * zoomFade
-    val chromeAlpha by animateFloatAsState(
-        targetValue = rawChromeAlpha,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "pagesChromeSpring"
-    )
 
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -1012,7 +1252,7 @@ fun PagesHudOverlay(
             isMultiSelectMode = isMultiSelectMode,
             isGridMode = isGridMode,
             selectedCount = selectedPageIds.size,
-            currentPageIndex = hud.currentPageIndex,
+            currentPageIndex = currentPageIndex,
             totalPages = pages.size
         )
 
@@ -1023,6 +1263,7 @@ fun PagesHudOverlay(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .graphicsLayer {
+                    val chromeAlpha = computePagesChromeAlpha(hudProvider())
                     alpha = chromeAlpha
                     translationY = (1f - chromeAlpha) * -18f
                 },
@@ -1165,93 +1406,24 @@ fun PagesHudOverlay(
         }
 
         // BOUNDARY OVERSCROLL HINT PILL IN ACCORDION MODE (First-page right-pull to close, Last-page left-pull to add page)
-        val showBoundaryHint = !isGridMode &&
-            hud.fanBoundaryAction != FanBoundaryAction.NONE &&
-            hud.fanBoundaryPullProgress > 0.04f &&
-            chromeAlpha > 0.1f
-        AnimatedVisibility(
-            visible = showBoundaryHint,
-            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
-            exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = if (isCompactHeader) 58.dp else 104.dp)
-                .testTag("fan_boundary_hint_pill")
-        ) {
-            val isCloseAction = hud.fanBoundaryAction == FanBoundaryAction.CLOSE_TO_SHELF
-            val reached = hud.fanBoundaryThresholdReached
-            val label = when {
-                isCloseAction && reached -> "松手合书返回书架"
-                isCloseAction -> "继续右滑合书返回书架"
-                reached -> "松手新建空白画页"
-                else -> "继续左滑新建画页"
-            }
-            val accentColor = if (reached) TerracottaPrimary else Color.White.copy(alpha = 0.86f)
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = if (reached) Color(0xF0252C40) else Color(0xD81D2335),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (reached) TerracottaPrimary.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.18f)
-                ),
-                shadowElevation = 8.dp
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Icon(
-                        imageVector = if (isCloseAction) Icons.AutoMirrored.Outlined.LibraryBooks else Icons.Rounded.Add,
-                        contentDescription = null,
-                        tint = accentColor,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = label,
-                        fontFamily = PlusJakartaSansFont,
-                        fontWeight = if (reached) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 13.sp,
-                        color = Color.White.copy(alpha = if (reached) 0.98f else 0.88f)
-                    )
-                }
-            }
-        }
+        PagesFanBoundaryHintPill(
+            isGridMode = isGridMode,
+            isCompactHeader = isCompactHeader,
+            hudProvider = hudProvider,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
 
         // SOFT NATURAL BOTTOM GRADIENT SCRIM IN GRID MODE:
         // Blends seamlessly with the deep twilight-navy backdrop (#272F46) beneath the 4 white floating Dock buttons
         // so scrolled page cards never clash awkwardly behind the circular buttons (touch pass-through).
-        val gridScrimAlpha by animateFloatAsState(
-            targetValue = if (isGridMode) 1f else 0f,
-            animationSpec = tween(220),
-            label = "gridBottomScrimAlpha"
+        PagesGridBottomScrim(
+            isGridMode = isGridMode,
+            isMultiSelectMode = isMultiSelectMode,
+            isCompactHeader = isCompactHeader,
+            navBottomDp = navBottomDp,
+            hudProvider = hudProvider,
+            modifier = Modifier.align(Alignment.BottomCenter)
         )
-        val effectiveScrimAlpha = (chromeAlpha * gridScrimAlpha).coerceIn(0f, 1f)
-        if (effectiveScrimAlpha > 0.01f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(
-                        navBottomDp + (
-                            if (isMultiSelectMode) 172.dp
-                            else if (isCompactHeader) 108.dp
-                            else 136.dp
-                            )
-                    )
-                    .graphicsLayer { alpha = effectiveScrimAlpha }
-                    .background(
-                        brush = Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.32f to Color(0x52272F46),
-                            0.68f to Color(0xC8272F46),
-                            1.0f to Color(0xF0272F46)
-                        )
-                    )
-                    .testTag("grid_bottom_gradient_scrim")
-            )
-        }
 
         // BOTTOM FLOATING ACTION DOCK (1:1 DISTINCT BETWEEN GRID AND ACCORDION READING MODE!)
         Column(
@@ -1260,6 +1432,7 @@ fun PagesHudOverlay(
                 .navigationBarsPadding()
                 .padding(bottom = if (isCompactHeader) 12.dp else 20.dp, top = 4.dp)
                 .graphicsLayer {
+                    val chromeAlpha = computePagesChromeAlpha(hudProvider())
                     alpha = chromeAlpha
                     translationY = (1f - chromeAlpha) * 26f
                     val s = 0.94f + 0.06f * chromeAlpha
@@ -1767,6 +1940,126 @@ fun PagesHudOverlay(
                 ) { Text("双页装订 PDF") }
             }
         }
+    }
+}
+
+@Composable
+private fun PagesFanBoundaryHintPill(
+    isGridMode: Boolean,
+    isCompactHeader: Boolean,
+    hudProvider: () -> SceneHudSnapshot,
+    modifier: Modifier = Modifier
+) {
+    val showBoundaryHint by remember(hudProvider, isGridMode) {
+        derivedStateOf {
+            if (isGridMode) {
+                false
+            } else {
+                val hud = hudProvider()
+                hud.fanBoundaryAction != FanBoundaryAction.NONE &&
+                    hud.fanBoundaryPullProgress > 0.04f &&
+                    computePagesChromeAlpha(hud) > 0.1f
+            }
+        }
+    }
+    AnimatedVisibility(
+        visible = showBoundaryHint,
+        enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
+        exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
+        modifier = modifier
+            .statusBarsPadding()
+            .padding(top = if (isCompactHeader) 58.dp else 104.dp)
+            .testTag("fan_boundary_hint_pill")
+    ) {
+        val boundaryAction by remember(hudProvider) {
+            derivedStateOf { hudProvider().fanBoundaryAction }
+        }
+        val reached by remember(hudProvider) {
+            derivedStateOf { hudProvider().fanBoundaryThresholdReached }
+        }
+        val isCloseAction = boundaryAction == FanBoundaryAction.CLOSE_TO_SHELF
+        val label = when {
+            isCloseAction && reached -> "松手合书返回书架"
+            isCloseAction -> "继续右滑合书返回书架"
+            reached -> "松手新建空白画页"
+            else -> "继续左滑新建画页"
+        }
+        val accentColor = if (reached) TerracottaPrimary else Color.White.copy(alpha = 0.86f)
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = if (reached) Color(0xF0252C40) else Color(0xD81D2335),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (reached) TerracottaPrimary.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.18f)
+            ),
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Icon(
+                    imageVector = if (isCloseAction) Icons.AutoMirrored.Outlined.LibraryBooks else Icons.Rounded.Add,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = label,
+                    fontFamily = PlusJakartaSansFont,
+                    fontWeight = if (reached) FontWeight.SemiBold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    color = Color.White.copy(alpha = if (reached) 0.98f else 0.88f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PagesGridBottomScrim(
+    isGridMode: Boolean,
+    isMultiSelectMode: Boolean,
+    isCompactHeader: Boolean,
+    navBottomDp: Dp,
+    hudProvider: () -> SceneHudSnapshot,
+    modifier: Modifier = Modifier
+) {
+    val gridScrimAlphaState = animateFloatAsState(
+        targetValue = if (isGridMode) 1f else 0f,
+        animationSpec = tween(220),
+        label = "gridBottomScrimAlpha"
+    )
+    val shouldMountScrim by remember(hudProvider, gridScrimAlphaState) {
+        derivedStateOf {
+            (computePagesChromeAlpha(hudProvider()) * gridScrimAlphaState.value) > 0.01f
+        }
+    }
+    if (shouldMountScrim) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(
+                    navBottomDp + (
+                        if (isMultiSelectMode) 172.dp
+                        else if (isCompactHeader) 108.dp
+                        else 136.dp
+                        )
+                )
+                .graphicsLayer {
+                    alpha = (computePagesChromeAlpha(hudProvider()) * gridScrimAlphaState.value).coerceIn(0f, 1f)
+                }
+                .background(
+                    brush = Brush.verticalGradient(
+                        0.0f to Color.Transparent,
+                        0.32f to Color(0x52272F46),
+                        0.68f to Color(0xC8272F46),
+                        1.0f to Color(0xF0272F46)
+                    )
+                )
+                .testTag("grid_bottom_gradient_scrim")
+        )
     }
 }
 

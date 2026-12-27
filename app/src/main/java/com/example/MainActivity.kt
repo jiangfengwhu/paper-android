@@ -55,7 +55,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,6 +90,7 @@ import com.example.ui.AppTier
 import com.example.ui.ExportProgressState
 import com.example.ui.ExportResultEvent
 import com.example.ui.InkPaperViewModel
+import com.example.ui.LocalHudRecompositionTracker
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
 import com.example.ui.SyncOperationState
@@ -111,6 +113,66 @@ class MainActivity : ComponentActivity() {
             InkPaperTheme {
                 InkPaperAppRoot()
             }
+        }
+    }
+}
+
+@Stable
+internal class SceneHudStateHolder(
+    initial: SceneHudSnapshot = SceneHudSnapshot()
+) {
+    var snapshot by mutableStateOf(initial)
+}
+
+@Composable
+internal fun StatusBarInsetsEffect(
+    useDarkStatusIcons: Boolean,
+    onApplyInsets: ((Boolean) -> Unit)? = null
+) {
+    val view = LocalView.current
+    LaunchedEffect(useDarkStatusIcons) {
+        if (onApplyInsets != null) {
+            onApplyInsets(useDarkStatusIcons)
+        } else {
+            val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
+            val insetsController = WindowCompat.getInsetsController(window, view)
+            insetsController.isAppearanceLightStatusBars = useDarkStatusIcons
+            insetsController.isAppearanceLightNavigationBars = useDarkStatusIcons
+        }
+    }
+}
+
+@Composable
+internal fun SceneHudVisibilityHost(
+    tier: AppTier,
+    hudState: SceneHudStateHolder,
+    hasTargetJournal: Boolean,
+    onApplyStatusBarInsets: ((Boolean) -> Unit)? = null,
+    spaceHudContent: @Composable (hudProvider: () -> SceneHudSnapshot) -> Unit,
+    pagesHudContent: @Composable (hudProvider: () -> SceneHudSnapshot) -> Unit
+) {
+    LocalHudRecompositionTracker.current?.invoke("SceneHudVisibilityHost")
+
+    val useDarkStatusIcons = tier is AppTier.Canvas
+    StatusBarInsetsEffect(
+        useDarkStatusIcons = useDarkStatusIcons,
+        onApplyInsets = onApplyStatusBarInsets
+    )
+
+    val showSpaceHud by remember(hudState) {
+        derivedStateOf { hudState.snapshot.openProgress < 0.85f }
+    }
+    val showPagesHud by remember(hudState) {
+        derivedStateOf { hudState.snapshot.openProgress > 0.15f }
+    }
+    val hudProvider = remember(hudState) { { hudState.snapshot } }
+
+    if (tier !is AppTier.Canvas) {
+        if (showSpaceHud) {
+            spaceHudContent(hudProvider)
+        }
+        if (showPagesHud && hasTargetJournal) {
+            pagesHudContent(hudProvider)
         }
     }
 }
@@ -154,7 +216,7 @@ private fun InkPaperAppRoot(
     val pendingWebDavOverwrite by viewModel.pendingWebDavOverwrite.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var hudSnap by remember { mutableStateOf(SceneHudSnapshot()) }
+    val hudState = remember { SceneHudStateHolder() }
     var shelfCoverMenuToken by remember { mutableStateOf(0) }
     var renderErrorMessage by remember { mutableStateOf<String?>(null) }
     var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
@@ -169,8 +231,8 @@ private fun InkPaperAppRoot(
         controller = Unified3DSceneController(
             onHudSnapshotChanged = { snap ->
                 mainHandler.post {
-                    if (hudSnap != snap) {
-                        hudSnap = snap
+                    if (hudState.snapshot != snap) {
+                        hudState.snapshot = snap
                     }
                     val nextJournalId = controller.activeJournalId ?: snap.focusedJournalId
                     if (nextJournalId != lastReportedShelfJournalId) {
@@ -243,7 +305,9 @@ private fun InkPaperAppRoot(
     // Zero-latency page feed: observe ONLY the active OR currently focused shelf journal's pages
     // via indexed journalId query so two-finger pinch-open from Shelf has pages ready on frame 0
     // without loading or filtering unrelated journals.
-    val shelfTargetJournalId = sceneController.activeJournalId ?: hudSnap.focusedJournalId
+    val shelfTargetJournalId by remember(sceneController, hudState) {
+        derivedStateOf { sceneController.activeJournalId ?: hudState.snapshot.focusedJournalId }
+    }
     LaunchedEffect(shelfTargetJournalId) {
         viewModel.setFocusedShelfJournalId(shelfTargetJournalId)
     }
@@ -320,14 +384,8 @@ private fun InkPaperAppRoot(
         }
     }
 
-    // Status bar / navigation bar icon tinting
-    val useDarkStatusIcons = tier is AppTier.Canvas
-    SideEffect {
-        val window = (view.context as? Activity)?.window ?: return@SideEffect
-        val insetsController = WindowCompat.getInsetsController(window, view)
-        insetsController.isAppearanceLightStatusBars = useDarkStatusIcons
-        insetsController.isAppearanceLightNavigationBars = useDarkStatusIcons
-    }
+    // Status bar / navigation bar icon tinting is handled via LaunchedEffect(useDarkStatusIcons)
+    // inside SceneHudVisibilityHost so per-frame HUD updates never re-run WindowCompat side effects.
 
     val backupExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -412,10 +470,13 @@ private fun InkPaperAppRoot(
         // =========================================================================
         // LAYER 3: TRANSPARENT FLOATING COMPOSE HUD OVERLAYS (Zero Center Blocking)
         // =========================================================================
-        if (tier !is AppTier.Canvas) {
-            if (hudSnap.openProgress < 0.85f) {
+        SceneHudVisibilityHost(
+            tier = tier,
+            hudState = hudState,
+            hasTargetJournal = currentTargetJournalId != null,
+            spaceHudContent = { hudProvider ->
                 SpaceHudOverlay(
-                    hud = hudSnap,
+                    hudProvider = hudProvider,
                     coverMenuRequestToken = shelfCoverMenuToken,
                     journals = journals,
                     trashedJournals = trashedJournals,
@@ -495,11 +556,11 @@ private fun InkPaperAppRoot(
                     onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
                     onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
                 )
-            }
-
-            if (hudSnap.openProgress > 0.15f && currentTargetJournalId != null) {
+            },
+            pagesHudContent = { hudProvider ->
+                val resolvedTargetJournalId = currentTargetJournalId ?: return@SceneHudVisibilityHost
                 PagesHudOverlay(
-                    hud = hudSnap,
+                    hudProvider = hudProvider,
                     journal = activeJournal,
                     pages = currentTargetPages,
                     allJournals = journals,
@@ -518,18 +579,18 @@ private fun InkPaperAppRoot(
                     },
                     onCreatePageAfter = { insertIdx, onCreated ->
                         viewModel.createNewPage(
-                            journalId = currentTargetJournalId,
+                            journalId = resolvedTargetJournalId,
                             openImmediately = false,
                             insertAfterIndex = insertIdx,
                             onCreated = onCreated
                         )
                     },
                     onCreatePageWithPhoto = { uri ->
-                        viewModel.createPageWithPhoto(currentTargetJournalId, uri, openImmediately = true)
+                        viewModel.createPageWithPhoto(resolvedTargetJournalId, uri, openImmediately = true)
                     },
                     onCreatePageWithNote = { text, style ->
                         viewModel.createPageWithNote(
-                            journalId = currentTargetJournalId,
+                            journalId = resolvedTargetJournalId,
                             text = text,
                             fontStyle = style,
                             colorArgb = 0xFF1E1E22L,
@@ -554,7 +615,7 @@ private fun InkPaperAppRoot(
                     onDuplicatePages = { list -> viewModel.duplicatePages(list) },
                     onDeletePage = { pg -> viewModel.deletePage(pg) },
                     onDeletePages = { list -> viewModel.deletePages(list) },
-                    onReorderPage = { pid, delta -> viewModel.reorderPage(currentTargetJournalId, pid, delta) },
+                    onReorderPage = { pid, delta -> viewModel.reorderPage(resolvedTargetJournalId, pid, delta) },
                     onMovePageToJournal = { pg, dest -> viewModel.movePageToJournal(pg, dest) },
                     onMovePagesToJournal = { list, dest -> viewModel.movePagesToJournal(list, dest) },
                     onApplyTemplate = { pageId, tmpl, whole ->
@@ -590,7 +651,7 @@ private fun InkPaperAppRoot(
                     onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
                 )
             }
-        }
+        )
 
         // =========================================================================
         // LAYER 2: 2D LOW-LATENCY DRAWING CANVAS (Pixel-Aligned 3D <-> 2D Handoff)
