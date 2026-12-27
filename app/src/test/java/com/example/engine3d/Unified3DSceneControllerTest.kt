@@ -1398,4 +1398,309 @@ class Unified3DSceneControllerTest {
         assertEquals(Unified3DSceneController.SHELF_UNFOCUSED_PITCH_X_DEG, prevPitch1, 0.05f)
         assertEquals(Unified3DSceneController.SHELF_FOCUSED_PITCH_X_DEG, prevPitch2, 0.05f)
     }
+
+    @Test
+    fun `velocity-driven fan inertia maps low speed to single page and high speed to capped multi-page cascade with haptics`() {
+        // Pure velocity mapping checks
+        assertEquals(
+            "Sub-threshold velocity snaps to nearest integer page",
+            2,
+            Unified3DSceneController.computeFanInertiaTargetPage(currentPos = 2.3f, pageVel = 0.2f, pageCount = 14)
+        )
+        assertEquals(
+            "Moderate flick advances by 1 page",
+            3,
+            Unified3DSceneController.computeFanInertiaTargetPage(currentPos = 2.3f, pageVel = 2.0f, pageCount = 14)
+        )
+        val fastTarget = Unified3DSceneController.computeFanInertiaTargetPage(currentPos = 2.3f, pageVel = 7.0f, pageCount = 14)
+        assertTrue("High-speed fling must advance multiple pages (actual=$fastTarget)", fastTarget >= 5)
+        val extremeTarget = Unified3DSceneController.computeFanInertiaTargetPage(currentPos = 2.1f, pageVel = 40.0f, pageCount = 20)
+        assertEquals(
+            "Extreme fling must respect FAN_MAX_MULTI_PAGE_SPAN cap",
+            2 + Unified3DSceneController.FAN_MAX_MULTI_PAGE_SPAN,
+            extremeTarget
+        )
+        assertEquals(
+            "Multi-page fling must clamp to legal upper page bound",
+            13,
+            Unified3DSceneController.computeFanInertiaTargetPage(currentPos = 11.2f, pageVel = 18.0f, pageCount = 14)
+        )
+        assertEquals(
+            "Reverse multi-page fling must clamp to legal lower page bound",
+            0,
+            Unified3DSceneController.computeFanInertiaTargetPage(currentPos = 1.8f, pageVel = -18.0f, pageCount = 14)
+        )
+
+        // End-to-end controller multi-page inertia fling with per-page haptic ticks
+        var haptics = 0
+        val controller = createController(onHaptic = { haptics++ })
+        val pages14 = samplePages("j-0", 14)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages14,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 14)
+        )
+        controller.setViewport(1080, 1920)
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        haptics = 0
+
+        controller.onDragStart(760f, 960f)
+        controller.onDragMove(620f, 960f, -140f, 0f)
+        controller.stepPhysics(1f / 60f)
+        // High-speed leftward fling in portrait (~7+ pages/sec)
+        controller.onDragEnd(velXPxPerSec = -4600f, velYPxPerSec = 0f)
+
+        val targetPage = controller.fanPageSpring.target.toInt()
+        assertTrue("High-speed fling should target >= 3 pages ahead (actual=$targetPage)", targetPage >= 3)
+        assertTrue("Target page must stay within legal bounds", targetPage in 0..13)
+
+        var prevPage = controller.fanPageSpring.value
+        repeat(120) {
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertTrue("Multi-page cascade must progress monotonically (prev=$prevPage, cur=${snap.fanPage})", snap.fanPage >= prevPage - 1e-4f)
+            assertTrue("Multi-page cascade must not overshoot target $targetPage (cur=${snap.fanPage})", snap.fanPage <= targetPage + 1e-3f)
+            prevPage = snap.fanPage
+        }
+        assertEquals("Multi-page cascade must settle accurately on integer page", targetPage.toFloat(), controller.fanPageSpring.value, 1e-3f)
+        assertTrue("Multi-page cascade must emit haptic ticks for crossed pages (ticks=$haptics, target=$targetPage)", haptics >= targetPage)
+    }
+
+    @Test
+    fun `touching screen mid-fling brakes multi-page inertia immediately without jumping or coasting`() {
+        val controller = createController()
+        val pages14 = samplePages("j-0", 14)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages14,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 14)
+        )
+        controller.setViewport(1080, 1920)
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        // Start a fast multi-page fling from page 0 -> page 4+
+        controller.onDragStart(800f, 960f)
+        controller.onDragMove(680f, 960f, -120f, 0f)
+        controller.stepPhysics(1f / 60f)
+        controller.onDragEnd(velXPxPerSec = -5200f, velYPxPerSec = 0f)
+        assertTrue("Should target multiple pages ahead", controller.fanPageSpring.target >= 3f)
+
+        // Advance a few frames until mid-flight
+        repeat(12) { controller.stepPhysics(1f / 60f) }
+        val midFlightPos = controller.fanPageSpring.value
+        assertTrue("Should be mid-flight before reaching target", midFlightPos > 0.4f && midFlightPos < controller.fanPageSpring.target - 0.5f)
+
+        // Press finger down -> immediate brake!
+        val interrupted = controller.interruptActiveFanFlip()
+        assertTrue("interruptActiveFanFlip must report true when stopping active fling", interrupted)
+        assertEquals("Velocity must be zeroed immediately", 0f, controller.fanPageSpring.velocity, 1e-4f)
+
+        // Stepping physics while held must NOT coast further
+        repeat(10) { controller.stepPhysics(1f / 60f) }
+        assertEquals("Page must not coast after touch-down brake", midFlightPos, controller.fanPageSpring.value, 1e-4f)
+
+        // Settling without drag snaps cleanly to nearest integer page
+        val expectedNearest = kotlin.math.round(midFlightPos).coerceIn(0f, 13f)
+        controller.settleFanPageToNearest()
+        settlePhysics(controller)
+        assertEquals("Must settle cleanly to nearest integer page after brake", expectedNearest, controller.fanPageSpring.value, 1e-3f)
+    }
+
+    @Test
+    fun `first page right-pull applies elastic damping exposes HUD progress and triggers close-to-shelf past threshold`() {
+        var returnedCount = 0
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = { returnedCount++ },
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 6),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 6)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        // 1. Small right-pull below threshold -> bounded negative overscroll, HUD reports CLOSE_TO_SHELF, rebounds to 0 on release
+        controller.onDragStart(200f, 960f)
+        controller.onDragMove(340f, 960f, 140f, 0f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        assertTrue("First-page right-pull should allow negative damped overscroll", controller.fanPageSpring.value < -0.01f)
+        assertTrue(
+            "Overscroll must remain bounded within -FAN_BOUNDARY_MAX_OVERSCROLL",
+            controller.fanPageSpring.value >= -Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL - 1e-4f
+        )
+        assertEquals(FanBoundaryAction.CLOSE_TO_SHELF, latestHud.fanBoundaryAction)
+        assertTrue("HUD pull progress should be in (0, 1)", latestHud.fanBoundaryPullProgress in 0.05f..0.99f)
+        assertFalse("Threshold should not be reached on small pull", latestHud.fanBoundaryThresholdReached)
+
+        controller.onDragEnd(0f, 0f)
+        settlePhysics(controller)
+        assertEquals("Sub-threshold pull must remain in FAN_SPREAD", SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals("Sub-threshold pull must rebound to page 0", 0f, controller.fanPageSpring.value, 1e-3f)
+        assertEquals(0, returnedCount)
+
+        // 2. Deep right-pull past threshold -> HUD reports reached, release triggers backToShelf()
+        controller.onDragStart(100f, 960f)
+        controller.onDragMove(980f, 960f, 880f, 0f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        assertEquals(FanBoundaryAction.CLOSE_TO_SHELF, latestHud.fanBoundaryAction)
+        assertTrue("Deep right-pull must reach close threshold", latestHud.fanBoundaryThresholdReached)
+        assertEquals(1f, latestHud.fanBoundaryPullProgress, 1e-3f)
+
+        controller.onDragEnd(0f, 0f)
+        assertEquals("Releasing past threshold on page 0 must transition to SHELF", SceneMode.SHELF, controller.mode)
+        assertEquals("onReturnedToShelf must fire once", 1, returnedCount)
+        assertEquals("HUD boundary action must clear after release", FanBoundaryAction.NONE, latestHud.fanBoundaryAction)
+    }
+
+    @Test
+    fun `last page left-pull applies elastic damping rebounds below threshold and creates new page past threshold`() {
+        var latestHud = SceneHudSnapshot()
+        var createRequestCount = 0
+        var lastCreateJournalId: String? = null
+        var lastCreateInsertAfter: Int? = null
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onRequestCreateNewPage = { jId, insertAfter ->
+                createRequestCount++
+                lastCreateJournalId = jId
+                lastCreateInsertAfter = insertAfter
+            }
+        )
+        controller.setViewport(1080, 1920)
+        val initialPages = samplePages("j-0", 4)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = initialPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.scrollToFanPage(3)
+        settlePhysics(controller)
+        assertEquals(3f, controller.fanPageSpring.value, 1e-3f)
+
+        // 1. Small left-pull below threshold -> bounded positive overscroll, rebounds to page 3
+        controller.onDragStart(880f, 960f)
+        controller.onDragMove(740f, 960f, -140f, 0f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        assertTrue("Last-page left-pull should allow positive damped overscroll", controller.fanPageSpring.value > 3.01f)
+        assertTrue(
+            "Overscroll must stay bounded within maxPage + FAN_BOUNDARY_MAX_OVERSCROLL",
+            controller.fanPageSpring.value <= 3f + Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL + 1e-4f
+        )
+        assertEquals(FanBoundaryAction.CREATE_NEW_PAGE, latestHud.fanBoundaryAction)
+        assertFalse(latestHud.fanBoundaryThresholdReached)
+
+        controller.onDragEnd(0f, 0f)
+        settlePhysics(controller)
+        assertEquals("Sub-threshold pull must rebound to last page", 3f, controller.fanPageSpring.value, 1e-3f)
+        assertEquals(0, createRequestCount)
+
+        // 2. Deep left-pull past threshold -> triggers create callback and auto-flips when new page arrives
+        controller.onDragStart(980f, 960f)
+        controller.onDragMove(100f, 960f, -880f, 0f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        assertEquals(FanBoundaryAction.CREATE_NEW_PAGE, latestHud.fanBoundaryAction)
+        assertTrue("Deep left-pull must reach create-page threshold", latestHud.fanBoundaryThresholdReached)
+
+        controller.onDragEnd(0f, 0f)
+        assertEquals(1, createRequestCount)
+        assertEquals("j-0", lastCreateJournalId)
+        assertEquals(3, lastCreateInsertAfter)
+
+        // Simulate ViewModel persisting the new 5th page and notifying controller
+        val updatedPages = samplePages("j-0", 5)
+        controller.onNewPageCreatedForFan(updatedPages.last().id)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = updatedPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 5)
+        )
+        settlePhysics(controller)
+        assertEquals("Accordion must smoothly flip to the newly created 5th page (index 4)", 4f, controller.fanPageSpring.value, 1e-3f)
+    }
+
+    @Test
+    fun `fan outer hardcover boards stay strictly behind outermost wings and fade cleanly during canvas zoom`() {
+        val controller = createController()
+        val pages10 = samplePages("j-0", 10)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages10,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 10)
+        )
+        controller.setViewport(2400, 1080)
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        for (fanPos in listOf(0f, 0.5f, 4f, 4.5f, 9f)) {
+            val layout = controller.computeSteppedFanLayout(fanPos, unfoldProgress = 1f)
+            val minVis = (layout.baseIdx - 7).coerceAtLeast(0)
+            val maxVis = (layout.nextIdx + 7).coerceAtMost(layout.spreads.lastIndex)
+            val (frontBoard, backBoard) = Paper3DTextureView.computeFanHardcoverBoardPoses(
+                layout = layout,
+                minVis = minVis,
+                maxVis = maxVis,
+                unfoldProgress = 1f,
+                alpha = 1f,
+                bgFade = 1f
+            )
+
+            val outerLeft = layout.spreads[minVis].leftPanel
+            val outerRight = layout.spreads[maxVis].rightPanel
+            val minClearance = Paper3DTextureView.FAN_HARDCOVER_BOARD_DEPTH * 0.5f + 0.01f
+
+            assertTrue(
+                "Front hardcover hingeZ (${frontBoard.hingeZ}) must sit strictly behind outerLeft hingeZ (${outerLeft.hingeZ}) at pos=$fanPos",
+                frontBoard.hingeZ < outerLeft.hingeZ - minClearance
+            )
+            assertTrue(
+                "Front hardcover tipZ (${frontBoard.tipZ}) must sit strictly behind outerLeft tipZ (${outerLeft.tipZ}) at pos=$fanPos",
+                frontBoard.tipZ < outerLeft.tipZ - minClearance
+            )
+            assertTrue(
+                "Back hardcover hingeZ (${backBoard.hingeZ}) must sit strictly behind outerRight hingeZ (${outerRight.hingeZ}) at pos=$fanPos",
+                backBoard.hingeZ < outerRight.hingeZ - minClearance
+            )
+            assertTrue(
+                "Back hardcover tipZ (${backBoard.tipZ}) must sit strictly behind outerRight tipZ (${outerRight.tipZ}) at pos=$fanPos",
+                backBoard.tipZ < outerRight.tipZ - minClearance
+            )
+            assertTrue("Hardcover boards must overhang paper height", frontBoard.height > layout.leafH * outerLeft.scale)
+            assertTrue("Hardcover boards must overhang paper width", backBoard.width > layout.leafW * outerRight.scale)
+        }
+
+        // During Canvas zoom (bgFade = 0), both hardcover boards must fade completely to 0 alpha
+        val zoomLayout = controller.computeSteppedFanLayout(2f, unfoldProgress = 1f)
+        val (zoomFront, zoomBack) = Paper3DTextureView.computeFanHardcoverBoardPoses(
+            layout = zoomLayout,
+            minVis = 0,
+            maxVis = 9,
+            unfoldProgress = 1f,
+            alpha = 1f,
+            bgFade = 0f
+        )
+        assertEquals(0f, zoomFront.alpha, 1e-4f)
+        assertEquals(0f, zoomBack.alpha, 1e-4f)
+    }
 }

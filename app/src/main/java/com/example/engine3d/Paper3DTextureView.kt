@@ -105,11 +105,12 @@ class Paper3DTextureView(
     private var lastTouchY = 0f
     private var isSingleFingerDragging = false
     private var pinchActiveInGesture = false
+    private var didInterruptFanInertiaOnDown = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (isSingleFingerDragging || controller.isDraggingGridCard || scaleDetector.isInProgress || pinchActiveInGesture) {
+            if (isSingleFingerDragging || controller.isDraggingGridCard || scaleDetector.isInProgress || pinchActiveInGesture || didInterruptFanInertiaOnDown) {
                 return false
             }
             controller.onSingleTap(e.x, e.y)
@@ -217,6 +218,7 @@ class Paper3DTextureView(
                 lastTouchY = event.y
                 isSingleFingerDragging = false
                 pinchActiveInGesture = false
+                didInterruptFanInertiaOnDown = controller.interruptActiveFanFlip()
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 handlePointerUp(event)
@@ -256,9 +258,12 @@ class Paper3DTextureView(
                     val vx = velocityTracker?.xVelocity ?: 0f
                     val vy = velocityTracker?.yVelocity ?: 0f
                     controller.onDragEnd(vx, vy)
+                } else if (didInterruptFanInertiaOnDown) {
+                    controller.settleFanPageToNearest()
                 }
                 isSingleFingerDragging = false
                 pinchActiveInGesture = false
+                didInterruptFanInertiaOnDown = false
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 velocityTracker?.recycle()
                 velocityTracker = null
@@ -539,7 +544,7 @@ class Paper3DTextureView(
                 lodTextures.prewarmViewportPageTexture(page)
                 lodTextures.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
             }
-        } else if (snap.openP > 0.95f && snap.gridFan < 0.05f && !snap.isDraggingFan && controller.pages.isNotEmpty()) {
+        } else if (snap.openP > 0.95f && snap.gridFan < 0.05f && !snap.isDraggingFan && !snap.isFastFlippingFan && controller.pages.isNotEmpty()) {
             val focusIdx = snap.fanPage.toInt().coerceIn(0, controller.pages.lastIndex)
             lodTextures.prewarmViewportPageTexture(controller.pages[focusIdx])
         }
@@ -1339,6 +1344,32 @@ class Paper3DTextureView(
         // guarantees 100% ZERO Z-fighting and ZERO card-through-card clipping during Shelf<->Grid & Grid<->Book transitions!
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         try {
+            // Smoothly fade out outer front/back hardcover boards when morphing Fan <-> Grid (zero abrupt pop or ghosting)
+            if (gridFan < 0.24f && openP >= 0.92f && zoomP < 0.55f && fanLayout.spreads.isNotEmpty()) {
+                val boardGridFade = (1f - Math3D.smoothStep(0.0f, 0.22f, gridFan)) *
+                    (1f - Math3D.smoothStep(0.0f, 0.50f, zoomP))
+                if (boardGridFade > 0.01f) {
+                    val activeJournal = controller.journals.firstOrNull { it.id == snap.activeJournalId }
+                        ?: controller.focusedJournal()
+                    val coverTex = if (activeJournal != null) lodTextures.getCoverTexture(activeJournal) else lodTextures.endpaperTex
+                    val minVis = (fanLayout.baseIdx - 7).coerceAtLeast(0)
+                    val maxVis = (fanLayout.nextIdx + 7).coerceAtMost(fanLayout.spreads.lastIndex)
+                    val (frontBoard, backBoard) = computeFanHardcoverBoardPoses(
+                        layout = fanLayout,
+                        minVis = minVis,
+                        maxVis = maxVis,
+                        unfoldProgress = 1f,
+                        alpha = 1f,
+                        bgFade = boardGridFade
+                    )
+                    GLES30.glEnable(GLES30.GL_CULL_FACE)
+                    GLES30.glCullFace(GLES30.GL_BACK)
+                    drawFanHardcoverBoard(frontBoard, fanLayout.centerY, coverTex, lodTextures.endpaperTex)
+                    drawFanHardcoverBoard(backBoard, fanLayout.centerY, coverTex, lodTextures.endpaperTex)
+                    GLES30.glDisable(GLES30.GL_CULL_FACE)
+                }
+            }
+
             for (item in items) {
                 val tex = item.resolvedTexId ?: lodTextures.getPageTexture(
                     item.page,
@@ -1476,7 +1507,11 @@ class Paper3DTextureView(
         val pages = controller.pages
         if (pages.isEmpty() || alpha <= 0.01f) return
 
-        val fanPos = snap.fanPage.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
+        val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
+        val fanPos = snap.fanPage.coerceIn(
+            -Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL,
+            maxPage + Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL
+        )
         val layout = controller.computeSteppedFanLayout(fanPos, unfoldProgress = unfoldProgress)
         if (layout.spreads.isEmpty()) return
 
@@ -1520,7 +1555,7 @@ class Paper3DTextureView(
             if (finalA <= 0.01f) return
 
             val page = pages.getOrNull(panel.spreadIndex) ?: return
-            val highRes = s < 1.8f || panel.isTurningPanel
+            val highRes = !snap.isFastFlippingFan && (s < 1.8f || panel.isTurningPanel)
             val pageTex = lodTextures.getPageTexture(page, requestHighRes = highRes)
             val mesh = if (panel.isRightPanel) rightThickCard else leftThickCard
             val uvRect = if (panel.isRightPanel) RIGHT_HALF_UV else LEFT_HALF_UV
@@ -1598,6 +1633,22 @@ class Paper3DTextureView(
         val activeIdx = if (frac >= 0.5f) nextIdx else baseIdx
         val minVis = (baseIdx - 7).coerceAtLeast(0)
         val maxVis = (nextIdx + 7).coerceAtMost(spreadCount - 1)
+
+        // Render outer front (leftmost) & back (rightmost) hardbound cover boards strictly behind the outermost wings:
+        // seamlessly hands off from drawShelfBooks during directToFan open/close and fades cleanly during Canvas zoom.
+        val activeJournal = controller.journals.firstOrNull { it.id == snap.activeJournalId }
+            ?: controller.focusedJournal()
+        val coverTex = if (activeJournal != null) lodTextures.getCoverTexture(activeJournal) else lodTextures.endpaperTex
+        val (frontBoard, backBoard) = computeFanHardcoverBoardPoses(
+            layout = layout,
+            minVis = minVis,
+            maxVis = maxVis,
+            unfoldProgress = unfoldProgress,
+            alpha = alpha,
+            bgFade = bgFade
+        )
+        drawFanHardcoverBoard(frontBoard, cy, coverTex, lodTextures.endpaperTex)
+        drawFanHardcoverBoard(backBoard, cy, coverTex, lodTextures.endpaperTex)
 
         val effectiveWingFade = bgFade * wingAlphaScale
         if (effectiveWingFade > 0.01f) {
@@ -1761,6 +1812,104 @@ class Paper3DTextureView(
         GLES30.glDisable(GLES30.GL_CULL_FACE)
     }
 
+    /**
+     * Renders one outer hardbound cover board (front cover on far-left, back cover on far-right)
+     * strictly behind the outermost accordion wing with matching notebook cover texture, cloth rim,
+     * and recessed inner endpaper lining.
+     */
+    private fun drawFanHardcoverBoard(
+        pose: FanHardcoverBoardPose,
+        cy: Float,
+        coverTex: Int,
+        endpaperTex: Int
+    ) {
+        if (pose.alpha <= 0.01f) return
+        val mesh = if (pose.isRightBoard) rightThickCard else leftThickCard
+        val leftRoundMode = if (pose.isRightBoard) 0.0f else 2.0f
+
+        if (pose.alpha < 0.99f) GLES30.glDepthMask(false)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, pose.hingeX, cy, pose.hingeZ)
+        if (abs(pose.rotYDeg) > 0.01f) {
+            Matrix.rotateM(modelMatrix, 0, pose.rotYDeg, 0f, 1f, 0f)
+        }
+        Matrix.scaleM(modelMatrix, 0, pose.width, pose.height, pose.depth)
+
+        // Outer cloth/cover overhang face + back face + cloth-wrapped board rim
+        drawStudioMesh(
+            meshDraw = { mesh.drawFrontFace() },
+            frontTex = coverTex,
+            backTex = coverTex,
+            useBackTex = false,
+            frontUvRect = FULL_UV,
+            backUvRect = FULL_UV,
+            materialType = 1,
+            gutterStrength = 0f,
+            cornerRadius = 0f,
+            leftRound = leftRoundMode,
+            selectedBorder = 0f,
+            alpha = pose.alpha,
+            tintR = 0.95f, tintG = 0.95f, tintB = 0.95f
+        )
+        drawStudioMesh(
+            meshDraw = { mesh.drawBackFace() },
+            frontTex = coverTex,
+            backTex = coverTex,
+            useBackTex = false,
+            frontUvRect = FULL_UV,
+            backUvRect = FULL_UV,
+            materialType = 1,
+            gutterStrength = 0f,
+            cornerRadius = 0f,
+            leftRound = leftRoundMode,
+            selectedBorder = 0f,
+            alpha = pose.alpha,
+            tintR = 0.90f, tintG = 0.90f, tintB = 0.90f
+        )
+        drawStudioMesh(
+            meshDraw = { mesh.drawSideRim() },
+            frontTex = coverTex,
+            backTex = coverTex,
+            useBackTex = false,
+            frontUvRect = FULL_UV,
+            backUvRect = FULL_UV,
+            materialType = 1,
+            gutterStrength = 0f,
+            cornerRadius = 0f,
+            leftRound = 0f,
+            selectedBorder = 0f,
+            alpha = pose.alpha,
+            tintR = 0.84f, tintG = 0.84f, tintB = 0.84f
+        )
+
+        // Recessed inner endpaper lining seated strictly on top of the board face (still well behind outer wing)
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, pose.hingeX, cy, pose.hingeZ)
+        if (abs(pose.rotYDeg) > 0.01f) {
+            Matrix.rotateM(modelMatrix, 0, pose.rotYDeg, 0f, 1f, 0f)
+        }
+        Matrix.translateM(modelMatrix, 0, 0f, 0f, pose.depth * 0.5f + 0.0015f)
+        Matrix.scaleM(modelMatrix, 0, pose.width * 0.965f, pose.height * 0.960f, 0.002f)
+        drawStudioMesh(
+            meshDraw = { mesh.drawFrontFace() },
+            frontTex = endpaperTex,
+            backTex = endpaperTex,
+            useBackTex = false,
+            frontUvRect = FULL_UV,
+            backUvRect = FULL_UV,
+            materialType = 0,
+            gutterStrength = 0.08f,
+            cornerRadius = 0f,
+            leftRound = leftRoundMode,
+            selectedBorder = 0f,
+            alpha = pose.alpha,
+            tintR = 0.95f, tintG = 0.94f, tintB = 0.92f
+        )
+
+        if (pose.alpha < 0.99f) GLES30.glDepthMask(true)
+    }
+
     private fun drawBookBoxPart(
         x: Float, y: Float, z: Float,
         w: Float, h: Float, d: Float,
@@ -1912,6 +2061,20 @@ class Paper3DTextureView(
         val withinHighResBand: Boolean
     )
 
+    internal data class FanHardcoverBoardPose(
+        val isRightBoard: Boolean,
+        val hingeX: Float,
+        val hingeZ: Float,
+        val elevationDeg: Float,
+        val rotYDeg: Float,
+        val tipX: Float,
+        val tipZ: Float,
+        val width: Float,
+        val height: Float,
+        val depth: Float,
+        val alpha: Float
+    )
+
     companion object {
         private const val TAG = "Paper3DTextureView"
         internal const val EGL_INIT_ERROR_MESSAGE = "无法初始化 3D 图形环境，请点击重试或重启应用。"
@@ -1919,6 +2082,9 @@ class Paper3DTextureView(
         internal const val SURFACE_UNAVAILABLE_ERROR_MESSAGE = "3D 画布尚未准备就绪，请稍后重试。"
         internal const val UNIFIED_CARD_CORNER_RADIUS_Y = 0.046f
         internal const val FAN_HALF_CARD_CORNER_RADIUS_X = UNIFIED_CARD_CORNER_RADIUS_Y * 1.5f
+        internal const val FAN_HARDCOVER_WIDTH_OVERHANG = 1.055f
+        internal const val FAN_HARDCOVER_HEIGHT_OVERHANG = 1.045f
+        internal const val FAN_HARDCOVER_BOARD_DEPTH = 0.026f
         private val FULL_UV = floatArrayOf(0f, 0f, 1f, 1f)
         private val LEFT_HALF_UV = floatArrayOf(0f, 0f, 0.5f, 1f)
         private val RIGHT_HALF_UV = floatArrayOf(0.5f, 0f, 0.5f, 1f)
@@ -2045,6 +2211,72 @@ class Paper3DTextureView(
                 selected.add(ordered[i].index)
             }
             return selected
+        }
+
+        /**
+         * Computes the exact world-space poses for the front (leftmost) and back (rightmost) outer hardbound
+         * cover boards in `drawSteppedFanBook`, strictly recessed in `-Z` and slightly pitched backward behind
+         * the outermost visible wing panels so zero clipping occurs at any flip angle or unfold progress.
+         */
+        internal fun computeFanHardcoverBoardPoses(
+            layout: Unified3DSceneController.SteppedFanLayout,
+            minVis: Int,
+            maxVis: Int,
+            unfoldProgress: Float,
+            alpha: Float,
+            bgFade: Float
+        ): Pair<FanHardcoverBoardPose, FanHardcoverBoardPose> {
+            val u = unfoldProgress.coerceIn(0f, 1f)
+            val boardAlpha = (alpha * bgFade).coerceIn(0f, 1f)
+            val boardGapZ = 0.048f + (1f - u) * 0.020f
+            val safeMin = minVis.coerceIn(0, layout.spreads.lastIndex)
+            val safeMax = maxVis.coerceIn(0, layout.spreads.lastIndex)
+
+            val outerLeft = layout.spreads[safeMin].leftPanel
+            val leftW = layout.leafW * outerLeft.scale * FAN_HARDCOVER_WIDTH_OVERHANG
+            val leftH = layout.leafH * outerLeft.scale * FAN_HARDCOVER_HEIGHT_OVERHANG
+            val leftAnchorZ = minOf(outerLeft.hingeZ, layout.spreads[layout.baseIdx].spineZ)
+            val leftHingeX = outerLeft.hingeX - layout.leafW * 0.018f * outerLeft.scale * u
+            val leftHingeZ = leftAnchorZ - boardGapZ
+            val leftElev = outerLeft.elevationDeg - 1.2f
+            val leftRad = Math.toRadians(leftElev.toDouble())
+            val leftBoard = FanHardcoverBoardPose(
+                isRightBoard = false,
+                hingeX = leftHingeX,
+                hingeZ = leftHingeZ,
+                elevationDeg = leftElev,
+                rotYDeg = leftElev,
+                tipX = leftHingeX - (leftW * cos(leftRad)).toFloat(),
+                tipZ = leftHingeZ + (leftW * sin(leftRad)).toFloat(),
+                width = leftW,
+                height = leftH,
+                depth = FAN_HARDCOVER_BOARD_DEPTH,
+                alpha = boardAlpha
+            )
+
+            val outerRight = layout.spreads[safeMax].rightPanel
+            val rightW = layout.leafW * outerRight.scale * FAN_HARDCOVER_WIDTH_OVERHANG
+            val rightH = layout.leafH * outerRight.scale * FAN_HARDCOVER_HEIGHT_OVERHANG
+            val rightAnchorZ = minOf(outerRight.hingeZ, layout.spreads[layout.nextIdx].spineZ)
+            val rightHingeX = outerRight.hingeX + layout.leafW * 0.018f * outerRight.scale * u
+            val rightHingeZ = rightAnchorZ - boardGapZ
+            val rightElev = outerRight.elevationDeg - 1.2f
+            val rightRad = Math.toRadians(rightElev.toDouble())
+            val rightBoard = FanHardcoverBoardPose(
+                isRightBoard = true,
+                hingeX = rightHingeX,
+                hingeZ = rightHingeZ,
+                elevationDeg = rightElev,
+                rotYDeg = -rightElev,
+                tipX = rightHingeX + (rightW * cos(rightRad)).toFloat(),
+                tipZ = rightHingeZ + (rightW * sin(rightRad)).toFloat(),
+                width = rightW,
+                height = rightH,
+                depth = FAN_HARDCOVER_BOARD_DEPTH,
+                alpha = boardAlpha
+            )
+
+            return leftBoard to rightBoard
         }
     }
 }

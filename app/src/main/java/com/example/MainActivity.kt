@@ -153,7 +153,8 @@ private fun InkPaperAppRoot(
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
 
     val sceneController = remember {
-        Unified3DSceneController(
+        lateinit var controller: Unified3DSceneController
+        controller = Unified3DSceneController(
             onHudSnapshotChanged = { snap ->
                 mainHandler.post { hudSnap = snap }
             },
@@ -175,6 +176,18 @@ private fun InkPaperAppRoot(
             onGridPageReordered = { journalId, pageId, targetIndex ->
                 mainHandler.post { viewModel.movePageToIndex(journalId, pageId, targetIndex) }
             },
+            onRequestCreateNewPage = { journalId, insertAfterIndex ->
+                mainHandler.post {
+                    viewModel.createNewPage(
+                        journalId = journalId,
+                        openImmediately = false,
+                        insertAfterIndex = insertAfterIndex,
+                        onCreated = { createdPage ->
+                            controller.onNewPageCreatedForFan(createdPage.id)
+                        }
+                    )
+                }
+            },
             onHapticTick = {
                 mainHandler.post {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -184,6 +197,7 @@ private fun InkPaperAppRoot(
                 paper3DViewRef?.requestRender()
             }
         )
+        controller
     }
 
     val paper3DView = remember(context) {
