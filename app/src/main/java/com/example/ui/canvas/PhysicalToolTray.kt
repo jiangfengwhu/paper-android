@@ -1,6 +1,8 @@
 package com.example.ui.canvas
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -140,6 +142,8 @@ fun PhysicalToolTray(
     onSelectColor: (Long) -> Unit,
     onSelectPaletteIndex: (Int) -> Unit,
     onOpenColorMixer: () -> Unit,
+    onCloseColorMixer: () -> Unit = {},
+    onSaveFavoriteColor: (Long) -> Unit = {},
     onSetTrayExpanded: (Boolean) -> Unit,
     onPickPhoto: () -> Unit,
     hasPhotos: Boolean = false,
@@ -186,9 +190,16 @@ fun PhysicalToolTray(
         whisperLabel = null
     }
 
-    // Auto-close drawers when user starts drawing on canvas
+    // Keep color drawer open when inline color mixer is toggled on
+    LaunchedEffect(toolState.showColorMixer) {
+        if (toolState.showColorMixer) {
+            openDrawer = TrayDrawer.COLOR
+        }
+    }
+
+    // Auto-close drawers when user starts drawing on canvas (keep inline color mixer open for live swatch testing)
     LaunchedEffect(toolState.isDrawingActive) {
-        if (toolState.isDrawingActive && openDrawer != TrayDrawer.NONE) {
+        if (toolState.isDrawingActive && openDrawer != TrayDrawer.NONE && !toolState.showColorMixer) {
             openDrawer = TrayDrawer.NONE
         }
     }
@@ -285,9 +296,10 @@ fun PhysicalToolTray(
                     }
                 }
 
-                // DRAWER 1: 1:1 Color Swatch Bar (00:31–00:37)
+                // DRAWER 1: 1:1 Color Swatch Bar & Inline Physical Color Mixer (00:31–00:37)
+                val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
                 AnimatedVisibility(
-                    visible = openDrawer == TrayDrawer.COLOR,
+                    visible = isColorDrawerActive,
                     enter = fadeIn(tween(150)) + expandVertically(
                         animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
                         expandFrom = Alignment.Bottom
@@ -307,150 +319,175 @@ fun PhysicalToolTray(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Optional palette group selector revealed when tapping right ••• button
-                        AnimatedVisibility(visible = showPaletteGroups) {
-                            Row(
-                                modifier = Modifier
-                                    .widthIn(max = 760.dp)
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                paletteNames.forEachIndexed { idx, name ->
-                                    val selected = toolState.activePaletteIndex == idx
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(if (selected) Color.White else Color(0xFF3A3A40))
-                                            .clickable { onSelectPaletteIndex(idx) }
-                                            .padding(horizontal = 11.dp, vertical = 5.dp)
-                                    ) {
-                                        Text(
-                                            text = name,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (selected) Color(0xFF1D1D20) else Color.White.copy(alpha = 0.85f)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Exact Video Color Strip: [+]  o o o o o o o  [Eyedropper] [•••]
-                        Row(
-                            modifier = Modifier
-                                .widthIn(max = 760.dp)
-                                .fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            // Left circular `+` opens Physical Color Mixer Bowl
-                            IconButton(
-                                onClick = {
-                                    openDrawer = TrayDrawer.NONE
-                                    onOpenColorMixer()
-                                },
-                                modifier = Modifier.testTag("open_physical_mixer_button")
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF3B3B42))
-                                        .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
-                                    contentAlignment = Alignment.Center
+                        AnimatedContent(
+                            targetState = toolState.showColorMixer,
+                            transitionSpec = {
+                                (fadeIn(tween(160)) + expandVertically(expandFrom = Alignment.Bottom)) togetherWith
+                                    (fadeOut(tween(110)) + shrinkVertically(shrinkTowards = Alignment.Bottom))
+                            },
+                            label = "colorDrawerInlineMixerTransition"
+                        ) { showInlineMixer ->
+                            if (showInlineMixer) {
+                                InlineColorMixerPanel(
+                                    initialColorArgb = toolState.activeColorArgb,
+                                    favoriteColors = favoriteColors,
+                                    onColorChanged = onSelectColor,
+                                    onSaveFavorite = onSaveFavoriteColor,
+                                    onClose = { onCloseColorMixer() }
+                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Add,
-                                        contentDescription = "打开物理调色碗",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-
-                            // Center horizontal row of crisp circular swatches (active swatch has crisp white outer ring!)
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                activeSwatches.forEach { argb ->
-                                    val isSelected = argb == toolState.activeColorArgb
-                                    val lift by animateDpAsState(
-                                        targetValue = if (isSelected) (-2).dp else 0.dp,
-                                        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
-                                        label = "swatchLift"
-                                    )
-                                    val swatchScale by animateFloatAsState(
-                                        targetValue = if (isSelected) 1.10f else 1.0f,
-                                        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
-                                        label = "swatchScale"
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .minimumInteractiveComponentSize()
-                                            .offset(y = lift)
-                                            .graphicsLayer {
-                                                scaleX = swatchScale
-                                                scaleY = swatchScale
-                                            }
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .then(
-                                                if (isSelected) {
-                                                    Modifier
-                                                        .border(2.2.dp, Color.White, CircleShape)
-                                                        .padding(3.5.dp)
-                                                } else {
-                                                    Modifier.padding(2.dp)
+                                    // Optional palette group selector revealed when tapping right ••• button
+                                    AnimatedVisibility(visible = showPaletteGroups) {
+                                        Row(
+                                            modifier = Modifier
+                                                .widthIn(max = 760.dp)
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            paletteNames.forEachIndexed { idx, name ->
+                                                val selected = toolState.activePaletteIndex == idx
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(if (selected) Color.White else Color(0xFF3A3A40))
+                                                        .clickable { onSelectPaletteIndex(idx) }
+                                                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                                                ) {
+                                                    Text(
+                                                        text = name,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (selected) Color(0xFF1D1D20) else Color.White.copy(alpha = 0.85f)
+                                                    )
                                                 }
-                                            )
-                                            .clip(CircleShape)
-                                            .background(Color(argb))
-                                            .border(
-                                                width = 0.9.dp,
-                                                color = Color.White.copy(alpha = if (isSelected) 0.28f else 0.18f),
-                                                shape = CircleShape
-                                            )
-                                            .clickable {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                onSelectColor(argb)
                                             }
-                                            .semantics { contentDescription = "选择颜色" }
-                                    )
-                                }
-                            }
+                                        }
+                                    }
 
-                            // Right Eyedropper + `•••` Palette Set Switcher
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = {
-                                        openDrawer = TrayDrawer.NONE
-                                        onToggleEyedropper()
-                                    },
-                                    modifier = Modifier.testTag("canvas_eyedropper_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Colorize,
-                                        contentDescription = "画布吸管取色",
-                                        tint = if (isEyedropperActive) TemplatePlusBlue else Color.White.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { showPaletteGroups = !showPaletteGroups },
-                                    modifier = Modifier.testTag("palette_groups_more_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreHoriz,
-                                        contentDescription = "切换色卡主题分组",
-                                        tint = if (showPaletteGroups) Color.White else Color.White.copy(alpha = 0.78f),
-                                        modifier = Modifier.size(21.dp)
-                                    )
+                                    // Exact Video Color Strip: [+]  o o o o o o o  [Eyedropper] [•••]
+                                    Row(
+                                        modifier = Modifier
+                                            .widthIn(max = 760.dp)
+                                            .fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        // Left circular `+` expands Inline Physical Color Mixer Bowl in place
+                                        IconButton(
+                                            onClick = {
+                                                openDrawer = TrayDrawer.COLOR
+                                                onOpenColorMixer()
+                                            },
+                                            modifier = Modifier.testTag("open_physical_mixer_button")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF3B3B42))
+                                                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Add,
+                                                    contentDescription = "打开物理调色碗",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+
+                                        // Center horizontal row of crisp circular swatches (active swatch has crisp white outer ring!)
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .horizontalScroll(rememberScrollState())
+                                                .padding(horizontal = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            activeSwatches.forEach { argb ->
+                                                val isSelected = argb == toolState.activeColorArgb
+                                                val lift by animateDpAsState(
+                                                    targetValue = if (isSelected) (-2).dp else 0.dp,
+                                                    animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                                    label = "swatchLift"
+                                                )
+                                                val swatchScale by animateFloatAsState(
+                                                    targetValue = if (isSelected) 1.10f else 1.0f,
+                                                    animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                                    label = "swatchScale"
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .offset(y = lift)
+                                                        .graphicsLayer {
+                                                            scaleX = swatchScale
+                                                            scaleY = swatchScale
+                                                        }
+                                                        .size(34.dp)
+                                                        .clip(CircleShape)
+                                                        .then(
+                                                            if (isSelected) {
+                                                                Modifier
+                                                                    .border(2.2.dp, Color.White, CircleShape)
+                                                                    .padding(3.5.dp)
+                                                            } else {
+                                                                Modifier.padding(2.dp)
+                                                            }
+                                                        )
+                                                        .clip(CircleShape)
+                                                        .background(Color(argb))
+                                                        .border(
+                                                            width = 0.9.dp,
+                                                            color = Color.White.copy(alpha = if (isSelected) 0.28f else 0.18f),
+                                                            shape = CircleShape
+                                                        )
+                                                        .clickable {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            onSelectColor(argb)
+                                                        }
+                                                        .semantics { contentDescription = "选择颜色" }
+                                                )
+                                            }
+                                        }
+
+                                        // Right Eyedropper + `•••` Palette Set Switcher
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(
+                                                onClick = {
+                                                    openDrawer = TrayDrawer.NONE
+                                                    onToggleEyedropper()
+                                                },
+                                                modifier = Modifier.testTag("canvas_eyedropper_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Colorize,
+                                                    contentDescription = "画布吸管取色",
+                                                    tint = if (isEyedropperActive) TemplatePlusBlue else Color.White.copy(alpha = 0.85f),
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { showPaletteGroups = !showPaletteGroups },
+                                                modifier = Modifier.testTag("palette_groups_more_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.MoreHoriz,
+                                                    contentDescription = "切换色卡主题分组",
+                                                    tint = if (showPaletteGroups) Color.White else Color.White.copy(alpha = 0.78f),
+                                                    modifier = Modifier.size(21.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -729,6 +766,7 @@ fun PhysicalToolTray(
                             detectVerticalDragGestures(
                                 onDragEnd = {
                                     if (dragOffsetY > 42f) {
+                                        if (toolState.showColorMixer) onCloseColorMixer()
                                         openDrawer = TrayDrawer.NONE
                                         onSetTrayExpanded(false)
                                     }
@@ -936,7 +974,7 @@ fun PhysicalToolTray(
 
                             // 9. CIRCULAR BEVELED COLOR WELL (right group — toggles Color Swatch Drawer!)
                             val colorWellScale by animateFloatAsState(
-                                targetValue = if (openDrawer == TrayDrawer.COLOR) 1.08f else 1.0f,
+                                targetValue = if (isColorDrawerActive) 1.08f else 1.0f,
                                 animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
                                 label = "colorWellScale"
                             )
@@ -949,7 +987,7 @@ fun PhysicalToolTray(
                                         scaleY = colorWellScale
                                     }
                                     .size(40.dp)
-                                    .shadow(if (openDrawer == TrayDrawer.COLOR) 8.dp else 4.dp, CircleShape)
+                                    .shadow(if (isColorDrawerActive) 8.dp else 4.dp, CircleShape)
                                     .clip(CircleShape)
                                     .background(
                                         Brush.linearGradient(
@@ -967,13 +1005,18 @@ fun PhysicalToolTray(
                                     .clip(CircleShape)
                                     .background(activeColor)
                                     .then(
-                                        if (openDrawer == TrayDrawer.COLOR) {
+                                        if (isColorDrawerActive) {
                                             Modifier.border(2.dp, TemplatePlusBlue, CircleShape)
                                         } else Modifier
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        openDrawer = if (openDrawer == TrayDrawer.COLOR) TrayDrawer.NONE else TrayDrawer.COLOR
+                                        if (isColorDrawerActive) {
+                                            openDrawer = TrayDrawer.NONE
+                                            if (toolState.showColorMixer) onCloseColorMixer()
+                                        } else {
+                                            openDrawer = TrayDrawer.COLOR
+                                        }
                                     }
                                     .testTag("color_mixer_button")
                                     .semantics { contentDescription = "展开调色卡与混色碗" }
@@ -1024,6 +1067,7 @@ fun PhysicalToolTray(
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (toolState.showColorMixer) onCloseColorMixer()
                                         openDrawer = if (openDrawer == TrayDrawer.PHOTO) TrayDrawer.NONE else TrayDrawer.PHOTO
                                     }
                                     .testTag("canvas_add_photo_button"),
@@ -1063,6 +1107,7 @@ fun PhysicalToolTray(
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (toolState.showColorMixer) onCloseColorMixer()
                                         openDrawer = if (openDrawer == TrayDrawer.TEMPLATE) TrayDrawer.NONE else TrayDrawer.TEMPLATE
                                     }
                                     .testTag("canvas_template_drawer_button")
@@ -1080,6 +1125,7 @@ fun PhysicalToolTray(
                             .width(56.dp)
                             .height(14.dp)
                             .clickable {
+                                if (toolState.showColorMixer) onCloseColorMixer()
                                 openDrawer = TrayDrawer.NONE
                                 onSetTrayExpanded(false)
                             }

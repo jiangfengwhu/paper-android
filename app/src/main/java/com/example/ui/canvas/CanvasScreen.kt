@@ -172,7 +172,9 @@ fun CanvasScreen(
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
 
     BackHandler {
-        if (isPhotoEditMode) {
+        if (toolState.showColorMixer) {
+            onSetColorMixerVisible(false)
+        } else if (isPhotoEditMode) {
             isPhotoEditMode = false
             selectedPhotoId = null
         } else {
@@ -633,6 +635,8 @@ fun CanvasScreen(
             onSelectColor = onSelectColor,
             onSelectPaletteIndex = onSelectPaletteIndex,
             onOpenColorMixer = { onSetColorMixerVisible(true) },
+            onCloseColorMixer = { onSetColorMixerVisible(false) },
+            onSaveFavoriteColor = onSaveFavoriteColor,
             onSetTrayExpanded = onSetTrayExpanded,
             onPickPhoto = {
                 photoPickerLauncher.launch(
@@ -666,15 +670,6 @@ fun CanvasScreen(
                     alpha = trayPinchAlpha
                     translationY = pinchOutProgress * 48f
                 }
-        )
-    }
-
-    if (toolState.showColorMixer) {
-        ColorMixerDialog(
-            initialColorArgb = toolState.activeColorArgb,
-            onDismiss = { onSetColorMixerVisible(false) },
-            onApplyColor = onSelectColor,
-            onSaveFavorite = onSaveFavoriteColor
         )
     }
 
