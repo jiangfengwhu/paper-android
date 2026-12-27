@@ -16,7 +16,9 @@ import com.example.data.model.PaletteCatalog
 import com.example.data.model.StylusPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import java.util.WeakHashMap
 
 private val studioDataStores = WeakHashMap<Context, DataStore<Preferences>>()
@@ -55,6 +57,33 @@ data class PersistedToolState(
     val activePaletteIndex: Int = 0,
     val eraserSoftness: EraserSoftness = EraserSoftness.SOFT
 )
+
+enum class GestureHintType {
+    REWIND,
+    PINCH_EXIT,
+    TRAY_SWIPE
+}
+
+data class GestureHintsSeen(
+    val rewindSeen: Boolean = false,
+    val pinchExitSeen: Boolean = false,
+    val traySwipeSeen: Boolean = false
+) {
+    fun isSeen(hint: GestureHintType): Boolean = when (hint) {
+        GestureHintType.REWIND -> rewindSeen
+        GestureHintType.PINCH_EXIT -> pinchExitSeen
+        GestureHintType.TRAY_SWIPE -> traySwipeSeen
+    }
+
+    fun markSeen(hint: GestureHintType): GestureHintsSeen = when (hint) {
+        GestureHintType.REWIND -> copy(rewindSeen = true)
+        GestureHintType.PINCH_EXIT -> copy(pinchExitSeen = true)
+        GestureHintType.TRAY_SWIPE -> copy(traySwipeSeen = true)
+    }
+
+    val allSeen: Boolean
+        get() = rewindSeen && pinchExitSeen && traySwipeSeen
+}
 
 internal fun sanitizePersistedColorArgb(raw: Long?): Long {
     if (raw == null) return DEFAULT_ACTIVE_COLOR_ARGB
@@ -111,6 +140,9 @@ class PreferencesRepository(
         val ACTIVE_COLOR_ARGB = longPreferencesKey("active_color_argb_v1")
         val ACTIVE_PALETTE_INDEX = intPreferencesKey("active_palette_index_v1")
         val ERASER_SOFTNESS = stringPreferencesKey("eraser_softness_v1")
+        val HINT_REWIND_SEEN = booleanPreferencesKey("hint_rewind_seen")
+        val HINT_PINCH_EXIT_SEEN = booleanPreferencesKey("hint_pinch_exit_seen")
+        val HINT_TRAY_SWIPE_SEEN = booleanPreferencesKey("hint_tray_swipe_seen")
     }
 
     private fun decodeCustomPalettePages(raw: String): List<List<Long>> {
@@ -546,6 +578,42 @@ class PreferencesRepository(
             prefs.remove(Keys.ACTIVE_COLOR_ARGB)
             prefs.remove(Keys.ACTIVE_PALETTE_INDEX)
             prefs.remove(Keys.ERASER_SOFTNESS)
+        }
+    }
+
+    private fun resolveGestureHintsSeen(prefs: Preferences): GestureHintsSeen = GestureHintsSeen(
+        rewindSeen = prefs[Keys.HINT_REWIND_SEEN] ?: false,
+        pinchExitSeen = prefs[Keys.HINT_PINCH_EXIT_SEEN] ?: false,
+        traySwipeSeen = prefs[Keys.HINT_TRAY_SWIPE_SEEN] ?: false
+    )
+
+    val gestureHintsSeenFlow: Flow<GestureHintsSeen> = dataStore.data
+        .map { prefs -> resolveGestureHintsSeen(prefs) }
+        .distinctUntilChanged()
+
+    suspend fun getGestureHintsSeen(): GestureHintsSeen {
+        return resolveGestureHintsSeen(dataStore.data.first())
+    }
+
+    suspend fun isGestureHintSeen(hint: GestureHintType): Boolean {
+        return getGestureHintsSeen().isSeen(hint)
+    }
+
+    suspend fun markGestureHintSeen(hint: GestureHintType) {
+        dataStore.edit { prefs ->
+            when (hint) {
+                GestureHintType.REWIND -> prefs[Keys.HINT_REWIND_SEEN] = true
+                GestureHintType.PINCH_EXIT -> prefs[Keys.HINT_PINCH_EXIT_SEEN] = true
+                GestureHintType.TRAY_SWIPE -> prefs[Keys.HINT_TRAY_SWIPE_SEEN] = true
+            }
+        }
+    }
+
+    internal suspend fun clearGestureHintsSeenForTest() {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.HINT_REWIND_SEEN)
+            prefs.remove(Keys.HINT_PINCH_EXIT_SEEN)
+            prefs.remove(Keys.HINT_TRAY_SWIPE_SEEN)
         }
     }
 }

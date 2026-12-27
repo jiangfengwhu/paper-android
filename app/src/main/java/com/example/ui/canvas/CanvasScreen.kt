@@ -131,6 +131,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.local.GestureHintType
+import com.example.data.local.GestureHintsSeen
 import com.example.data.local.PageEntity
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.StudioSettings
@@ -164,6 +166,130 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+internal const val GESTURE_HINT_AUTO_DISMISS_MS = 3_500L
+internal const val GESTURE_HINT_REWIND_STROKE_THRESHOLD = 2
+internal const val GESTURE_HINT_PINCH_EXIT_STROKE_THRESHOLD = 3
+
+@Stable
+internal class ContextualGestureHintController {
+    var activeHint by mutableStateOf<GestureHintType?>(null)
+        private set
+
+    var isInitialized: Boolean = false
+        private set
+
+    var seenState: GestureHintsSeen = GestureHintsSeen()
+        private set
+
+    private val pendingQueue = ArrayDeque<GestureHintType>()
+    private val earlyPerformedHints = mutableSetOf<GestureHintType>()
+    private var strokesCompletedInSession: Int = 0
+    private var hasEditedInSession: Boolean = false
+
+    internal val queuedHintsSnapshot: List<GestureHintType>
+        get() = pendingQueue.toList()
+
+    fun initialize(loaded: GestureHintsSeen) {
+        var merged = GestureHintsSeen(
+            rewindSeen = loaded.rewindSeen || seenState.rewindSeen || GestureHintType.REWIND in earlyPerformedHints,
+            pinchExitSeen = loaded.pinchExitSeen || seenState.pinchExitSeen || GestureHintType.PINCH_EXIT in earlyPerformedHints,
+            traySwipeSeen = loaded.traySwipeSeen || seenState.traySwipeSeen || GestureHintType.TRAY_SWIPE in earlyPerformedHints
+        )
+        seenState = merged
+        earlyPerformedHints.clear()
+        pendingQueue.removeAll { merged.isSeen(it) }
+        if (activeHint != null && merged.isSeen(activeHint!!)) {
+            activeHint = null
+        }
+        isInitialized = true
+        if (activeHint == null) {
+            promoteNextHint()
+        }
+    }
+
+    fun onTrayExpandedChanged(expanded: Boolean): Boolean {
+        return if (expanded) {
+            enqueueIfEligible(GestureHintType.TRAY_SWIPE)
+            false
+        } else {
+            onGesturePerformed(GestureHintType.TRAY_SWIPE)
+        }
+    }
+
+    fun onStrokeCompleted(rewindGestureEnabled: Boolean) {
+        strokesCompletedInSession += 1
+        hasEditedInSession = true
+        if (strokesCompletedInSession >= GESTURE_HINT_REWIND_STROKE_THRESHOLD) {
+            if (rewindGestureEnabled && !isKnownSeen(GestureHintType.REWIND)) {
+                enqueueIfEligible(GestureHintType.REWIND)
+            } else if (!isKnownSeen(GestureHintType.PINCH_EXIT)) {
+                enqueueIfEligible(GestureHintType.PINCH_EXIT)
+            }
+        }
+        if (strokesCompletedInSession >= GESTURE_HINT_PINCH_EXIT_STROKE_THRESHOLD && !isKnownSeen(GestureHintType.PINCH_EXIT)) {
+            enqueueIfEligible(GestureHintType.PINCH_EXIT)
+        }
+    }
+
+    fun onEditCompleted() {
+        hasEditedInSession = true
+        enqueueIfEligible(GestureHintType.PINCH_EXIT)
+    }
+
+    fun onGesturePerformed(hint: GestureHintType): Boolean {
+        val wasSeen = isKnownSeen(hint)
+        if (!isInitialized) {
+            earlyPerformedHints.add(hint)
+        }
+        seenState = seenState.markSeen(hint)
+        pendingQueue.removeAll { it == hint }
+        if (activeHint == hint) {
+            activeHint = null
+            promoteNextHint()
+        }
+        return !wasSeen
+    }
+
+    fun onHintDisplayCompleted(hint: GestureHintType): Boolean {
+        val wasSeen = isKnownSeen(hint)
+        seenState = seenState.markSeen(hint)
+        pendingQueue.removeAll { it == hint }
+        if (activeHint == hint) {
+            activeHint = null
+            promoteNextHint()
+        }
+        return !wasSeen
+    }
+
+    private fun isKnownSeen(hint: GestureHintType): Boolean {
+        return seenState.isSeen(hint) || hint in earlyPerformedHints
+    }
+
+    private fun enqueueIfEligible(hint: GestureHintType) {
+        if (isKnownSeen(hint)) return
+        if (activeHint == hint || hint in pendingQueue) return
+        if (!isInitialized) {
+            pendingQueue.addLast(hint)
+            return
+        }
+        if (activeHint == null) {
+            activeHint = hint
+        } else {
+            pendingQueue.addLast(hint)
+        }
+    }
+
+    private fun promoteNextHint() {
+        while (pendingQueue.isNotEmpty()) {
+            val next = pendingQueue.removeFirst()
+            if (!isKnownSeen(next)) {
+                activeHint = next
+                return
+            }
+        }
+    }
+}
 
 @Stable
 internal class CanvasViewportState(
@@ -239,11 +365,15 @@ fun CanvasScreen(
     onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
     onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
     onToggleChecklistItem: ((String, Int) -> Unit)? = null,
-    isPageLoading: Boolean = false
+    isPageLoading: Boolean = false,
+    preferencesRepository: PreferencesRepository? = null
 ) {
     val context = LocalContext.current
     val canvasCoroutineScope = rememberCoroutineScope()
     val fallbackPrefsRepository = remember(context) { PreferencesRepository(context) }
+    val activePrefsRepository = preferencesRepository ?: fallbackPrefsRepository
+    val gestureHintController = remember(activePrefsRepository) { ContextualGestureHintController() }
+    val latestRewindGestureEnabled by rememberUpdatedState(settings.rewindGestureEnabled)
     val template = remember(page?.paperTemplate) {
         PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
@@ -279,6 +409,24 @@ fun CanvasScreen(
         isPhotoEditMode = false
         selectedPhotoId = null
         previewPhotoOverride = null
+    }
+
+    fun markGestureHintPerformed(hint: GestureHintType) {
+        if (gestureHintController.onGesturePerformed(hint)) {
+            canvasCoroutineScope.launch {
+                activePrefsRepository.markGestureHintSeen(hint)
+            }
+        }
+    }
+
+    LaunchedEffect(activePrefsRepository) {
+        gestureHintController.initialize(activePrefsRepository.getGestureHintsSeen())
+    }
+
+    LaunchedEffect(toolState.trayExpanded, isPageLoading) {
+        if (!isPageLoading && toolState.trayExpanded) {
+            gestureHintController.onTrayExpandedChanged(expanded = true)
+        }
     }
 
     BackHandler {
@@ -391,21 +539,33 @@ fun CanvasScreen(
             factory = { ctx ->
                 DrawingSurfaceView(ctx).apply {
                     drawingSurfaceViewRef[0] = this
-                    this.onStrokeCompleted = { stroke -> onStrokeCompleted(stroke) }
+                    this.onStrokeCompleted = { stroke ->
+                        gestureHintController.onStrokeCompleted(latestRewindGestureEnabled)
+                        onStrokeCompleted(stroke)
+                    }
                     this.onUndoRequested = { onUndo() }
                     this.onRedoRequested = { onRedo() }
-                    this.onPinchExitRequested = { onBackToPages() }
+                    this.onPinchExitRequested = {
+                        markGestureHintPerformed(GestureHintType.PINCH_EXIT)
+                        onBackToPages()
+                    }
                     this.onDrawingActiveChanged = { active ->
                         if (active) selectedPhotoId = null
                         onSetDrawingActive(active)
                     }
                     this.onSmartShapeRecognized = { label -> onSmartShapeBanner(label) }
-                    this.onRewindDeltaChanged = { delta -> onRewindDelta(delta) }
+                    this.onRewindDeltaChanged = { delta ->
+                        if (delta != 0) {
+                            markGestureHintPerformed(GestureHintType.REWIND)
+                        }
+                        onRewindDelta(delta)
+                    }
                     this.onRewindAngleChanged = { deg -> rewindDialAngleDeg = deg }
                     this.onRewindActiveChanged = { active, rewindingBack ->
                         isRewindActive = active
                         if (active) {
                             isRewindingBack = rewindingBack
+                            markGestureHintPerformed(GestureHintType.REWIND)
                         }
                     }
                     this.onEyedropperColorPicked = { argb ->
@@ -420,6 +580,7 @@ fun CanvasScreen(
                         onLassoSelectionChanged(ids)
                     }
                     this.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
+                        gestureHintController.onEditCompleted()
                         onLassoTransformCommitted(ids, dx, dy, sc, rot, px, py, aspectRatio)
                     }
                     this.onViewportChanged = { sc, ox, oy ->
@@ -826,6 +987,7 @@ fun CanvasScreen(
                                 .background(Color(0xFF34C759).copy(alpha = 0.24f))
                                 .clickable {
                                     exitPhotoEditMode()
+                                    gestureHintController.onEditCompleted()
                                 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                                 .testTag("photo_edit_done_button")
@@ -929,6 +1091,33 @@ fun CanvasScreen(
             }
         }
 
+        // Contextual first-time gesture micro-hint capsule (non-blocking, auto-fades after 3.5s)
+        val suppressGestureHint = isPageLoading ||
+            toolState.isDrawingActive ||
+            isRewindActive ||
+            showEyedropperBanner ||
+            showPhotoEditBanner ||
+            showLassoBanner ||
+            showSmartShapeBanner ||
+            showNewNoteDialog ||
+            editingNote != null
+
+        CanvasGestureHintOverlay(
+            controller = gestureHintController,
+            suppressed = suppressGestureHint,
+            onHintCompleted = { completedHint ->
+                if (gestureHintController.onHintDisplayCompleted(completedHint)) {
+                    canvasCoroutineScope.launch {
+                        activePrefsRepository.markGestureHintSeen(completedHint)
+                    }
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp, start = 20.dp, end = 20.dp)
+        )
+
         // 1:1 Flush-Bottom Matte Dark Charcoal Paper Physical Tool Tray + 3 Slide-Up Drawers
         PhysicalToolTray(
             toolState = toolState,
@@ -1019,7 +1208,12 @@ fun CanvasScreen(
                     }
                 }
             },
-            onSetTrayExpanded = onSetTrayExpanded,
+            onSetTrayExpanded = { expanded ->
+                if (!expanded) {
+                    markGestureHintPerformed(GestureHintType.TRAY_SWIPE)
+                }
+                onSetTrayExpanded(expanded)
+            },
             onPickPhoto = {
                 photoPickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -1100,6 +1294,7 @@ fun CanvasScreen(
                         } else {
                             onSaveTextNote(current?.id, normalized, fontStyle, color, fontSize, bgTint)
                         }
+                        gestureHintController.onEditCompleted()
                     }
                     showNewNoteDialog = false
                     editingNote = null
@@ -1246,6 +1441,64 @@ fun CanvasScreen(
                 onExportImage(asPng, transparentBg)
             }
         )
+    }
+}
+
+@Composable
+private fun CanvasGestureHintOverlay(
+    controller: ContextualGestureHintController,
+    suppressed: Boolean,
+    onHintCompleted: (GestureHintType) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeHint = controller.activeHint
+    val visibleHint = if (suppressed) null else activeHint
+    val latestOnHintCompleted by rememberUpdatedState(onHintCompleted)
+
+    LaunchedEffect(visibleHint) {
+        val hint = visibleHint ?: return@LaunchedEffect
+        delay(GESTURE_HINT_AUTO_DISMISS_MS)
+        latestOnHintCompleted(hint)
+    }
+
+    var displayedHint by remember { mutableStateOf<GestureHintType?>(null) }
+    if (visibleHint != null) {
+        displayedHint = visibleHint
+    }
+
+    AnimatedVisibility(
+        visible = visibleHint != null,
+        enter = fadeIn(tween(220)),
+        exit = fadeOut(tween(280)),
+        modifier = modifier
+    ) {
+        val hintToRender = displayedHint ?: return@AnimatedVisibility
+        val message = when (hintToRender) {
+            GestureHintType.REWIND -> stringResource(R.string.hint_gesture_rewind)
+            GestureHintType.PINCH_EXIT -> stringResource(R.string.hint_gesture_pinch_exit)
+            GestureHintType.TRAY_SWIPE -> stringResource(R.string.hint_gesture_tray_swipe)
+        }
+        val pillShape = RoundedCornerShape(18.dp)
+        Box(
+            modifier = Modifier
+                .shadow(elevation = 4.dp, shape = pillShape, clip = false)
+                .background(color = InkCharcoal.copy(alpha = 0.84f), shape = pillShape)
+                .border(
+                    width = 0.75.dp,
+                    color = Color.White.copy(alpha = 0.14f),
+                    shape = pillShape
+                )
+                .padding(horizontal = 14.dp, vertical = 7.dp)
+                .testTag("canvas_gesture_hint_pill")
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = Color.White.copy(alpha = 0.96f),
+                modifier = Modifier.testTag("canvas_gesture_hint_text")
+            )
+        }
     }
 }
 
