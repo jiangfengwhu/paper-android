@@ -12,6 +12,7 @@ import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -126,7 +127,8 @@ class InkPaperRepository(
     private val dao: InkPaperDao,
     val preferences: PreferencesRepository,
     private val database: InkPaperDatabase? = null,
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) {
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
@@ -319,6 +321,18 @@ class InkPaperRepository(
     fun parsePageContent(json: String): PageContent {
         return runCatching { pageContentAdapter.fromJson(json) }.getOrNull() ?: PageContent()
     }
+
+    suspend fun parsePageContentAsync(json: String): PageContent = withContext(parseDispatcher) {
+        parsePageContent(json)
+    }
+
+    suspend fun parsePagesContentAsync(pages: List<PageEntity>): List<Pair<PageEntity, PageContent>> =
+        withContext(parseDispatcher) {
+            pages.map { page ->
+                ensureActive()
+                page to parsePageContent(page.contentJson)
+            }
+        }
 
     fun serializePageContent(content: PageContent): String {
         return pageContentAdapter.toJson(content)

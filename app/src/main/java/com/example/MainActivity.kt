@@ -506,7 +506,7 @@ private fun InkPaperAppRoot(
                     searchResults = searchResults,
                     onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
                     settings = settings,
-                    parsePageContent = { json -> viewModel.repository.parsePageContent(json) },
+                    parsePageContent = viewModel.repository::parsePageContentAsync,
                     onBackToShelf = { sceneController.backToShelf() },
                     onToggleGridAndFan = { sceneController.toggleGridAndFanMode() },
                     onSetMultiSelect = { sceneController.setMultiSelectEnabled(it) },

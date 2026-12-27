@@ -106,6 +106,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -899,7 +900,7 @@ fun PagesHudOverlay(
     settings: StudioSettings,
     searchResults: List<PageSearchResult> = emptyList(),
     onSearchQueryChanged: (String) -> Unit = {},
-    parsePageContent: (String) -> PageContent,
+    parsePageContent: suspend (String) -> PageContent,
     onBackToShelf: () -> Unit,
     onToggleGridAndFan: () -> Unit,
     onSetMultiSelect: (Boolean) -> Unit,
@@ -1543,8 +1544,12 @@ fun PagesHudOverlay(
     }
 
     styleEditingPage?.let { editing ->
-        val content = remember(editing.id, editing.contentJson) {
-            parsePageContent(editing.contentJson)
+        val content by produceState<PageContent?>(
+            initialValue = null,
+            key1 = editing.id,
+            key2 = editing.contentJson
+        ) {
+            value = parsePageContent(editing.contentJson)
         }
         val currentTemplate = PaperTemplate.entries.firstOrNull { it.name == editing.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
@@ -1564,7 +1569,8 @@ fun PagesHudOverlay(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 PageTintCatalog.swatches.forEach { (tintArgb, label) ->
-                    val selected = content.pageBackgroundArgb == tintArgb
+                    val parsedContent = content
+                    val selected = parsedContent != null && parsedContent.pageBackgroundArgb == tintArgb
                     val previewColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(currentTemplate))
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(

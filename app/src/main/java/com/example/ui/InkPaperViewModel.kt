@@ -138,7 +138,8 @@ data class PendingWebDavOverwrite(
 class InkPaperViewModel internal constructor(
     application: Application,
     autoSeed: Boolean,
-    httpClient: OkHttpClient = InkPaperRepository.defaultHttpClient()
+    httpClient: OkHttpClient = InkPaperRepository.defaultHttpClient(),
+    parseDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(application, autoSeed = true)
@@ -150,7 +151,14 @@ class InkPaperViewModel internal constructor(
 
     private val database = InkPaperDatabase.getInstance(application)
     private val preferencesRepository = PreferencesRepository(application)
-    val repository = InkPaperRepository(application, database.dao(), preferencesRepository, database, httpClient)
+    val repository = InkPaperRepository(
+        application,
+        database.dao(),
+        preferencesRepository,
+        database,
+        httpClient,
+        parseDispatcher
+    )
 
     private val _tier = MutableStateFlow<AppTier>(AppTier.Space)
     val tier: StateFlow<AppTier> = _tier.asStateFlow()
@@ -420,6 +428,8 @@ class InkPaperViewModel internal constructor(
 
     override fun onCleared() {
         flushPendingPageSaveOnCleared()
+        pageLoadJob?.cancel()
+        pageLoadJob = null
         activeHttpCall.getAndSet(null)?.cancel()
         activeSyncJob?.cancel()
         activeExportJob?.cancel()
@@ -653,7 +663,8 @@ class InkPaperViewModel internal constructor(
             flushPendingPageSaveAndAwait()
             val page = pageLoader(pageId)
             if (!isActive || _activePageId.value != pageId) return@launch
-            val parsed = page?.let { repository.parsePageContent(it.contentJson) } ?: PageContent()
+            val parsed = page?.let { repository.parsePageContentAsync(it.contentJson) } ?: PageContent()
+            if (!isActive || _activePageId.value != pageId) return@launch
             _livePageContent.value = parsed
             _loadedPageId.value = pageId
             _undoStack.value = emptyList()
@@ -1042,7 +1053,7 @@ class InkPaperViewModel internal constructor(
             viewModelScope.launch {
                 flushPendingPageSaveAndAwait()
                 val page = pageLoader(pageId) ?: return@launch
-                val content = repository.parsePageContent(page.contentJson)
+                val content = repository.parsePageContentAsync(page.contentJson)
                 enqueuePageSave(pageId, content.copy(pageBackgroundArgb = tintArgb))
             }
         }
@@ -1451,13 +1462,13 @@ class InkPaperViewModel internal constructor(
     }
 
     fun exportPageEntity(page: PageEntity, asPng: Boolean = true, transparentBackground: Boolean = false) {
-        val content = peekPendingOrLiveContent(page.id) ?: repository.parsePageContent(page.contentJson)
-        exportSpecificPage(page, content, asPng, transparentBackground)
+        val cachedContent = peekPendingOrLiveContent(page.id)
+        exportSpecificPage(page, cachedContent, asPng, transparentBackground)
     }
 
     private fun exportSpecificPage(
         page: PageEntity,
-        content: PageContent,
+        preloadedContent: PageContent?,
         asPng: Boolean,
         transparentBackground: Boolean
     ) {
@@ -1475,6 +1486,7 @@ class InkPaperViewModel internal constructor(
                     cancellable = true
                 )
                 flushPendingPageSaveAndAwait()
+                val content = preloadedContent ?: repository.parsePageContentAsync(page.contentJson)
                 val res = singlePageExporter(
                     "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
                     content,
@@ -1524,9 +1536,7 @@ class InkPaperViewModel internal constructor(
                     showSnackbar("当前笔记本暂无可导出的画页")
                     return@launch
                 }
-                val pages = rawPages.map { entity ->
-                    entity to repository.parsePageContent(entity.contentJson)
-                }
+                val pages = repository.parsePagesContentAsync(rawPages)
                 updateExportProgress(
                     stageMessage = "正在导出第 0 / ${pages.size} 页",
                     currentPage = 0,
