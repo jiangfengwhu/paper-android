@@ -131,7 +131,7 @@ object SeedContentFactory {
             ),
             JournalEntity(
                 id = LEGACY_2025_JOURNAL_ID,
-                title = "2025",
+                title = "灵感画册",
                 coverType = "BUILTIN",
                 coverValue = "video_2025_apple",
                 defaultTemplate = PaperTemplate.CREAM_JOURNAL.name,
