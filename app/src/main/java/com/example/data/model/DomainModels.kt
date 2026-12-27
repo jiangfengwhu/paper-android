@@ -34,7 +34,19 @@ enum class PaperTemplate(val label: String, val description: String) {
     DOT_GRID("细点阵", "5mm 柔和点阵排版辅助"),
     SQUARE_GRID("方格", "建筑草图精密网格"),
     RULED_LINES("横线", "极简横线随笔书写"),
-    STORYBOARD("电影分镜框", "16:9 双行分镜创作模板")
+    STORYBOARD("电影分镜框", "16:9 双行分镜创作模板"),
+    ISOMETRIC("等距网格", "30° 等距三角与轴测绘图网格"),
+    PLANNER("日程规划", "极简日期栏、待办与时间轴分栏");
+
+    companion object {
+        fun fromNameOrDefault(
+            raw: String?,
+            default: PaperTemplate = PURE_WHITE
+        ): PaperTemplate {
+            if (raw.isNullOrBlank()) return default
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: default
+        }
+    }
 }
 
 enum class StylusPreset(

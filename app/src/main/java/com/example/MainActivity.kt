@@ -685,8 +685,20 @@ private fun InkPaperAppRoot(
                     onDeletePage = { pg -> viewModel.deletePage(pg) },
                     onDeletePages = { list -> viewModel.deletePages(list) },
                     onReorderPage = { pid, delta -> viewModel.reorderPage(resolvedTargetJournalId, pid, delta) },
-                    onMovePageToJournal = { pg, dest -> viewModel.movePageToJournal(pg, dest) },
-                    onMovePagesToJournal = { list, dest -> viewModel.movePagesToJournal(list, dest) },
+                    onMovePageToJournal = { pg, dest ->
+                        viewModel.movePageToJournal(pg.id, dest.id)
+                        paper3DView.lodTextures.invalidateCover(pg.journalId)
+                        paper3DView.lodTextures.invalidateCover(dest.id)
+                        paper3DView.requestRender()
+                    },
+                    onMovePagesToJournal = { list, dest ->
+                        viewModel.movePagesToJournal(list, dest)
+                        list.map { it.journalId }.distinct().forEach { srcId ->
+                            paper3DView.lodTextures.invalidateCover(srcId)
+                        }
+                        paper3DView.lodTextures.invalidateCover(dest.id)
+                        paper3DView.requestRender()
+                    },
                     onApplyTemplate = { pageId, tmpl, whole ->
                         viewModel.applyPaperTemplate(pageId, tmpl, whole)
                         paper3DView.lodTextures.invalidatePage(pageId)

@@ -654,14 +654,38 @@ class InkPaperRepository(
         }
     }
 
+    internal data class PageMoveResult(
+        val movedPageIds: List<String>,
+        val sourceJournalIds: Set<String>,
+        val targetJournalId: String,
+        val firstTargetPageIndex: Int,
+        val sourceRemainingCounts: Map<String, Int>
+    )
+
+    suspend fun movePageToJournal(pageId: String, targetJournalId: String): Boolean = withContext(Dispatchers.IO) {
+        val page = dao.getPageById(pageId) ?: return@withContext false
+        movePagesToJournalInternal(listOf(page), targetJournalId) != null
+    }
+
     suspend fun movePageToJournal(page: PageEntity, targetJournalId: String) {
         movePagesToJournal(listOf(page), targetJournalId)
     }
 
-    suspend fun movePagesToJournal(pages: List<PageEntity>, targetJournalId: String) = withContext(Dispatchers.IO) {
+    suspend fun movePagesToJournal(pages: List<PageEntity>, targetJournalId: String) {
+        withContext(Dispatchers.IO) {
+            movePagesToJournalInternal(pages, targetJournalId)
+        }
+    }
+
+    internal suspend fun movePagesToJournalInternal(
+        pages: List<PageEntity>,
+        targetJournalId: String
+    ): PageMoveResult? {
         val candidates = pages.filter { it.journalId != targetJournalId }
-        if (candidates.isEmpty()) return@withContext
-        inTransaction {
+        if (candidates.isEmpty()) return null
+        val result = inTransaction {
+            val targetJournal = dao.getJournalById(targetJournalId)?.takeIf { it.deletedAt == null }
+                ?: return@inTransaction null
             val groupedBySource = candidates.groupBy { it.journalId }
             val orderedToMove = mutableListOf<PageEntity>()
             val remainingBySource = linkedMapOf<String, List<PageEntity>>()
@@ -676,11 +700,13 @@ class InkPaperRepository(
                 }
             }
 
-            if (orderedToMove.isEmpty()) return@inTransaction
+            if (orderedToMove.isEmpty()) return@inTransaction null
 
             val targetPages = dao.getPagesForJournalOnce(targetJournalId)
-            var nextTargetIndex = targetPages.size
-            val now = System.currentTimeMillis()
+            reindexChangedPages(targetPages)
+            val firstTargetIndex = targetPages.size
+            var nextTargetIndex = firstTargetIndex
+            val now = clock()
 
             orderedToMove.forEach { page ->
                 dao.movePageColumns(
@@ -691,14 +717,46 @@ class InkPaperRepository(
                 )
             }
 
+            val sourceRemainingCounts = linkedMapOf<String, Int>()
             remainingBySource.forEach { (sourceJournalId, remaining) ->
                 if (remaining.isEmpty()) {
                     createPageInTx(sourceJournalId)
+                    sourceRemainingCounts[sourceJournalId] = 1
                 } else {
                     reindexChangedPages(remaining)
+                    sourceRemainingCounts[sourceJournalId] = remaining.size
+                    dao.getJournalById(sourceJournalId)?.let { srcJournal ->
+                        dao.updateJournal(srcJournal.copy(updatedAt = now))
+                    }
+                }
+            }
+
+            dao.updateJournal(targetJournal.copy(updatedAt = now))
+            PageMoveResult(
+                movedPageIds = orderedToMove.map { it.id },
+                sourceJournalIds = remainingBySource.keys.toSet(),
+                targetJournalId = targetJournalId,
+                firstTargetPageIndex = firstTargetIndex,
+                sourceRemainingCounts = sourceRemainingCounts
+            )
+        } ?: return null
+
+        val rememberedIndices = preferences.getJournalLastPageIndices()
+        result.sourceRemainingCounts.forEach { (sourceJournalId, remainingCount) ->
+            val prevIdx = rememberedIndices[sourceJournalId]
+            if (prevIdx != null) {
+                val clamped = prevIdx.coerceIn(0, (remainingCount - 1).coerceAtLeast(0))
+                if (clamped != prevIdx) {
+                    preferences.saveJournalLastPageIndex(sourceJournalId, clamped)
                 }
             }
         }
+        preferences.saveJournalLastPageIndex(result.targetJournalId, result.firstTargetPageIndex)
+        val (_, lastPageId) = preferences.getLastLocation()
+        if (lastPageId in result.movedPageIds) {
+            preferences.saveLastLocation(result.targetJournalId, lastPageId)
+        }
+        return result
     }
 
     private class PageWriteState {

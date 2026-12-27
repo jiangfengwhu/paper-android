@@ -27,6 +27,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -953,6 +954,11 @@ class Paper3DTextureView(
                 tintR = 0.995f, tintG = 0.988f, tintB = 0.970f
             )
             // Top surface of PaperBlock reveals target/remembered page Right-Half continuously throughout Stage 2 cover opening!
+            val bookOpenPaperBlockGutter = if (isOpeningBook && coverOpenT > 0.005f) {
+                computeBookOpenGutterShadow(openThetaRad, isInnerFrontCover = false)
+            } else {
+                0f
+            }
             drawStudioMesh(
                 meshDraw = { paperBlockMesh.drawFrontFace() },
                 frontTex = if (isOpeningBook && coverOpenT > 0.005f) openingPageTex else lodTextures.whiteFallbackTex,
@@ -961,7 +967,7 @@ class Paper3DTextureView(
                 frontUvRect = if (isOpeningBook && coverOpenT > 0.005f) RIGHT_HALF_UV else FULL_UV,
                 backUvRect = FULL_UV,
                 materialType = 0,
-                gutterStrength = if (isOpeningBook && coverOpenT > 0.005f) 0.20f else 0f,
+                gutterStrength = bookOpenPaperBlockGutter,
                 cornerRadius = 0f,
                 leftRound = 0f,
                 selectedBorder = 0f,
@@ -1016,6 +1022,11 @@ class Paper3DTextureView(
                 selectedBorder = 0f,
                 alpha = bookAlpha
             )
+            val bookOpenInnerCoverGutter = if (isOpeningBook && coverOpenT > 0.005f) {
+                computeBookOpenGutterShadow(openThetaRad, isInnerFrontCover = true)
+            } else {
+                0.14f
+            }
             drawStudioMesh(
                 meshDraw = { bookBoardMesh.drawBackFace() },
                 frontTex = if (isOpeningBook && coverOpenT > 0.005f) openingPageTex else lodTextures.endpaperTex,
@@ -1024,7 +1035,7 @@ class Paper3DTextureView(
                 frontUvRect = if (isOpeningBook && coverOpenT > 0.005f) LEFT_HALF_UV else FULL_UV,
                 backUvRect = FULL_UV,
                 materialType = 0,
-                gutterStrength = 0.14f,
+                gutterStrength = bookOpenInnerCoverGutter,
                 cornerRadius = 0f,
                 leftRound = 2.0f,
                 selectedBorder = 0f,
@@ -1629,19 +1640,40 @@ class Paper3DTextureView(
         val cy = layout.centerY
         val cardDepth = 0.014f
 
-        // 1. Soft Studio Desk Shadow grounded beneath the entire concertina silhouette
+        // 1. Dynamic Soft Studio Desk & Turning-Ridge Cast Contact Shadows beneath the concertina silhouette
+        val mountainRidgeLift = ((layout.mountainRidgeZ - layout.deskZ) / leafW.coerceAtLeast(0.01f)).coerceIn(0f, 1.2f)
+        val castShadowParams = computeAccordionCastShadowParams(
+            activeInteriorAngleDeg = layout.activeInteriorAngleDeg,
+            frac = frac,
+            unfoldProgress = unfoldProgress,
+            mountainRidgeLift = mountainRidgeLift,
+            zoomP = zoomP
+        )
         if (drawDeskShadow && bgFade > 0.01f) {
             val shadowCenterX = (layout.bookMinX + layout.bookMaxX) * 0.5f
             val shadowW = ((layout.bookMaxX - layout.bookMinX) * 1.04f).coerceAtLeast(leafW * 2.08f)
             drawSoftShadow(
-                cx = shadowCenterX,
-                cy = cy - 0.11f,
+                cx = shadowCenterX + castShadowParams.deskShadowOffsetX,
+                cy = cy + castShadowParams.deskShadowOffsetY,
                 cz = layout.deskZ - 0.18f,
                 w = shadowW,
                 h = leafH * 0.99f,
-                alpha = 0.36f * alpha * bgFade * Math3D.smoothStep(0.06f, 0.48f, unfoldProgress),
-                softness = 0.28f
+                alpha = castShadowParams.deskShadowAlpha * alpha,
+                softness = castShadowParams.deskShadowSoftness
             )
+            // Dynamic cast contact shadow projected beneath the rising turning mountain ridge / unfolding fold
+            val ridgeAlpha = castShadowParams.ridgeCastShadowAlpha * alpha
+            if (ridgeAlpha > 0.008f) {
+                drawSoftShadow(
+                    cx = layout.mountainRidgeX + castShadowParams.ridgeCastShadowOffsetX,
+                    cy = cy - 0.045f,
+                    cz = layout.deskZ - 0.11f,
+                    w = leafW * castShadowParams.ridgeCastShadowWidthFactor,
+                    h = leafH * 0.96f,
+                    alpha = ridgeAlpha,
+                    softness = castShadowParams.ridgeCastShadowSoftness
+                )
+            }
         }
 
         // Enable back-face culling + depth buffer so folded-back panels & protruding mountain ridge compose cleanly
@@ -1667,12 +1699,26 @@ class Paper3DTextureView(
             val leftRoundMode = if (panel.isRightPanel) 0.0f else 2.0f
 
             val stackShade = (1f - s * 0.022f).coerceIn(0.83f, 1f)
-            // Soft inter-card contact shadow on stepped wing panels (never darkening the active/turning fold)
-            val wingShadowStrength = if (panel.isTurningPanel) {
-                0f
-            } else {
-                Math3D.smoothStep(0.35f, 1.0f, s) * 0.80f
+            // Compute normalized horizontal spacing to the overlapping front neighbor in the concertina stack
+            val frontNeighborIdx = if (panel.wingSide < 0) panel.spreadIndex + 1 else panel.spreadIndex - 1
+            val frontNeighborSpread = layout.spreads.getOrNull(frontNeighborIdx)
+            val frontNeighborPanel = frontNeighborSpread?.let {
+                if (panel.isRightPanel) it.rightPanel else it.leftPanel
             }
+            val adjacentSpacingNorm = if (frontNeighborPanel != null) {
+                (abs(panel.tipX - frontNeighborPanel.tipX) / (leafW * 0.28f).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+            } else {
+                0.5f
+            }
+            // Dynamic inter-card contact shadow driven by stack depth, fold angle, adjacent spacing, and unfold progress
+            val wingShadowStrength = computeAccordionWingContactShadow(
+                stackDepth = s,
+                elevationDeg = panel.elevationDeg,
+                adjacentSpacingNorm = adjacentSpacingNorm,
+                unfoldProgress = unfoldProgress,
+                isTurningPanel = panel.isTurningPanel,
+                zoomP = zoomP
+            )
             // Subtle, airy valley crease AO along each spread's moving spine, deepening smoothly during a fold
             // with strictly C0/C1 continuity across the turning-panel handoff (zero settling brightness flash)
             val rawGutterAo = computeAccordionPanelGutterAo(
@@ -2054,6 +2100,17 @@ class Paper3DTextureView(
         val withinHighResBand: Boolean
     )
 
+    internal data class AccordionCastShadowParams(
+        val deskShadowAlpha: Float,
+        val deskShadowSoftness: Float,
+        val deskShadowOffsetX: Float,
+        val deskShadowOffsetY: Float,
+        val ridgeCastShadowAlpha: Float,
+        val ridgeCastShadowSoftness: Float,
+        val ridgeCastShadowWidthFactor: Float,
+        val ridgeCastShadowOffsetX: Float
+    )
+
     companion object {
         private const val TAG = "Paper3DTextureView"
         internal const val EGL_INIT_ERROR_MESSAGE = "无法初始化 3D 图形环境，请点击重试或重启应用。"
@@ -2306,6 +2363,100 @@ class Paper3DTextureView(
                 elevationDeg.coerceIn(0f, 90f)
             )
             return baseAo + 0.14f * foldBoost
+        }
+
+        /**
+         * Computes dynamic inter-card contact shadow intensity (`uWingShadow` in `[0, 1.15]`) for
+         * stepped accordion wing panels based on stack depth, fold angle, adjacent leaf spacing,
+         * and book-open unfold progress — zero extra textures, strictly `0f` for turning panels
+         * and during Canvas handoff zoom.
+         */
+        internal fun computeAccordionWingContactShadow(
+            stackDepth: Float,
+            elevationDeg: Float,
+            adjacentSpacingNorm: Float,
+            unfoldProgress: Float = 1f,
+            isTurningPanel: Boolean = false,
+            zoomP: Float = 0f
+        ): Float {
+            if (isTurningPanel || zoomP > 0.001f) return 0f
+            val safeDepth = stackDepth.coerceAtLeast(0f)
+            val depthGate = Math3D.smoothStep(0.30f, 1.15f, safeDepth)
+            if (depthGate <= 0.0001f) return 0f
+            val depthRamp = Math3D.lerp(0.70f, 1.0f, (safeDepth / 3.5f).coerceIn(0f, 1f))
+            val spacingTightness = 1f - adjacentSpacingNorm.coerceIn(0f, 1f)
+            val spacingFactor = Math3D.lerp(0.84f, 1.18f, spacingTightness)
+            val angleFactor = Math3D.lerp(
+                0.88f,
+                1.16f,
+                Math3D.smoothStep(8f, 52f, elevationDeg.coerceIn(0f, 90f))
+            )
+            val unfoldBoost = Math3D.lerp(1.14f, 1.0f, unfoldProgress.coerceIn(0f, 1f))
+            return (depthGate * depthRamp * spacingFactor * angleFactor * unfoldBoost * 0.90f)
+                .coerceIn(0f, 1.15f)
+        }
+
+        /**
+         * Computes analytical desk and turning-ridge projected contact shadow parameters in
+         * `FAN_SPREAD` and book-open transitions from active interior fold angle, page-turn
+         * progress `frac`, unfold progress, and mountain-ridge lift above the desk plane.
+         */
+        internal fun computeAccordionCastShadowParams(
+            activeInteriorAngleDeg: Float,
+            frac: Float,
+            unfoldProgress: Float,
+            mountainRidgeLift: Float,
+            zoomP: Float
+        ): AccordionCastShadowParams {
+            val safeZoom = zoomP.coerceIn(0f, 1f)
+            val bgFade = (1f - Math3D.smoothStep(0f, 0.58f, safeZoom)).coerceIn(0f, 1f)
+            val safeUnfold = unfoldProgress.coerceIn(0f, 1f)
+            val unfoldGate = Math3D.smoothStep(0.06f, 0.48f, safeUnfold)
+            val turnArc = sin(frac.coerceIn(0f, 1f) * PI).toFloat().coerceIn(0f, 1f)
+            val foldClosure = (1f - Math3D.smoothStep(95f, 175f, activeInteriorAngleDeg.coerceIn(40f, 180f)))
+                .coerceIn(0f, 1f)
+            val liftNorm = mountainRidgeLift.coerceIn(0f, 1.2f)
+
+            val deskAlpha = ((0.34f + 0.08f * foldClosure + 0.05f * turnArc) * bgFade * unfoldGate)
+                .coerceIn(0f, 0.48f)
+            val deskSoftness = (0.26f + 0.06f * liftNorm + 0.04f * turnArc).coerceIn(0.18f, 0.42f)
+            val deskOffsetX = 0.025f * turnArc + 0.015f * foldClosure
+            val deskOffsetY = -0.105f - 0.025f * liftNorm
+
+            val unfoldRidge = (1f - safeUnfold) * Math3D.smoothStep(0.05f, 0.25f, safeUnfold)
+            val ridgeIntensity = max(turnArc, unfoldRidge * 0.75f).coerceIn(0f, 1f)
+            val ridgeAlpha = (ridgeIntensity * (0.16f + 0.14f * liftNorm.coerceIn(0f, 1f)) * bgFade)
+                .coerceIn(0f, 0.34f)
+            val ridgeSoftness = (0.18f + 0.14f * liftNorm.coerceIn(0f, 1f)).coerceIn(0.14f, 0.36f)
+            val ridgeWidthFactor = (0.42f + 0.28f * ridgeIntensity).coerceIn(0.35f, 0.75f)
+            val ridgeOffsetX = (0.04f + 0.05f * liftNorm.coerceIn(0f, 1f)) * ridgeIntensity
+
+            return AccordionCastShadowParams(
+                deskShadowAlpha = deskAlpha,
+                deskShadowSoftness = deskSoftness,
+                deskShadowOffsetX = deskOffsetX,
+                deskShadowOffsetY = deskOffsetY,
+                ridgeCastShadowAlpha = ridgeAlpha,
+                ridgeCastShadowSoftness = ridgeSoftness,
+                ridgeCastShadowWidthFactor = ridgeWidthFactor,
+                ridgeCastShadowOffsetX = ridgeOffsetX
+            )
+        }
+
+        /**
+         * Computes dynamic spine/gutter contact shadow strength during Stage 2 hardcover book
+         * opening/closing as a smooth function of cover hinge angle [openThetaRad].
+         */
+        internal fun computeBookOpenGutterShadow(
+            openThetaRad: Float,
+            isInnerFrontCover: Boolean
+        ): Float {
+            val deg = Math.toDegrees(openThetaRad.toDouble()).toFloat().coerceIn(0f, 180f)
+            val openGate = Math3D.smoothStep(2f, 18f, deg)
+            val acuteClosure = 1f - Math3D.smoothStep(30f, 155f, deg)
+            val base = if (isInnerFrontCover) 0.14f else 0.18f
+            val peakBoost = if (isInnerFrontCover) 0.12f else 0.16f
+            return (openGate * (base + peakBoost * acuteClosure)).coerceIn(0f, 0.42f)
         }
 
         /**
