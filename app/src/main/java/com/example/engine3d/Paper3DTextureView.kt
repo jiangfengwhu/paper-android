@@ -142,6 +142,9 @@ class Paper3DTextureView(
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            if (controller.mode == SceneMode.GRID && controller.isMultiSelectMode) {
+                return false
+            }
             isSingleFingerDragging = false
             pinchActiveInGesture = true
             controller.onPinchBegin(detector.focusX, detector.focusY)
@@ -554,16 +557,19 @@ class Paper3DTextureView(
 
         // Pre-warm both viewport-aspect and 4:3 L1 textures for the zooming page OR resting focused Fan page
         // so entering/exiting 2D Canvas is instantaneously pixel-aligned without L0->L1 mid-zoom pop or exit stretch!
+        val currentPages = snap.pages
         val zoomTargetId = snap.zoomingPageId
         if (zoomTargetId != null) {
-            controller.pages.firstOrNull { it.id == zoomTargetId }?.let { page ->
+            currentPages.firstOrNull { it.id == zoomTargetId }?.let { page ->
                 lodTextures.prewarmViewportPageTexture(page)
                 lodTextures.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
             }
-        } else if (snap.openP > 0.95f && snap.gridFan < 0.05f && !snap.isDraggingFan && !snap.isFastFlippingFan && controller.pages.isNotEmpty()) {
-            val focusIdx = snap.fanPage.roundToInt().coerceIn(0, controller.pages.lastIndex)
+        } else if (snap.openP > 0.95f && snap.gridFan < 0.05f && !snap.isDraggingFan && !snap.isFastFlippingFan && currentPages.isNotEmpty()) {
+            val focusIdx = snap.fanPage.roundToInt().coerceIn(0, currentPages.lastIndex)
             if (abs(snap.fanPage - focusIdx) < 0.02f) {
-                lodTextures.prewarmViewportPageTexture(controller.pages[focusIdx])
+                currentPages.getOrNull(focusIdx)?.let { page ->
+                    lodTextures.prewarmViewportPageTexture(page)
+                }
             }
         }
 
@@ -669,15 +675,16 @@ class Paper3DTextureView(
      */
     private fun drawShelfBooks(snap: Unified3DSceneController.RenderSnapshot, directToFan: Boolean = false) {
         val openP = snap.openP
-        val journals = controller.journals
+        val journals = snap.journals
         if (journals.isEmpty()) return
-        val openingId = snap.activeJournalId ?: controller.focusedJournal()?.id
+        val openingId = snap.activeJournalId
+            ?: journals.getOrNull(snap.shelfScroll.roundToInt().coerceIn(0, journals.lastIndex))?.id
         val activeDraggingJournalId = snap.draggingJournalId
         val draggingJournalId = activeDraggingJournalId ?: snap.settlingDragJournalId
         val dragLift = snap.dragLift
         val (visW, _) = controller.visibleWorldSizeAtZ0()
         val openingPage = resolveShelfOpeningPage(
-            pages = controller.pages,
+            pages = snap.pages,
             openingJournalId = openingId,
             mode = snap.mode,
             fanPage = snap.fanPage,
@@ -1114,11 +1121,11 @@ class Paper3DTextureView(
     private fun drawUnifiedMorphingPages(snap: Unified3DSceneController.RenderSnapshot) {
         val openP = snap.openP
         val gridFan = snap.gridFan
-        val pages = controller.pages
+        val pages = snap.pages
         if (pages.isEmpty()) return
 
         val fm = controller.computeFanSpreadMetrics()
-        val selectedIds = controller.selectedPageIds
+        val selectedIds = snap.selectedPageIds
         val (_, visH) = controller.visibleWorldSizeAtZ0()
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)
         val zoomId = snap.zoomingPageId
@@ -1131,8 +1138,9 @@ class Paper3DTextureView(
         val isLandscape = controller.isLandscapeViewport()
         // Smooth opened-book anchor aligned with Stage 2 cover opening — when opening directly into Grid,
         // cards emerge cleanly at single-book width (never flashing a 1-frame 2x-wide static spread!).
-        val openingBookIdx = controller.journals.indexOfFirst { it.id == snap.activeJournalId }
-            .takeIf { it >= 0 } ?: snap.shelfScroll.roundToInt().coerceIn(0, (controller.journals.size - 1).coerceAtLeast(0))
+        val journals = snap.journals
+        val openingBookIdx = journals.indexOfFirst { it.id == snap.activeJournalId }
+            .takeIf { it >= 0 } ?: snap.shelfScroll.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
         val bookSlot = controller.computeShelfSlot(openingBookIdx)
         val bookW = bookSlot.width * bookSlot.scale * 1.055f
         val bookH = bookSlot.height * bookSlot.scale * 1.055f
@@ -1143,7 +1151,7 @@ class Paper3DTextureView(
         val bookOriginH = bookH * 0.96f
 
         val dealMaster = ((openP - 0.44f) / 0.56f).coerceIn(0f, 1f)
-        val fanLayout = controller.computeSteppedFanLayout(snap.fanPage)
+        val fanLayout = controller.computeSteppedFanLayout(snap.fanPage, pageCount = pages.size)
         val fanCenterX = fanLayout.fanCenterX
 
         class MorphCardItem(
@@ -1559,7 +1567,7 @@ class Paper3DTextureView(
                     }
 
                     // 3D Grid Multi-Select Top-Right Circular Badge (unselected ring / selected green checkmark)
-                    if (controller.isMultiSelectMode && gridFan > 0.5f && zoomP < 0.05f) {
+                    if (snap.isMultiSelectMode && gridFan > 0.5f && zoomP < 0.05f) {
                         val isSelected = item.page.id in selectedIds
                         val badgeTex = if (isSelected) lodTextures.selectCheckedBadgeTex else lodTextures.selectRingBadgeTex
                         val badgeFade = Math3D.smoothStep(0.50f, 0.85f, gridFan) * (1f - Math3D.smoothStep(0.0f, 0.05f, zoomP))
@@ -1616,7 +1624,7 @@ class Paper3DTextureView(
         wingAlphaScale: Float = 1f,
         drawDeskShadow: Boolean = true
     ) {
-        val pages = controller.pages
+        val pages = snap.pages
         if (pages.isEmpty() || alpha <= 0.01f) return
 
         val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
@@ -1624,7 +1632,11 @@ class Paper3DTextureView(
             -Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL,
             maxPage + Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL
         )
-        val layout = controller.computeSteppedFanLayout(fanPos, unfoldProgress = unfoldProgress)
+        val layout = controller.computeSteppedFanLayout(
+            fanPos = fanPos,
+            unfoldProgress = unfoldProgress,
+            pageCount = pages.size
+        )
         if (layout.spreads.isEmpty()) return
 
         val baseIdx = layout.baseIdx
@@ -1797,7 +1809,8 @@ class Paper3DTextureView(
 
         // 2. Seamless Edge-to-Edge Canvas Entry/Exit Zoom (per-frame aspect-preserving UV + 4:3 <-> viewport blend, ZERO stretch/pop!)
         if (zoomP > 0.001f) {
-            val activeSpread = layout.spreads[activeIdx]
+            val activeSpread = layout.spreads.getOrNull(activeIdx) ?: return
+            val activePage = pages.getOrNull(activeIdx) ?: return
             // Draw adjacent half-wing if activeIdx != baseIdx/nextIdx during zoom
             if (effectiveWingFade > 0.01f && nextIdx != baseIdx) {
                 if (activeIdx == baseIdx) {
@@ -1821,7 +1834,6 @@ class Paper3DTextureView(
             val gutterAo = computeCanvasTransitionGutterStrength(snap.mode, zoomP, 0.18f)
 
             val vpBlend = computeZoomTextureBlend(zoomEase)
-            val activePage = pages[activeIdx]
             val resolved43 = lodTextures.getPageTextureWithAspect(activePage, requestHighRes = true, matchViewportAspect = false)
             val resolvedVp = if (vpBlend > 0.01f) {
                 lodTextures.getPageTextureWithAspect(activePage, requestHighRes = true, matchViewportAspect = true)

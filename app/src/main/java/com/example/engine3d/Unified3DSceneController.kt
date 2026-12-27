@@ -107,7 +107,11 @@ class Unified3DSceneController(
         val isFastFlippingFan: Boolean = false,
         val draggingJournalId: String? = null,
         val settlingDragPageId: String? = null,
-        val settlingDragJournalId: String? = null
+        val settlingDragJournalId: String? = null,
+        val pages: List<PageEntity> = emptyList(),
+        val journals: List<JournalEntity> = emptyList(),
+        val isMultiSelectMode: Boolean = false,
+        val selectedPageIds: Set<String> = emptySet()
     )
 
     // Reusable matrices (GL thread)
@@ -335,10 +339,10 @@ class Unified3DSceneController(
         val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             if (draggingJournalId == null) {
-                journals = newJournals
+                journals = newJournals.toList()
             }
             if (draggingPageId == null) {
-                pages = newPages
+                pages = newPages.toList()
             }
             activeJournalId = currentJournalId
             if (pageCounts.isNotEmpty()) {
@@ -689,6 +693,8 @@ class Unified3DSceneController(
         synchronized(lock) {
             val jId = activeJournalId ?: focusedJournal()?.id ?: return
             activeJournalId = jId
+            isMultiSelectMode = false
+            selectedPageIds = emptySet()
             zoomingPageId = pageId
             canvasAlignedNotified = false
             val pIdx = pages.indexOfFirst { it.id == pageId }
@@ -1010,7 +1016,11 @@ class Unified3DSceneController(
                 isFastFlippingFan = accordionFlipActive && abs(fanPageSpring.velocity) > 2.2f,
                 draggingJournalId = draggingJournalId,
                 settlingDragPageId = settlingDragPageId,
-                settlingDragJournalId = settlingDragJournalId
+                settlingDragJournalId = settlingDragJournalId,
+                pages = pages,
+                journals = journals,
+                isMultiSelectMode = isMultiSelectMode,
+                selectedPageIds = selectedPageIds
             )
         }
 
@@ -1511,10 +1521,11 @@ class Unified3DSceneController(
 
     fun computeSteppedFanLayout(
         fanPos: Float = fanPageSpring.value,
-        unfoldProgress: Float = 1f
+        unfoldProgress: Float = 1f,
+        pageCount: Int = this.pages.size
     ): SteppedFanLayout {
         val fm = computeFanSpreadMetrics()
-        val count = pages.size
+        val count = pageCount.coerceAtLeast(0)
         val unfold = unfoldProgress.coerceIn(0f, 1f)
         val interiorAngle = 180f - 2f * FAN_ACTIVE_HALF_V_DEG
         if (count == 0) {
@@ -1548,7 +1559,7 @@ class Unified3DSceneController(
         val hasTurnPair = baseIdx != nextIdx
 
         val overscrollShiftX = -boundaryOverscroll * leafW * 0.55f * unfold
-        val fanCenterX = computeFanSpreadCenterX(clampedPos) * unfold + overscrollShiftX
+        val fanCenterX = computeFanSpreadCenterX(clampedPos, pageCount = count) * unfold + overscrollShiftX
         val dx0 = computeFanWingStepX(leafW)
         val dz0 = computeFirstWingRecessZ(leafW, dx0)
         // During direct cover-to-fan unfold (unfold < 1), hand off cleanly from the opened hardcover spread
@@ -1871,13 +1882,17 @@ class Unified3DSceneController(
      * (active spread + visible left & right wings) stays visually balanced on page 0,
      * intermediate spreads (offset == 0 when wings are symmetric), and the final page.
      */
-    fun computeFanSpreadCenterX(fanPos: Float = fanPageSpring.value): Float {
-        if (pages.size <= 1) return 0f
-        val clampedPos = fanPos.coerceIn(0f, (pages.size - 1).toFloat())
+    fun computeFanSpreadCenterX(
+        fanPos: Float = fanPageSpring.value,
+        pageCount: Int = this.pages.size
+    ): Float {
+        if (pageCount <= 1) return 0f
+        val lastIdx = pageCount - 1
+        val clampedPos = fanPos.coerceIn(0f, lastIdx.toFloat())
         val fm = computeFanSpreadMetrics()
         val wingStepX = computeFanWingStepX(fm.leafW)
         val leftWings = min(clampedPos, 6f)
-        val rightWings = min((pages.lastIndex - clampedPos).coerceAtLeast(0f), 6f)
+        val rightWings = min((lastIdx - clampedPos).coerceAtLeast(0f), 6f)
         // Mild perspective taper matches the rendered wing stack extent while keeping the active spread
         // nearly centered like original iOS Paper (avoiding asymmetric left/right perspective foreshortening).
         fun wingExtent(count: Float): Float = wingStepX * (count - 0.044f * count * count)
@@ -2688,6 +2703,12 @@ class Unified3DSceneController(
             onReorderDragEnd()
         }
         synchronized(lock) {
+            if (mode == SceneMode.GRID && isMultiSelectMode) {
+                isPinching = false
+                pinchTargetJournalId = null
+                pinchTargetPageId = null
+                return
+            }
             isPinching = true
             isDragging = false
             isDraggingFan = false
@@ -2751,6 +2772,7 @@ class Unified3DSceneController(
                     }
                 }
                 SceneMode.GRID -> {
+                    if (isMultiSelectMode) return
                     if (delta < 0f) {
                         // Pinch in -> continuously fold grid back to Shelf; zero conflicting canvas zoom spring
                         canvasZoomSpring.snapTo(0f)
@@ -2811,17 +2833,23 @@ class Unified3DSceneController(
                     }
                 }
                 SceneMode.GRID -> {
-                    when {
-                        bookOpenSpring.value < 0.66f -> {
-                            shouldBackToShelf = true
-                        }
-                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> {
-                            pendingZoomPageId = zoomingPageId
-                        }
-                        else -> {
-                            launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
-                            canvasZoomSpring.target = 0f
-                            zoomingPageId = null
+                    if (isMultiSelectMode) {
+                        launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
+                        canvasZoomSpring.target = 0f
+                        zoomingPageId = null
+                    } else {
+                        when {
+                            bookOpenSpring.value < 0.66f -> {
+                                shouldBackToShelf = true
+                            }
+                            canvasZoomSpring.value > 0.34f && zoomingPageId != null -> {
+                                pendingZoomPageId = zoomingPageId
+                            }
+                            else -> {
+                                launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
+                                canvasZoomSpring.target = 0f
+                                zoomingPageId = null
+                            }
                         }
                     }
                 }

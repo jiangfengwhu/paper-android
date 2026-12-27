@@ -129,6 +129,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -1888,6 +1889,7 @@ fun PagesHudOverlay(
                     val selected = parsedContent != null && parsedContent.pageBackgroundArgb == tintArgb
                     val previewColorInt = tintArgb?.toInt() ?: PaperRenderer.getPaperBaseColor(currentTemplate)
                     val previewColor = Color(previewColorInt)
+                    val swatchDescription = if (selected) label else "纸张底色：$label"
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
@@ -1900,6 +1902,11 @@ fun PagesHudOverlay(
                                     color = if (selected) TerracottaPrimary else StudioTrayBorder,
                                     shape = CircleShape
                                 )
+                                .semantics {
+                                    contentDescription = swatchDescription
+                                    this.selected = selected
+                                    role = Role.Button
+                                }
                                 .clickable {
                                     onSetPageTint(editing.id, tintArgb)
                                 }
@@ -1909,7 +1916,7 @@ fun PagesHudOverlay(
                             if (selected) {
                                 Icon(
                                     Icons.Rounded.Check,
-                                    contentDescription = label,
+                                    contentDescription = null,
                                     tint = if (PaperRenderer.isDarkColor(previewColorInt)) Color.White else InkCharcoal,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -1940,13 +1947,18 @@ fun PagesHudOverlay(
                                 color = if (isCustomTintSelected || showCustomTintEditor) TerracottaPrimary else StudioTrayBorder,
                                 shape = CircleShape
                             )
+                            .semantics {
+                                contentDescription = "自定义底色"
+                                this.selected = isCustomTintSelected
+                                role = Role.Button
+                            }
                             .clickable { showCustomTintEditor = !showCustomTintEditor }
                             .testTag("paper_style_custom_tint_toggle"),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = if (isCustomTintSelected && !showCustomTintEditor) Icons.Rounded.Check else Icons.Outlined.Palette,
-                            contentDescription = "自定义底色",
+                            contentDescription = null,
                             tint = if ((isCustomTintSelected || showCustomTintEditor) && PaperRenderer.isDarkColor(customColorInt)) {
                                 Color.White
                             } else {
