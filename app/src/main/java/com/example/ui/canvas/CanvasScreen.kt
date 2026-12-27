@@ -100,6 +100,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -110,10 +111,12 @@ import com.example.data.local.PreferencesRepository
 import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
 import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaletteCatalog
+import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
 import com.example.engine.CollagePhotoRenderer
 import com.example.engine.PaperRenderer
@@ -181,7 +184,9 @@ fun CanvasScreen(
     onReplaceCustomPaletteColor: ((Int, Int, Long) -> Unit)? = null,
     onRemoveCustomPaletteColor: ((Int, Int) -> Unit)? = null,
     onCreateCustomPalettePage: (() -> Unit)? = null,
-    onDeleteCustomPalettePage: ((Int) -> Unit)? = null
+    onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
+    onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
+    onToggleChecklistItem: ((String, Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val canvasCoroutineScope = rememberCoroutineScope()
@@ -482,7 +487,8 @@ fun CanvasScreen(
                 viewOffsetX = viewOffsetX,
                 viewOffsetY = viewOffsetY,
                 onEdit = { editingNote = note },
-                onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) }
+                onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
+                onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) }
             )
         }
 
@@ -1314,8 +1320,13 @@ fun CanvasScreen(
                 showNewNoteDialog = false
                 editingNote = null
             },
-            onSave = { text, fontStyle, color, fontSize, bgTint ->
-                onSaveTextNote(current?.id, text, fontStyle, color, fontSize, bgTint)
+            onSave = { text, fontStyle, color, fontSize, bgTint, blockStyle ->
+                val normalized = PaperNoteFormatter.convertTextForBlockStyle(text, blockStyle)
+                if (onSaveTextNoteWithStyle != null) {
+                    onSaveTextNoteWithStyle(current?.id, normalized, fontStyle, color, fontSize, bgTint, blockStyle)
+                } else {
+                    onSaveTextNote(current?.id, normalized, fontStyle, color, fontSize, bgTint)
+                }
                 showNewNoteDialog = false
                 editingNote = null
             },
@@ -1751,13 +1762,15 @@ private fun FloatingTextNoteItem(
     viewOffsetX: Float,
     viewOffsetY: Float,
     onEdit: () -> Unit,
-    onMove: (Float, Float) -> Unit
+    onMove: (Float, Float) -> Unit,
+    onToggleChecklistItem: (Int) -> Unit
 ) {
     var nx by remember(note.id, note.x) { mutableFloatStateOf(note.x) }
     var ny by remember(note.id, note.y) { mutableFloatStateOf(note.y) }
 
     val fontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
         ?: NoteFontStyle.HANDWRITING
+    val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
     val fontFamily = when (fontStyle) {
         NoteFontStyle.HANDWRITING -> CaveatFont
         NoteFontStyle.SERIF -> PlayfairDisplayFont
@@ -1765,9 +1778,12 @@ private fun FloatingTextNoteItem(
         NoteFontStyle.MONO -> JetBrainsMonoFont
     }
 
+    val clampedScale = viewScale.coerceIn(0.75f, 1.8f)
+    val effectiveSizeSp = PaperNoteFormatter.effectiveFontSizeSp(note.fontSizeSp, blockStyle) * clampedScale
     val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
     val yPx = (ny * containerHeightPx * viewScale + viewOffsetY).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
+    val inkColor = Color(note.colorArgb)
 
     Box(
         modifier = Modifier
@@ -1785,26 +1801,113 @@ private fun FloatingTextNoteItem(
                 }
             }
             .padding(horizontal = 8.dp, vertical = 5.dp)
+            .testTag("floating_text_note_${note.id}")
     ) {
-        Text(
-            text = note.text,
-            color = Color(note.colorArgb),
-            fontFamily = fontFamily,
-            fontSize = (note.fontSizeSp * viewScale.coerceIn(0.75f, 1.8f)).sp,
-            lineHeight = (note.fontSizeSp * 1.32f * viewScale.coerceIn(0.75f, 1.8f)).sp
-        )
+        if (blockStyle == NoteBlockStyle.CHECKLIST) {
+            val checklistItems = remember(note.text) { PaperNoteFormatter.parseChecklistItems(note.text) }
+            Column(verticalArrangement = Arrangement.spacedBy((5f * clampedScale).dp)) {
+                checklistItems.forEach { item ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy((8f * clampedScale).dp)
+                    ) {
+                        val circleSize = (18f * clampedScale).coerceIn(14f, 28f).dp
+                        Box(
+                            modifier = Modifier
+                                .size((24f * clampedScale).coerceIn(20f, 34f).dp)
+                                .clip(CircleShape)
+                                .clickable { onToggleChecklistItem(item.lineIndex) }
+                                .testTag("checklist_toggle_${note.id}_${item.lineIndex}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(circleSize)
+                                    .clip(CircleShape)
+                                    .background(if (item.checked) TerracottaPrimary else Color.Transparent)
+                                    .border(
+                                        width = if (item.checked) 0.dp else 1.6.dp,
+                                        color = if (item.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
+                                        shape = CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (item.checked) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "已完成",
+                                        tint = Color.White,
+                                        modifier = Modifier.size((12f * clampedScale).coerceIn(10f, 18f).dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = item.text,
+                            color = if (item.checked) Color(0xFF8E8A84) else inkColor,
+                            fontFamily = fontFamily,
+                            fontSize = effectiveSizeSp.sp,
+                            lineHeight = (effectiveSizeSp * 1.26f).sp,
+                            textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
+                            modifier = Modifier.testTag("checklist_item_text_${note.id}_${item.lineIndex}")
+                        )
+                    }
+                }
+            }
+        } else {
+            Text(
+                text = note.text,
+                color = inkColor,
+                fontFamily = fontFamily,
+                fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
+                fontSize = effectiveSizeSp.sp,
+                letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) (-0.3).sp else 0.sp,
+                lineHeight = (effectiveSizeSp * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f).sp
+            )
+        }
     }
 }
 
 @Composable
-private fun TextNoteEditorDialog(
+internal fun TextNoteEditorDialog(
     initial: CanvasTextNote?,
     defaultColorArgb: Long,
     onDismiss: () -> Unit,
-    onSave: (String, NoteFontStyle, Long, Float, Long) -> Unit,
+    onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
     onDelete: (() -> Unit)?
 ) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface,
+        title = { Text(if (initial == null) "添加便签文字" else "编辑便签文字", style = MaterialTheme.typography.headlineMedium) },
+        text = {
+            TextNoteEditorBody(
+                initial = initial,
+                defaultColorArgb = defaultColorArgb,
+                onDismiss = onDismiss,
+                onSave = onSave,
+                onDelete = onDelete,
+                showInlineActions = true
+            )
+        },
+        confirmButton = {},
+        dismissButton = {}
+    )
+}
+
+@Composable
+internal fun TextNoteEditorBody(
+    initial: CanvasTextNote?,
+    defaultColorArgb: Long,
+    onDismiss: () -> Unit,
+    onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
+    onDelete: (() -> Unit)?,
+    showInlineActions: Boolean = true
+) {
     var text by remember { mutableStateOf(initial?.text ?: "") }
+    var blockStyle by remember {
+        mutableStateOf(PaperNoteFormatter.resolveBlockStyle(initial?.blockStyle))
+    }
     var style by remember {
         mutableStateOf(
             NoteFontStyle.entries.firstOrNull { it.name == initial?.fontStyle } ?: NoteFontStyle.HANDWRITING
@@ -1821,114 +1924,155 @@ private fun TextNoteEditorDialog(
         0xDDF7E4E0L to "樱粉便签"
     )
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = StudioCardSurface,
-        title = { Text(if (initial == null) "添加便签文字" else "编辑便签文字", style = MaterialTheme.typography.headlineMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = { Text("写下一句手帐灵感或标注…") },
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("note_text_input")
-                )
+    val placeholderText = when (blockStyle) {
+        NoteBlockStyle.HEADING -> "输入醒目手帐标题…"
+        NoteBlockStyle.CHECKLIST -> "每行输入一项待办（支持 - [ ] / - [x]），保存后可在画布点击勾选…"
+        NoteBlockStyle.BODY -> "写下一句手帐灵感或标注…"
+    }
 
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    NoteFontStyle.entries.forEach { option ->
-                        val selected = option == style
-                        Surface(
-                            onClick = { style = option },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) InkCharcoal else Color.White,
-                            border = BorderStroke(1.dp, if (selected) InkCharcoal else StudioTrayBorder)
-                        ) {
-                            Text(
-                                text = option.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) Color.White else InkCharcoal,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            NoteBlockStyle.entries.forEach { option ->
+                val selected = option == blockStyle
+                Surface(
+                    onClick = {
+                        if (blockStyle != option) {
+                            text = PaperNoteFormatter.convertTextForBlockStyle(text, option)
+                            blockStyle = option
                         }
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("字号 ${fontSize.toInt()}sp", style = MaterialTheme.typography.labelMedium, color = InkMuted)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Slider(
-                        value = fontSize,
-                        onValueChange = { fontSize = it },
-                        valueRange = 14f..36f,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) TerracottaPrimary else Color.White,
+                    border = BorderStroke(1.dp, if (selected) TerracottaPrimary else StudioTrayBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("note_block_style_${option.name}")
                 ) {
-                    PaletteCatalog.curatedGroups[0].colors.forEach { argb ->
-                        Box(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(Color(argb))
-                                .border(
-                                    width = if (argb == colorArgb) 2.5.dp else 1.dp,
-                                    color = if (argb == colorArgb) TerracottaPrimary else Color.White,
-                                    shape = CircleShape
-                                )
-                                .clickable { colorArgb = argb }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = option.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) Color.White else InkCharcoal
                         )
                     }
                 }
+            }
+        }
 
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            placeholder = { Text(placeholderText) },
+            minLines = if (blockStyle == NoteBlockStyle.CHECKLIST) 3 else 2,
+            maxLines = 6,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("note_text_input")
+        )
+
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            NoteFontStyle.entries.forEach { option ->
+                val selected = option == style
+                Surface(
+                    onClick = { style = option },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) InkCharcoal else Color.White,
+                    border = BorderStroke(1.dp, if (selected) InkCharcoal else StudioTrayBorder)
                 ) {
-                    bgOptions.forEach { (tint, label) ->
-                        val selected = tint == bgTintArgb
-                        Surface(
-                            onClick = { bgTintArgb = tint },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (tint == 0x00000000L) Color.White else Color(tint),
-                            border = BorderStroke(
-                                width = if (selected) 2.dp else 1.dp,
-                                color = if (selected) TerracottaPrimary else StudioTrayBorder
-                            )
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = InkCharcoal,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
+                    Text(
+                        text = option.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) Color.White else InkCharcoal,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(text, style, colorArgb, fontSize, bgTintArgb) },
-                colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
-                modifier = Modifier.testTag("note_save_button")
-            ) {
-                Text("保存")
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (blockStyle == NoteBlockStyle.HEADING) {
+                    "标题字号 ${PaperNoteFormatter.effectiveFontSizeSp(fontSize, blockStyle).toInt()}sp"
+                } else {
+                    "字号 ${fontSize.toInt()}sp"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = InkMuted
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Slider(
+                value = fontSize,
+                onValueChange = { fontSize = it },
+                valueRange = 14f..36f,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PaletteCatalog.curatedGroups[0].colors.forEach { argb ->
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .border(
+                            width = if (argb == colorArgb) 2.5.dp else 1.dp,
+                            color = if (argb == colorArgb) TerracottaPrimary else Color.White,
+                            shape = CircleShape
+                        )
+                        .clickable { colorArgb = argb }
+                )
             }
-        },
-        dismissButton = {
-            Row {
+        }
+
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            bgOptions.forEach { (tint, label) ->
+                val selected = tint == bgTintArgb
+                Surface(
+                    onClick = { bgTintArgb = tint },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (tint == 0x00000000L) Color.White else Color(tint),
+                    border = BorderStroke(
+                        width = if (selected) 2.dp else 1.dp,
+                        color = if (selected) TerracottaPrimary else StudioTrayBorder
+                    )
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = InkCharcoal,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        if (showInlineActions) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 if (onDelete != null) {
                     TextButton(onClick = onDelete) {
                         Text("删除", color = MaterialTheme.colorScheme.error)
@@ -1937,7 +2081,15 @@ private fun TextNoteEditorDialog(
                 TextButton(onClick = onDismiss) {
                     Text("取消")
                 }
+                Spacer(modifier = Modifier.width(6.dp))
+                Button(
+                    onClick = { onSave(text, style, colorArgb, fontSize, bgTintArgb, blockStyle) },
+                    colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
+                    modifier = Modifier.testTag("note_save_button")
+                ) {
+                    Text("保存")
+                }
             }
         }
-    )
+    }
 }

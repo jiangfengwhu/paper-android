@@ -207,6 +207,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
     private var smartShapeApplied = false
     private var smartShapePoints: List<StrokePoint>? = null
+    private var smartShapeSnapAnchors: List<StrokePoint> = emptyList()
     private var lastMovementX = 0f
     private var lastMovementY = 0f
 
@@ -255,15 +256,31 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (!isDrawingStroke || !smartShapeEnabled || smartShapeApplied) return@Runnable
         if (activeDrawingTool !in setOf(BrushTool.FOUNTAIN_PEN, BrushTool.PENCIL, BrushTool.MARKER)) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
-        val recognized = SmartShapeRecognizer.recognize(activePoints.toList(), aspect)
+        val recognized = SmartShapeRecognizer.recognize(
+            raw = activePoints.toList(),
+            canvasAspectRatio = aspect,
+            existingStrokes = strokes
+        )
         if (recognized != null) {
             smartShapeApplied = true
             smartShapePoints = recognized.points
+            smartShapeSnapAnchors = recognized.snappedAnchorPoints
             rebuildWetInkLayer(recognized.points, isSmartShape = true)
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             onSmartShapeRecognized?.invoke(recognized.shapeLabel)
             invalidate()
         }
+    }
+
+    private val snapAnchorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(225, 200, 93, 62)
+        style = Paint.Style.FILL
+    }
+
+    private val snapAnchorHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(72, 200, 93, 62)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
     }
 
     private val lassoOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -506,6 +523,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeState = state
         invalidate()
     }
+
+    internal fun triggerSmartShapeHoldForTest() {
+        smartShapeRunnable.run()
+    }
+
+    internal fun getSmartShapeSnapAnchorsForTest(): List<StrokePoint> = smartShapeSnapAnchors
 
     private fun syncPhotoBitmapCache() {
         if (isViewDetached) return
@@ -1139,6 +1162,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     if (!smartShapeApplied) {
                         liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
+                    } else if (smartShapeSnapAnchors.isNotEmpty()) {
+                        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                        val dotRadius = 4.2f * density
+                        val haloRadius = 8.8f * density
+                        for (anchor in smartShapeSnapAnchors) {
+                            val ax = anchor.x * wF
+                            val ay = anchor.y * hF
+                            canvas.drawCircle(ax, ay, haloRadius, snapAnchorHaloPaint)
+                            canvas.drawCircle(ax, ay, dotRadius, snapAnchorFillPaint)
+                        }
                     }
                 }
             }
@@ -1637,6 +1670,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         if (smartShapeApplied) {
                             smartShapeApplied = false
                             smartShapePoints = null
+                            smartShapeSnapAnchors = emptyList()
                             onSmartShapeRecognized?.invoke(null)
                             rebuildWetInkLayer(activePoints, isSmartShape = false)
                         } else {
@@ -1869,6 +1903,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isDrawingStroke = false
             activePoints.clear()
             smartShapePoints = null
+            smartShapeSnapAnchors = emptyList()
             smartShapeApplied = false
             clearWetInkLayer()
             liveStrokeSession.reset()

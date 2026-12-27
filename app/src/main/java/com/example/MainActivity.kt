@@ -644,6 +644,12 @@ private fun InkPaperAppRoot(
                     onSaveTextNote = { id, text, style, color, sizeSp, bg ->
                         viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg)
                     },
+                    onSaveTextNoteWithStyle = { id, text, style, color, sizeSp, bg, blockStyle ->
+                        viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg, blockStyle)
+                    },
+                    onToggleChecklistItem = { noteId, lineIndex ->
+                        viewModel.toggleChecklistNoteItem(noteId, lineIndex)
+                    },
                     onMoveTextNote = { id, nx, ny -> viewModel.moveTextNote(id, nx, ny) },
                     onDeleteTextNote = { id -> viewModel.deleteTextNote(id) },
                     onExportImage = { asPng, transparent ->
