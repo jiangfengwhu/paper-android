@@ -62,6 +62,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onSmartShapeRecognized: ((String?) -> Unit)? = null
     var onRewindDeltaChanged: ((Int) -> Unit)? = null
     var onRewindAngleChanged: ((Float) -> Unit)? = null
+    var onRewindActiveChanged: ((active: Boolean, isRewindingBack: Boolean) -> Unit)? = null
     var onEyedropperColorPicked: ((Long) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float) -> Unit)? = null
@@ -201,6 +202,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     // Live Wet-Ink stroke state
     private val activePoints = mutableListOf<StrokePoint>()
     private var isDrawingStroke = false
+    private var activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
+    private var isActiveStrokeStylus = false
     private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
     private var smartShapeApplied = false
     private var smartShapePoints: List<StrokePoint>? = null
@@ -222,9 +225,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var prevFocusX = 0f
     private var prevFocusY = 0f
     private var prevAngle = 0f
+    private var gestureStartSpan = 0f
+    private var gestureStartFocusX = 0f
+    private var gestureStartFocusY = 0f
+    private var totalGestureAngle = 0f
+    private var isViewportZoomPanLocked = false
     private var cumulativeRewindAngle = 0f
     private var visualRewindDialDeg = 0f
     private var isRewinding = false
+    private var lastNotifiedRewindActive = false
+    private var lastNotifiedRewindBack = true
+    private var suppressRemainingPointersUntilUp = false
     private var isMultiTouchTransforming = false
 
     // Lasso dragging & transform state
@@ -1251,7 +1262,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val action = event.actionMasked
         val pointerCount = event.pointerCount
         val primaryToolType = event.getToolType(0)
-        val isStylus = primaryToolType == MotionEvent.TOOL_TYPE_STYLUS || primaryToolType == MotionEvent.TOOL_TYPE_ERASER
+        val isStylus = isStylusToolType(primaryToolType)
         val barrelPressed = stylusBarrelEraser &&
             ((event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
                 primaryToolType == MotionEvent.TOOL_TYPE_ERASER)
@@ -1265,13 +1276,22 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 gestureStartTime = event.eventTime
                 gestureMoved = false
                 isRewinding = false
+                notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
                 isMultiTouchTransforming = false
                 isTwoFingerLassoTransforming = false
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
                 hasTriggeredPinchExitHaptic = false
                 hasTriggeredSnapToOneHaptic = false
+                isViewportZoomPanLocked = false
+                suppressRemainingPointersUntilUp = false
+                gestureStartSpan = 0f
+                gestureStartFocusX = 0f
+                gestureStartFocusY = 0f
+                totalGestureAngle = 0f
                 cumulativeRewindAngle = 0f
+                activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
+                isActiveStrokeStylus = false
                 smartShapeApplied = false
                 smartShapePoints = null
                 onSmartShapeRecognized?.invoke(null)
@@ -1321,6 +1341,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 activeDrawingTool = if (barrelPressed) BrushTool.ERASER else activeTool
                 isDrawingStroke = true
+                activeStrokePointerId = event.getPointerId(0)
+                isActiveStrokeStylus = isStylus
                 activePoints.clear()
                 activePoints.add(normPt)
                 lastMovementX = event.x
@@ -1333,6 +1355,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (suppressRemainingPointersUntilUp) {
+                    return true
+                }
+                val downIndex = event.actionIndex
+                val downToolType = event.getToolType(downIndex)
+                if (palmRejectionEnabled && isDrawingStroke && isActiveStrokeStylus && !isStylusToolType(downToolType)) {
+                    // Silently ignore palm/finger contact while an active stylus stroke is in progress
+                    return true
+                }
                 maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
@@ -1364,6 +1395,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         return true
                     }
                     isMultiTouchTransforming = true
+                    isRewinding = false
+                    isViewportZoomPanLocked = false
                     pinchCanExitBelowOne = viewScale <= CanvasZoomMath.ZOOM_EXIT_ELIGIBLE_THRESHOLD
                     hasTriggeredSnapToOneHaptic = false
                     onViewportTransformingChanged?.invoke(true)
@@ -1371,12 +1404,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
                     prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
                     prevAngle = getTwoFingerAngle(event)
+                    gestureStartSpan = prevSpan
+                    gestureStartFocusX = prevFocusX
+                    gestureStartFocusY = prevFocusY
+                    totalGestureAngle = 0f
                     cumulativeRewindAngle = 0f
                 }
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (suppressRemainingPointersUntilUp) {
+                    return true
+                }
                 if (isDraggingLoupe && pointerCount == 1 && width > 0 && height > 0) {
                     val wF = width.toFloat()
                     val hF = height.toFloat()
@@ -1455,39 +1495,65 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val focusDelta = hypot(focusX - prevFocusX, focusY - prevFocusY)
                     val spanDelta = abs(span - prevSpan)
                     var angleDelta = angle - prevAngle
-                    if (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
-                    if (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
+                    while (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
+                    while (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
 
-                    if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f) {
+                    totalGestureAngle += angleDelta
+                    val safeStartSpan = gestureStartSpan.coerceAtLeast(10f)
+                    val spanChangeRatio = abs(span - gestureStartSpan) / safeStartSpan
+                    val totalFocusShift = hypot(focusX - gestureStartFocusX, focusY - gestureStartFocusY)
+                    val panLockThreshold = maxOf(64f, gestureStartSpan * 0.28f)
+
+                    if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f || abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD) {
                         gestureMoved = true
                     }
 
-                    val isRotatingSteady = rewindGestureEnabled &&
-                        spanDelta < 18f &&
-                        abs(angleDelta) > 0.032f &&
-                        (isRewinding || abs(angleDelta) > 0.055f)
+                    var justEnteredRewind = false
+                    if (!isRewinding && rewindGestureEnabled && !isViewportZoomPanLocked) {
+                        if (spanChangeRatio > REWIND_LOCK_OUT_SPAN_RATIO || totalFocusShift > panLockThreshold) {
+                            isViewportZoomPanLocked = true
+                        } else if (abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD && spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO) {
+                            isRewinding = true
+                            justEnteredRewind = true
+                            gestureMoved = true
+                            cumulativeRewindAngle = totalGestureAngle
+                            visualRewindDialDeg += Math.toDegrees(totalGestureAngle.toDouble()).toFloat()
+                            notifyRewindActive(active = true, isBack = totalGestureAngle < 0f)
+                            onRewindAngleChanged?.invoke(visualRewindDialDeg)
+                        }
+                    }
 
-                    if (isRotatingSteady) {
-                        isRewinding = true
-                        cumulativeRewindAngle += angleDelta
-                        visualRewindDialDeg += Math.toDegrees(angleDelta.toDouble()).toFloat()
-                        onRewindAngleChanged?.invoke(visualRewindDialDeg)
+                    if (isRewinding && rewindGestureEnabled) {
+                        if (!justEnteredRewind) {
+                            cumulativeRewindAngle += angleDelta
+                            visualRewindDialDeg += Math.toDegrees(angleDelta.toDouble()).toFloat()
+                            onRewindAngleChanged?.invoke(visualRewindDialDeg)
+                            if (angleDelta < -REWIND_DIRECTION_EPSILON) {
+                                notifyRewindActive(active = true, isBack = true)
+                            } else if (angleDelta > REWIND_DIRECTION_EPSILON) {
+                                notifyRewindActive(active = true, isBack = false)
+                            }
+                        }
 
-                        val stepThreshold = 0.34f
-                        while (cumulativeRewindAngle <= -stepThreshold) {
-                            cumulativeRewindAngle += stepThreshold
+                        while (cumulativeRewindAngle <= -REWIND_STEP_THRESHOLD_RAD) {
+                            cumulativeRewindAngle += REWIND_STEP_THRESHOLD_RAD
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             onUndoRequested?.invoke()
                             onRewindDeltaChanged?.invoke(-1)
                         }
-                        while (cumulativeRewindAngle >= stepThreshold) {
-                            cumulativeRewindAngle -= stepThreshold
+                        while (cumulativeRewindAngle >= REWIND_STEP_THRESHOLD_RAD) {
+                            cumulativeRewindAngle -= REWIND_STEP_THRESHOLD_RAD
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             onRedoRequested?.invoke()
                             onRewindDeltaChanged?.invoke(1)
                         }
                     } else if (!isRewinding) {
-                        if (prevSpan > 10f && span > 10f) {
+                        val isPotentialRewindArming = rewindGestureEnabled &&
+                            !isViewportZoomPanLocked &&
+                            abs(totalGestureAngle) > 0.03f &&
+                            spanChangeRatio < 0.08f &&
+                            totalFocusShift < 20f
+                        if (!isPotentialRewindArming && prevSpan > 10f && span > 10f) {
                             val scaleFactor = span / prevSpan
                             val step = CanvasZoomMath.computePinchZoomStep(
                                 currentScale = viewScale,
@@ -1539,28 +1605,37 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 if (isDrawingStroke) {
+                    val strokeIndex = if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID) {
+                        event.findPointerIndex(activeStrokePointerId)
+                    } else {
+                        0
+                    }
+                    if (strokeIndex < 0) return true
+                    val strokeIsStylus = isActiveStrokeStylus || isStylusToolType(event.getToolType(strokeIndex))
                     val histSize = event.historySize
                     for (h in 0 until histSize) {
                         val (hCanvasX, hCanvasY) = screenToCanvasCoords(
-                            event.getHistoricalX(0, h),
-                            event.getHistoricalY(0, h),
+                            event.getHistoricalX(strokeIndex, h),
+                            event.getHistoricalY(strokeIndex, h),
                             strokeStartedInLoupe
                         )
                         val hx = hCanvasX / width.toFloat().coerceAtLeast(1f)
                         val hy = hCanvasY / height.toFloat().coerceAtLeast(1f)
-                        val hp = calibratePressure(event.getHistoricalPressure(0, h), isStylus)
-                        val hTilt = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, 0, h) * stylusPreset.tiltBoost
-                        val hOrient = event.getHistoricalOrientation(0, h)
+                        val hp = calibratePressure(event.getHistoricalPressure(strokeIndex, h), strokeIsStylus)
+                        val hTilt = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, strokeIndex, h) * stylusPreset.tiltBoost
+                        val hOrient = event.getHistoricalOrientation(strokeIndex, h)
                         activePoints.add(
                             StrokePoint(hx, hy, hp, hTilt, hOrient, event.getHistoricalEventTime(h))
                         )
                     }
-                    val cur = toNormalizedPoint(event, 0, isStylus, strokeStartedInLoupe)
+                    val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
                     activePoints.add(cur)
 
-                    if (hypot(event.x - lastMovementX, event.y - lastMovementY) > 10f) {
-                        lastMovementX = event.x
-                        lastMovementY = event.y
+                    val curScreenX = event.getX(strokeIndex)
+                    val curScreenY = event.getY(strokeIndex)
+                    if (hypot(curScreenX - lastMovementX, curScreenY - lastMovementY) > 10f) {
+                        lastMovementX = curScreenX
+                        lastMovementY = curScreenY
                         if (smartShapeApplied) {
                             smartShapeApplied = false
                             smartShapePoints = null
@@ -1579,6 +1654,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
+                if (suppressRemainingPointersUntilUp) {
+                    return true
+                }
+                if (palmRejectionEnabled && isDrawingStroke && isActiveStrokeStylus) {
+                    val upPointerId = event.getPointerId(event.actionIndex)
+                    if (upPointerId == activeStrokePointerId) {
+                        commitActiveStroke()
+                        cancelActiveStroke()
+                        suppressRemainingPointersUntilUp = true
+                    }
+                    return true
+                }
                 if (isTwoFingerLassoTransforming) {
                     if (pointerCount == 2) {
                         val remainingIndex = if (event.actionIndex == 0) 1 else 0
@@ -1600,6 +1687,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     return true
                 }
+                if (isRewinding) {
+                    isRewinding = false
+                    cumulativeRewindAngle = 0f
+                    notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
+                    onRewindDeltaChanged?.invoke(0)
+                    if (isMultiTouchTransforming) {
+                        isMultiTouchTransforming = false
+                        onViewportTransformingChanged?.invoke(false)
+                    }
+                    suppressRemainingPointersUntilUp = true
+                    return true
+                }
                 if (isMultiTouchTransforming && pointerCount > 2) {
                     val upIdx = event.actionIndex
                     val p0 = if (upIdx == 0) 1 else 0
@@ -1612,15 +1711,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         (event.getX(p1) - event.getX(p0)).toDouble()
                     ).toFloat()
                 }
-                if (isRewinding) {
-                    onRewindDeltaChanged?.invoke(0)
-                }
                 return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(smartShapeRunnable)
                 onRewindDeltaChanged?.invoke(0)
+                notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
+
+                if (suppressRemainingPointersUntilUp) {
+                    cancelActiveStroke()
+                    resetGestureFlags()
+                    return true
+                }
 
                 val gestureDuration = event.eventTime - gestureStartTime
                 val isQuickMultiFingerTap = action == MotionEvent.ACTION_UP &&
@@ -1706,27 +1809,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
-                    val finalPts = smartShapePoints ?: activePoints.toList()
-                    if (finalPts.isNotEmpty()) {
-                        if (activeDrawingTool == BrushTool.CUT_LASSO) {
-                            val selected = strokes.filter { s ->
-                                s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
-                            }.map { it.id }.toSet()
-                            onLassoSelectionChanged?.invoke(selected)
-                        } else {
-                            val committed = CanvasStroke(
-                                id = "s_${UUID.randomUUID()}",
-                                tool = activeDrawingTool.name,
-                                colorArgb = activeColorArgb,
-                                baseSize = activeDrawingTool.defaultSize,
-                                opacity = 1f,
-                                isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
-                                isSmartShape = smartShapeApplied,
-                                points = finalPts
-                            )
-                            onStrokeCompleted?.invoke(committed)
-                        }
-                    }
+                    commitActiveStroke()
                 }
 
                 cancelActiveStroke()
@@ -1737,9 +1820,51 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return super.onTouchEvent(event)
     }
 
+    private fun isStylusToolType(toolType: Int): Boolean {
+        return toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    private fun notifyRewindActive(active: Boolean, isBack: Boolean) {
+        if (active) {
+            if (!lastNotifiedRewindActive || lastNotifiedRewindBack != isBack) {
+                lastNotifiedRewindActive = true
+                lastNotifiedRewindBack = isBack
+                onRewindActiveChanged?.invoke(true, isBack)
+            }
+        } else if (lastNotifiedRewindActive) {
+            lastNotifiedRewindActive = false
+            onRewindActiveChanged?.invoke(false, isBack)
+        }
+    }
+
+    private fun commitActiveStroke() {
+        val finalPts = smartShapePoints ?: activePoints.toList()
+        if (finalPts.isEmpty()) return
+        if (activeDrawingTool == BrushTool.CUT_LASSO) {
+            val selected = strokes.filter { s ->
+                s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
+            }.map { it.id }.toSet()
+            onLassoSelectionChanged?.invoke(selected)
+        } else {
+            val committed = CanvasStroke(
+                id = "s_${UUID.randomUUID()}",
+                tool = activeDrawingTool.name,
+                colorArgb = activeColorArgb,
+                baseSize = activeDrawingTool.defaultSize,
+                opacity = 1f,
+                isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                isSmartShape = smartShapeApplied,
+                points = finalPts
+            )
+            onStrokeCompleted?.invoke(committed)
+        }
+    }
+
     private fun cancelActiveStroke() {
         handler.removeCallbacks(smartShapeRunnable)
         strokeStartedInLoupe = false
+        activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
+        isActiveStrokeStylus = false
         if (isDrawingStroke) {
             isDrawingStroke = false
             activePoints.clear()
@@ -1756,11 +1881,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (isMultiTouchTransforming) {
             onViewportTransformingChanged?.invoke(false)
         }
+        notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
         isMultiTouchTransforming = false
         isRewinding = false
+        isViewportZoomPanLocked = false
+        suppressRemainingPointersUntilUp = false
         isDraggingLoupe = false
         strokeStartedInLoupe = false
+        activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
+        isActiveStrokeStylus = false
         maxPointersInGesture = 0
+        gestureStartSpan = 0f
+        gestureStartFocusX = 0f
+        gestureStartFocusY = 0f
+        totalGestureAngle = 0f
         cumulativeRewindAngle = 0f
         hasTriggeredPinchExitHaptic = false
         hasTriggeredSnapToOneHaptic = false
@@ -1892,6 +2026,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val MAX_PHOTO_CACHE_BYTES = 24L * 1024L * 1024L
         internal const val MAX_PHOTO_DECODE_DIMENSION = 2048
         internal const val DEFAULT_PHOTO_DECODE_DIMENSION = 1536
+        internal const val REWIND_ENTER_ANGLE_RAD = 0.14f
+        internal const val REWIND_MAX_ENTER_SPAN_RATIO = 0.15f
+        internal const val REWIND_LOCK_OUT_SPAN_RATIO = 0.18f
+        internal const val REWIND_STEP_THRESHOLD_RAD = 0.34f
+        private const val REWIND_DIRECTION_EPSILON = 0.0005f
 
         private val defaultPhotoDecodeExecutor: ExecutorService by lazy {
             Executors.newFixedThreadPool(2) { runnable ->
