@@ -253,4 +253,85 @@ class LodTextureManagerTest {
         assertEquals(0, manager.endpaperTex)
         assertEquals(0, manager.coverBadgeTex)
     }
+
+    @Test
+    fun `l1 textures match portrait and landscape viewport aspect ratios and update cache key on orientation change`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val renderedSizes = mutableListOf<Pair<Int, Int>>()
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, w, h ->
+                renderedSizes.add(w to h)
+                Bitmap.createBitmap(w.coerceAtMost(32), h.coerceAtMost(32), Bitmap.Config.ARGB_8888)
+            }
+        )
+
+        manager.initSystemTextures()
+        val page = samplePage("p-aspect", updatedAt = 42L)
+
+        // Portrait phone (9:16 = 1080x1920): L1 should rasterize at 540x960 while L0 stays lightweight 360x270
+        manager.setViewportAspectRatio(1080, 1920)
+        val portraitBucket = manager.l1AspectBucket()
+        val (pW, pH) = manager.computeL1Dimensions()
+        assertEquals(540, pW)
+        assertEquals(960, pH)
+
+        manager.getPageTexture(page, requestHighRes = true)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val portraitResolved = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        assertTrue("Portrait L1 size (540x960) should be rasterized", renderedSizes.contains(540 to 960))
+        assertTrue("L0 thumbnail should remain lightweight 360x270", renderedSizes.contains(360 to 270))
+        assertEquals(540f / 960f, portraitResolved.aspectRatio, 0.01f)
+
+        // Rotate to landscape (16:9 = 1920x1080): L1 aspect bucket changes, new 960x540 L1 is rasterized, old portrait L1 is evicted
+        manager.setViewportAspectRatio(1920, 1080)
+        val landscapeBucket = manager.l1AspectBucket()
+        assertNotEquals("Orientation change must change L1 aspect cache key bucket", portraitBucket, landscapeBucket)
+
+        val beforeUpload = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        assertNotEquals("Stale portrait L1 texture must not be reused in landscape", portraitResolved.texId, beforeUpload.texId)
+
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val landscapeResolved = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        assertTrue("Landscape L1 size (960x540) should be rasterized", renderedSizes.contains(960 to 540))
+        assertEquals(960f / 540f, landscapeResolved.aspectRatio, 0.01f)
+        assertTrue("Old portrait L1 texture should be deleted after landscape replacement", fakeGl.deletedIds.contains(portraitResolved.texId))
+    }
+
+    @Test
+    fun `computeAspectPreservingZoomTarget prevents portrait stretch and uses full UV when aspect matches`() {
+        // 1. Portrait 9:20 viewport with matched 9:20 L1 texture -> full screen with full UV (0, 0, 1, 1)
+        val matched = Paper3DTextureView.computeAspectPreservingZoomTarget(
+            fullVisW = 2.7f,
+            fullVisH = 6.0f,
+            textureAspect = 9f / 20f
+        )
+        assertEquals(2.7f, matched.width, 1e-4f)
+        assertEquals(6.0f, matched.height, 1e-4f)
+        assertEquals(0f, matched.uvRect[0], 1e-4f)
+        assertEquals(1f, matched.uvRect[2], 1e-4f)
+
+        // 2. Portrait 9:16 viewport with temporary 4:3 L0 fallback -> center-crops U so rendered pixel aspect stays 1:1
+        val fallback = Paper3DTextureView.computeAspectPreservingZoomTarget(
+            fullVisW = 3.15f,
+            fullVisH = 5.60f,
+            textureAspect = 4f / 3f
+        )
+        val viewportAspect = 3.15f / 5.60f
+        val expectedUSpan = viewportAspect / (4f / 3f)
+        assertEquals(expectedUSpan, fallback.uvRect[2], 1e-3f)
+        assertEquals((1f - expectedUSpan) * 0.5f, fallback.uvRect[0], 1e-3f)
+        assertEquals(1f, fallback.uvRect[3], 1e-4f)
+    }
 }
