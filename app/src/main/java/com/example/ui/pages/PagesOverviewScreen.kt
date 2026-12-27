@@ -114,6 +114,7 @@ import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.engine.PaperRenderer
+import com.example.ui.BatchDeletePagesConfirmDialog
 import com.example.ui.space.FrostedTopCircle
 import com.example.ui.space.GlobalSearchDialog
 import com.example.ui.space.StudioSettingsSheet
@@ -182,6 +183,7 @@ fun PagesOverviewScreen(
     var isGridMode by remember(journal?.id) { mutableStateOf(true) }
     var isMultiSelectMode by remember(journal?.id) { mutableStateOf(false) }
     var selectedPageIds by remember(journal?.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingBatchDeletePages by remember(journal?.id) { mutableStateOf<List<PageEntity>>(emptyList()) }
 
     BackHandler(enabled = openProgress > 0.5f) {
         if (isMultiSelectMode) {
@@ -531,10 +533,15 @@ fun PagesOverviewScreen(
                         IconButton(
                             enabled = selectedPagesList.isNotEmpty(),
                             onClick = {
-                                onDeletePages(selectedPagesList)
-                                isMultiSelectMode = false
-                                selectedPageIds = emptySet()
-                            }
+                                if (selectedPagesList.size >= 2) {
+                                    pendingBatchDeletePages = selectedPagesList
+                                } else {
+                                    onDeletePages(selectedPagesList)
+                                    isMultiSelectMode = false
+                                    selectedPageIds = emptySet()
+                                }
+                            },
+                            modifier = Modifier.testTag("pages_batch_delete_button")
                         ) {
                             Icon(
                                 Icons.Rounded.DeleteOutline,
@@ -678,6 +685,20 @@ fun PagesOverviewScreen(
                 }
             }
         }
+    }
+
+    if (pendingBatchDeletePages.isNotEmpty()) {
+        BatchDeletePagesConfirmDialog(
+            count = pendingBatchDeletePages.size,
+            onConfirm = {
+                val pagesToDelete = pendingBatchDeletePages
+                pendingBatchDeletePages = emptyList()
+                onDeletePages(pagesToDelete)
+                isMultiSelectMode = false
+                selectedPageIds = emptySet()
+            },
+            onDismiss = { pendingBatchDeletePages = emptyList() }
+        )
     }
 
     if (showQuickNoteDialog) {

@@ -185,6 +185,7 @@ fun SpaceHudOverlay(
     var showQuickNoteDialog by remember { mutableStateOf(false) }
     var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var confirmingPermanentDeleteJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var exportingJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var showTrashSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -748,11 +749,17 @@ fun SpaceHudOverlay(
                                     color = InkCharcoal,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    IconButton(onClick = { onRestoreJournal(trashed) }) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    IconButton(
+                                        onClick = { onRestoreJournal(trashed) },
+                                        modifier = Modifier.testTag("trash_restore_${trashed.id}")
+                                    ) {
                                         Icon(Icons.Outlined.Restore, contentDescription = "恢复笔记本", tint = TerracottaPrimary)
                                     }
-                                    IconButton(onClick = { onPermanentDeleteJournal(trashed) }) {
+                                    IconButton(
+                                        onClick = { confirmingPermanentDeleteJournal = trashed },
+                                        modifier = Modifier.testTag("trash_permanent_delete_${trashed.id}")
+                                    ) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "永久删除", tint = MaterialTheme.colorScheme.error)
                                     }
                                 }
@@ -762,6 +769,30 @@ fun SpaceHudOverlay(
                 }
             }
         }
+    }
+
+    confirmingPermanentDeleteJournal?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmingPermanentDeleteJournal = null },
+            modifier = Modifier.testTag("confirm_permanent_delete_dialog"),
+            title = { Text("永久删除笔记本") },
+            text = { Text("确定要永久删除《${target.title}》吗？此操作无法撤销，笔记本内的所有画页也将被彻底清除。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onPermanentDeleteJournal(target)
+                        confirmingPermanentDeleteJournal = null
+                    },
+                    modifier = Modifier.testTag("confirm_permanent_delete_button")
+                ) { Text("永久删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmingPermanentDeleteJournal = null },
+                    modifier = Modifier.testTag("cancel_permanent_delete_button")
+                ) { Text("取消") }
+            }
+        )
     }
 
     if (showSettingsSheet) {
@@ -840,6 +871,7 @@ fun PagesHudOverlay(
     var showExportSheet by remember { mutableStateOf(false) }
     var styleEditingPageId by remember { mutableStateOf<String?>(null) }
     var movingPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
+    var pendingBatchDeletePages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     var showPageMenu by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -1151,9 +1183,14 @@ fun PagesHudOverlay(
                         IconButton(
                             enabled = selectedPagesList.isNotEmpty(),
                             onClick = {
-                                onDeletePages(selectedPagesList)
-                                onSetMultiSelect(false)
-                            }
+                                if (selectedPagesList.size >= 2) {
+                                    pendingBatchDeletePages = selectedPagesList
+                                } else {
+                                    onDeletePages(selectedPagesList)
+                                    onSetMultiSelect(false)
+                                }
+                            },
+                            modifier = Modifier.testTag("pages_batch_delete_button")
                         ) {
                             Icon(
                                 Icons.Rounded.DeleteOutline,
@@ -1275,6 +1312,19 @@ fun PagesHudOverlay(
                 }
             }
         }
+    }
+
+    if (pendingBatchDeletePages.isNotEmpty()) {
+        BatchDeletePagesConfirmDialog(
+            count = pendingBatchDeletePages.size,
+            onConfirm = {
+                val pagesToDelete = pendingBatchDeletePages
+                pendingBatchDeletePages = emptyList()
+                onDeletePages(pagesToDelete)
+                onSetMultiSelect(false)
+            },
+            onDismiss = { pendingBatchDeletePages = emptyList() }
+        )
     }
 
     // QUICK NOTE CREATION DIALOG
@@ -1717,4 +1767,30 @@ private fun SerifTextCircleButton(
             )
         }
     }
+}
+
+@Composable
+fun BatchDeletePagesConfirmDialog(
+    count: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("confirm_batch_delete_pages_dialog"),
+        title = { Text("删除 $count 张画页") },
+        text = { Text("确定要删除选中的 $count 张画页吗？删除后可在下方提示条中点击「撤销」恢复。") },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                modifier = Modifier.testTag("confirm_batch_delete_pages_button")
+            ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("cancel_batch_delete_pages_button")
+            ) { Text("取消") }
+        }
+    )
 }
