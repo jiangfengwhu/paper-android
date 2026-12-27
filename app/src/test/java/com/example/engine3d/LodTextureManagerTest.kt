@@ -645,4 +645,285 @@ class LodTextureManagerTest {
         assertEquals("Offscreen 26 L1 textures from 50-page journal must be evicted", 26, manager.l1EvictionCount)
         assertEquals("Deleted GL texture count must match evicted L1 count", 26, fakeGl.deletedIds.size)
     }
+
+    @Test
+    fun `cover metadata edits use stable key, return resident texture while refreshing, and delete old GL texture`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val v1 = sampleJournal("j-stable")
+        assertEquals(manager.whiteFallbackTex, manager.getCoverTexture(v1))
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val texV1 = manager.getCoverTexture(v1)
+        assertNotEquals(manager.whiteFallbackTex, texV1)
+        assertEquals(1, manager.l0CoverCacheSize)
+
+        // Rename title & change cover style -> must keep returning texV1 (no white flash) until v2 uploads
+        val v2 = v1.copy(title = "Renamed Journal", coverValue = "crimson")
+        val duringRefresh = manager.getCoverTexture(v2)
+        assertEquals("Metadata change must return resident cover texture instead of whiteFallbackTex", texV1, duringRefresh)
+
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val texV2 = manager.getCoverTexture(v2)
+        assertNotEquals(texV1, texV2)
+        assertEquals("Stable cover key must replace in-place without growing map size", 1, manager.l0CoverCacheSize)
+        assertTrue("Replaced cover GL texture must be deleted on GL thread", fakeGl.deletedIds.contains(texV1))
+    }
+
+    @Test
+    fun `page metadata edits without invalidatePage keep resident texture while refreshing and delete superseded handles`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val pV1 = samplePage("p-stable", updatedAt = 1L)
+        manager.getPageTexture(pV1, requestHighRes = false)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val texV1 = manager.getPageTexture(pV1, requestHighRes = false)
+        assertNotEquals(manager.whiteFallbackTex, texV1)
+        assertEquals(1, manager.l0PageCacheSize)
+
+        // Mutate updatedAt, template, and grain WITHOUT calling invalidatePage
+        val pV2 = pV1.copy(updatedAt = 2L, paperTemplate = "DOT_GRID", paperGrainEnabled = true)
+        val duringRefresh = manager.getPageTexture(pV2, requestHighRes = false)
+        assertEquals("Page metadata change must return resident L0 texture while refreshing", texV1, duringRefresh)
+
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val texV2 = manager.getPageTexture(pV2, requestHighRes = false)
+        assertNotEquals(texV1, texV2)
+        assertEquals("Stable page key must keep L0 page cache size at 1", 1, manager.l0PageCacheSize)
+        assertTrue("Superseded L0 page texture must be deleted on GL thread", fakeGl.deletedIds.contains(texV1))
+    }
+
+    @Test
+    fun `stale uploads superseded by newer metadata signature or invalidatePage are discarded without GL upload`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+        val initialUploads = fakeGl.uploadedIds.size
+
+        // 1. Cover signature superseded before GL upload -> older v1 bitmap must be discarded
+        val coverV1 = sampleJournal("j-race").copy(title = "V1")
+        val coverV2 = coverV1.copy(title = "V2")
+        manager.getCoverTexture(coverV1)
+        dispatcher.scheduler.advanceUntilIdle()
+        // Before GL thread drains v1, v2 is requested and rendered
+        manager.getCoverTexture(coverV2)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        assertEquals("Only latest cover version should be uploaded to GL", initialUploads + 1, fakeGl.uploadedIds.size)
+        assertEquals(1, manager.l0CoverCacheSize)
+        assertNotEquals(manager.whiteFallbackTex, manager.getCoverTexture(coverV2))
+
+        // 2. Page queued before invalidatePage -> must be discarded when GL thread drains
+        val uploadsBeforePage = fakeGl.uploadedIds.size
+        val pageV1 = samplePage("p-race", updatedAt = 10L)
+        manager.getPageTexture(pageV1, requestHighRes = false)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.invalidatePage("p-race")
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        assertEquals("Pre-invalidation queued page upload must be discarded without GL upload", uploadsBeforePage, fakeGl.uploadedIds.size)
+        assertEquals(0, manager.l0PageCacheSize)
+    }
+
+    @Test
+    fun `l0 cover and page caches enforce independent default caps of 16 covers and 64 pages`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        // Request 25 distinct covers -> cover cache capped at 16, 9 evicted and deleted
+        for (i in 0 until 25) {
+            manager.getCoverTexture(sampleJournal("j-cap-$i"))
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        }
+        assertEquals(LodTextureManager.DEFAULT_MAX_L0_COVER_CAPACITY, manager.l0CoverCacheSize)
+        assertEquals(9, manager.l0CoverEvictionCount)
+
+        // Request 75 distinct L0 pages -> page cache capped at 64, 11 evicted and deleted; covers untouched
+        for (i in 0 until 75) {
+            manager.getPageTexture(samplePage("p-cap-$i", updatedAt = 1L), requestHighRes = false)
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        }
+        assertEquals(LodTextureManager.DEFAULT_MAX_L0_COVER_CAPACITY, manager.l0CoverCacheSize)
+        assertEquals(LodTextureManager.DEFAULT_MAX_L0_CAPACITY, manager.l0PageCacheSize)
+        assertEquals(11, manager.l0PageEvictionCount)
+        assertEquals("All 20 evicted L0 handles (9 covers + 11 pages) must be deleted", 20, fakeGl.deletedIds.size)
+    }
+
+    @Test
+    fun `benchmark 40 shelf journals and 100 edits across 20 pages stays strictly bounded with zero handle leaks`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+        val systemTextureCount = fakeGl.uploadedIds.size
+
+        // Setup 40 shelf journals in controller (portrait phone 1080x2400)
+        val journals = (0 until 40).map { idx -> sampleJournal("bench-j-$idx") }
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 2400)
+        controller.updateData(
+            newJournals = journals,
+            newPages = emptyList(),
+            currentJournalId = journals.first().id,
+            pageCounts = emptyMap()
+        )
+        val (visW, _) = controller.visibleWorldSizeAtZ0()
+        val openingId = controller.focusedJournal()?.id
+
+        // Frame 1 with horizontal shelf frustum culling: only visible window requests covers
+        var firstFrameCoverRequests = 0
+        for (i in journals.indices) {
+            val slot = controller.computeShelfSlot(i)
+            val isOpening = journals[i].id == openingId
+            if (!Paper3DTextureView.isShelfBookHorizontallyVisible(slot, visW, isOpening)) continue
+            firstFrameCoverRequests++
+            manager.getCoverTexture(journals[i])
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 40)
+
+        assertTrue(
+            "First-frame shelf cover requests ($firstFrameCoverRequests) must be drastically fewer than 40 total journals",
+            firstFrameCoverRequests in 1..8
+        )
+
+        // Scroll across all 40 journals -> peak resident L0 covers must never exceed 16
+        var peakL0Covers = manager.l0CoverCacheSize
+        for (j in journals) {
+            manager.getCoverTexture(j)
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+            peakL0Covers = maxOf(peakL0Covers, manager.l0CoverCacheSize)
+        }
+        assertEquals(LodTextureManager.DEFAULT_MAX_L0_COVER_CAPACITY, peakL0Covers)
+
+        // Perform 100 sequential edits across 20 pages -> peak resident L0 pages must never exceed 20 (<= 64)
+        var peakL0Pages = 0
+        for (edit in 1..100) {
+            val pageIdx = (edit - 1) % 20
+            val page = samplePage("bench-p-$pageIdx", updatedAt = edit.toLong())
+            manager.getPageTexture(page, requestHighRes = false)
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+            peakL0Pages = maxOf(peakL0Pages, manager.l0PageCacheSize)
+        }
+        assertEquals("20 distinct pages edited 100 times must keep exactly 20 resident L0 page entries", 20, peakL0Pages)
+
+        val liveNonSystemTextures = (fakeGl.uploadedIds.size - systemTextureCount) - fakeGl.deletedIds.size
+        val residentTextures = manager.l0CoverCacheSize + manager.l0PageCacheSize + manager.l1CacheSize
+        assertEquals("Zero GPU handle leaks: live allocated textures must equal resident cache entries", residentTextures, liveNonSystemTextures)
+        assertTrue("Peak resident L0 covers must not exceed cap", peakL0Covers <= LodTextureManager.DEFAULT_MAX_L0_COVER_CAPACITY)
+        assertTrue("Peak resident L0 pages must not exceed cap", peakL0Pages <= LodTextureManager.DEFAULT_MAX_L0_CAPACITY)
+    }
+
+    @Test
+    fun `shelf horizontal frustum culling skips distant offscreen books and never culls opening book`() {
+        val journals = (0 until 40).map { idx -> sampleJournal("cull-j-$idx") }
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 2400)
+        controller.updateData(
+            newJournals = journals,
+            newPages = emptyList(),
+            currentJournalId = journals.first().id,
+            pageCounts = emptyMap()
+        )
+        val (visW, _) = controller.visibleWorldSizeAtZ0()
+
+        // Unified3DSceneController initially focuses the middle journal (index 20 for 40 journals)
+        val focusedIdx = journals.size / 2
+        val focusedSlot = controller.computeShelfSlot(focusedIdx)
+        val distantLeftSlot = controller.computeShelfSlot(0)
+        val distantRightSlot = controller.computeShelfSlot(39)
+        assertTrue(
+            "Focused shelf book at index $focusedIdx must be horizontally visible",
+            Paper3DTextureView.isShelfBookHorizontallyVisible(focusedSlot, visW, isOpeningBook = false)
+        )
+        assertFalse(
+            "Distant off-screen shelf book at index 0 must be culled",
+            Paper3DTextureView.isShelfBookHorizontallyVisible(distantLeftSlot, visW, isOpeningBook = false)
+        )
+        assertFalse(
+            "Distant off-screen shelf book at index 39 must be culled",
+            Paper3DTextureView.isShelfBookHorizontallyVisible(distantRightSlot, visW, isOpeningBook = false)
+        )
+
+        // Even if the opening book is positioned far off-center, it must NEVER be culled
+        assertTrue(
+            "Opening book must always be exempt from horizontal frustum culling",
+            Paper3DTextureView.isShelfBookHorizontallyVisible(distantRightSlot, visW, isOpeningBook = true)
+        )
+    }
 }
