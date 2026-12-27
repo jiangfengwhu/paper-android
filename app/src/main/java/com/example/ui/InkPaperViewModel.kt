@@ -1005,25 +1005,37 @@ class InkPaperViewModel internal constructor(
         journalId: String,
         text: String,
         fontStyle: NoteFontStyle,
-        colorArgb: Long,
+        colorArgb: Long? = null,
         fontSizeSp: Float,
         backgroundTintArgb: Long,
-        openImmediately: Boolean = true
+        openImmediately: Boolean = true,
+        pageBackgroundArgb: Long? = null
     ) {
         if (text.isBlank()) return
         viewModelScope.launch {
             val created = repository.createPage(journalId = journalId)
+            val resolvedTemplate = PaperTemplate.entries.firstOrNull {
+                it.name == created.paperTemplate
+            } ?: PaperTemplate.PURE_WHITE
+            val resolvedPaperColor = com.example.engine.PaperRenderer.getPaperBaseColor(resolvedTemplate, pageBackgroundArgb)
+            val resolvedInkColor = colorArgb ?: com.example.ui.canvas.resolveHighContrastNoteInkColor(resolvedPaperColor)
             val noteItem = CanvasTextNote(
                 id = "nt_${UUID.randomUUID()}",
                 text = text,
                 x = 0.14f,
                 y = 0.24f,
-                colorArgb = colorArgb,
+                colorArgb = resolvedInkColor,
                 fontStyle = fontStyle.name,
                 fontSizeSp = fontSizeSp,
                 backgroundTintArgb = backgroundTintArgb
             )
-            repository.savePageContent(created.id, PageContent(notes = listOf(noteItem)))
+            repository.savePageContent(
+                created.id,
+                PageContent(
+                    pageBackgroundArgb = pageBackgroundArgb,
+                    notes = listOf(noteItem)
+                )
+            )
             if (openImmediately) {
                 openPageCanvas(journalId, created.id)
             } else {

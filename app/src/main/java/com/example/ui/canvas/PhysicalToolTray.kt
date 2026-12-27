@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
@@ -104,6 +105,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -655,7 +657,8 @@ fun PhysicalToolTray(
                                                 onOpenColorMixer()
                                             },
                                             modifier = Modifier
-                                                .size(36.dp)
+                                                .minimumInteractiveComponentSize()
+                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                 .testTag("open_physical_mixer_button")
                                         ) {
                                             Box(
@@ -693,6 +696,7 @@ fun PhysicalToolTray(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 val swatchSize = when {
+                                                    maxWidth < 210.dp -> 22.dp
                                                     maxWidth < 236.dp -> 24.dp
                                                     maxWidth < 276.dp -> 27.dp
                                                     else -> 32.dp
@@ -815,11 +819,13 @@ fun PhysicalToolTray(
                                                                     )
                                                                     .testTag(swatchTag)
                                                                     .semantics {
-                                                                        contentDescription = if (page.isCustom) {
-                                                                            "选择或长按编辑自定义颜色"
-                                                                        } else {
-                                                                            "选择颜色"
-                                                                        }
+                                                                        selected = isSelected
+                                                                        contentDescription = formatPaletteSwatchContentDescription(
+                                                                            groupTitle = page.title,
+                                                                            slotIndex = slotIdx,
+                                                                            argb = argb,
+                                                                            isCustom = page.isCustom
+                                                                        )
                                                                     }
                                                             )
                                                         }
@@ -863,7 +869,8 @@ fun PhysicalToolTray(
                                                     onToggleEyedropper()
                                                 },
                                                 modifier = Modifier
-                                                    .size(34.dp)
+                                                    .minimumInteractiveComponentSize()
+                                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                     .testTag("canvas_eyedropper_button")
                                             ) {
                                                 Icon(
@@ -876,7 +883,8 @@ fun PhysicalToolTray(
                                             IconButton(
                                                 onClick = { showPaletteGroups = !showPaletteGroups },
                                                 modifier = Modifier
-                                                    .size(34.dp)
+                                                    .minimumInteractiveComponentSize()
+                                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                     .testTag("palette_groups_more_button")
                                             ) {
                                                 Icon(
@@ -3101,4 +3109,15 @@ private fun RollerPatternQuickBar(
             }
         }
     }
+}
+
+internal fun formatPaletteSwatchContentDescription(
+    groupTitle: String,
+    slotIndex: Int,
+    argb: Long,
+    isCustom: Boolean
+): String {
+    val hex = String.format("#%06X", (argb and 0xFFFFFFL).toInt())
+    val base = "$groupTitle 第${slotIndex + 1}色 $hex"
+    return if (isCustom) "$base，长按编辑" else base
 }

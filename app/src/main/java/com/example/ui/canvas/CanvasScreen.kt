@@ -49,11 +49,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -133,6 +135,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -1583,17 +1591,24 @@ private fun CanvasTopBar(
             onClick = onBackToPages,
             enabled = !shouldHideChrome,
             modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(chromePillBg)
+                .minimumInteractiveComponentSize()
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                 .testTag("canvas_back_button")
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.action_back_to_pages),
-                tint = chromeTint.copy(alpha = 0.80f),
-                modifier = Modifier.size(20.dp)
-            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(chromePillBg),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.action_back_to_pages),
+                    tint = chromeTint.copy(alpha = 0.80f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
 
         Box(
@@ -1668,7 +1683,7 @@ private fun CanvasTopBar(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 0.dp, bottom = 0.dp)
                         ) {
                             Text(
                                 text = CanvasZoomMath.formatLoupeMagnification(loupeMagnification),
@@ -1686,20 +1701,31 @@ private fun CanvasTopBar(
                             )
                             Box(
                                 modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = !shouldHideChrome) {
+                                    .minimumInteractiveComponentSize()
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clickable(
+                                        enabled = !shouldHideChrome,
+                                        role = Role.Button,
+                                        onClickLabel = "关闭放大镜"
+                                    ) {
                                         onCloseLoupe()
                                     }
                                     .testTag("loupe_close_button"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "关闭放大镜",
-                                    tint = chromeTint.copy(alpha = 0.78f),
-                                    modifier = Modifier.size(14.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "关闭放大镜",
+                                        tint = chromeTint.copy(alpha = 0.78f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1709,57 +1735,78 @@ private fun CanvasTopBar(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
         ) {
             IconButton(
                 onClick = onToggleLoupe,
                 enabled = !shouldHideChrome,
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isLoupeActive) TerracottaPrimary.copy(alpha = 0.18f) else chromePillBg
-                    )
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .testTag("canvas_loupe_toggle_button")
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.ZoomIn,
-                    contentDescription = if (isLoupeActive) "关闭放大镜" else "开启放大镜",
-                    tint = if (isLoupeActive) TerracottaPrimary else chromeTint.copy(alpha = 0.80f),
-                    modifier = Modifier.size(20.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isLoupeActive) TerracottaPrimary.copy(alpha = 0.18f) else chromePillBg
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ZoomIn,
+                        contentDescription = if (isLoupeActive) "关闭放大镜" else "开启放大镜",
+                        tint = if (isLoupeActive) TerracottaPrimary else chromeTint.copy(alpha = 0.80f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
             IconButton(
                 onClick = onUndo,
                 enabled = canUndo && !shouldHideChrome,
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (canUndo) chromePillBg else Color.Transparent)
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .testTag("canvas_undo_button")
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Undo,
-                    contentDescription = stringResource(R.string.action_undo),
-                    tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.24f),
-                    modifier = Modifier.size(20.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canUndo) chromePillBg else Color.Transparent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = stringResource(R.string.action_undo),
+                        tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.24f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
             IconButton(
                 onClick = onRedo,
                 enabled = canRedo && !shouldHideChrome,
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (canRedo) chromePillBg else Color.Transparent)
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .testTag("canvas_redo_button")
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Redo,
-                    contentDescription = stringResource(R.string.action_redo),
-                    tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.24f),
-                    modifier = Modifier.size(20.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canRedo) chromePillBg else Color.Transparent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Redo,
+                        contentDescription = stringResource(R.string.action_redo),
+                        tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.24f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }
@@ -2393,8 +2440,22 @@ private fun PhotoEditFloatingCapsule(
     }
 }
 
+internal const val HIGH_CONTRAST_CHARCOAL_INK = 0xFF1E1E22L
 private const val HIGH_CONTRAST_DARK_INK = 0xFF1F1C19L
-private const val HIGH_CONTRAST_LIGHT_INK = 0xFFFFFFFFL
+internal const val HIGH_CONTRAST_LIGHT_INK = 0xFFFFFFFFL
+internal const val HIGH_CONTRAST_IVORY_INK = 0xFFFAF6F0L
+
+internal fun formatNoteTextColorDescription(argb: Long): String {
+    val hex = String.format("#%06X", (argb and 0xFFFFFFL).toInt())
+    val label = when (argb) {
+        HIGH_CONTRAST_LIGHT_INK -> "纯白"
+        HIGH_CONTRAST_IVORY_INK -> "象牙白"
+        HIGH_CONTRAST_CHARCOAL_INK -> "深炭墨"
+        HIGH_CONTRAST_DARK_INK -> "曜石墨"
+        else -> "便签字色"
+    }
+    return "$label $hex"
+}
 
 internal fun resolveNoteTextColorOptions(
     activePaletteIndex: Int,
@@ -2404,8 +2465,10 @@ internal fun resolveNoteTextColorOptions(
 ): List<Long> {
     val result = LinkedHashSet<Long>()
     // High-contrast dark & light base inks so text stays legible on both light and dark rainbow pages
-    result.add(HIGH_CONTRAST_DARK_INK)
+    result.add(HIGH_CONTRAST_CHARCOAL_INK)
     result.add(HIGH_CONTRAST_LIGHT_INK)
+    result.add(HIGH_CONTRAST_IVORY_INK)
+    result.add(HIGH_CONTRAST_DARK_INK)
     result.add(activeColorArgb)
 
     val curatedCount = PaletteCatalog.curatedGroups.size
@@ -2421,6 +2484,14 @@ internal fun resolveNoteTextColorOptions(
     return result.toList()
 }
 
+internal fun resolveHighContrastNoteInkColor(paperBaseColorInt: Int): Long {
+    return if (PaperRenderer.isDarkColor(paperBaseColorInt)) {
+        HIGH_CONTRAST_LIGHT_INK
+    } else {
+        HIGH_CONTRAST_CHARCOAL_INK
+    }
+}
+
 internal fun resolveDefaultNoteTextColor(
     activeColorArgb: Long,
     paperBaseColorInt: Int
@@ -2432,12 +2503,10 @@ internal fun resolveDefaultNoteTextColor(
     val paperLuma = (0.299f * android.graphics.Color.red(paperBaseColorInt) +
         0.587f * android.graphics.Color.green(paperBaseColorInt) +
         0.114f * android.graphics.Color.blue(paperBaseColorInt)) / 255f
-    return if (abs(inkLuma - paperLuma) >= 0.25f) {
+    return if (abs(inkLuma - paperLuma) >= 0.38f) {
         activeColorArgb
-    } else if (paperLuma < 0.52f) {
-        HIGH_CONTRAST_LIGHT_INK
     } else {
-        HIGH_CONTRAST_DARK_INK
+        resolveHighContrastNoteInkColor(paperBaseColorInt)
     }
 }
 
@@ -2627,11 +2696,25 @@ private fun FloatingTextNoteItem(
                         val circleSize = with(density) {
                             (effectiveSizePx * 0.68f).coerceIn(10f * noteScalePx, 22f * noteScalePx).toDp()
                         }
+                        val checklistDescription = if (item.checked) {
+                            if (item.text.isNotBlank()) "已完成：${item.text}" else "已完成"
+                        } else {
+                            if (item.text.isNotBlank()) "未完成：${item.text}" else "未完成"
+                        }
                         Box(
                             modifier = Modifier
-                                .size(with(density) { (24f * noteScalePx).coerceIn(20f * density.density, 36f * density.density).toDp() })
+                                .minimumInteractiveComponentSize()
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(CircleShape)
-                                .clickable { onToggleChecklistItem(item.lineIndex) }
+                                .toggleable(
+                                    value = item.checked,
+                                    role = Role.Checkbox,
+                                    onValueChange = { onToggleChecklistItem(item.lineIndex) }
+                                )
+                                .semantics {
+                                    toggleableState = ToggleableState(item.checked)
+                                    contentDescription = checklistDescription
+                                }
                                 .testTag("checklist_toggle_${note.id}_${item.lineIndex}"),
                             contentAlignment = Alignment.Center
                         ) {
@@ -2650,7 +2733,7 @@ private fun FloatingTextNoteItem(
                                 if (item.checked) {
                                     Icon(
                                         imageVector = Icons.Rounded.Check,
-                                        contentDescription = "已完成",
+                                        contentDescription = null,
                                         tint = Color.White,
                                         modifier = Modifier.size(circleSize * 0.66f)
                                     )
@@ -3003,18 +3086,23 @@ internal fun InlineCanvasTextNoteEditor(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 colorOptions.forEach { argb ->
-                                    val selected = argb == colorArgb
+                                    val isColorSelected = argb == colorArgb
                                     Box(
                                         modifier = Modifier
+                                            .minimumInteractiveComponentSize()
                                             .size(28.dp)
                                             .clip(CircleShape)
                                             .background(Color(argb))
                                             .border(
-                                                width = if (selected) 2.5.dp else 1.dp,
-                                                color = if (selected) TerracottaPrimary else StudioTrayBorder,
+                                                width = if (isColorSelected) 2.5.dp else 1.dp,
+                                                color = if (isColorSelected) TerracottaPrimary else StudioTrayBorder,
                                                 shape = CircleShape
                                             )
                                             .clickable { colorArgb = argb }
+                                            .semantics {
+                                                selected = isColorSelected
+                                                contentDescription = formatNoteTextColorDescription(argb)
+                                            }
                                             .testTag("inline_note_color_${argb.toString(16)}")
                                     )
                                 }
@@ -3541,6 +3629,7 @@ private fun TextNoteEditorFields(
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         colorOptions.forEach { argb ->
+            val isColorSelected = argb == colorArgb
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
@@ -3548,11 +3637,16 @@ private fun TextNoteEditorFields(
                     .clip(CircleShape)
                     .background(Color(argb))
                     .border(
-                        width = if (argb == colorArgb) 2.5.dp else 1.dp,
-                        color = if (argb == colorArgb) TerracottaPrimary else StudioTrayBorder,
+                        width = if (isColorSelected) 2.5.dp else 1.dp,
+                        color = if (isColorSelected) TerracottaPrimary else StudioTrayBorder,
                         shape = CircleShape
                     )
                     .clickable { onColorChange(argb) }
+                    .semantics {
+                        selected = isColorSelected
+                        contentDescription = formatNoteTextColorDescription(argb)
+                    }
+                    .testTag("note_editor_color_${argb.toString(16)}")
             )
         }
     }

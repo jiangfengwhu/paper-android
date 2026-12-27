@@ -82,6 +82,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.BackupRestoreSummary
 import com.example.data.local.PageEntity
 import com.example.data.local.RestoreConflictStrategy
+import com.example.data.model.PaperTemplate
+import com.example.engine.PaperRenderer
 import com.example.engine3d.Paper3DTextureView
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
@@ -93,6 +95,7 @@ import com.example.ui.InkPaperViewModel
 import com.example.ui.LocalHudRecompositionTracker
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
+import com.example.ui.canvas.resolveHighContrastNoteInkColor
 import com.example.ui.SyncOperationState
 import com.example.ui.canvas.CanvasScreen
 import com.example.ui.theme.InkCharcoal
@@ -570,11 +573,17 @@ private fun InkPaperAppRoot(
                         viewModel.createPageWithPhoto(jId, uri, openImmediately = true)
                     },
                     onCreatePageWithNoteInJournal = { jId, text, style ->
+                        val targetTemplate = PaperTemplate.entries.firstOrNull {
+                            it.name == journals.firstOrNull { j -> j.id == jId }?.defaultTemplate
+                        } ?: PaperTemplate.PURE_WHITE
+                        val defaultNoteColor = resolveHighContrastNoteInkColor(
+                            PaperRenderer.getPaperBaseColor(targetTemplate)
+                        )
                         viewModel.createPageWithNote(
                             journalId = jId,
                             text = text,
                             fontStyle = style,
-                            colorArgb = 0xFF1E1E22L,
+                            colorArgb = defaultNoteColor,
                             fontSizeSp = 24f,
                             backgroundTintArgb = 0x00000000L,
                             openImmediately = true
@@ -658,11 +667,17 @@ private fun InkPaperAppRoot(
                         viewModel.createPageWithPhoto(resolvedTargetJournalId, uri, openImmediately = true)
                     },
                     onCreatePageWithNote = { text, style ->
+                        val targetTemplate = PaperTemplate.entries.firstOrNull {
+                            it.name == activeJournal?.defaultTemplate
+                        } ?: PaperTemplate.PURE_WHITE
+                        val defaultNoteColor = resolveHighContrastNoteInkColor(
+                            PaperRenderer.getPaperBaseColor(targetTemplate)
+                        )
                         viewModel.createPageWithNote(
                             journalId = resolvedTargetJournalId,
                             text = text,
                             fontStyle = style,
-                            colorArgb = 0xFF1E1E22L,
+                            colorArgb = defaultNoteColor,
                             fontSizeSp = 24f,
                             backgroundTintArgb = 0x00000000L,
                             openImmediately = true
