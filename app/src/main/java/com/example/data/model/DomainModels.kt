@@ -158,12 +158,12 @@ object CoverCatalog {
     val builtInCovers: List<BuiltInCover> = listOf(
         BuiltInCover(
             id = "showcase_atelier",
-            title = "春日樱花晴空",
+            title = "2026 暮光山谷",
             type = CoverArtType.DRAWABLE,
-            primaryColor = Color(0xFFF3DDE1),
-            secondaryColor = Color(0xFF9AC4E2),
-            accentColor = Color(0xFFD98892),
-            spineColor = Color(0xFFD98892),
+            primaryColor = Color(0xFFDDE3EA),
+            secondaryColor = Color(0xFFE8BDA8),
+            accentColor = Color(0xFF4F6B7E),
+            spineColor = Color(0xFF4F6B7E),
             lightText = false,
             drawableRes = R.drawable.img_cover_showcase_atelier
         ),

@@ -6,7 +6,7 @@
 
 | 素材文件 | 主题 / 用途 | 来源与摄影师 | 授权协议 | 来源 URL |
 | :--- | :--- | :--- | :--- | :--- |
-| `res/drawable/img_cover_showcase_atelier.jpg` | 春日樱花晴空（《春日手账集》封面） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1462275646964-a0e3386b89fa |
+| `res/drawable/img_cover_showcase_atelier.jpg` | 暮光山谷（《2026 年度总结》封面） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1506744038136-46273834b3fb |
 | `res/drawable/img_cover_french_atelier.jpg` | 法式玫瑰花束（《法式插画集》封面） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1487530811176-3780de880c2d |
 | `res/drawable/img_cover_city_wander.jpg` | 南欧海岸漫游（《城市漫游记》封面） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1516483638261-f4dbaf036963 |
 | `res/drawable/img_cover_botanical_herbarium.jpg` | 森野冷杉绿植（《森野植物志》封面） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1518531933037-91b2f5f229cc |
@@ -36,5 +36,11 @@
 | `assets/showcase/showcase_coastal_town.jpg` | 南欧海岸漫游（《城市漫游记》内页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1516483638261-f4dbaf036963 |
 | `assets/showcase/showcase_forest_leaves.jpg` | 森野冷杉绿植（《森野植物志》内页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1518531933037-91b2f5f229cc |
 | `assets/showcase/showcase_film_pourover.jpg` | 胶片手冲时光（《胶片日常录》内页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1442512595331-e89e73853f31 |
+| `assets/showcase/showcase_2026_prologue.jpg` | 暮光山谷（《2026 年度总结》序章页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1506744038136-46273834b3fb |
+| `assets/showcase/showcase_2026_spring.jpg` | 春日樱花晴空（《2026 年度总结》春日页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1462275646964-a0e3386b89fa |
+| `assets/showcase/showcase_2026_summer.jpg` | 海盐晨光海岸（《2026 年度总结》夏日页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1507525428034-b723cf961d3e |
+| `assets/showcase/showcase_2026_autumn.jpg` | 秋日暖光枫叶（《2026 年度总结》秋日页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1507783548227-544c3b8fc065 |
+| `assets/showcase/showcase_2026_winter.jpg` | 冬日手冲咖啡（《2026 年度总结》冬日页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1442512595331-e89e73853f31 |
+| `assets/showcase/showcase_2026_to_2027.jpg` | 橘子海落日栈桥（《2026 年度总结》奔赴 2027 页） | Unsplash Contributor | Unsplash License | https://images.unsplash.com/photo-1495616811223-4d98c6e9c869 |
 
 > 授权说明：所有 Unsplash 摄影素材均遵循 [Unsplash License](https://unsplash.com/license)，允许免费用于商业与非商业项目的下载、复制、修改、分发与展示。

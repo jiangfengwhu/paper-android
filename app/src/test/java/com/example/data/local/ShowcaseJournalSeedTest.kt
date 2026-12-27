@@ -9,6 +9,7 @@ import com.example.data.model.CoverArtType
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.engine.CollagePhotoRenderer
 import com.example.engine.ExportEngine
 import com.example.engine3d.CoverBitmapFactory
 import com.squareup.moshi.Moshi
@@ -71,7 +72,7 @@ class ShowcaseJournalSeedTest {
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_COVER_ID, showcaseCover.id)
         assertEquals(CoverArtType.DRAWABLE, showcaseCover.type)
 
-        assertEquals(16, ShowcaseAssetManager.allSpecs.size)
+        assertEquals(22, ShowcaseAssetManager.allSpecs.size)
         for (spec in ShowcaseAssetManager.allSpecs) {
             val stream = context.assets.open("${ShowcaseAssetManager.ASSET_DIR}/${spec.fileName}")
             val bmp = stream.use { BitmapFactory.decodeStream(it) }
@@ -107,11 +108,12 @@ class ShowcaseJournalSeedTest {
     }
 
     @Test
-    fun `showcase journal builder creates 8 rich feature showcase pages with photos strokes and Chinese notes`() {
+    fun `showcase journal builder creates 8 full-bleed 2026 summary pages with one photo and concise Chinese notes`() {
         val assets = ShowcaseAssetManager.ensureExtracted(context)
         val (journal, pages) = ShowcaseJournalBuilder.build(moshi, assets, sortOrder = 0)
 
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID, journal.id)
+        assertEquals("2026 年度总结", journal.title)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_TITLE, journal.title)
         assertEquals("BUILTIN", journal.coverType)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_COVER_ID, journal.coverValue)
@@ -119,29 +121,31 @@ class ShowcaseJournalSeedTest {
         assertEquals(8, pages.size)
 
         val adapter = moshi.adapter(PageContent::class.java)
-        val templatesSeen = mutableSetOf<String>()
         pages.forEachIndexed { idx, page ->
             assertEquals(idx, page.pageIndex)
             assertEquals(journal.id, page.journalId)
             assertTrue("Page title should not be blank", page.title.isNotBlank())
-            templatesSeen += page.paperTemplate
 
             val parsed = adapter.fromJson(page.contentJson)
             assertNotNull("Page ${page.id} JSON must parse cleanly", parsed)
-            assertTrue("Page ${page.id} should have editable strokes", parsed!!.strokes.isNotEmpty())
-            assertTrue("Page ${page.id} should have editorial notes", parsed.notes.isNotEmpty())
-            assertTrue("Page ${page.id} should have at least 1 collage photo", parsed.photos.isNotEmpty())
+            assertTrue("Page ${page.id} should stay clean with zero cluttered strokes", parsed!!.strokes.isEmpty())
+            assertTrue("Page ${page.id} should have concise editorial notes", parsed.notes.isNotEmpty())
+            assertEquals("Page ${page.id} should have exactly 1 full-bleed photo", 1, parsed.photos.size)
 
-            parsed.photos.forEach { photo ->
-                val f = File(photo.filePath)
-                assertTrue("Photo path must exist on disk: ${photo.filePath}", f.exists() && f.length() > 0L)
-            }
+            val photo = parsed.photos.single()
+            val f = File(photo.filePath)
+            assertTrue("Photo path must exist on disk: ${photo.filePath}", f.exists() && f.length() > 0L)
+            assertEquals("RECT", photo.cropShape)
+            assertEquals(0f, photo.rotationDeg, 0.001f)
+            assertTrue(
+                "Page ${page.id} photo must cover 960x720 landscape canvas full-bleed",
+                CollagePhotoRenderer.isPhotoCoveringPage(photo, 960f, 720f)
+            )
+            assertTrue(
+                "Page ${page.id} photo must cover 720x960 portrait canvas full-bleed",
+                CollagePhotoRenderer.isPhotoCoveringPage(photo, 720f, 960f)
+            )
         }
-
-        assertTrue(
-            "8 showcase pages should demonstrate multiple paper templates",
-            templatesSeen.size >= 4
-        )
     }
 
     @Test
