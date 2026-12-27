@@ -29,6 +29,8 @@ import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.engine.ExportEngine
+import com.example.engine.RollerPattern
+import com.example.ui.canvas.RollerPatternSelection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -340,10 +342,19 @@ class InkPaperViewModel internal constructor(
     @Volatile private var hasUserModifiedColor = false
     @Volatile private var hasUserModifiedPaletteIndex = false
     @Volatile private var hasUserModifiedEraserSoftness = false
+    @Volatile private var hasUserModifiedRollerPattern = false
+
+    private val rollerPatternPersistListener: (RollerPattern) -> Unit = { pattern ->
+        hasUserModifiedRollerPattern = true
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setActiveRollerPatternId(pattern.id) }
+        }
+    }
 
     private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
     val snackbarEvent = _snackbarEvent.asSharedFlow()
 
+    @Volatile
     private var lastDeletedPagesSnapshot: DeletedPagesSnapshot? = null
 
     private val _exportEvent = MutableSharedFlow<ExportResultEvent>(extraBufferCapacity = 4)
@@ -477,6 +488,8 @@ class InkPaperViewModel internal constructor(
 
     override fun onCleared() {
         flushPendingPageSaveOnCleared()
+        RollerPatternSelection.clearOnPatternSelectedListener(rollerPatternPersistListener)
+        lastDeletedPagesSnapshot = null
         pageLoadJob?.cancel()
         pageLoadJob = null
         activeHttpCall.getAndSet(null)?.cancel()
@@ -489,6 +502,8 @@ class InkPaperViewModel internal constructor(
     private val maxHistorySteps = 60
 
     init {
+        repository.protectedMediaPathsProvider = { protectedUndoMediaPaths() }
+        RollerPatternSelection.setOnPatternSelectedListener(rollerPatternPersistListener)
         viewModelScope.launch {
             restorePersistedToolState()
         }
@@ -515,13 +530,23 @@ class InkPaperViewModel internal constructor(
     }
 
     internal suspend fun restorePersistedToolState() {
-        val persisted = runCatching { preferencesRepository.getPersistedToolState() }.getOrNull() ?: return
-        _toolState.update { current ->
-            current.copy(
-                activeTool = if (hasUserModifiedTool) current.activeTool else persisted.activeTool,
-                activeColorArgb = if (hasUserModifiedColor) current.activeColorArgb else persisted.activeColorArgb,
-                activePaletteIndex = if (hasUserModifiedPaletteIndex) current.activePaletteIndex else persisted.activePaletteIndex,
-                eraserSoftness = if (hasUserModifiedEraserSoftness) current.eraserSoftness else persisted.eraserSoftness
+        val persisted = runCatching { preferencesRepository.getPersistedToolState() }.getOrNull()
+        if (persisted != null) {
+            _toolState.update { current ->
+                current.copy(
+                    activeTool = if (hasUserModifiedTool) current.activeTool else persisted.activeTool,
+                    activeColorArgb = if (hasUserModifiedColor) current.activeColorArgb else persisted.activeColorArgb,
+                    activePaletteIndex = if (hasUserModifiedPaletteIndex) current.activePaletteIndex else persisted.activePaletteIndex,
+                    eraserSoftness = if (hasUserModifiedEraserSoftness) current.eraserSoftness else persisted.eraserSoftness
+                )
+            }
+        }
+        val persistedRollerPatternId = runCatching {
+            preferencesRepository.getActiveRollerPatternId()
+        }.getOrNull()
+        if (persistedRollerPatternId != null && !hasUserModifiedRollerPattern) {
+            RollerPatternSelection.restorePersisted(
+                RollerPattern.fromIdOrDefault(persistedRollerPatternId)
             )
         }
     }
@@ -1104,6 +1129,20 @@ class InkPaperViewModel internal constructor(
                 actionLabel = "撤销",
                 onAction = { restoreLastDeletedPages(snapshot) }
             )
+        }
+    }
+
+    internal fun protectedUndoMediaPaths(): Set<String> {
+        val snapshot = lastDeletedPagesSnapshot ?: return emptySet()
+        return buildSet {
+            snapshot.deletedPages.forEach { page ->
+                repository.parsePageContent(page.contentJson).photos.forEach { photo ->
+                    val path = photo.filePath.trim()
+                    if (path.isNotEmpty()) {
+                        add(path)
+                    }
+                }
+            }
         }
     }
 
@@ -2135,6 +2174,7 @@ class InkPaperViewModel internal constructor(
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在恢复数据", cancellable = false)
+                flushPendingPageSaveAndAwait()
                 val res = repository.applyStagedBackup(pending.staged, strategy)
                 res.onSuccess { count ->
                     if (!pending.staged.remoteTargetUrl.isNullOrBlank()) {
