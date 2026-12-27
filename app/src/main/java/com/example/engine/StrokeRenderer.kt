@@ -19,7 +19,9 @@ import com.example.data.model.StrokePoint
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -164,6 +166,413 @@ object StrokeRenderer {
         return (0.46f * opacity.coerceIn(0f, 1f) * 255f).toInt().coerceIn(34, 180)
     }
 
+    /**
+     * Translucent, gently desaturated watercolor core pigment (no white tinting),
+     * preserving true translucent wash appearance on dark and colored paper.
+     */
+    internal fun computeWatercolorCoreColorArgb(baseColor: Int): Int {
+        val r = Color.red(baseColor)
+        val g = Color.green(baseColor)
+        val b = Color.blue(baseColor)
+        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+        val desatR = (r * 0.85f + luma * 0.15f).toInt().coerceIn(0, 255)
+        val desatG = (g * 0.85f + luma * 0.15f).toInt().coerceIn(0, 255)
+        val desatB = (b * 0.85f + luma * 0.15f).toInt().coerceIn(0, 255)
+        return Color.argb(108, desatR, desatG, desatB)
+    }
+
+    /**
+     * Aligns horizontal side-shading oval (radiusX > radiusY) with Android MotionEvent.getOrientation(),
+     * where 0 rad points toward -Y and +PI/2 points toward +X.
+     */
+    internal fun computePencilTiltRotationDegrees(orientationRad: Float): Float {
+        return Math.toDegrees(sanitizeOrientation(orientationRad).toDouble()).toFloat() - 90f
+    }
+
+    internal fun wrapAngleRad(angleRad: Float): Float {
+        if (!angleRad.isFinite()) return 0f
+        val twoPi = (2.0 * PI).toFloat()
+        var wrapped = (angleRad + PI.toFloat()) % twoPi
+        if (wrapped < 0f) wrapped += twoPi
+        return wrapped - PI.toFloat()
+    }
+
+    /**
+     * 3-point weighted (0.2 / 0.6 / 0.2) shortest-arc angular smoothing in radians,
+     * preventing discontinuities across the ±PI wrap boundary.
+     */
+    internal fun smoothAngleShortestArc(aRad: Float, bRad: Float, cRad: Float): Float {
+        val b = wrapAngleRad(sanitizeOrientation(bRad))
+        val da = wrapAngleRad(sanitizeOrientation(aRad) - b)
+        val dc = wrapAngleRad(sanitizeOrientation(cRad) - b)
+        return wrapAngleRad(b + da * 0.2f + dc * 0.2f)
+    }
+
+    internal fun smoothInteriorPoint(a: StrokePoint, b: StrokePoint, c: StrokePoint): StrokePoint {
+        return b.copy(
+            x = a.x * 0.2f + b.x * 0.6f + c.x * 0.2f,
+            y = a.y * 0.2f + b.y * 0.6f + c.y * 0.2f,
+            pressure = a.pressure * 0.2f + b.pressure * 0.6f + c.pressure * 0.2f,
+            tilt = (sanitizeTilt(a.tilt) * 0.2f + sanitizeTilt(b.tilt) * 0.6f + sanitizeTilt(c.tilt) * 0.2f)
+                .coerceIn(0f, 1.57f),
+            orientation = smoothAngleShortestArc(a.orientation, b.orientation, c.orientation)
+        )
+    }
+
+    /**
+     * Distance-based fountain pen entry taper shared 1:1 between live wet-ink and dry-ink replay.
+     */
+    internal fun computeFountainPenEntryTaper(
+        cumulativeDistPx: Float,
+        baseRadius: Float,
+        isSmartShape: Boolean
+    ): Float {
+        if (isSmartShape) return 1.0f
+        val safeDist = if (cumulativeDistPx.isFinite()) cumulativeDistPx.coerceAtLeast(0f) else 0f
+        val entryLengthPx = (baseRadius * 8f).coerceAtLeast(12f)
+        if (safeDist >= entryLengthPx) return 1.0f
+        return 0.38f + smoothStep((safeDist / entryLengthPx).coerceIn(0f, 1f)) * 0.62f
+    }
+
+    /**
+     * Distance-based fountain pen exit taper for smooth lift-up tip completion.
+     */
+    internal fun computeFountainPenExitTaper(
+        remainingDistPx: Float,
+        totalDistPx: Float,
+        baseRadius: Float,
+        isSmartShape: Boolean
+    ): Float {
+        if (isSmartShape) return 1.0f
+        val safeRem = if (remainingDistPx.isFinite()) remainingDistPx.coerceAtLeast(0f) else 0f
+        val safeTotal = if (totalDistPx.isFinite()) totalDistPx.coerceAtLeast(0f) else 0f
+        val exitLengthPx = min(safeTotal * 0.18f, (baseRadius * 10f).coerceAtLeast(16f))
+        if (exitLengthPx <= 0.001f || safeRem >= exitLengthPx) return 1.0f
+        return 0.22f + smoothStep((safeRem / exitLengthPx).coerceIn(0f, 1f)) * 0.78f
+    }
+
+    /**
+     * Adaptive interpolation step count for fountain pen segments, scaling with segment length
+     * to eliminate high-speed beading while clamping extreme coordinates safely.
+     */
+    internal fun computeFountainPenSteps(distPx: Float, r0: Float, r1: Float): Int {
+        if (!distPx.isFinite() || distPx <= 0f) return 1
+        val minRadius = min(r0, r1).coerceAtLeast(0.55f)
+        val spacing = max(0.75f, minRadius * 0.35f)
+        val rawSteps = ceil((distPx / spacing).toDouble()).toInt().coerceAtLeast(1)
+        val adaptiveCap = max(40, (distPx / max(0.75f, minRadius * 0.45f)).toInt() + 1).coerceAtMost(512)
+        return rawSteps.coerceAtMost(adaptiveCap)
+    }
+
+    internal data class SmudgeCarryState(
+        val color: Int?,
+        val strength: Float
+    )
+
+    /**
+     * Exponential carry-weight decay over drag distance for realistic smudge pigment exhaustion.
+     */
+    internal fun computeSmudgeDistanceDecay(distPx: Float, radiusPx: Float): Float {
+        val safeDist = if (distPx.isFinite()) distPx.coerceAtLeast(0f) else 0f
+        val safeRadius = if (radiusPx.isFinite()) radiusPx.coerceAtLeast(1f) else 12f
+        val decayLength = safeRadius * 3.5f
+        return exp(-safeDist / decayLength).coerceIn(0f, 1f)
+    }
+
+    internal fun advanceSmudgeCarryState(
+        prevColor: Int?,
+        prevStrength: Float,
+        sampledColor: Int,
+        distPx: Float,
+        radiusPx: Float
+    ): SmudgeCarryState {
+        val decay = computeSmudgeDistanceDecay(distPx, radiusPx)
+        val decayedStrength = (prevStrength.coerceIn(0f, 1f) * decay).coerceIn(0f, 1f)
+        val sampledAlpha = Color.alpha(sampledColor)
+        return if (sampledAlpha > 8) {
+            val pickupRatio = (0.36f + (sampledAlpha / 255f) * 0.24f).coerceIn(0.20f, 0.60f)
+            if (prevColor == null || decayedStrength < 0.02f) {
+                SmudgeCarryState(
+                    color = sampledColor,
+                    strength = (sampledAlpha / 255f).coerceIn(0.18f, 1f)
+                )
+            } else {
+                SmudgeCarryState(
+                    color = blendArgb(prevColor, sampledColor, pickupRatio),
+                    strength = max(decayedStrength, (sampledAlpha / 255f) * 0.85f).coerceIn(0f, 1f)
+                )
+            }
+        } else {
+            if (prevColor != null && decayedStrength >= 0.03f) {
+                val transparentSameHue = Color.argb(
+                    0,
+                    Color.red(prevColor),
+                    Color.green(prevColor),
+                    Color.blue(prevColor)
+                )
+                SmudgeCarryState(
+                    color = blendArgb(prevColor, transparentSameHue, (1f - decay) * 0.55f),
+                    strength = decayedStrength
+                )
+            } else {
+                SmudgeCarryState(color = null, strength = 0f)
+            }
+        }
+    }
+
+    /**
+     * 3x3 Gaussian-weighted premultiplied-alpha neighborhood sampler over a Bitmap.
+     */
+    internal fun sampleNeighborhoodColor(
+        bitmap: Bitmap,
+        cx: Int,
+        cy: Int,
+        sampleRadiusPx: Int = 2
+    ): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return Color.TRANSPARENT
+        val step = sampleRadiusPx.coerceAtLeast(1)
+        var sumAlpha = 0L
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var totalWeight = 0L
+        for (dy in -1..1) {
+            val sy = (cy + dy * step).coerceIn(0, h - 1)
+            for (dx in -1..1) {
+                val sx = (cx + dx * step).coerceIn(0, w - 1)
+                val weight = when {
+                    dx == 0 && dy == 0 -> 4L
+                    dx == 0 || dy == 0 -> 2L
+                    else -> 1L
+                }
+                val pixel = bitmap.getPixel(sx, sy)
+                val a = Color.alpha(pixel).toLong()
+                sumAlpha += a * weight
+                sumR += Color.red(pixel).toLong() * a * weight
+                sumG += Color.green(pixel).toLong() * a * weight
+                sumB += Color.blue(pixel).toLong() * a * weight
+                totalWeight += weight
+            }
+        }
+        val avgAlpha = (sumAlpha / totalWeight).toInt().coerceIn(0, 255)
+        if (sumAlpha <= 0L || avgAlpha == 0) return Color.TRANSPARENT
+        val avgR = (sumR / sumAlpha).toInt().coerceIn(0, 255)
+        val avgG = (sumG / sumAlpha).toInt().coerceIn(0, 255)
+        val avgB = (sumB / sumAlpha).toInt().coerceIn(0, 255)
+        return Color.argb(avgAlpha, avgR, avgG, avgB)
+    }
+
+    /**
+     * 3x3 Gaussian-weighted premultiplied-alpha neighborhood sampler over a pre-snapshotted pixel region.
+     */
+    internal fun sampleNeighborhoodColorFromPixels(
+        pixels: IntArray,
+        subW: Int,
+        subH: Int,
+        offsetX: Int,
+        offsetY: Int,
+        cx: Int,
+        cy: Int,
+        sampleRadiusPx: Int = 2
+    ): Int {
+        if (subW <= 0 || subH <= 0 || pixels.size < subW * subH) return Color.TRANSPARENT
+        val step = sampleRadiusPx.coerceAtLeast(1)
+        var sumAlpha = 0L
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var totalWeight = 0L
+        for (dy in -1..1) {
+            val ly = (cy + dy * step - offsetY).coerceIn(0, subH - 1)
+            val rowOffset = ly * subW
+            for (dx in -1..1) {
+                val lx = (cx + dx * step - offsetX).coerceIn(0, subW - 1)
+                val weight = when {
+                    dx == 0 && dy == 0 -> 4L
+                    dx == 0 || dy == 0 -> 2L
+                    else -> 1L
+                }
+                val pixel = pixels[rowOffset + lx]
+                val a = Color.alpha(pixel).toLong()
+                sumAlpha += a * weight
+                sumR += Color.red(pixel).toLong() * a * weight
+                sumG += Color.green(pixel).toLong() * a * weight
+                sumB += Color.blue(pixel).toLong() * a * weight
+                totalWeight += weight
+            }
+        }
+        val avgAlpha = (sumAlpha / totalWeight).toInt().coerceIn(0, 255)
+        if (sumAlpha <= 0L || avgAlpha == 0) return Color.TRANSPARENT
+        val avgR = (sumR / sumAlpha).toInt().coerceIn(0, 255)
+        val avgG = (sumG / sumAlpha).toInt().coerceIn(0, 255)
+        val avgB = (sumB / sumAlpha).toInt().coerceIn(0, 255)
+        return Color.argb(avgAlpha, avgR, avgG, avgB)
+    }
+
+    private const val CHISEL_ANGLE_RAD = -35.0 * PI / 180.0
+    private val CHISEL_UX = cos(CHISEL_ANGLE_RAD).toFloat()
+    private val CHISEL_UY = sin(CHISEL_ANGLE_RAD).toFloat()
+    private val CHISEL_VX = -CHISEL_UY
+    private val CHISEL_VY = CHISEL_UX
+
+    private fun appendChiselQuad(path: Path, cx: Float, cy: Float, hw: Float, hh: Float) {
+        val uwx = CHISEL_UX * hw
+        val uwy = CHISEL_UY * hw
+        val vhx = CHISEL_VX * hh
+        val vhy = CHISEL_VY * hh
+        path.moveTo(cx - uwx - vhx, cy - uwy - vhy)
+        path.lineTo(cx + uwx - vhx, cy + uwy - vhy)
+        path.lineTo(cx + uwx + vhx, cy + uwy + vhy)
+        path.lineTo(cx - uwx + vhx, cy - uwy + vhy)
+        path.close()
+    }
+
+    private fun appendSweptChiselHull(
+        path: Path,
+        x0: Float,
+        y0: Float,
+        hw0: Float,
+        hh0: Float,
+        x1: Float,
+        y1: Float,
+        hw1: Float,
+        hh1: Float
+    ) {
+        val dx = x1 - x0
+        val dy = y1 - y0
+        if (hypot(dx, dy) < 0.01f) {
+            appendChiselQuad(path, x0, y0, max(hw0, hw1), max(hh0, hh1))
+            return
+        }
+        val u0x = CHISEL_UX * hw0
+        val u0y = CHISEL_UY * hw0
+        val v0x = CHISEL_VX * hh0
+        val v0y = CHISEL_VY * hh0
+        val u1x = CHISEL_UX * hw1
+        val u1y = CHISEL_UY * hw1
+        val v1x = CHISEL_VX * hh1
+        val v1y = CHISEL_VY * hh1
+
+        val r0BLx = x0 - u0x - v0x; val r0BLy = y0 - u0y - v0y
+        val r0BRx = x0 + u0x - v0x; val r0BRy = y0 + u0y - v0y
+        val r0TRx = x0 + u0x + v0x; val r0TRy = y0 + u0y + v0y
+        val r0TLx = x0 - u0x + v0x; val r0TLy = y0 - u0y + v0y
+
+        val r1BLx = x1 - u1x - v1x; val r1BLy = y1 - u1y - v1y
+        val r1BRx = x1 + u1x - v1x; val r1BRy = y1 + u1y - v1y
+        val r1TRx = x1 + u1x + v1x; val r1TRy = y1 + u1y + v1y
+        val r1TLx = x1 - u1x + v1x; val r1TLy = y1 - u1y + v1y
+
+        val su = dx * CHISEL_UX + dy * CHISEL_UY
+        val sv = dx * CHISEL_VX + dy * CHISEL_VY
+
+        if (su >= 0f && sv >= 0f) {
+            path.moveTo(r0BLx, r0BLy)
+            path.lineTo(r0BRx, r0BRy)
+            path.lineTo(r1BRx, r1BRy)
+            path.lineTo(r1TRx, r1TRy)
+            path.lineTo(r1TLx, r1TLy)
+            path.lineTo(r0TLx, r0TLy)
+        } else if (su < 0f && sv >= 0f) {
+            path.moveTo(r0BRx, r0BRy)
+            path.lineTo(r0TRx, r0TRy)
+            path.lineTo(r1TRx, r1TRy)
+            path.lineTo(r1TLx, r1TLy)
+            path.lineTo(r1BLx, r1BLy)
+            path.lineTo(r0BLx, r0BLy)
+        } else if (su < 0f && sv < 0f) {
+            path.moveTo(r0TRx, r0TRy)
+            path.lineTo(r0TLx, r0TLy)
+            path.lineTo(r1TLx, r1TLy)
+            path.lineTo(r1BLx, r1BLy)
+            path.lineTo(r1BRx, r1BRy)
+            path.lineTo(r0BRx, r0BRy)
+        } else {
+            path.moveTo(r0TLx, r0TLy)
+            path.lineTo(r0BLx, r0BLy)
+            path.lineTo(r1BLx, r1BLy)
+            path.lineTo(r1BRx, r1BRy)
+            path.lineTo(r1TRx, r1TRy)
+            path.lineTo(r0TRx, r0TRy)
+        }
+        path.close()
+    }
+
+    private fun appendMarkerDotToPaths(
+        bodyPath: Path,
+        corePath: Path,
+        cx: Float,
+        cy: Float,
+        nibW: Float,
+        nibH: Float,
+        pressure: Float
+    ) {
+        val pMod = 0.88f + sanitizePressure(pressure) * 0.24f
+        appendChiselQuad(bodyPath, cx, cy, nibW * pMod * 0.5f, nibH * pMod * 0.5f)
+        appendChiselQuad(corePath, cx, cy, nibW * pMod * 0.40f, nibH * pMod * 0.24f)
+    }
+
+    private fun appendMarkerSegmentToPaths(
+        bodyPath: Path,
+        corePath: Path,
+        x0: Float,
+        y0: Float,
+        p0Pressure: Float,
+        x1: Float,
+        y1: Float,
+        p1Pressure: Float,
+        nibW: Float,
+        nibH: Float
+    ) {
+        val p0Mod = 0.88f + sanitizePressure(p0Pressure) * 0.24f
+        val p1Mod = 0.88f + sanitizePressure(p1Pressure) * 0.24f
+        appendSweptChiselHull(
+            bodyPath,
+            x0, y0, nibW * p0Mod * 0.5f, nibH * p0Mod * 0.5f,
+            x1, y1, nibW * p1Mod * 0.5f, nibH * p1Mod * 0.5f
+        )
+        appendSweptChiselHull(
+            corePath,
+            x0, y0, nibW * p0Mod * 0.40f, nibH * p0Mod * 0.24f,
+            x1, y1, nibW * p1Mod * 0.40f, nibH * p1Mod * 0.24f
+        )
+    }
+
+    private fun drawWatercolorPasses(
+        canvas: Canvas,
+        path: Path,
+        bounds: RectF,
+        washAlpha: Int,
+        haloPaint: Paint,
+        edgePaint: Paint,
+        corePaint: Paint,
+        grainPaint: Paint
+    ) {
+        val saveCount = canvas.saveLayerAlpha(bounds, washAlpha)
+        canvas.drawPath(path, haloPaint)
+        canvas.drawPath(path, edgePaint)
+        canvas.drawPath(path, corePaint)
+        canvas.drawPath(path, grainPaint)
+        canvas.restoreToCount(saveCount)
+    }
+
+    private fun drawMarkerPathsUnified(
+        canvas: Canvas,
+        bodyPath: Path,
+        corePath: Path,
+        bounds: RectF,
+        layerAlpha: Int,
+        bodyPaint: Paint,
+        corePaint: Paint
+    ) {
+        val saveCount = canvas.saveLayerAlpha(bounds, layerAlpha)
+        canvas.drawPath(bodyPath, bodyPaint)
+        canvas.drawPath(corePath, corePaint)
+        canvas.restoreToCount(saveCount)
+    }
+
     fun renderStroke(
         canvas: Canvas,
         stroke: CanvasStroke,
@@ -214,7 +623,17 @@ object StrokeRenderer {
             return
         }
 
+        var totalDist = 0f
+        for (i in 0 until pts.size - 1) {
+            val x0 = sanitizeCoord(pts[i].x) * width
+            val y0 = sanitizeCoord(pts[i].y) * height
+            val x1 = sanitizeCoord(pts[i + 1].x) * width
+            val y1 = sanitizeCoord(pts[i + 1].y) * height
+            totalDist += hypot(x1 - x0, y1 - y0)
+        }
+
         var prevWidth = baseRadius * 0.40f
+        var cumulativeDist = 0f
         for (i in 0 until pts.size - 1) {
             val p0 = pts[i]
             val p1 = pts[i + 1]
@@ -226,21 +645,18 @@ object StrokeRenderer {
             val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
             val speed = (dist / scale) / dt
 
-            // Natural calligraphic entry/exit taper with smoothstep easing
-            val progress = i.toFloat() / (pts.size - 1).coerceAtLeast(1)
-            val taper = when {
-                stroke.isSmartShape -> 1.0f
-                progress < 0.10f -> 0.38f + smoothStep(progress / 0.10f) * 0.62f
-                progress > 0.86f -> 0.20f + smoothStep((1f - progress) / 0.14f) * 0.80f
-                else -> 1.0f
-            }
+            // Distance-based calligraphic entry/exit taper unified with live wet-ink
+            val entryTaper = computeFountainPenEntryTaper(cumulativeDist, baseRadius, stroke.isSmartShape)
+            val remainingDist = (totalDist - (cumulativeDist + dist)).coerceAtLeast(0f)
+            val exitTaper = computeFountainPenExitTaper(remainingDist, totalDist, baseRadius, stroke.isSmartShape)
+            val taper = min(entryTaper, exitTaper)
 
             val targetRadius = computeFountainPenTargetRadius(baseRadius, speed, p1.pressure, taper)
             val r0 = prevWidth
             val r1 = prevWidth * 0.52f + targetRadius * 0.48f
             prevWidth = r1
 
-            val steps = max(1, (dist / max(1.1f, min(r0, r1) * 0.40f)).toInt()).coerceAtMost(40)
+            val steps = computeFountainPenSteps(dist, r0, r1)
             for (s in 0..steps) {
                 val t = s.toFloat() / steps
                 val cx = x0 + (x1 - x0) * t
@@ -248,6 +664,7 @@ object StrokeRenderer {
                 val cr = r0 + (r1 - r0) * t
                 canvas.drawCircle(cx, cy, cr, paint)
             }
+            cumulativeDist += dist
         }
     }
 
@@ -273,8 +690,9 @@ object StrokeRenderer {
         val safeBase = if (stroke.baseSize.isFinite()) stroke.baseSize.coerceAtLeast(0.5f) else 6.0f
         val baseSize = (safeBase * scale * 0.66f).coerceAtLeast(1.4f)
         val rng = Random(stroke.id.hashCode())
+        val segCount = if (pts.size <= 1) pts.size else pts.size - 1
 
-        for (i in 0 until pts.size) {
+        for (i in 0 until segCount) {
             val p0 = pts[i]
             val p1 = pts[min(i + 1, pts.size - 1)]
             val x0 = sanitizeCoord(p0.x) * width
@@ -287,7 +705,7 @@ object StrokeRenderer {
 
             val pressure = sanitizePressure(p0.pressure)
             val tilt = sanitizeTilt(p0.tilt)
-            val orientDeg = Math.toDegrees(sanitizeOrientation(p0.orientation).toDouble()).toFloat()
+            val orientDeg = computePencilTiltRotationDegrees(p0.orientation)
             // Stylus Tilt support: tilting > 0.28 rad broadens into textured charcoal side-shading!
             val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
             val radiusX = baseSize * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
@@ -329,13 +747,11 @@ object StrokeRenderer {
         val safeBase = if (stroke.baseSize.isFinite()) stroke.baseSize.coerceAtLeast(1f) else 22f
         val nibW = (safeBase * scale * 0.86f).coerceAtLeast(6f)
         val nibH = nibW * 0.30f
-        val chiselAngle = -35f
 
-        // Draw single unified translucent stroke layer so self-overlap within one stroke stays even,
-        // while crossing separate strokes authentically deepens like a physical alcohol marker!
+        // Single unified translucent stroke layer with swept chisel-tip paths so self-overlap
+        // within one stroke stays completely even while crossing strokes deepen authentically.
         val layerAlpha = computeMarkerCompositeAlpha(stroke.opacity)
         val bounds = computeBounds(pts, width, height, nibW * 2.2f)
-        val saveCount = canvas.saveLayerAlpha(bounds, layerAlpha)
 
         val r = Color.red(baseColor)
         val g = Color.green(baseColor)
@@ -349,66 +765,38 @@ object StrokeRenderer {
             style = Paint.Style.FILL
         }
 
+        val bodyPath = Path()
+        val corePath = Path()
         if (pts.size == 1) {
             val p0 = pts[0]
-            val pMod = 0.88f + sanitizePressure(p0.pressure) * 0.24f
-            drawChiselStamp(
-                canvas,
+            appendMarkerDotToPaths(
+                bodyPath,
+                corePath,
                 sanitizeCoord(p0.x) * width,
                 sanitizeCoord(p0.y) * height,
-                nibW * pMod,
-                nibH * pMod,
-                chiselAngle,
-                bodyPaint,
-                corePaint
+                nibW,
+                nibH,
+                p0.pressure
             )
         } else {
             for (i in 0 until pts.size - 1) {
                 val p0 = pts[i]
                 val p1 = pts[i + 1]
-                val x0 = sanitizeCoord(p0.x) * width
-                val y0 = sanitizeCoord(p0.y) * height
-                val x1 = sanitizeCoord(p1.x) * width
-                val y1 = sanitizeCoord(p1.y) * height
-                val dist = hypot(x1 - x0, y1 - y0)
-                val p0Mod = 0.88f + sanitizePressure(p0.pressure) * 0.24f
-                val p1Mod = 0.88f + sanitizePressure(p1.pressure) * 0.24f
-                val steps = max(1, (dist / max(1.4f, nibH * 0.42f)).toInt()).coerceAtMost(48)
-                for (s in 0..steps) {
-                    val t = s.toFloat() / steps
-                    val cx = x0 + (x1 - x0) * t
-                    val cy = y0 + (y1 - y0) * t
-                    val pMod = p0Mod + (p1Mod - p0Mod) * t
-                    drawChiselStamp(canvas, cx, cy, nibW * pMod, nibH * pMod, chiselAngle, bodyPaint, corePaint)
-                }
+                appendMarkerSegmentToPaths(
+                    bodyPath,
+                    corePath,
+                    sanitizeCoord(p0.x) * width,
+                    sanitizeCoord(p0.y) * height,
+                    p0.pressure,
+                    sanitizeCoord(p1.x) * width,
+                    sanitizeCoord(p1.y) * height,
+                    p1.pressure,
+                    nibW,
+                    nibH
+                )
             }
         }
-        canvas.restoreToCount(saveCount)
-    }
-
-    private fun drawChiselStamp(
-        canvas: Canvas,
-        cx: Float,
-        cy: Float,
-        w: Float,
-        h: Float,
-        angleDeg: Float,
-        bodyPaint: Paint,
-        corePaint: Paint
-    ) {
-        canvas.save()
-        canvas.translate(cx, cy)
-        canvas.rotate(angleDeg)
-        val corner = h * 0.24f
-        canvas.drawRoundRect(RectF(-w * 0.5f, -h * 0.5f, w * 0.5f, h * 0.5f), corner, corner, bodyPaint)
-        // Subtle dimensional chisel rib along the leading bevel edge
-        canvas.drawRoundRect(
-            RectF(-w * 0.40f, -h * 0.24f, w * 0.40f, h * 0.24f),
-            corner * 0.65f,
-            corner * 0.65f,
-            corePaint
-        )
-        canvas.restore()
+        drawMarkerPathsUnified(canvas, bodyPath, corePath, bounds, layerAlpha, bodyPaint, corePaint)
     }
 
     /**
@@ -437,7 +825,6 @@ object StrokeRenderer {
 
         // Isolate entire wet stroke into a luminous translucent layer so wet-on-wet washes stay glowing
         val washAlpha = computeWatercolorWashAlpha(avgPressure, stroke.opacity)
-        val saveCount = canvas.saveLayerAlpha(bounds, washAlpha)
 
         // Pass 1: Soft water capillary halo (bleeds softly into cotton paper fibers)
         val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -448,35 +835,27 @@ object StrokeRenderer {
             strokeJoin = Paint.Join.ROUND
             maskFilter = BlurMaskFilter(max(2f, strokeWidthPx * 0.26f), BlurMaskFilter.Blur.NORMAL)
         }
-        canvas.drawPath(path, haloPaint)
 
         // Pass 2: Richer pigment edge pooling (darker capillary ring at dried boundary)
         val edgeColor = Color.rgb((r * 0.76f).toInt(), (g * 0.76f).toInt(), (b * 0.76f).toInt())
         val edgeBloomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(168, Color.red(edgeColor), Color.green(edgeColor), Color.blue(edgeColor))
+            color = Color.argb(156, Color.red(edgeColor), Color.green(edgeColor), Color.blue(edgeColor))
             style = Paint.Style.STROKE
             strokeWidth = strokeWidthPx * 1.04f
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             maskFilter = BlurMaskFilter(max(1.4f, strokeWidthPx * 0.065f), BlurMaskFilter.Blur.NORMAL)
         }
-        canvas.drawPath(path, edgeBloomPaint)
 
-        // Pass 3: Luminous translucent water core (brighter center accentuates dried pigment rim)
-        val coreColor = Color.rgb(
-            min(255, (r + (255 - r) * 0.30f).toInt()),
-            min(255, (g + (255 - g) * 0.30f).toInt()),
-            min(255, (b + (255 - b) * 0.30f).toInt())
-        )
+        // Pass 3: Translucent low-saturation pigment core (no white tinting on dark/colored paper)
         val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(192, Color.red(coreColor), Color.green(coreColor), Color.blue(coreColor))
+            color = computeWatercolorCoreColorArgb(baseColor)
             style = Paint.Style.STROKE
             strokeWidth = strokeWidthPx * 0.74f
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             maskFilter = BlurMaskFilter(max(1.5f, strokeWidthPx * 0.14f), BlurMaskFilter.Blur.NORMAL)
         }
-        canvas.drawPath(path, corePaint)
 
         // Pass 4: Cold-press cotton paper-tooth pigment granulation speckles
         val grainShader = BitmapShader(getGraphiteGrainBitmap(), Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
@@ -489,9 +868,8 @@ object StrokeRenderer {
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        canvas.drawPath(path, grainPaint)
 
-        canvas.restoreToCount(saveCount)
+        drawWatercolorPasses(canvas, path, bounds, washAlpha, haloPaint, edgeBloomPaint, corePaint, grainPaint)
     }
 
     private fun drawFillSilhouette(
@@ -565,12 +943,36 @@ object StrokeRenderer {
         if (bmpW <= 0 || bmpH <= 0) return
         val safeBase = if (stroke.baseSize.isFinite()) stroke.baseSize.coerceAtLeast(1f) else 28f
         val baseRadius = (safeBase * scale * 0.65f).coerceIn(8f, 52f)
+        val sampleStepPx = max(1, (baseRadius * 0.18f).toInt()).coerceAtMost(4)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             maskFilter = BlurMaskFilter(max(2f, baseRadius * 0.55f), BlurMaskFilter.Blur.NORMAL)
         }
 
-        var carriedColor: Int? = null
+        // Snapshot pre-smudge bounding region so dry-ink replay matches live wet-ink sampling
+        // without self-sampling newly drawn smudge circles when canvas backs sourceInkBitmap.
+        var minPx = bmpW - 1
+        var minPy = bmpH - 1
+        var maxPx = 0
+        var maxPy = 0
+        for (i in 0 until pts.size - 1) {
+            val px = (sanitizeCoord(pts[i].x) * bmpW).toInt().coerceIn(0, bmpW - 1)
+            val py = (sanitizeCoord(pts[i].y) * bmpH).toInt().coerceIn(0, bmpH - 1)
+            if (px < minPx) minPx = px
+            if (py < minPy) minPy = py
+            if (px > maxPx) maxPx = px
+            if (py > maxPy) maxPy = py
+        }
+        val left = (minPx - sampleStepPx).coerceIn(0, bmpW - 1)
+        val top = (minPy - sampleStepPx).coerceIn(0, bmpH - 1)
+        val right = (maxPx + sampleStepPx).coerceIn(left, bmpW - 1)
+        val bottom = (maxPy + sampleStepPx).coerceIn(top, bmpH - 1)
+        val subW = (right - left + 1).coerceAtLeast(1)
+        val subH = (bottom - top + 1).coerceAtLeast(1)
+        val snapshotPixels = IntArray(subW * subH)
+        sourceInkBitmap.getPixels(snapshotPixels, 0, subW, left, top, subW, subH)
+
+        var carryState = SmudgeCarryState(color = null, strength = 0f)
         for (i in 0 until pts.size - 1) {
             val p0 = pts[i]
             val p1 = pts[i + 1]
@@ -578,25 +980,37 @@ object StrokeRenderer {
             val ny0 = sanitizeCoord(p0.y)
             val px = (nx0 * bmpW).toInt().coerceIn(0, bmpW - 1)
             val py = (ny0 * bmpH).toInt().coerceIn(0, bmpH - 1)
-            val sampled = sourceInkBitmap.getPixel(px, py)
-            val sampledAlpha = Color.alpha(sampled)
-            if (sampledAlpha > 14) {
-                carriedColor = if (carriedColor == null) {
-                    sampled
-                } else {
-                    blendArgb(carriedColor, sampled, 0.42f)
-                }
-            }
-            val colorToStamp = carriedColor ?: continue
             val x0 = nx0 * width
             val y0 = ny0 * height
             val x1 = sanitizeCoord(p1.x) * width
             val y1 = sanitizeCoord(p1.y) * height
             val radius = (baseRadius * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
             val dist = hypot(x1 - x0, y1 - y0)
+
+            val sampled = sampleNeighborhoodColorFromPixels(
+                snapshotPixels,
+                subW,
+                subH,
+                left,
+                top,
+                px,
+                py,
+                sampleStepPx
+            )
+            carryState = advanceSmudgeCarryState(
+                prevColor = carryState.color,
+                prevStrength = carryState.strength,
+                sampledColor = sampled,
+                distPx = dist,
+                radiusPx = radius
+            )
+            val colorToStamp = carryState.color ?: continue
+            val stampAlpha = (Color.alpha(colorToStamp) * 0.28f * carryState.strength).toInt().coerceIn(0, 96)
+            if (stampAlpha < 3) continue
+
             val steps = max(1, (dist / max(3f, radius * 0.35f)).toInt()).coerceAtMost(18)
             paint.color = Color.argb(
-                (Color.alpha(colorToStamp) * 0.24f).toInt().coerceIn(10, 88),
+                stampAlpha,
                 Color.red(colorToStamp),
                 Color.green(colorToStamp),
                 Color.blue(colorToStamp)
@@ -673,15 +1087,23 @@ object StrokeRenderer {
 
         // Fountain pen sequential state
         private var prevWidth: Float = 1f
+        private var fpCumulativeDist: Float = 0f
 
         // Pencil sequential state
         private var pencilRng: Random = Random(0)
 
-        // Marker geometry cache
+        // Marker unified full-path state
         private var markerNibW: Float = 6f
         private var markerNibH: Float = 2f
+        private var markerLayerAlpha: Int = 117
+        private val markerBodyPath = Path()
+        private val markerCorePath = Path()
+        private val markerTailCorePath = Path()
+        private val markerStrokeBounds = RectF()
+        private val markerPrevDirtyRect = RectF()
+        private var markerHasBounds: Boolean = false
 
-        // Watercolor incremental state
+        // Watercolor unified full-path state
         private var pressureSum: Float = 0f
         private var pressureCount: Int = 0
         private var wcNextQuadIndex: Int = 1
@@ -690,11 +1112,19 @@ object StrokeRenderer {
         private var wcCachedWidthPx: Float = -1f
         private var wcStrokeWidthPx: Float = 10f
         private var wcBlurRadiusHalo: Float = 2f
+        private var wcWashAlpha: Int = 86
+        private var wcTailAppended: Boolean = false
+        private val wcFullPath = Path()
+        private val wcStrokeBounds = RectF()
+        private val wcPrevDirtyRect = RectF()
+        private var wcHasBounds: Boolean = false
 
         // Smudge sequential state
         private var carriedColor: Int? = null
+        private var carriedStrength: Float = 0f
         private var smudgeRadius: Float = 12f
         private var smudgeCachedRadius: Float = -1f
+        private var smudgeSampleStepPx: Int = 2
 
         // Eraser incremental mask state
         private var eraserNextQuadIndex: Int = 1
@@ -813,6 +1243,7 @@ object StrokeRenderer {
                 BrushTool.FOUNTAIN_PEN -> {
                     val baseRadius = (this.baseSize * scale * 0.55f).coerceAtLeast(1.1f)
                     prevWidth = baseRadius * 0.40f
+                    fpCumulativeDist = 0f
                     compositeAlpha = 255
                     reusablePaint.reset()
                     reusablePaint.isAntiAlias = true
@@ -837,7 +1268,13 @@ object StrokeRenderer {
                 BrushTool.MARKER -> {
                     markerNibW = (this.baseSize * scale * 0.86f).coerceAtLeast(6f)
                     markerNibH = markerNibW * 0.30f
-                    compositeAlpha = computeMarkerCompositeAlpha(this.opacity)
+                    markerLayerAlpha = computeMarkerCompositeAlpha(this.opacity)
+                    markerBodyPath.reset()
+                    markerCorePath.reset()
+                    markerStrokeBounds.setEmpty()
+                    markerPrevDirtyRect.setEmpty()
+                    markerHasBounds = false
+                    compositeAlpha = markerLayerAlpha
                     reusablePaint.reset()
                     reusablePaint.isAntiAlias = true
                     reusablePaint.color = Color.argb(214, r, g, b)
@@ -851,15 +1288,16 @@ object StrokeRenderer {
                     wcLastX = 0f
                     wcLastY = 0f
                     wcCachedWidthPx = -1f
+                    wcTailAppended = false
+                    wcFullPath.reset()
+                    wcStrokeBounds.setEmpty()
+                    wcPrevDirtyRect.setEmpty()
+                    wcHasBounds = false
+                    compositeAlpha = 255
                     val edgeColor = Color.rgb((r * 0.76f).toInt(), (g * 0.76f).toInt(), (b * 0.76f).toInt())
-                    val coreColor = Color.rgb(
-                        min(255, (r + (255 - r) * 0.30f).toInt()),
-                        min(255, (g + (255 - g) * 0.30f).toInt()),
-                        min(255, (b + (255 - b) * 0.30f).toInt())
-                    )
                     wcHaloPaint.color = Color.argb(78, r, g, b)
-                    wcEdgePaint.color = Color.argb(168, Color.red(edgeColor), Color.green(edgeColor), Color.blue(edgeColor))
-                    wcCorePaint.color = Color.argb(192, Color.red(coreColor), Color.green(coreColor), Color.blue(coreColor))
+                    wcEdgePaint.color = Color.argb(156, Color.red(edgeColor), Color.green(edgeColor), Color.blue(edgeColor))
+                    wcCorePaint.color = computeWatercolorCoreColorArgb(colorInt)
 
                     val shader = ensureGraphiteShader()
                     reusableMatrix.reset()
@@ -871,8 +1309,10 @@ object StrokeRenderer {
                 }
                 BrushTool.SMUDGE -> {
                     carriedColor = null
+                    carriedStrength = 0f
                     compositeAlpha = 255
                     smudgeRadius = (this.baseSize * scale * 0.65f).coerceIn(8f, 52f)
+                    smudgeSampleStepPx = max(1, (smudgeRadius * 0.18f).toInt()).coerceAtMost(4)
                     if (abs(smudgeRadius - smudgeCachedRadius) > 0.5f) {
                         smudgePaint.maskFilter = BlurMaskFilter(
                             max(2f, smudgeRadius * 0.55f),
@@ -916,9 +1356,20 @@ object StrokeRenderer {
             initialDotDrawn = false
             nextSegmentIndex = 0
             totalSegmentsProcessed = 0
+            fpCumulativeDist = 0f
             pressureSum = 0f
             pressureCount = 0
             wcNextQuadIndex = 1
+            wcTailAppended = false
+            wcFullPath.reset()
+            wcStrokeBounds.setEmpty()
+            wcPrevDirtyRect.setEmpty()
+            wcHasBounds = false
+            markerBodyPath.reset()
+            markerCorePath.reset()
+            markerStrokeBounds.setEmpty()
+            markerPrevDirtyRect.setEmpty()
+            markerHasBounds = false
             eraserNextQuadIndex = 1
             eraserLastX = 0f
             eraserLastY = 0f
@@ -927,6 +1378,7 @@ object StrokeRenderer {
             eraserTailCachedWidthPx = -1f
             eraserTailCachedSoft = false
             carriedColor = null
+            carriedStrength = 0f
             compositeAlpha = 255
         }
 
@@ -964,11 +1416,7 @@ object StrokeRenderer {
                 val a = rawPoints[i - 1]
                 val b = rawPoints[i]
                 val c = rawPoints[i + 1]
-                val smoothed = b.copy(
-                    x = a.x * 0.2f + b.x * 0.6f + c.x * 0.2f,
-                    y = a.y * 0.2f + b.y * 0.6f + c.y * 0.2f,
-                    pressure = a.pressure * 0.2f + b.pressure * 0.6f + c.pressure * 0.2f
-                )
+                val smoothed = smoothInteriorPoint(a, b, c)
                 smoothedPoints.add(smoothed)
                 if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
                     pressureSum += sanitizePressure(smoothed.pressure)
@@ -1003,7 +1451,7 @@ object StrokeRenderer {
 
             // 2. Rasterize newly finalized segments for the active brush
             when (tool) {
-                BrushTool.FOUNTAIN_PEN -> appendFountainPen(wetCanvas)
+                BrushTool.FOUNTAIN_PEN -> appendFountainPen(wetCanvas, includeTail)
                 BrushTool.PENCIL -> appendPencil(wetCanvas)
                 BrushTool.MARKER -> appendMarker(wetCanvas)
                 BrushTool.WATERCOLOR -> appendWatercolor(wetCanvas, includeTail)
@@ -1049,7 +1497,6 @@ object StrokeRenderer {
         ) {
             if (!isActive || rawPoints.size < 2 || finalizedSmoothCount == 0) return
             if (!viewWidth.isFinite() || !viewHeight.isFinite() || viewWidth <= 0f || viewHeight <= 0f) return
-            if (tool == BrushTool.MARKER || tool == BrushTool.WATERCOLOR) return
 
             val p0 = smoothedPoints[finalizedSmoothCount - 1]
             val p1 = rawPoints.last()
@@ -1059,18 +1506,19 @@ object StrokeRenderer {
             val x1 = sanitizeCoord(p1.x) * viewWidth
             val y1 = sanitizeCoord(p1.y) * viewHeight
             val dist = hypot(x1 - x0, y1 - y0)
-            if (tool != BrushTool.ERASER && dist < 0.25f) return
+            if (tool != BrushTool.ERASER && tool != BrushTool.WATERCOLOR && dist < 0.25f) return
 
             when (tool) {
                 BrushTool.FOUNTAIN_PEN -> {
                     val baseRadius = (baseSize * vScale * 0.55f).coerceAtLeast(1.1f)
                     val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
                     val speed = (dist / vScale) / dt
-                    val targetRadius = computeFountainPenTargetRadius(baseRadius, speed, p1.pressure, 1.0f)
                     val ratio = viewWidth / width.coerceAtLeast(1f)
+                    val entryTaper = computeFountainPenEntryTaper(fpCumulativeDist * ratio, baseRadius, isSmartShape)
+                    val targetRadius = computeFountainPenTargetRadius(baseRadius, speed, p1.pressure, entryTaper)
                     val r0 = prevWidth * ratio
                     val r1 = r0 * 0.52f + targetRadius * 0.48f
-                    val steps = max(1, (dist / max(1.1f, min(r0, r1) * 0.40f)).toInt()).coerceAtMost(40)
+                    val steps = computeFountainPenSteps(dist, r0, r1)
                     for (s in 0..steps) {
                         val t = s.toFloat() / steps
                         canvas.drawCircle(
@@ -1087,7 +1535,7 @@ object StrokeRenderer {
                     val speed = (dist / vScale) / dt
                     val pressure = sanitizePressure(p0.pressure)
                     val tilt = sanitizeTilt(p0.tilt)
-                    val orientDeg = Math.toDegrees(sanitizeOrientation(p0.orientation).toDouble()).toFloat()
+                    val orientDeg = computePencilTiltRotationDegrees(p0.orientation)
                     val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
                     val radiusX = baseSizePx * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
                     val radiusY = baseSizePx * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
@@ -1109,14 +1557,99 @@ object StrokeRenderer {
                         }
                     }
                 }
+                BrushTool.MARKER -> {
+                    val ratioX = viewWidth / width.coerceAtLeast(1f)
+                    val ratioY = viewHeight / height.coerceAtLeast(1f)
+                    val bx0 = sanitizeCoord(p0.x) * width
+                    val by0 = sanitizeCoord(p0.y) * height
+                    val bx1 = sanitizeCoord(p1.x) * width
+                    val by1 = sanitizeCoord(p1.y) * height
+                    reusablePath.reset()
+                    markerTailCorePath.reset()
+                    appendMarkerSegmentToPaths(
+                        reusablePath,
+                        markerTailCorePath,
+                        bx0, by0, p0.pressure,
+                        bx1, by1, p1.pressure,
+                        markerNibW,
+                        markerNibH
+                    )
+                    val pad = markerNibW * 2.2f
+                    dirtyRect.set(
+                        (min(bx0, bx1) - pad).coerceAtLeast(0f),
+                        (min(by0, by1) - pad).coerceAtLeast(0f),
+                        (max(bx0, bx1) + pad).coerceAtMost(width),
+                        (max(by0, by1) + pad).coerceAtMost(height)
+                    )
+                    canvas.save()
+                    canvas.scale(ratioX, ratioY)
+                    drawMarkerPathsUnified(
+                        canvas,
+                        reusablePath,
+                        markerTailCorePath,
+                        dirtyRect,
+                        markerLayerAlpha,
+                        reusablePaint,
+                        markerCorePaint
+                    )
+                    canvas.restore()
+                }
+                BrushTool.WATERCOLOR -> {
+                    val ratioX = viewWidth / width.coerceAtLeast(1f)
+                    val ratioY = viewHeight / height.coerceAtLeast(1f)
+                    val bx0 = sanitizeCoord(p0.x) * width
+                    val by0 = sanitizeCoord(p0.y) * height
+                    val bx1 = sanitizeCoord(p1.x) * width
+                    val by1 = sanitizeCoord(p1.y) * height
+                    val startX = if (initialDotDrawn) wcLastX else bx0
+                    val startY = if (initialDotDrawn) wcLastY else by0
+                    if (hypot(bx0 - startX, by0 - startY) + hypot(bx1 - bx0, by1 - by0) < 0.25f) return
+
+                    reusablePath.reset()
+                    reusablePath.moveTo(startX, startY)
+                    if (finalizedSmoothCount >= 2) {
+                        reusablePath.quadTo(bx0, by0, (bx0 + bx1) * 0.5f, (by0 + by1) * 0.5f)
+                        reusablePath.lineTo(bx1, by1)
+                    } else {
+                        reusablePath.lineTo(bx1, by1)
+                    }
+                    val pad = wcStrokeWidthPx * 2.4f
+                    val minX = min(startX, min(bx0, bx1))
+                    val minY = min(startY, min(by0, by1))
+                    val maxX = max(startX, max(bx0, bx1))
+                    val maxY = max(startY, max(by0, by1))
+                    dirtyRect.set(
+                        (minX - pad).coerceAtLeast(0f),
+                        (minY - pad).coerceAtLeast(0f),
+                        (maxX + pad).coerceAtMost(width),
+                        (maxY + pad).coerceAtMost(height)
+                    )
+                    canvas.save()
+                    canvas.scale(ratioX, ratioY)
+                    drawWatercolorPasses(
+                        canvas,
+                        reusablePath,
+                        dirtyRect,
+                        wcWashAlpha,
+                        wcHaloPaint,
+                        wcEdgePaint,
+                        wcCorePaint,
+                        wcGrainPaint
+                    )
+                    canvas.restore()
+                }
                 BrushTool.SMUDGE -> {
                     val colorToStamp = carriedColor ?: return
                     if (sourceInkBitmap == null || sourceInkBitmap.isRecycled) return
                     val baseR = (baseSize * vScale * 0.65f).coerceIn(8f, 52f)
                     val r = (baseR * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
+                    val decay = computeSmudgeDistanceDecay(dist, r)
+                    val tailStrength = (carriedStrength * decay).coerceIn(0f, 1f)
+                    val stampAlpha = (Color.alpha(colorToStamp) * 0.28f * tailStrength).toInt().coerceIn(0, 96)
+                    if (stampAlpha < 3) return
                     val steps = max(1, (dist / max(3f, r * 0.35f)).toInt()).coerceAtMost(18)
                     smudgePaint.color = Color.argb(
-                        (Color.alpha(colorToStamp) * 0.24f).toInt().coerceIn(10, 88),
+                        stampAlpha,
                         Color.red(colorToStamp),
                         Color.green(colorToStamp),
                         Color.blue(colorToStamp)
@@ -1195,7 +1728,8 @@ object StrokeRenderer {
         private fun updateWatercolorWidthAndAlpha(avgPressureRaw: Float) {
             val widthPx = computeWatercolorWidthPx(baseSize, scale, avgPressureRaw)
             wcStrokeWidthPx = widthPx
-            compositeAlpha = computeWatercolorWashAlpha(avgPressureRaw, opacity)
+            wcWashAlpha = computeWatercolorWashAlpha(avgPressureRaw, opacity)
+            compositeAlpha = wcWashAlpha
             if (wcCachedWidthPx < 0f || abs(widthPx - wcCachedWidthPx) > 1.5f) {
                 wcCachedWidthPx = widthPx
                 wcBlurRadiusHalo = max(2f, widthPx * 0.26f)
@@ -1209,7 +1743,7 @@ object StrokeRenderer {
             }
         }
 
-        private fun appendFountainPen(canvas: Canvas) {
+        private fun appendFountainPen(canvas: Canvas, includeTail: Boolean) {
             val baseRadius = (baseSize * scale * 0.55f).coerceAtLeast(1.1f)
             if (!initialDotDrawn && finalizedSmoothCount >= 1) {
                 val p = smoothedPoints[0]
@@ -1234,17 +1768,17 @@ object StrokeRenderer {
                 val dist = hypot(x1 - x0, y1 - y0)
                 val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
                 val speed = (dist / scale) / dt
-                val taper = when {
-                    isSmartShape -> 1.0f
-                    i < 6 -> 0.38f + smoothStep(i / 6f) * 0.62f
-                    else -> 1.0f
-                }
+
+                val entryTaper = computeFountainPenEntryTaper(fpCumulativeDist, baseRadius, isSmartShape)
+                val isFinalExitTail = includeTail && !isSmartShape && i == segEnd - 1
+                val taper = if (isFinalExitTail) min(entryTaper, 0.22f) else entryTaper
+
                 val targetRadius = computeFountainPenTargetRadius(baseRadius, speed, p1.pressure, taper)
                 val r0 = prevWidth
                 val r1 = prevWidth * 0.52f + targetRadius * 0.48f
                 prevWidth = r1
 
-                val steps = max(1, (dist / max(1.1f, min(r0, r1) * 0.40f)).toInt()).coerceAtMost(40)
+                val steps = computeFountainPenSteps(dist, r0, r1)
                 for (s in 0..steps) {
                     val t = s.toFloat() / steps
                     val cx = x0 + (x1 - x0) * t
@@ -1252,6 +1786,7 @@ object StrokeRenderer {
                     val cr = r0 + (r1 - r0) * t
                     canvas.drawCircle(cx, cy, cr, reusablePaint)
                 }
+                fpCumulativeDist += dist
                 nextSegmentIndex++
                 totalSegmentsProcessed++
             }
@@ -1286,7 +1821,7 @@ object StrokeRenderer {
 
             val pressure = sanitizePressure(p0.pressure)
             val tilt = sanitizeTilt(p0.tilt)
-            val orientDeg = Math.toDegrees(sanitizeOrientation(p0.orientation).toDouble()).toFloat()
+            val orientDeg = computePencilTiltRotationDegrees(p0.orientation)
             val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
             val radiusX = baseSizePx * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
             val radiusY = baseSizePx * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
@@ -1313,21 +1848,32 @@ object StrokeRenderer {
             }
         }
 
+        private fun includeMarkerBounds(x: Float, y: Float) {
+            if (!markerHasBounds) {
+                markerStrokeBounds.set(x, y, x, y)
+                markerHasBounds = true
+            } else {
+                if (x < markerStrokeBounds.left) markerStrokeBounds.left = x
+                if (y < markerStrokeBounds.top) markerStrokeBounds.top = y
+                if (x > markerStrokeBounds.right) markerStrokeBounds.right = x
+                if (y > markerStrokeBounds.bottom) markerStrokeBounds.bottom = y
+            }
+        }
+
         private fun appendMarker(canvas: Canvas) {
-            val chiselAngle = -35f
+            if (finalizedSmoothCount == 0) return
+            var needsRedraw = false
+
             if (!initialDotDrawn && finalizedSmoothCount >= 1) {
                 val p0 = smoothedPoints[0]
-                val pMod = 0.88f + sanitizePressure(p0.pressure) * 0.24f
-                drawChiselStampReusable(
-                    canvas,
-                    sanitizeCoord(p0.x) * width,
-                    sanitizeCoord(p0.y) * height,
-                    markerNibW * pMod,
-                    markerNibH * pMod,
-                    chiselAngle
-                )
+                val x0 = sanitizeCoord(p0.x) * width
+                val y0 = sanitizeCoord(p0.y) * height
+                appendMarkerDotToPaths(markerBodyPath, markerCorePath, x0, y0, markerNibW, markerNibH, p0.pressure)
+                includeMarkerBounds(x0, y0)
                 initialDotDrawn = true
+                needsRedraw = true
             }
+
             val segEnd = finalizedSmoothCount - 1
             while (nextSegmentIndex < segEnd) {
                 val p0 = smoothedPoints[nextSegmentIndex]
@@ -1336,48 +1882,62 @@ object StrokeRenderer {
                 val y0 = sanitizeCoord(p0.y) * height
                 val x1 = sanitizeCoord(p1.x) * width
                 val y1 = sanitizeCoord(p1.y) * height
-                val dist = hypot(x1 - x0, y1 - y0)
-                val p0Mod = 0.88f + sanitizePressure(p0.pressure) * 0.24f
-                val p1Mod = 0.88f + sanitizePressure(p1.pressure) * 0.24f
-                val steps = max(1, (dist / max(1.4f, markerNibH * 0.42f)).toInt()).coerceAtMost(48)
-                for (s in 0..steps) {
-                    val t = s.toFloat() / steps
-                    val pMod = p0Mod + (p1Mod - p0Mod) * t
-                    drawChiselStampReusable(
-                        canvas,
-                        x0 + (x1 - x0) * t,
-                        y0 + (y1 - y0) * t,
-                        markerNibW * pMod,
-                        markerNibH * pMod,
-                        chiselAngle
-                    )
-                }
+                appendMarkerSegmentToPaths(
+                    markerBodyPath,
+                    markerCorePath,
+                    x0, y0, p0.pressure,
+                    x1, y1, p1.pressure,
+                    markerNibW,
+                    markerNibH
+                )
+                includeMarkerBounds(x0, y0)
+                includeMarkerBounds(x1, y1)
                 nextSegmentIndex++
                 totalSegmentsProcessed++
+                needsRedraw = true
+            }
+
+            if (needsRedraw && markerHasBounds) {
+                val pad = markerNibW * 2.2f
+                dirtyRect.set(
+                    (markerStrokeBounds.left - pad).coerceAtLeast(0f),
+                    (markerStrokeBounds.top - pad).coerceAtLeast(0f),
+                    (markerStrokeBounds.right + pad).coerceAtMost(width),
+                    (markerStrokeBounds.bottom + pad).coerceAtMost(height)
+                )
+                reusableRectF.set(dirtyRect)
+                if (!markerPrevDirtyRect.isEmpty) {
+                    reusableRectF.union(markerPrevDirtyRect)
+                }
+                val clearSave = canvas.save()
+                canvas.clipRect(reusableRectF)
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                canvas.restoreToCount(clearSave)
+
+                val drawSave = canvas.save()
+                canvas.clipRect(dirtyRect)
+                canvas.drawPath(markerBodyPath, reusablePaint)
+                canvas.drawPath(markerCorePath, markerCorePaint)
+                canvas.restoreToCount(drawSave)
+                markerPrevDirtyRect.set(dirtyRect)
             }
         }
 
-        private fun drawChiselStampReusable(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            w: Float,
-            h: Float,
-            angleDeg: Float
-        ) {
-            canvas.save()
-            canvas.translate(cx, cy)
-            canvas.rotate(angleDeg)
-            val corner = h * 0.24f
-            reusableRectF.set(-w * 0.5f, -h * 0.5f, w * 0.5f, h * 0.5f)
-            canvas.drawRoundRect(reusableRectF, corner, corner, reusablePaint)
-            reusableRectF.set(-w * 0.40f, -h * 0.24f, w * 0.40f, h * 0.24f)
-            canvas.drawRoundRect(reusableRectF, corner * 0.65f, corner * 0.65f, markerCorePaint)
-            canvas.restore()
+        private fun includeWatercolorBounds(x: Float, y: Float) {
+            if (!wcHasBounds) {
+                wcStrokeBounds.set(x, y, x, y)
+                wcHasBounds = true
+            } else {
+                if (x < wcStrokeBounds.left) wcStrokeBounds.left = x
+                if (y < wcStrokeBounds.top) wcStrokeBounds.top = y
+                if (x > wcStrokeBounds.right) wcStrokeBounds.right = x
+                if (y > wcStrokeBounds.bottom) wcStrokeBounds.bottom = y
+            }
         }
 
         private fun appendWatercolor(canvas: Canvas, includeTail: Boolean) {
             if (finalizedSmoothCount == 0) return
+            var needsRedraw = false
 
             if (!initialDotDrawn) {
                 val p0 = smoothedPoints[0]
@@ -1386,25 +1946,12 @@ object StrokeRenderer {
                 wcLastX = x0
                 wcLastY = y0
                 wcNextQuadIndex = 1
-                reusablePath.reset()
-                reusablePath.moveTo(x0, y0)
-                reusablePath.lineTo(x0 + 0.5f, y0 + 0.5f)
-                val pad = wcStrokeWidthPx * 0.75f + wcBlurRadiusHalo * 2.5f
-                dirtyRect.set(
-                    (x0 - pad).coerceAtLeast(0f),
-                    (y0 - pad).coerceAtLeast(0f),
-                    (x0 + 0.5f + pad).coerceAtMost(width),
-                    (y0 + 0.5f + pad).coerceAtMost(height)
-                )
-                drawWatercolorDirtyPath(canvas)
+                wcFullPath.reset()
+                wcFullPath.moveTo(x0, y0)
+                includeWatercolorBounds(x0, y0)
                 initialDotDrawn = true
+                needsRedraw = true
             }
-
-            var hasNewQuads = false
-            var minX = Float.MAX_VALUE
-            var minY = Float.MAX_VALUE
-            var maxX = -Float.MAX_VALUE
-            var maxY = -Float.MAX_VALUE
 
             val quadEnd = finalizedSmoothCount - 1
             while (wcNextQuadIndex < quadEnd) {
@@ -1416,74 +1963,64 @@ object StrokeRenderer {
                 val midX = (ctrlX + nextX) * 0.5f
                 val midY = (ctrlY + nextY) * 0.5f
 
-                if (!hasNewQuads) {
-                    reusablePath.reset()
-                    reusablePath.moveTo(wcLastX, wcLastY)
-                    minX = wcLastX
-                    maxX = wcLastX
-                    minY = wcLastY
-                    maxY = wcLastY
-                    hasNewQuads = true
-                }
-                reusablePath.quadTo(ctrlX, ctrlY, midX, midY)
-                if (ctrlX < minX) minX = ctrlX
-                if (ctrlY < minY) minY = ctrlY
-                if (ctrlX > maxX) maxX = ctrlX
-                if (ctrlY > maxY) maxY = ctrlY
-                if (midX < minX) minX = midX
-                if (midY < minY) minY = midY
-                if (midX > maxX) maxX = midX
-                if (midY > maxY) maxY = midY
+                wcFullPath.quadTo(ctrlX, ctrlY, midX, midY)
+                includeWatercolorBounds(ctrlX, ctrlY)
+                includeWatercolorBounds(midX, midY)
 
                 wcLastX = midX
                 wcLastY = midY
                 wcNextQuadIndex++
                 totalSegmentsProcessed++
+                needsRedraw = true
             }
 
-            if (includeTail && finalizedSmoothCount >= 2) {
+            if (includeTail && !wcTailAppended && finalizedSmoothCount >= 2) {
                 val last = smoothedPoints[finalizedSmoothCount - 1]
                 val lx = sanitizeCoord(last.x) * width
                 val ly = sanitizeCoord(last.y) * height
-                if (!hasNewQuads) {
-                    reusablePath.reset()
-                    reusablePath.moveTo(wcLastX, wcLastY)
-                    minX = wcLastX
-                    maxX = wcLastX
-                    minY = wcLastY
-                    maxY = wcLastY
-                    hasNewQuads = true
-                }
-                reusablePath.lineTo(lx, ly)
-                if (lx < minX) minX = lx
-                if (ly < minY) minY = ly
-                if (lx > maxX) maxX = lx
-                if (ly > maxY) maxY = ly
+                wcFullPath.lineTo(lx, ly)
+                includeWatercolorBounds(lx, ly)
                 wcLastX = lx
                 wcLastY = ly
+                wcTailAppended = true
                 totalSegmentsProcessed++
+                needsRedraw = true
             }
 
-            if (hasNewQuads) {
-                val pad = wcStrokeWidthPx * 0.75f + wcBlurRadiusHalo * 2.5f
+            if (needsRedraw && wcHasBounds) {
+                val pad = wcStrokeWidthPx * 2.4f
                 dirtyRect.set(
-                    (minX - pad).coerceAtLeast(0f),
-                    (minY - pad).coerceAtLeast(0f),
-                    (maxX + pad).coerceAtMost(width),
-                    (maxY + pad).coerceAtMost(height)
+                    (wcStrokeBounds.left - pad).coerceAtLeast(0f),
+                    (wcStrokeBounds.top - pad).coerceAtLeast(0f),
+                    (wcStrokeBounds.right + pad).coerceAtMost(width),
+                    (wcStrokeBounds.bottom + pad).coerceAtMost(height)
                 )
-                drawWatercolorDirtyPath(canvas)
-            }
-        }
+                reusableRectF.set(dirtyRect)
+                if (!wcPrevDirtyRect.isEmpty) {
+                    reusableRectF.union(wcPrevDirtyRect)
+                }
+                val clearSave = canvas.save()
+                canvas.clipRect(reusableRectF)
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                canvas.restoreToCount(clearSave)
 
-        private fun drawWatercolorDirtyPath(canvas: Canvas) {
-            val saveCount = canvas.save()
-            canvas.clipRect(dirtyRect)
-            canvas.drawPath(reusablePath, wcHaloPaint)
-            canvas.drawPath(reusablePath, wcEdgePaint)
-            canvas.drawPath(reusablePath, wcCorePaint)
-            canvas.drawPath(reusablePath, wcGrainPaint)
-            canvas.restoreToCount(saveCount)
+                val pathToDraw = if (wcNextQuadIndex == 1 && !wcTailAppended) {
+                    reusablePath.reset()
+                    reusablePath.moveTo(wcLastX, wcLastY)
+                    reusablePath.lineTo(wcLastX + 0.5f, wcLastY + 0.5f)
+                    reusablePath
+                } else {
+                    wcFullPath
+                }
+                val drawSave = canvas.save()
+                canvas.clipRect(dirtyRect)
+                canvas.drawPath(pathToDraw, wcHaloPaint)
+                canvas.drawPath(pathToDraw, wcEdgePaint)
+                canvas.drawPath(pathToDraw, wcCorePaint)
+                canvas.drawPath(pathToDraw, wcGrainPaint)
+                canvas.restoreToCount(drawSave)
+                wcPrevDirtyRect.set(dirtyRect)
+            }
         }
 
         private fun appendSmudge(canvas: Canvas, sourceInkBitmap: Bitmap?) {
@@ -1500,38 +2037,44 @@ object StrokeRenderer {
                 val ny0 = sanitizeCoord(p0.y)
                 val px = (nx0 * bmpW).toInt().coerceIn(0, bmpW - 1)
                 val py = (ny0 * bmpH).toInt().coerceIn(0, bmpH - 1)
-                val sampled = sourceInkBitmap.getPixel(px, py)
-                val sampledAlpha = Color.alpha(sampled)
-                if (sampledAlpha > 14) {
-                    carriedColor = if (carriedColor == null) {
-                        sampled
-                    } else {
-                        blendArgb(carriedColor!!, sampled, 0.42f)
-                    }
-                }
+                val x0 = nx0 * width
+                val y0 = ny0 * height
+                val x1 = sanitizeCoord(p1.x) * width
+                val y1 = sanitizeCoord(p1.y) * height
+                val radius = (smudgeRadius * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
+                val dist = hypot(x1 - x0, y1 - y0)
+
+                val sampled = sampleNeighborhoodColor(sourceInkBitmap, px, py, smudgeSampleStepPx)
+                val nextState = advanceSmudgeCarryState(
+                    prevColor = carriedColor,
+                    prevStrength = carriedStrength,
+                    sampledColor = sampled,
+                    distPx = dist,
+                    radiusPx = radius
+                )
+                carriedColor = nextState.color
+                carriedStrength = nextState.strength
+
                 val colorToStamp = carriedColor
                 if (colorToStamp != null) {
-                    val x0 = nx0 * width
-                    val y0 = ny0 * height
-                    val x1 = sanitizeCoord(p1.x) * width
-                    val y1 = sanitizeCoord(p1.y) * height
-                    val radius = (smudgeRadius * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
-                    val dist = hypot(x1 - x0, y1 - y0)
-                    val steps = max(1, (dist / max(3f, radius * 0.35f)).toInt()).coerceAtMost(18)
-                    smudgePaint.color = Color.argb(
-                        (Color.alpha(colorToStamp) * 0.24f).toInt().coerceIn(10, 88),
-                        Color.red(colorToStamp),
-                        Color.green(colorToStamp),
-                        Color.blue(colorToStamp)
-                    )
-                    for (s in 1..steps) {
-                        val t = s.toFloat() / steps
-                        canvas.drawCircle(
-                            x0 + (x1 - x0) * t,
-                            y0 + (y1 - y0) * t,
-                            radius,
-                            smudgePaint
+                    val stampAlpha = (Color.alpha(colorToStamp) * 0.28f * carriedStrength).toInt().coerceIn(0, 96)
+                    if (stampAlpha >= 3) {
+                        val steps = max(1, (dist / max(3f, radius * 0.35f)).toInt()).coerceAtMost(18)
+                        smudgePaint.color = Color.argb(
+                            stampAlpha,
+                            Color.red(colorToStamp),
+                            Color.green(colorToStamp),
+                            Color.blue(colorToStamp)
                         )
+                        for (s in 1..steps) {
+                            val t = s.toFloat() / steps
+                            canvas.drawCircle(
+                                x0 + (x1 - x0) * t,
+                                y0 + (y1 - y0) * t,
+                                radius,
+                                smudgePaint
+                            )
+                        }
                     }
                 }
                 nextSegmentIndex++
@@ -1643,16 +2186,7 @@ object StrokeRenderer {
         val out = ArrayList<StrokePoint>(raw.size)
         out.add(raw.first())
         for (i in 1 until raw.size - 1) {
-            val a = raw[i - 1]
-            val b = raw[i]
-            val c = raw[i + 1]
-            out.add(
-                b.copy(
-                    x = a.x * 0.2f + b.x * 0.6f + c.x * 0.2f,
-                    y = a.y * 0.2f + b.y * 0.6f + c.y * 0.2f,
-                    pressure = a.pressure * 0.2f + b.pressure * 0.6f + c.pressure * 0.2f
-                )
-            )
+            out.add(smoothInteriorPoint(raw[i - 1], raw[i], raw[i + 1]))
         }
         out.add(raw.last())
         return out

@@ -724,6 +724,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun appendWetInkPoints() {
         if (!usesWetInkBitmap(activeDrawingTool)) return
+        if (activeDrawingTool == BrushTool.SMUDGE) {
+            rebuildDryInkIfNeeded()
+        }
         val bmp = wetInkBitmap ?: return
         val c = wetInkCanvas ?: return
         if (bmp.isRecycled) return
