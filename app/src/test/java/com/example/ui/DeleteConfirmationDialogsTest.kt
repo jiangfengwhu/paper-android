@@ -102,7 +102,8 @@ class DeleteConfirmationDialogsTest {
             }
         }
 
-        // Open Trash bottom sheet
+        // Open Trash bottom sheet via consolidated top-right menu
+        composeRule.onNodeWithTag("space_settings_button").performClick()
         composeRule.onNodeWithTag("space_trash_button").performClick()
         composeRule.onNodeWithTag("trash_restore_${trashed.id}").assertIsDisplayed()
         composeRule.onNodeWithTag("trash_permanent_delete_${trashed.id}").assertIsDisplayed()
