@@ -838,7 +838,7 @@ fun PagesHudOverlay(
     }
 
     var showExportSheet by remember { mutableStateOf(false) }
-    var styleEditingPage by remember { mutableStateOf<PageEntity?>(null) }
+    var styleEditingPageId by remember { mutableStateOf<String?>(null) }
     var movingPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     var showPageMenu by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
@@ -1117,7 +1117,7 @@ fun PagesHudOverlay(
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         if (selectedPagesList.size == 1) {
-                            IconButton(onClick = { styleEditingPage = selectedPagesList.first() }) {
+                            IconButton(onClick = { styleEditingPageId = selectedPagesList.first().id }) {
                                 Icon(Icons.Outlined.Palette, contentDescription = "纸张底色与底纹", tint = Color.White, modifier = Modifier.size(19.dp))
                             }
                         }
@@ -1229,7 +1229,7 @@ fun PagesHudOverlay(
                                     totalCount = pages.size,
                                     canMoveToOtherJournal = allJournals.size > 1,
                                     onDismiss = { showPageMenu = false },
-                                    onEditPaper = { styleEditingPage = focusedPage },
+                                    onEditPaper = { styleEditingPageId = focusedPage.id },
                                     onDuplicate = { onDuplicatePage(focusedPage) },
                                     onMoveOrder = { delta ->
                                         val target = (currentIdx + delta).coerceIn(0, pages.lastIndex)
@@ -1365,16 +1365,23 @@ fun PagesHudOverlay(
         )
     }
 
+    val styleEditingPage = styleEditingPageId?.let { id -> pages.firstOrNull { it.id == id } }
+    LaunchedEffect(styleEditingPageId, styleEditingPage) {
+        if (styleEditingPageId != null && styleEditingPage == null) {
+            styleEditingPageId = null
+        }
+    }
+
     styleEditingPage?.let { editing ->
         val content = remember(editing.id, editing.contentJson) {
             parsePageContent(editing.contentJson)
         }
         val currentTemplate = PaperTemplate.entries.firstOrNull { it.name == editing.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
-        var applyWholeJournal by remember { mutableStateOf(false) }
+        var applyWholeJournal by remember(editing.id) { mutableStateOf(false) }
 
         ModalBottomSheet(
-            onDismissRequest = { styleEditingPage = null },
+            onDismissRequest = { styleEditingPageId = null },
             containerColor = StudioCardSurface
         ) {
             Column(
@@ -1408,7 +1415,7 @@ fun PagesHudOverlay(
                                     )
                                     .clickable {
                                         onSetPageTint(editing.id, tintArgb)
-                                        styleEditingPage = null
+                                        styleEditingPageId = null
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1435,7 +1442,8 @@ fun PagesHudOverlay(
                     Text("物理水彩纸纹颗粒", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                     Switch(
                         checked = editing.paperGrainEnabled,
-                        onCheckedChange = { onToggleGrain(editing.id, it) }
+                        onCheckedChange = { onToggleGrain(editing.id, it) },
+                        modifier = Modifier.testTag("paper_style_grain_switch")
                     )
                 }
 
@@ -1447,10 +1455,8 @@ fun PagesHudOverlay(
                     Text("将底纹应用到整本笔记本", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                     Switch(
                         checked = applyWholeJournal,
-                        onCheckedChange = {
-                            applyWholeJournal = it
-                            if (it) onApplyTemplate(editing.id, currentTemplate, true)
-                        }
+                        onCheckedChange = { applyWholeJournal = it },
+                        modifier = Modifier.testTag("paper_style_whole_journal_switch")
                     )
                 }
 
@@ -1464,7 +1470,7 @@ fun PagesHudOverlay(
                             Surface(
                                 onClick = {
                                     onApplyTemplate(editing.id, tmpl, applyWholeJournal)
-                                    styleEditingPage = null
+                                    styleEditingPageId = null
                                 },
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
@@ -1472,7 +1478,9 @@ fun PagesHudOverlay(
                                     width = if (selected) 2.dp else 1.dp,
                                     color = if (selected) TerracottaPrimary else StudioTrayBorder
                                 ),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("paper_style_template_${tmpl.name}")
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(tmpl.label, style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
