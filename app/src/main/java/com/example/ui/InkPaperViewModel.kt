@@ -479,6 +479,19 @@ class InkPaperViewModel internal constructor(
         }
     }
 
+    fun moveJournalToIndex(journalId: String, targetIndex: Int) {
+        val current = activeJournals.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == journalId }
+        if (idx < 0 || current.size < 2) return
+        val clampedTarget = targetIndex.coerceIn(0, current.lastIndex)
+        if (idx == clampedTarget) return
+        val item = current.removeAt(idx)
+        current.add(clampedTarget, item)
+        viewModelScope.launch {
+            repository.reorderJournals(current.map { it.id })
+        }
+    }
+
     fun moveJournalToTrash(journal: JournalEntity) {
         viewModelScope.launch {
             repository.softDeleteJournal(journal.id)

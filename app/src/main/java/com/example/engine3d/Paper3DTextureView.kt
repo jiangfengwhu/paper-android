@@ -27,6 +27,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -197,7 +198,7 @@ class Paper3DTextureView(
 
         if (scaleDetector.isInProgress) {
             pinchActiveInGesture = true
-            if (controller.isDraggingGridCard) {
+            if (controller.isDraggingReorderItem) {
                 controller.onReorderDragEnd()
             }
             if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
@@ -229,7 +230,7 @@ class Paper3DTextureView(
                 if (pIdx >= 0 && event.pointerCount == 1) {
                     val x = event.getX(pIdx)
                     val y = event.getY(pIdx)
-                    if (controller.isDraggingGridCard) {
+                    if (controller.isDraggingReorderItem) {
                         controller.onReorderDragMove(x, y)
                         lastTouchX = x
                         lastTouchY = y
@@ -251,7 +252,7 @@ class Paper3DTextureView(
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (controller.isDraggingGridCard) {
+                if (controller.isDraggingReorderItem) {
                     controller.onReorderDragEnd()
                 } else if (isSingleFingerDragging) {
                     velocityTracker?.addMovement(event)
@@ -657,6 +658,8 @@ class Paper3DTextureView(
         val journals = controller.journals
         if (journals.isEmpty()) return
         val openingId = snap.activeJournalId ?: controller.focusedJournal()?.id
+        val draggingJournalId = snap.draggingJournalId
+        val dragLift = snap.dragLift
         val (visW, _) = controller.visibleWorldSizeAtZ0()
         val firstPage = controller.pages.firstOrNull()
         val firstPageTex = if (firstPage != null) lodTextures.getPageTexture(firstPage, requestHighRes = true, matchViewportAspect = false) else lodTextures.endpaperTex
@@ -665,10 +668,29 @@ class Paper3DTextureView(
         GLES30.glEnable(GLES30.GL_CULL_FACE)
         GLES30.glCullFace(GLES30.GL_BACK)
 
-        for (i in journals.indices) {
+        // Draw dragged shelf book last so it floats cleanly above all neighbor books with zero clipping
+        val drawOrderIndices = if (draggingJournalId != null) {
+            val draggedIdx = journals.indexOfFirst { it.id == draggingJournalId }
+            if (draggedIdx >= 0) {
+                buildList(journals.size) {
+                    for (idx in journals.indices) {
+                        if (idx != draggedIdx) add(idx)
+                    }
+                    add(draggedIdx)
+                }
+            } else {
+                journals.indices.toList()
+            }
+        } else {
+            journals.indices.toList()
+        }
+
+        for (i in drawOrderIndices) {
             val journal = journals[i]
             val slot = controller.computeShelfSlot(i)
             val isOpeningBook = journal.id == openingId
+            val isDraggedBook = journal.id == draggingJournalId
+            val reorderOx = if (!isDraggedBook) controller.getShelfReorderOffsetX(journal.id) else 0f
 
             val bookAlpha = if (isOpeningBook) {
                 if (directToFan) {
@@ -682,7 +704,8 @@ class Paper3DTextureView(
                 (1f - Math3D.smoothStep(0.0f, 0.34f, openP)).coerceIn(0f, 1f)
             }
             if (bookAlpha <= 0.01f) continue
-            if (!isShelfBookHorizontallyVisible(slot, visW, isOpeningBook)) continue
+            val visibilitySlot = if (abs(reorderOx) > 0.001f) slot.copy(centerX = slot.centerX + reorderOx) else slot
+            if (!isDraggedBook && !isShelfBookHorizontallyVisible(visibilitySlot, visW, isOpeningBook)) continue
 
             val coverTex = lodTextures.getCoverTexture(journal)
             // Stage 1 [0.00..0.36] (directToFan) or [0.00..0.32] (Grid): Book lifts & centers gracefully
@@ -690,6 +713,7 @@ class Paper3DTextureView(
             val standUpT = if (isOpeningBook) Math3D.easeInOutCubic((openP / stage1End).coerceIn(0f, 1f)) else 0f
             val baseW = slot.width * slot.scale
             val baseH = slot.height * slot.scale
+            val dragScaleBoost = if (isDraggedBook) (1f + 0.065f * dragLift) else 1f
             val w: Float
             val h: Float
             if (isOpeningBook && directToFan && fanMetrics != null) {
@@ -697,11 +721,11 @@ class Paper3DTextureView(
                 w = Math3D.lerp(baseW, fanMetrics.leafW, standUpT)
                 h = Math3D.lerp(baseH, fanMetrics.spreadH, standUpT)
             } else {
-                val liftScaleBoost = if (isOpeningBook) (1f + 0.055f * standUpT) else 1f
+                val liftScaleBoost = (if (isOpeningBook) (1f + 0.055f * standUpT) else 1f) * dragScaleBoost
                 w = baseW * liftScaleBoost
                 h = baseH * liftScaleBoost
             }
-            val thickness = slot.depth * slot.scale * (if (isOpeningBook) (1f + 0.04f * standUpT) else 1f)
+            val thickness = slot.depth * slot.scale * (if (isOpeningBook) (1f + 0.04f * standUpT) else 1f) * dragScaleBoost
             val boardDepth = (thickness * 0.115f).coerceAtLeast(0.022f)
             val paperDepth = (thickness - boardDepth * 2f).coerceAtLeast(0.06f)
 
@@ -733,49 +757,81 @@ class Paper3DTextureView(
             } else 0f
 
             val shellRecedeZ = if (isOpeningBook && !directToFan) -0.14f * Math3D.smoothStep(0.50f, 0.68f, openP) else 0f
-            val rootX = if (isOpeningBook && directToFan) {
+            val baseRootX = if (isOpeningBook && directToFan) {
                 // Keep left spine aligned cleanly to x = 0 as the front hardcover opens into the 2-page spread!
                 Math3D.lerp(slot.centerX, 0f, standUpT) + (w * 0.5f) * coverOpenT
             } else {
-                slot.centerX + sideExitX + (w * 0.5f) * sin(openThetaRad * 0.5f)
+                slot.centerX + reorderOx + sideExitX + (w * 0.5f) * sin(openThetaRad * 0.5f)
             }
-            val rootY = if (isOpeningBook && directToFan && fanMetrics != null) {
+            val baseRootY = if (isOpeningBook && directToFan && fanMetrics != null) {
                 Math3D.lerp(slot.bottomY + baseH * 0.5f, fanMetrics.centerY, standUpT)
             } else {
                 slot.bottomY + h * 0.5f + 0.06f * standUpT
             }
-            val rootZ = if (isOpeningBook && directToFan) {
+            val baseRootZ = if (isOpeningBook && directToFan) {
                 Math3D.lerp(slot.z, 0.0f, standUpT)
             } else {
                 slot.z + 0.32f * standUpT + shellRecedeZ
             }
 
-            val finalPitchX = slot.pitchXDeg * (1f - standUpT) + standPitchDeg
-            val finalYawY = slot.yawYDeg * (1f - standUpT) + standYawDeg
+            val rootX = if (isDraggedBook) {
+                Math3D.lerp(baseRootX, snap.dragCardWorldX, dragLift)
+            } else {
+                baseRootX
+            }
+            val rootY = if (isDraggedBook) {
+                val targetDragY = Math3D.lerp(baseRootY, snap.dragCardWorldY, 0.25f) + 0.08f * dragLift
+                Math3D.lerp(baseRootY, targetDragY, dragLift)
+            } else {
+                baseRootY
+            }
+            val rootZ = if (isDraggedBook) {
+                Math3D.lerp(baseRootZ, Unified3DSceneController.SHELF_FOCUSED_Z + 0.34f, dragLift)
+            } else {
+                baseRootZ
+            }
+
+            val finalPitchX = if (isDraggedBook) {
+                slot.pitchXDeg * (1f - dragLift) + (-snap.dragCardVelY * 0.8f).coerceIn(-6f, 6f) * dragLift
+            } else {
+                slot.pitchXDeg * (1f - standUpT) + standPitchDeg
+            }
+            val finalYawY = if (isDraggedBook) {
+                slot.yawYDeg * (1f - dragLift) + (snap.dragCardVelX * 1.9f).coerceIn(-14f, 14f) * dragLift
+            } else {
+                slot.yawYDeg * (1f - standUpT) + standYawDeg
+            }
+            val dragRollZ = if (isDraggedBook) {
+                (-snap.dragCardVelX * 0.85f).coerceIn(-7f, 7f) * dragLift
+            } else {
+                0f
+            }
 
             // 1. Layered Soft Studio Cast Shadows underneath BookRoot:
             //    - Unfocused reclining books rest flat on the desk with a tight, crisp contact shadow.
             //    - Focused standing book lifts upright off the desk, casting a deep, soft elevated drop shadow.
+            //    - Dragged shelf book floats higher with a broader, softer studio suspension shadow.
             GLES30.glDisable(GLES30.GL_CULL_FACE)
-            val shadowSoft = Math3D.lerp(0.14f, 0.34f, slot.focusAmount) + 0.03f * standUpT
-            val shadowOffsetX = Math3D.lerp(0.032f, 0.118f, slot.focusAmount) + 0.035f * standUpT
-            val shadowOffsetY = Math3D.lerp(-0.038f, -0.195f, slot.focusAmount) - 0.045f * standUpT
-            val shadowDepthZ = rootZ - thickness * 0.58f - Math3D.lerp(0.06f, 0.26f, slot.focusAmount)
+            val dragShadowLift = if (isDraggedBook) dragLift else 0f
+            val shadowSoft = Math3D.lerp(0.14f, 0.34f, slot.focusAmount) + 0.03f * standUpT + 0.10f * dragShadowLift
+            val shadowOffsetX = Math3D.lerp(0.032f, 0.118f, slot.focusAmount) + 0.035f * standUpT + 0.04f * dragShadowLift
+            val shadowOffsetY = Math3D.lerp(-0.038f, -0.195f, slot.focusAmount) - 0.045f * standUpT - 0.12f * dragShadowLift
+            val shadowDepthZ = rootZ - thickness * 0.58f - Math3D.lerp(0.06f, 0.26f, slot.focusAmount) - 0.22f * dragShadowLift
             // Primary broad ambient studio drop shadow
             drawSoftShadow(
                 cx = rootX + shadowOffsetX - (w * 0.48f) * coverOpenT,
                 cy = rootY + shadowOffsetY,
                 cz = shadowDepthZ,
-                w = w * (1.02f + 0.98f * coverOpenT),
-                h = h * (0.94f + 0.09f * slot.focusAmount),
-                alpha = Math3D.lerp(0.24f, 0.54f, slot.focusAmount) * bookAlpha,
+                w = w * (1.02f + 0.98f * coverOpenT + 0.04f * dragShadowLift),
+                h = h * (0.94f + 0.09f * slot.focusAmount + 0.03f * dragShadowLift),
+                alpha = (Math3D.lerp(0.24f, 0.54f, slot.focusAmount) + 0.10f * dragShadowLift).coerceAtMost(0.62f) * bookAlpha,
                 softness = shadowSoft,
                 rotXDeg = finalPitchX * 0.72f,
                 rotYDeg = finalYawY * 0.65f
             )
             // Secondary closer grounding shadow directly beneath bottom-right edge (anchors reclined desk contact)
-            if (coverOpenT < 0.35f) {
-                val closeShadowAlpha = Math3D.lerp(0.22f, 0.26f, slot.focusAmount) * bookAlpha * (1f - coverOpenT / 0.35f)
+            if (coverOpenT < 0.35f && dragShadowLift < 0.65f) {
+                val closeShadowAlpha = Math3D.lerp(0.22f, 0.26f, slot.focusAmount) * bookAlpha * (1f - coverOpenT / 0.35f) * (1f - dragShadowLift / 0.65f)
                 drawSoftShadow(
                     cx = rootX + shadowOffsetX * 0.48f,
                     cy = rootY + shadowOffsetY * 0.52f,
@@ -796,6 +852,7 @@ class Paper3DTextureView(
             Matrix.translateM(bookRootMatrix, 0, rootX, rootY, rootZ)
             if (abs(finalYawY) > 0.02f) Matrix.rotateM(bookRootMatrix, 0, finalYawY, 0f, 1f, 0f)
             if (abs(finalPitchX) > 0.02f) Matrix.rotateM(bookRootMatrix, 0, finalPitchX, 1f, 0f, 0f)
+            if (abs(dragRollZ) > 0.02f) Matrix.rotateM(bookRootMatrix, 0, dragRollZ, 0f, 0f, 1f)
 
             val localSpineX = -w * 0.5f
 
@@ -965,8 +1022,12 @@ class Paper3DTextureView(
                 tintR = 0.975f, tintG = 0.965f, tintB = 0.945f
             )
 
-            // 6. Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform
-            val badgeAlpha = bookAlpha * Math3D.smoothStep(0.48f, 0.92f, slot.focusAmount) * (1f - Math3D.smoothStep(0.0f, 0.10f, openP))
+            // 6. Zero-Jitter 3D Cover Sliders Badge pinned directly to the focused FrontCover transform (hidden while dragging)
+            val badgeAlpha = if (isDraggedBook || draggingJournalId != null) {
+                0f
+            } else {
+                bookAlpha * Math3D.smoothStep(0.48f, 0.92f, slot.focusAmount) * (1f - Math3D.smoothStep(0.0f, 0.10f, openP))
+            }
             if (badgeAlpha > 0.02f && lodTextures.coverBadgeTex != 0) {
                 val badgeScale = Math3D.lerp(0.78f, 1.0f, Math3D.easeOutCubic(badgeAlpha))
                 val badgeSize = w * 0.138f * badgeScale
@@ -1459,6 +1520,41 @@ class Paper3DTextureView(
                             wingShadow = morphWingShadow,
                             cornerAspect = cornerAspect
                         )
+                    }
+
+                    // 3D Grid Multi-Select Top-Right Circular Badge (unselected ring / selected green checkmark)
+                    if (controller.isMultiSelectMode && gridFan > 0.5f && zoomP < 0.05f) {
+                        val isSelected = item.page.id in selectedIds
+                        val badgeTex = if (isSelected) lodTextures.selectCheckedBadgeTex else lodTextures.selectRingBadgeTex
+                        val badgeFade = Math3D.smoothStep(0.50f, 0.85f, gridFan) * (1f - Math3D.smoothStep(0.0f, 0.05f, zoomP))
+                        val badgeAlpha = item.finalAlpha * badgeFade
+                        if (badgeTex != 0 && badgeAlpha > 0.02f) {
+                            val badgeSize = min(item.cw, item.ch) * 0.19f
+                            val inset = badgeSize * 0.78f
+                            Matrix.setIdentityM(modelMatrix, 0)
+                            Matrix.translateM(modelMatrix, 0, item.cx, item.cy, item.cz)
+                            if (abs(item.rotYDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, item.rotYDeg, 0f, 1f, 0f)
+                            if (abs(item.rotXDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, item.rotXDeg, 1f, 0f, 0f)
+                            if (abs(item.rotZDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, item.rotZDeg, 0f, 0f, 1f)
+                            Matrix.translateM(modelMatrix, 0, item.cw * 0.5f - inset, item.ch * 0.5f - inset, 0.004f)
+                            Matrix.scaleM(modelMatrix, 0, badgeSize, badgeSize, 1f)
+
+                            GLES30.glDisable(GLES30.GL_CULL_FACE)
+                            drawStudioMesh(
+                                meshDraw = { centeredQuad.draw() },
+                                frontTex = badgeTex,
+                                backTex = badgeTex,
+                                useBackTex = false,
+                                frontUvRect = FULL_UV,
+                                backUvRect = FULL_UV,
+                                materialType = 3,
+                                gutterStrength = 0f,
+                                cornerRadius = 0f,
+                                leftRound = 0f,
+                                selectedBorder = 0f,
+                                alpha = badgeAlpha
+                            )
+                        }
                     }
                 }
             }

@@ -187,6 +187,9 @@ private fun InkPaperAppRoot(
             onGridPageReordered = { journalId, pageId, targetIndex ->
                 mainHandler.post { viewModel.movePageToIndex(journalId, pageId, targetIndex) }
             },
+            onShelfJournalReordered = { journalId, targetIndex ->
+                mainHandler.post { viewModel.moveJournalToIndex(journalId, targetIndex) }
+            },
             onRequestCreateNewPage = { journalId, insertAfterIndex ->
                 mainHandler.post {
                     viewModel.createNewPage(
