@@ -138,6 +138,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var wetInkHasContent: Boolean = false
     private val liveStrokeSession = StrokeRenderer.LiveStrokeSession()
     private val wetInkCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val eraserDstOutPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+    }
     private val bitmapDestRect = RectF()
 
     // Viewport pan & zoom transform
@@ -559,7 +562,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             tool == BrushTool.PENCIL ||
             tool == BrushTool.MARKER ||
             tool == BrushTool.WATERCOLOR ||
-            tool == BrushTool.SMUDGE
+            tool == BrushTool.SMUDGE ||
+            tool == BrushTool.ERASER
     }
 
     private fun clearWetInkLayer() {
@@ -583,7 +587,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             opacity = 1f,
             isSmartShape = smartShapeApplied,
             width = bmp.width.toFloat(),
-            height = bmp.height.toFloat()
+            height = bmp.height.toFloat(),
+            isSoftEraser = eraserSoftness == EraserSoftness.SOFT
         )
         liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
         wetInkHasContent = true
@@ -625,7 +630,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             width = bmp.width.toFloat(),
             height = bmp.height.toFloat(),
             points = points,
-            sourceInkBitmap = dryInkBitmap
+            sourceInkBitmap = dryInkBitmap,
+            isSoftEraser = eraserSoftness == EraserSoftness.SOFT
         )
         wetInkHasContent = true
     }
@@ -926,11 +932,25 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
         }
 
-        // Layer 2: Cached Dry-Ink offscreen bitmap
+        // Layer 2: Cached Dry-Ink offscreen bitmap (with live offscreen DST_OUT eraser preview)
         dryInkBitmap?.let { bmp ->
             if (!bmp.isRecycled) {
                 bitmapDestRect.set(0f, 0f, wF, hF)
-                canvas.drawBitmap(bmp, null, bitmapDestRect, null)
+                if (isDrawingStroke && activeDrawingTool == BrushTool.ERASER && wetInkHasContent) {
+                    val saveCount = canvas.saveLayer(0f, 0f, wF, hF, null)
+                    canvas.drawBitmap(bmp, null, bitmapDestRect, null)
+                    wetInkBitmap?.let { wetBmp ->
+                        if (!wetBmp.isRecycled) {
+                            canvas.drawBitmap(wetBmp, null, bitmapDestRect, eraserDstOutPaint)
+                        }
+                    }
+                    if (!smartShapeApplied) {
+                        liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
+                    }
+                    canvas.restoreToCount(saveCount)
+                } else {
+                    canvas.drawBitmap(bmp, null, bitmapDestRect, null)
+                }
             }
         }
 

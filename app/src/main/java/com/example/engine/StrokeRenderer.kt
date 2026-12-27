@@ -504,6 +504,7 @@ object StrokeRenderer {
         private var baseSize: Float = 5.5f
         private var opacity: Float = 1f
         private var isSmartShape: Boolean = false
+        private var isSoftEraser: Boolean = false
         private var width: Float = 1f
         private var height: Float = 1f
         private var scale: Float = 1f
@@ -540,6 +541,16 @@ object StrokeRenderer {
         private var smudgeRadius: Float = 12f
         private var smudgeCachedRadius: Float = -1f
 
+        // Eraser incremental mask state
+        private var eraserNextQuadIndex: Int = 1
+        private var eraserLastX: Float = 0f
+        private var eraserLastY: Float = 0f
+        private var eraserStrokeWidthPx: Float = 8f
+        private var eraserCachedWidthPx: Float = -1f
+        private var eraserBlurRadius: Float = 0f
+        private var eraserTailCachedWidthPx: Float = -1f
+        private var eraserTailCachedSoft: Boolean = false
+
         // Reusable scratch & graphics objects (allocated once per session instance)
         private val reusablePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val reusableRectF = RectF()
@@ -571,6 +582,19 @@ object StrokeRenderer {
         private val smudgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
+        private val eraserMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val eraserTailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+        }
 
         private fun ensureGraphiteShader(): BitmapShader {
             return graphiteShader ?: BitmapShader(
@@ -588,13 +612,15 @@ object StrokeRenderer {
             isSmartShape: Boolean,
             width: Float,
             height: Float,
-            strokeSeed: Int = "wet_live".hashCode()
+            strokeSeed: Int = "wet_live".hashCode(),
+            isSoftEraser: Boolean = false
         ) {
             this.tool = tool
             this.colorArgb = colorArgb
             this.baseSize = baseSize
             this.opacity = opacity
             this.isSmartShape = isSmartShape
+            this.isSoftEraser = isSoftEraser
             this.width = width.coerceAtLeast(1f)
             this.height = height.coerceAtLeast(1f)
             this.scale = this.width / 1000f
@@ -684,6 +710,27 @@ object StrokeRenderer {
                         smudgeCachedRadius = smudgeRadius
                     }
                 }
+                BrushTool.ERASER -> {
+                    pressureSum = 0f
+                    pressureCount = 0
+                    eraserNextQuadIndex = 1
+                    eraserLastX = 0f
+                    eraserLastY = 0f
+                    eraserCachedWidthPx = -1f
+                    eraserBlurRadius = 0f
+                    eraserTailCachedWidthPx = -1f
+                    eraserTailCachedSoft = false
+                    compositeAlpha = 255
+                    eraserMaskPaint.color = Color.BLACK
+                    eraserMaskPaint.alpha = 255
+                    eraserMaskPaint.style = Paint.Style.STROKE
+                    eraserMaskPaint.maskFilter = null
+                    eraserTailPaint.color = Color.BLACK
+                    eraserTailPaint.alpha = 255
+                    eraserTailPaint.style = Paint.Style.STROKE
+                    eraserTailPaint.maskFilter = null
+                    updateEraserWidth(0.5f)
+                }
                 else -> {
                     compositeAlpha = 255
                 }
@@ -692,6 +739,7 @@ object StrokeRenderer {
 
         fun reset() {
             isActive = false
+            isSoftEraser = false
             smoothedPoints.clear()
             finalizedSmoothCount = 0
             initialDotDrawn = false
@@ -700,6 +748,13 @@ object StrokeRenderer {
             pressureSum = 0f
             pressureCount = 0
             wcNextQuadIndex = 1
+            eraserNextQuadIndex = 1
+            eraserLastX = 0f
+            eraserLastY = 0f
+            eraserCachedWidthPx = -1f
+            eraserBlurRadius = 0f
+            eraserTailCachedWidthPx = -1f
+            eraserTailCachedSoft = false
             carriedColor = null
             compositeAlpha = 255
         }
@@ -723,10 +778,14 @@ object StrokeRenderer {
                 val p0 = rawPoints[0]
                 smoothedPoints.add(p0)
                 finalizedSmoothCount = 1
-                if (tool == BrushTool.WATERCOLOR) {
+                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
                     pressureSum += p0.pressure
                     pressureCount++
-                    updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                    if (tool == BrushTool.WATERCOLOR) {
+                        updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                    } else {
+                        updateEraserWidth(pressureSum / pressureCount)
+                    }
                 }
             }
             val targetFinalized = if (rawPoints.size >= 3) rawPoints.size - 1 else 1
@@ -740,15 +799,19 @@ object StrokeRenderer {
                     pressure = a.pressure * 0.2f + b.pressure * 0.6f + c.pressure * 0.2f
                 )
                 smoothedPoints.add(smoothed)
-                if (tool == BrushTool.WATERCOLOR) {
+                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
                     pressureSum += smoothed.pressure
                     pressureCount++
                 }
             }
             if (targetFinalized > finalizedSmoothCount) {
                 finalizedSmoothCount = targetFinalized
-                if (tool == BrushTool.WATERCOLOR && pressureCount > 0) {
-                    updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                if (pressureCount > 0) {
+                    if (tool == BrushTool.WATERCOLOR) {
+                        updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                    } else if (tool == BrushTool.ERASER) {
+                        updateEraserWidth(pressureSum / pressureCount)
+                    }
                 }
             }
 
@@ -756,10 +819,14 @@ object StrokeRenderer {
                 val last = rawPoints.last()
                 smoothedPoints.add(last)
                 finalizedSmoothCount = smoothedPoints.size
-                if (tool == BrushTool.WATERCOLOR) {
+                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
                     pressureSum += last.pressure
                     pressureCount++
-                    updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                    if (tool == BrushTool.WATERCOLOR) {
+                        updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                    } else {
+                        updateEraserWidth(pressureSum / pressureCount)
+                    }
                 }
             }
 
@@ -770,6 +837,7 @@ object StrokeRenderer {
                 BrushTool.MARKER -> appendMarker(wetCanvas)
                 BrushTool.WATERCOLOR -> appendWatercolor(wetCanvas, includeTail)
                 BrushTool.SMUDGE -> appendSmudge(wetCanvas, sourceInkBitmap)
+                BrushTool.ERASER -> appendEraser(wetCanvas, includeTail)
                 else -> Unit
             }
         }
@@ -789,9 +857,10 @@ object StrokeRenderer {
             height: Float,
             points: List<StrokePoint>,
             sourceInkBitmap: Bitmap? = null,
-            strokeSeed: Int = "wet_live".hashCode()
+            strokeSeed: Int = "wet_live".hashCode(),
+            isSoftEraser: Boolean = false
         ) {
-            begin(tool, colorArgb, baseSize, opacity, isSmartShape, width, height, strokeSeed)
+            begin(tool, colorArgb, baseSize, opacity, isSmartShape, width, height, strokeSeed, isSoftEraser)
             appendPoints(wetCanvas, points, sourceInkBitmap, includeTail = isSmartShape)
         }
 
@@ -818,7 +887,7 @@ object StrokeRenderer {
             val x1 = p1.x * viewWidth
             val y1 = p1.y * viewHeight
             val dist = hypot(x1 - x0, y1 - y0)
-            if (dist < 0.25f) return
+            if (tool != BrushTool.ERASER && dist < 0.25f) return
 
             when (tool) {
                 BrushTool.FOUNTAIN_PEN -> {
@@ -883,7 +952,67 @@ object StrokeRenderer {
                         canvas.drawCircle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, smudgePaint)
                     }
                 }
+                BrushTool.ERASER -> {
+                    val ratioX = viewWidth / width.coerceAtLeast(1f)
+                    val ratioY = viewHeight / height.coerceAtLeast(1f)
+                    val startX = if (initialDotDrawn) eraserLastX * ratioX else x0
+                    val startY = if (initialDotDrawn) eraserLastY * ratioY else y0
+                    if (hypot(x0 - startX, y0 - startY) + dist < 0.25f) return
+
+                    val avgPressure = if (pressureCount > 0) {
+                        (pressureSum / pressureCount).coerceIn(0.25f, 1f)
+                    } else {
+                        p1.pressure.coerceIn(0.25f, 1f)
+                    }
+                    val tailWidthPx = (baseSize * vScale * (0.65f + avgPressure * 0.75f)).coerceAtLeast(8f)
+                    eraserTailPaint.strokeWidth = tailWidthPx
+                    if (isSoftEraser) {
+                        if (!eraserTailCachedSoft ||
+                            eraserTailCachedWidthPx < 0f ||
+                            kotlin.math.abs(tailWidthPx - eraserTailCachedWidthPx) > 1.5f
+                        ) {
+                            eraserTailCachedWidthPx = tailWidthPx
+                            eraserTailCachedSoft = true
+                            eraserTailPaint.maskFilter = BlurMaskFilter(
+                                max(2f, tailWidthPx * 0.25f),
+                                BlurMaskFilter.Blur.NORMAL
+                            )
+                        }
+                    } else if (eraserTailPaint.maskFilter != null || eraserTailCachedSoft) {
+                        eraserTailPaint.maskFilter = null
+                        eraserTailCachedSoft = false
+                        eraserTailCachedWidthPx = -1f
+                    }
+
+                    reusablePath.reset()
+                    reusablePath.moveTo(startX, startY)
+                    if (finalizedSmoothCount >= 2) {
+                        reusablePath.quadTo(x0, y0, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f)
+                        reusablePath.lineTo(x1, y1)
+                    } else {
+                        reusablePath.lineTo(x1, y1)
+                    }
+                    canvas.drawPath(reusablePath, eraserTailPaint)
+                }
                 else -> Unit
+            }
+        }
+
+        private fun updateEraserWidth(avgPressureRaw: Float) {
+            val avgPressure = avgPressureRaw.coerceIn(0.25f, 1f)
+            val widthPx = (baseSize * scale * (0.65f + avgPressure * 0.75f)).coerceAtLeast(8f)
+            eraserStrokeWidthPx = widthPx
+            eraserMaskPaint.strokeWidth = widthPx
+            if (isSoftEraser) {
+                if (eraserCachedWidthPx < 0f || kotlin.math.abs(widthPx - eraserCachedWidthPx) > 1.5f) {
+                    eraserCachedWidthPx = widthPx
+                    eraserBlurRadius = max(2f, widthPx * 0.25f)
+                    eraserMaskPaint.maskFilter = BlurMaskFilter(eraserBlurRadius, BlurMaskFilter.Blur.NORMAL)
+                }
+            } else if (eraserMaskPaint.maskFilter != null) {
+                eraserMaskPaint.maskFilter = null
+                eraserBlurRadius = 0f
+                eraserCachedWidthPx = -1f
             }
         }
 
@@ -1211,6 +1340,101 @@ object StrokeRenderer {
                 }
                 nextSegmentIndex++
                 totalSegmentsProcessed++
+            }
+        }
+
+        private fun appendEraser(canvas: Canvas, includeTail: Boolean) {
+            if (finalizedSmoothCount == 0) return
+
+            if (!initialDotDrawn) {
+                val p0 = smoothedPoints[0]
+                val x0 = p0.x * width
+                val y0 = p0.y * height
+                eraserLastX = x0
+                eraserLastY = y0
+                eraserNextQuadIndex = 1
+                eraserMaskPaint.style = Paint.Style.FILL
+                canvas.drawCircle(x0, y0, eraserStrokeWidthPx * 0.5f, eraserMaskPaint)
+                eraserMaskPaint.style = Paint.Style.STROKE
+                initialDotDrawn = true
+            }
+
+            var hasNewQuads = false
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+
+            val quadEnd = finalizedSmoothCount - 1
+            while (eraserNextQuadIndex < quadEnd) {
+                val i = eraserNextQuadIndex
+                val ctrlX = smoothedPoints[i].x * width
+                val ctrlY = smoothedPoints[i].y * height
+                val nextX = smoothedPoints[i + 1].x * width
+                val nextY = smoothedPoints[i + 1].y * height
+                val midX = (ctrlX + nextX) * 0.5f
+                val midY = (ctrlY + nextY) * 0.5f
+
+                if (!hasNewQuads) {
+                    reusablePath.reset()
+                    reusablePath.moveTo(eraserLastX, eraserLastY)
+                    minX = eraserLastX
+                    maxX = eraserLastX
+                    minY = eraserLastY
+                    maxY = eraserLastY
+                    hasNewQuads = true
+                }
+                reusablePath.quadTo(ctrlX, ctrlY, midX, midY)
+                if (ctrlX < minX) minX = ctrlX
+                if (ctrlY < minY) minY = ctrlY
+                if (ctrlX > maxX) maxX = ctrlX
+                if (ctrlY > maxY) maxY = ctrlY
+                if (midX < minX) minX = midX
+                if (midY < minY) minY = midY
+                if (midX > maxX) maxX = midX
+                if (midY > maxY) maxY = midY
+
+                eraserLastX = midX
+                eraserLastY = midY
+                eraserNextQuadIndex++
+                totalSegmentsProcessed++
+            }
+
+            if (includeTail && finalizedSmoothCount >= 2) {
+                val last = smoothedPoints[finalizedSmoothCount - 1]
+                val lx = last.x * width
+                val ly = last.y * height
+                if (!hasNewQuads) {
+                    reusablePath.reset()
+                    reusablePath.moveTo(eraserLastX, eraserLastY)
+                    minX = eraserLastX
+                    maxX = eraserLastX
+                    minY = eraserLastY
+                    maxY = eraserLastY
+                    hasNewQuads = true
+                }
+                reusablePath.lineTo(lx, ly)
+                if (lx < minX) minX = lx
+                if (ly < minY) minY = ly
+                if (lx > maxX) maxX = lx
+                if (ly > maxY) maxY = ly
+                eraserLastX = lx
+                eraserLastY = ly
+                totalSegmentsProcessed++
+            }
+
+            if (hasNewQuads) {
+                val pad = eraserStrokeWidthPx * 0.7f + eraserBlurRadius * 2.5f
+                dirtyRect.set(
+                    (minX - pad).coerceAtLeast(0f),
+                    (minY - pad).coerceAtLeast(0f),
+                    (maxX + pad).coerceAtMost(width),
+                    (maxY + pad).coerceAtMost(height)
+                )
+                val saveCount = canvas.save()
+                canvas.clipRect(dirtyRect)
+                canvas.drawPath(reusablePath, eraserMaskPaint)
+                canvas.restoreToCount(saveCount)
             }
         }
     }
