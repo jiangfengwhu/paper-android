@@ -6,7 +6,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.PageEntity
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NoteBlockStyle
+import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import kotlinx.coroutines.CancellationException
@@ -327,5 +330,250 @@ class ExportEngineRobustnessTest {
         val leftoverTemps = exportDir.listFiles()?.filter { it.name.startsWith(".tmp_") && it.name.contains(cancelTitle) }.orEmpty()
         assertTrue("Cancelled export must not leave temp files", leftoverTemps.isEmpty())
         assertTrue("All PdfDocument sessions must be closed in finally", createdPdfSessions.isNotEmpty() && createdPdfSessions.all { it.closed })
+    }
+
+    @Test
+    fun exportJournalPdf_twoPageSpreadOddLastPage_inheritsLeftPageGrainAndCustomTint() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val capturedSheets = mutableListOf<Bitmap>()
+
+        ExportEngine.pdfSessionFactory = {
+            object : ExportEngine.PdfDocumentSession {
+                private val bitmaps = mutableListOf<Bitmap>()
+                override fun startPage(width: Int, height: Int, pageNumber: Int): ExportEngine.PdfPageHandle {
+                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    bitmaps += bmp
+                    return object : ExportEngine.PdfPageHandle {
+                        override val canvas: Canvas = Canvas(bmp)
+                    }
+                }
+
+                override fun finishPage(page: ExportEngine.PdfPageHandle) {
+                    bitmaps.lastOrNull()?.let { latest ->
+                        capturedSheets += latest.copy(Bitmap.Config.ARGB_8888, false)
+                    }
+                }
+
+                override fun writeTo(out: FileOutputStream) {
+                    out.write("%PDF-1.4\n".toByteArray())
+                }
+
+                override fun close() {
+                    bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+                    bitmaps.clear()
+                }
+            }
+        }
+
+        try {
+            // Case 1: grainEnabled = false + custom crimson tint -> right blank sheet must be uniform crimson
+            val crimsonTint = 0xFFC9262FL
+            val pageNoGrain = samplePageEntity("p_odd_1", 0).copy(
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                paperGrainEnabled = false
+            )
+            val res1 = ExportEngine.exportJournalPdfWithReport(
+                context = context,
+                journalTitle = "双页奇数末页无纸纹",
+                pages = listOf(pageNoGrain to PageContent(pageBackgroundArgb = crimsonTint)),
+                twoPageSpread = true
+            )
+            assertTrue("Spread PDF export failed: ${res1.exceptionOrNull()}", res1.isSuccess)
+            assertEquals(1, capturedSheets.size)
+
+            val sheet1 = capturedSheets[0]
+            assertEquals(1800, sheet1.width)
+            assertEquals(1200, sheet1.height)
+            // Sample well inside the right blank page (away from center gutter [872..928])
+            val expectedCrimson = crimsonTint.toInt()
+            for (y in listOf(200, 600, 1000)) {
+                for (x in listOf(1100, 1400, 1700)) {
+                    assertEquals(
+                        "Right blank sheet at ($x,$y) must match left custom tint with grain disabled",
+                        expectedCrimson,
+                        sheet1.getPixel(x, y)
+                    )
+                }
+            }
+
+            // Case 2: grainEnabled = true + DOT_GRID + custom teal tint -> right blank sheet matches PaperRenderer output
+            capturedSheets.forEach { it.recycle() }
+            capturedSheets.clear()
+            val tealTint = 0xFF28A994L
+            val pageWithGrain = samplePageEntity("p_odd_2", 0).copy(
+                paperTemplate = PaperTemplate.DOT_GRID.name,
+                paperGrainEnabled = true
+            )
+            val res2 = ExportEngine.exportJournalPdfWithReport(
+                context = context,
+                journalTitle = "双页奇数末页含纸纹",
+                pages = listOf(pageWithGrain to PageContent(pageBackgroundArgb = tealTint)),
+                twoPageSpread = true
+            )
+            assertTrue("Spread PDF export with grain failed: ${res2.exceptionOrNull()}", res2.isSuccess)
+            assertEquals(1, capturedSheets.size)
+
+            val sheet2 = capturedSheets[0]
+            val referenceRight = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
+            try {
+                PaperRenderer.drawPaperBackground(
+                    canvas = Canvas(referenceRight),
+                    width = 900f,
+                    height = 1200f,
+                    template = PaperTemplate.DOT_GRID,
+                    grainEnabled = true,
+                    isSpreadGutter = false,
+                    customTintArgb = tealTint
+                )
+                for (y in listOf(150, 450, 750, 1050)) {
+                    for (x in listOf(200, 450, 700)) {
+                        assertEquals(
+                            "Right blank sheet pixel ($x,$y) must match left template+grain+tint",
+                            referenceRight.getPixel(x, y),
+                            sheet2.getPixel(900 + x, y)
+                        )
+                    }
+                }
+            } finally {
+                referenceRight.recycle()
+            }
+        } finally {
+            capturedSheets.forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    @Test
+    fun drawTextNotes_scalesByCanvasWidthAlignsOriginWithoutNegativeOffsetAndUsesCheckedColor() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Font size scales linearly with canvas width (independent of height)
+        val sizeAt390 = ExportEngine.computeNoteEffectiveTextSizePx(22f, NoteBlockStyle.BODY, 390f)
+        val sizeAt780 = ExportEngine.computeNoteEffectiveTextSizePx(22f, NoteBlockStyle.BODY, 780f)
+        val sizeAt1560 = ExportEngine.computeNoteEffectiveTextSizePx(22f, NoteBlockStyle.BODY, 1560f)
+        assertEquals(22f, sizeAt390, 0.001f)
+        assertEquals(44f, sizeAt780, 0.001f)
+        assertEquals(88f, sizeAt1560, 0.001f)
+
+        // 2. Note box origin starts strictly at (note.x * width, note.y * height) with inward padding (no negative offset)
+        val width = 780
+        val height = 1040
+        val noteBgColor = 0xFFFBF3D5L
+        val note = CanvasTextNote(
+            id = "nt_origin",
+            text = "对齐坐标原点",
+            x = 0.25f,
+            y = 0.30f,
+            colorArgb = 0xFF1F1C19L,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 22f,
+            backgroundTintArgb = noteBgColor,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        val metrics = ExportEngine.computeNoteBoxMetrics(note, width.toFloat(), height.toFloat())
+        assertEquals(195f, metrics.boxLeft, 0.01f)
+        assertEquals(312f, metrics.boxTop, 0.01f)
+        assertEquals(195f + 16f, metrics.contentLeft, 0.01f)
+        assertEquals(312f + 10f, metrics.contentTop, 0.01f)
+
+        val bmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = PageContent(notes = listOf(note)),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = width,
+            height = height
+        )
+        try {
+            val paperBase = PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
+            // Pixels strictly left of boxLeft or above boxTop must remain untouched paper background
+            for (y in (metrics.boxTop.toInt() - 20) until metrics.boxTop.toInt()) {
+                for (x in (metrics.boxLeft.toInt() - 20)..(metrics.boxLeft.toInt() + 120)) {
+                    assertEquals(
+                        "No note pixels may spill above boxTop at ($x,$y)",
+                        paperBase,
+                        bmp.getPixel(x, y)
+                    )
+                }
+            }
+            for (y in metrics.boxTop.toInt()..(metrics.boxTop.toInt() + 80)) {
+                for (x in (metrics.boxLeft.toInt() - 20) until metrics.boxLeft.toInt()) {
+                    assertEquals(
+                        "No note pixels may spill left of boxLeft at ($x,$y)",
+                        paperBase,
+                        bmp.getPixel(x, y)
+                    )
+                }
+            }
+            // Inside the background box (just past the rounded corner) we must see the note background color
+            val insideBgPixel = bmp.getPixel(metrics.boxLeft.toInt() + 24, metrics.boxTop.toInt() + 3)
+            assertEquals(noteBgColor.toInt(), insideBgPixel)
+        } finally {
+            bmp.recycle()
+        }
+
+        // 3. Checked checklist items use aligned dimmed color 0xFF8E8A84 and BULLET items render cleanly
+        val listContent = PageContent(
+            notes = listOf(
+                CanvasTextNote(
+                    id = "nt_check",
+                    text = "- [x] 已完成事项",
+                    x = 0.20f,
+                    y = 0.20f,
+                    colorArgb = 0xFF1F1C19L,
+                    fontStyle = NoteFontStyle.SANS.name,
+                    fontSizeSp = 24f,
+                    backgroundTintArgb = 0x00000000L,
+                    blockStyle = NoteBlockStyle.CHECKLIST.name
+                ),
+                CanvasTextNote(
+                    id = "nt_bullet",
+                    text = "• 项目符号条目",
+                    x = 0.20f,
+                    y = 0.45f,
+                    colorArgb = 0xFF1F1C19L,
+                    fontStyle = NoteFontStyle.SANS.name,
+                    fontSizeSp = 24f,
+                    backgroundTintArgb = noteBgColor,
+                    blockStyle = NoteBlockStyle.BULLET.name
+                )
+            )
+        )
+        val listBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = listContent,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = true,
+            width = 780,
+            height = 1040
+        )
+        try {
+            val expectedCheckedRgb = ExportEngine.CHECKED_TEXT_COLOR_ARGB and 0x00FFFFFF
+            var foundCheckedTextPixel = false
+            for (y in 208..320) {
+                for (x in 200..600) {
+                    val px = listBmp.getPixel(x, y)
+                    if (Color.alpha(px) > 180 && (px and 0x00FFFFFF) == expectedCheckedRgb) {
+                        foundCheckedTextPixel = true
+                        break
+                    }
+                }
+                if (foundCheckedTextPixel) break
+            }
+            assertTrue("Expected checked checklist text pixels with color #8E8A84", foundCheckedTextPixel)
+            // Verify bullet note has no pixels spilling left of x=0.20*780=156
+            for (y in 468..540) {
+                for (x in 130 until 156) {
+                    assertEquals(
+                        "Bullet note must not spill left of boxLeft at ($x,$y)",
+                        Color.TRANSPARENT,
+                        listBmp.getPixel(x, y)
+                    )
+                }
+            }
+        } finally {
+            listBmp.recycle()
+        }
     }
 }
