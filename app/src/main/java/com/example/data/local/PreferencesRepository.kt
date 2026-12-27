@@ -2,19 +2,30 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.data.model.StylusPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.util.WeakHashMap
 
-private val Context.studioDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "inkpaper_studio_prefs"
-)
+private val studioDataStores = WeakHashMap<Context, DataStore<Preferences>>()
+
+private fun getStudioDataStore(context: Context): DataStore<Preferences> {
+    val appContext = context.applicationContext ?: context
+    return synchronized(studioDataStores) {
+        studioDataStores.getOrPut(appContext) {
+            PreferenceDataStoreFactory.create(
+                produceFile = { appContext.preferencesDataStoreFile("inkpaper_studio_prefs") }
+            )
+        }
+    }
+}
 
 data class StudioSettings(
     val palmRejectionEnabled: Boolean = false,
@@ -39,6 +50,9 @@ data class StudioSettings(
 
 class PreferencesRepository(private val context: Context) {
 
+    private val dataStore: DataStore<Preferences>
+        get() = getStudioDataStore(context)
+
     private object Keys {
         val PALM_REJECTION = booleanPreferencesKey("palm_rejection")
         val REWIND_GESTURE = booleanPreferencesKey("rewind_gesture")
@@ -52,10 +66,11 @@ class PreferencesRepository(private val context: Context) {
         val WEBDAV_PASS = stringPreferencesKey("webdav_pass")
         val LAST_JOURNAL_ID = stringPreferencesKey("last_journal_id")
         val LAST_PAGE_ID = stringPreferencesKey("last_page_id")
+        val INITIAL_SEED_COMPLETED = booleanPreferencesKey("initial_seed_completed_v1")
         val SHOWCASE_SEEDED = booleanPreferencesKey("showcase_journal_seeded_v1")
     }
 
-    val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
+    val settingsFlow: Flow<StudioSettings> = dataStore.data.map { prefs ->
         val favRaw = prefs[Keys.FAVORITE_COLORS]
         val favs = favRaw
             ?.split(",")
@@ -84,31 +99,31 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setPalmRejection(enabled: Boolean) {
-        context.studioDataStore.edit { it[Keys.PALM_REJECTION] = enabled }
+        dataStore.edit { it[Keys.PALM_REJECTION] = enabled }
     }
 
     suspend fun setRewindGesture(enabled: Boolean) {
-        context.studioDataStore.edit { it[Keys.REWIND_GESTURE] = enabled }
+        dataStore.edit { it[Keys.REWIND_GESTURE] = enabled }
     }
 
     suspend fun setSmartShape(enabled: Boolean) {
-        context.studioDataStore.edit { it[Keys.SMART_SHAPE] = enabled }
+        dataStore.edit { it[Keys.SMART_SHAPE] = enabled }
     }
 
     suspend fun setDefaultPaperGrain(enabled: Boolean) {
-        context.studioDataStore.edit { it[Keys.PAPER_GRAIN] = enabled }
+        dataStore.edit { it[Keys.PAPER_GRAIN] = enabled }
     }
 
     suspend fun setStylusBarrelEraser(enabled: Boolean) {
-        context.studioDataStore.edit { it[Keys.BARREL_ERASER] = enabled }
+        dataStore.edit { it[Keys.BARREL_ERASER] = enabled }
     }
 
     suspend fun setStylusPreset(preset: StylusPreset) {
-        context.studioDataStore.edit { it[Keys.STYLUS_PRESET] = preset.name }
+        dataStore.edit { it[Keys.STYLUS_PRESET] = preset.name }
     }
 
     suspend fun addFavoriteColor(argb: Long) {
-        context.studioDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val current = prefs[Keys.FAVORITE_COLORS]
                 ?.split(",")
                 ?.mapNotNull { it.trim().toLongOrNull(16) }
@@ -119,7 +134,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun removeFavoriteColor(argb: Long) {
-        context.studioDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val current = prefs[Keys.FAVORITE_COLORS]
                 ?.split(",")
                 ?.mapNotNull { it.trim().toLongOrNull(16) }
@@ -130,7 +145,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveWebDavConfig(url: String, user: String, pass: String) {
-        context.studioDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.WEBDAV_URL] = url.trim()
             prefs[Keys.WEBDAV_USER] = user.trim()
             prefs[Keys.WEBDAV_PASS] = pass
@@ -138,18 +153,28 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveLastLocation(journalId: String, pageId: String) {
-        context.studioDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.LAST_JOURNAL_ID] = journalId
             prefs[Keys.LAST_PAGE_ID] = pageId
         }
     }
 
+    suspend fun isInitialSeedCompleted(): Boolean {
+        return dataStore.data.first()[Keys.INITIAL_SEED_COMPLETED] ?: false
+    }
+
+    suspend fun markInitialSeedCompleted() {
+        dataStore.edit { prefs ->
+            prefs[Keys.INITIAL_SEED_COMPLETED] = true
+        }
+    }
+
     suspend fun isShowcaseJournalSeeded(): Boolean {
-        return context.studioDataStore.data.first()[Keys.SHOWCASE_SEEDED] ?: false
+        return dataStore.data.first()[Keys.SHOWCASE_SEEDED] ?: false
     }
 
     suspend fun markShowcaseJournalSeeded() {
-        context.studioDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.SHOWCASE_SEEDED] = true
         }
     }
