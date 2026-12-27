@@ -179,7 +179,8 @@ fun SpaceHudOverlay(
     onTriggerBackupExport: () -> Unit,
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
-    onDownloadWebDav: (String, String, String) -> Unit
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     var showCreateSheet by remember { mutableStateOf(false) }
     var showQuickNoteDialog by remember { mutableStateOf(false) }
@@ -804,7 +805,8 @@ fun SpaceHudOverlay(
             onTriggerBackupExport = onTriggerBackupExport,
             onTriggerBackupImport = onTriggerBackupImport,
             onUploadWebDav = onUploadWebDav,
-            onDownloadWebDav = onDownloadWebDav
+            onDownloadWebDav = onDownloadWebDav,
+            onTestWebDav = onTestWebDav
         )
     }
 }
@@ -854,7 +856,8 @@ fun PagesHudOverlay(
     onTriggerBackupExport: () -> Unit,
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
-    onDownloadWebDav: (String, String, String) -> Unit
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     val isGridMode = hud.gridFanBlend >= 0.5f
     val isMultiSelectMode = hud.isMultiSelectMode
@@ -1405,7 +1408,8 @@ fun PagesHudOverlay(
             onTriggerBackupExport = onTriggerBackupExport,
             onTriggerBackupImport = onTriggerBackupImport,
             onUploadWebDav = onUploadWebDav,
-            onDownloadWebDav = onDownloadWebDav
+            onDownloadWebDav = onDownloadWebDav,
+            onTestWebDav = onTestWebDav
         )
     }
 

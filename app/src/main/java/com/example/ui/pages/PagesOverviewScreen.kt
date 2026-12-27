@@ -177,7 +177,8 @@ fun PagesOverviewScreen(
     onTriggerBackupExport: () -> Unit,
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
-    onDownloadWebDav: (String, String, String) -> Unit
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     // Confirmed 1:1 default: opens into Full-Bleed Grid Mode first, 1-tap switches to Concertina Reading Mode
     var isGridMode by remember(journal?.id) { mutableStateOf(true) }
@@ -791,7 +792,8 @@ fun PagesOverviewScreen(
             onTriggerBackupExport = onTriggerBackupExport,
             onTriggerBackupImport = onTriggerBackupImport,
             onUploadWebDav = onUploadWebDav,
-            onDownloadWebDav = onDownloadWebDav
+            onDownloadWebDav = onDownloadWebDav,
+            onTestWebDav = onTestWebDav
         )
     }
 
