@@ -24,4 +24,8 @@
     <string name="cd_collage_photo">拼贴照片</string>
     <string name="cd_close">关闭</string>
     <string name="cd_more_options">更多操作</string>
+    <string name="rewind_dial_title">时光倒流</string>
+    <string name="rewind_dial_undo">撤回</string>
+    <string name="rewind_dial_redo">重做</string>
+    <string name="setting_rewind_gesture">双指画圈时光倒流</string>
 </resources>

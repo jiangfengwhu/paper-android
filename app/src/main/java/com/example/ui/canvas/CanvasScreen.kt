@@ -1,5 +1,8 @@
 package com.example.ui.canvas
 
+import androidx.compose.ui.res.stringResource
+import com.example.R
+
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -536,7 +539,7 @@ fun CanvasScreen(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "关闭画布返回内页概览",
+                    contentDescription = stringResource(R.string.action_back_to_pages),
                     tint = chromeTint.copy(alpha = 0.80f),
                     modifier = Modifier.size(20.dp)
                 )
@@ -604,7 +607,7 @@ fun CanvasScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.PhotoLibrary,
-                                    contentDescription = "编辑照片",
+                                    contentDescription = stringResource(R.string.cd_collage_photo),
                                     tint = chromeTint.copy(alpha = 0.86f),
                                     modifier = Modifier.size(14.dp)
                                 )
@@ -711,7 +714,7 @@ fun CanvasScreen(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Undo,
-                        contentDescription = "撤销",
+                        contentDescription = stringResource(R.string.action_undo),
                         tint = chromeTint.copy(alpha = if (canUndo) 0.82f else 0.24f),
                         modifier = Modifier.size(20.dp)
                     )
@@ -727,7 +730,7 @@ fun CanvasScreen(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Redo,
-                        contentDescription = "重做",
+                        contentDescription = stringResource(R.string.action_redo),
                         tint = chromeTint.copy(alpha = if (canRedo) 0.82f else 0.24f),
                         modifier = Modifier.size(20.dp)
                     )
@@ -1351,9 +1354,9 @@ private fun PaperRewindClockDial(
     hasStepped: Boolean
 ) {
     val label = when {
-        !hasStepped -> "时光倒流"
-        isRewindingBack -> "撤回"
-        else -> "重做"
+        !hasStepped -> stringResource(R.string.rewind_dial_title)
+        isRewindingBack -> stringResource(R.string.rewind_dial_undo)
+        else -> stringResource(R.string.rewind_dial_redo)
     }
     Box(
         modifier = Modifier
@@ -1879,7 +1882,7 @@ internal fun TextNoteEditorDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StudioCardSurface,
-        title = { Text(if (initial == null) "添加便签文字" else "编辑便签文字", style = MaterialTheme.typography.headlineMedium) },
+        title = { Text(if (initial == null) stringResource(R.string.action_add_text) else "编辑便签文字", style = MaterialTheme.typography.headlineMedium) },
         text = {
             TextNoteEditorBody(
                 initial = initial,

@@ -1,0 +1,339 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
+import com.example.ExportProgressOverlay
+import com.example.ExportShareFallbackDialog
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.model.PaperTemplate
+import com.example.engine.ExportEngine
+import com.example.ui.theme.InkPaperTheme
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
+class ExportWorkflowViewModelAndUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val testDispatcher = StandardTestDispatcher()
+    private lateinit var application: Application
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        application = ApplicationProvider.getApplicationContext()
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun pumpUntil(timeoutMs: Long = 5_000, predicate: () -> Boolean) = runBlocking {
+        withTimeout(timeoutMs) {
+            while (!predicate()) {
+                testDispatcher.scheduler.runCurrent()
+                Thread.sleep(10)
+            }
+        }
+    }
+
+    private fun sampleJournal(id: String = "j_1", title: String = "旅行手账"): JournalEntity = JournalEntity(
+        id = id,
+        title = title,
+        coverType = "BUILTIN",
+        coverValue = "cloth_espresso",
+        defaultTemplate = PaperTemplate.PURE_WHITE.name,
+        sortOrder = 0,
+        createdAt = 1000L,
+        updatedAt = 2000L
+    )
+
+    private fun samplePage(id: String, index: Int): PageEntity = PageEntity(
+        id = id,
+        journalId = "j_1",
+        pageIndex = index,
+        title = "第 ${index + 1} 页",
+        paperTemplate = PaperTemplate.PURE_WHITE.name,
+        paperGrainEnabled = false,
+        contentJson = "{}",
+        updatedAt = 2000L + index
+    )
+
+    @Test
+    fun exportCurrentPage_whenNoActivePage_emitsChineseFeedbackInsteadOfSilentReturn() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collector = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        vm.exportCurrentPage(asPng = true, transparentBackground = false)
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue("Expected non-empty snackbar", snackbars.isNotEmpty())
+        assertTrue(
+            "Expected Chinese empty-page guidance, got ${snackbars.first().message}",
+            snackbars.first().message.contains("没有可导出的画页")
+        )
+        assertNull(vm.exportProgress.value)
+        collector.cancel()
+    }
+
+    @Test
+    fun exportJournalPdf_whenEmpty_showsChineseSnackbarAndDoesNotInvokeExporter() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val exportCalls = AtomicInteger(0)
+        vm.journalPagesLoader = { emptyList() }
+        vm.journalPdfExporter = { _, _, _, _ ->
+            exportCalls.incrementAndGet()
+            Result.failure(AssertionError("Exporter must not be called for empty journal"))
+        }
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collector = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        vm.exportJournalPdf(sampleJournal(), twoPageSpread = false)
+        pumpUntil { snackbars.isNotEmpty() && vm.exportProgress.value == null }
+
+        assertEquals(0, exportCalls.get())
+        assertTrue(snackbars.any { it.message.contains("暂无可导出的画页") })
+        collector.cancel()
+    }
+
+    @Test
+    fun exportJournalPdf_preventsReEntryUpdatesPerPageProgressAndSupportsCancellation() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val exporterCalls = AtomicInteger(0)
+
+        vm.journalPagesLoader = { listOf(samplePage("p1", 0), samplePage("p2", 1), samplePage("p3", 2)) }
+        vm.journalPdfExporter = { _, pages, _, onProgress ->
+            exporterCalls.incrementAndGet()
+            onProgress?.invoke(1, pages.size)
+            started.complete(Unit)
+            gate.await()
+            val out = File.createTempFile("vm_pdf_", ".pdf").apply { deleteOnExit() }
+            Result.success(ExportEngine.ExportFileResult(file = out))
+        }
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collector = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        val journal = sampleJournal()
+        vm.exportJournalPdf(journal, twoPageSpread = false)
+        pumpUntil { started.isCompleted }
+
+        // Per-page progress must be reflected in exportProgress
+        val progress = vm.exportProgress.value
+        assertNotNull(progress)
+        assertEquals(1, progress!!.currentPage)
+        assertEquals(3, progress.totalPages)
+        assertEquals("正在导出第 1 / 3 页", progress.stageMessage)
+        assertTrue(vm.isBusy.value)
+
+        // Second concurrent export call must be blocked (re-entry guard)
+        vm.exportJournalPdf(journal, twoPageSpread = true)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals("Re-entry export must be ignored", 1, exporterCalls.get())
+        assertTrue(snackbars.any { it.message.contains("正在进行") })
+
+        // Cancel active export -> clears state and notifies user
+        vm.cancelActiveExport()
+        testDispatcher.scheduler.runCurrent()
+
+        assertNull(vm.exportProgress.value)
+        assertFalse(vm.isBusy.value)
+        assertTrue(snackbars.any { it.message.contains("已取消导出") })
+        collector.cancel()
+    }
+
+    @Test
+    fun exportSuccessWithMissingPhotos_notifiesUserExplicitly() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val outFile = File.createTempFile("vm_missing_photo_", ".png").apply {
+            deleteOnExit()
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        vm.singlePageExporter = { _, _, _, _, _, _ ->
+            Result.success(ExportEngine.ExportFileResult(file = outFile, totalPhotos = 2, failedPhotos = 1))
+        }
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val events = mutableListOf<ExportResultEvent>()
+        val snackJob = launch(Dispatchers.Unconfined) { vm.snackbarEvent.collect { snackbars += it } }
+        val exportJob = launch(Dispatchers.Unconfined) { vm.exportEvent.collect { events += it } }
+
+        vm.exportPageEntity(samplePage("p1", 0), asPng = true, transparentBackground = false)
+        pumpUntil { events.isNotEmpty() && vm.exportProgress.value == null }
+
+        assertEquals(1, events.first().failedPhotos)
+        assertTrue(
+            "Should warn user about missing photos, got ${snackbars.map { it.message }}",
+            snackbars.any { it.message.contains("1 张拼贴照片") && it.message.contains("缺失") }
+        )
+        snackJob.cancel()
+        exportJob.cancel()
+    }
+
+    @Test
+    fun shareFailureRecovery_supportsRetryShareAndSaveToLocalStream() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val payload = "PDF_CONTENT_BYTES_12345".toByteArray(Charsets.UTF_8)
+        val exportedFile = File.createTempFile("share_fallback_", ".pdf").apply {
+            deleteOnExit()
+            writeBytes(payload)
+        }
+        val event = ExportResultEvent(
+            file = exportedFile,
+            mimeType = "application/pdf",
+            label = "单页高清 PDF"
+        )
+
+        val reEmitted = mutableListOf<ExportResultEvent>()
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val exportJob = launch(Dispatchers.Unconfined) { vm.exportEvent.collect { reEmitted += it } }
+        val snackJob = launch(Dispatchers.Unconfined) { vm.snackbarEvent.collect { snackbars += it } }
+
+        // 1. Share fails -> enters shareFailureExport recovery state
+        vm.onExportShareFailed(event)
+        assertEquals(event, vm.shareFailureExport.value)
+
+        // 2. Retry share -> clears recovery state and re-emits ExportResultEvent
+        vm.retryShareFailedExport()
+        assertNull(vm.shareFailureExport.value)
+        assertEquals(1, reEmitted.size)
+        assertEquals(event, reEmitted.first())
+
+        // 3. Share fails again -> user chooses Save to Local via SAF OutputStream
+        vm.onExportShareFailed(event)
+        val targetStream = ByteArrayOutputStream()
+        vm.saveExportFileToStream(event, targetStream)
+        pumpUntil { vm.shareFailureExport.value == null && snackbars.isNotEmpty() }
+
+        assertArrayEquals(payload, targetStream.toByteArray())
+        assertTrue(snackbars.any { it.message.contains("已保存到本地") })
+
+        exportJob.cancel()
+        snackJob.cancel()
+    }
+
+    @Test
+    fun exportProgressOverlay_blocksUnderlyingClicksShowsProgressAndTriggersCancel() {
+        var underlyingClicks = 0
+        var cancelClicks = 0
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { underlyingClicks++ }
+                            .testTag("underlying_target")
+                    )
+                    ExportProgressOverlay(
+                        state = ExportProgressState(
+                            stageMessage = "正在导出第 2 / 5 页",
+                            currentPage = 2,
+                            totalPages = 5,
+                            cancellable = true
+                        ),
+                        onCancel = { cancelClicks++ },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("export_progress_overlay").assertIsDisplayed()
+        composeRule.onNodeWithTag("export_progress_message").assertTextEquals("正在导出第 2 / 5 页")
+        composeRule.onNodeWithTag("export_progress_bar").assertIsDisplayed()
+
+        // Tapping the overlay backdrop must consume touches and never reach underlying content
+        composeRule.onNodeWithTag("export_progress_scrim").performClick()
+        assertEquals(0, underlyingClicks)
+
+        // Clicking Cancel triggers onCancel
+        composeRule.onNodeWithTag("export_cancel_button").performClick()
+        assertEquals(1, cancelClicks)
+    }
+
+    @Test
+    fun exportShareFallbackDialog_offersSaveLocalAndRetryShareActions() {
+        var saveLocalClicks = 0
+        var retryClicks = 0
+        var dismissClicks = 0
+        val dummyFile = File("/tmp/InkPaper_Test.pdf")
+
+        composeRule.setContent {
+            InkPaperTheme {
+                ExportShareFallbackDialog(
+                    event = ExportResultEvent(
+                        file = dummyFile,
+                        mimeType = "application/pdf",
+                        label = "单页高清 PDF",
+                        failedPhotos = 2
+                    ),
+                    onSaveToLocal = { saveLocalClicks++ },
+                    onRetryShare = { retryClicks++ },
+                    onDismiss = { dismissClicks++ }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("export_share_fallback_dialog").assertIsDisplayed()
+        composeRule.onNodeWithText("无法唤起系统分享").assertIsDisplayed()
+        composeRule.onNodeWithTag("export_save_local_button").performClick()
+        composeRule.onNodeWithTag("export_retry_share_button").performClick()
+        composeRule.onNodeWithTag("export_fallback_dismiss_button").performClick()
+
+        assertEquals(1, saveLocalClicks)
+        assertEquals(1, retryClicks)
+        assertEquals(1, dismissClicks)
+    }
+}

@@ -1,5 +1,8 @@
 package com.example.ui.pages
 
+import androidx.compose.ui.res.stringResource
+import com.example.R
+
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.HapticFeedbackConstants
@@ -1095,7 +1098,7 @@ private fun FullBleedGridPageCard(
         if (bmp != null && !bmp.isRecycled) {
             Image(
                 bitmap = bmp.asImageBitmap(),
-                contentDescription = "画页预览：${page.title}",
+                contentDescription = "${stringResource(R.string.cd_page_preview)}：${page.title}",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )

@@ -1,5 +1,8 @@
 package com.example.ui.space
 
+import androidx.compose.ui.res.stringResource
+import com.example.R
+
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -295,12 +298,12 @@ fun SpaceScreen(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
-                        contentDescription = null,
+                        contentDescription = stringResource(R.string.space_subtitle),
                         tint = Color.White.copy(alpha = 0.90f),
                         modifier = Modifier.size(19.dp)
                     )
                     Text(
-                        text = "Paper Store",
+                        text = stringResource(R.string.app_name),
                         fontFamily = PlusJakartaSansFont,
                         fontWeight = FontWeight.Medium,
                         fontSize = 15.sp,
@@ -329,7 +332,7 @@ fun SpaceScreen(
                         ) {
                             FrostedTopCircle(
                                 icon = Icons.Outlined.DeleteSweep,
-                                contentDescription = "30 天回收站"
+                                contentDescription = stringResource(R.string.action_recycle_bin)
                             )
                         }
                     }
@@ -352,7 +355,7 @@ fun SpaceScreen(
                     ) {
                         FrostedTopCircle(
                             icon = Icons.Rounded.Menu,
-                            contentDescription = "手写笔与备份设置"
+                            contentDescription = stringResource(R.string.action_settings_backup)
                         )
                     }
                 }
@@ -561,7 +564,7 @@ fun SpaceScreen(
                 // Button 2: [↑] Export Focused Journal PDF
                 WhiteActionCircleButton(
                     icon = Icons.Outlined.IosShare,
-                    contentDescription = "导出整本 PDF",
+                    contentDescription = stringResource(R.string.action_export_pdf),
                     testTag = "space_export_journal_button",
                     onClick = { if (focusedJournal != null) exportingJournal = focusedJournal }
                 )
@@ -577,7 +580,7 @@ fun SpaceScreen(
                 // Button 4: [+] Create New Journal
                 WhiteActionCircleButton(
                     icon = Icons.Rounded.Add,
-                    contentDescription = "新建笔记本",
+                    contentDescription = stringResource(R.string.action_new_journal),
                     testTag = "space_new_journal_button",
                     onClick = { showCreateSheet = true }
                 )
@@ -1688,13 +1691,13 @@ internal fun StudioSettingsSheet(
                 when (selectedTab) {
                     StudioSettingsTab.STYLUS -> {
                         SettingSwitchRow(
-                            title = "手写笔防误触模式",
+                            title = "手写笔${stringResource(R.string.action_palm_rejection)}",
                             subtitle = "开启后手写笔专注绘制，手指负责缩放平移与涂抹",
                             checked = settings.palmRejectionEnabled,
                             onCheckedChange = onTogglePalmRejection
                         )
                         SettingSwitchRow(
-                            title = "双指画圈时光倒流（Rewind）",
+                            title = stringResource(R.string.setting_rewind_gesture),
                             subtitle = "双指逆时针旋转连续撤回，顺时针连续恢复",
                             checked = settings.rewindGestureEnabled,
                             onCheckedChange = onToggleRewind

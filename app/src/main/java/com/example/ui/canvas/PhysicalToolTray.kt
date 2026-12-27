@@ -1,5 +1,8 @@
 package com.example.ui.canvas
 
+import androidx.compose.ui.res.stringResource
+import com.example.R
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.togetherWith
@@ -323,6 +326,7 @@ fun PhysicalToolTray(
             ) { it },
             modifier = Modifier.navigationBarsPadding()
         ) {
+            val showTrayDesc = stringResource(R.string.action_show_tray)
             Box(
                 modifier = Modifier
                     .padding(bottom = 8.dp)
@@ -331,6 +335,7 @@ fun PhysicalToolTray(
                     .background(Color(0xE8242428))
                     .border(0.7.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp))
                     .clickable { onSetTrayExpanded(true) }
+                    .semantics { contentDescription = showTrayDesc }
                     .testTag("show_tray_button")
                     .padding(horizontal = 24.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center
@@ -547,7 +552,7 @@ fun PhysicalToolTray(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.Add,
-                                                    contentDescription = "打开物理调色碗",
+                                                    contentDescription = stringResource(R.string.action_color_mixer),
                                                     tint = Color.White,
                                                     modifier = Modifier.size(18.dp)
                                                 )
@@ -895,7 +900,7 @@ fun PhysicalToolTray(
                         )
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.IosShare,
-                            label = "导出高清",
+                            label = stringResource(R.string.action_export_image),
                             testTag = "drawer_export_canvas",
                             onClick = {
                                 openDrawer = TrayDrawer.NONE
@@ -911,7 +916,7 @@ fun PhysicalToolTray(
                         )
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.AutoStories,
-                            label = if (toolState.spreadModeEnabled) "单页视图" else "双页摊开",
+                            label = if (toolState.spreadModeEnabled) "单页视图" else stringResource(R.string.action_spread_toggle),
                             highlighted = toolState.spreadModeEnabled,
                             testTag = "drawer_spread_toggle",
                             onClick = onToggleSpreadMode
@@ -1419,7 +1424,7 @@ fun PhysicalToolTray(
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Image,
-                                    contentDescription = "导入照片与画布工具",
+                                    contentDescription = stringResource(R.string.action_add_photo),
                                     tint = Color.White,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -1431,6 +1436,7 @@ fun PhysicalToolTray(
                                 animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
                                 label = "templateBtnScale"
                             )
+                            val paperTemplateDesc = stringResource(R.string.action_paper_template)
                             Box(
                                 modifier = Modifier
                                     .padding(bottom = 18.dp)
@@ -1455,7 +1461,7 @@ fun PhysicalToolTray(
                                         openDrawer = if (openDrawer == TrayDrawer.TEMPLATE) TrayDrawer.NONE else TrayDrawer.TEMPLATE
                                     }
                                     .testTag("canvas_template_drawer_button")
-                                    .semantics { contentDescription = "展开纸张底纹与彩页抽屉" }
+                                    .semantics { contentDescription = paperTemplateDesc }
                             ) {
                                 MiniTemplatePatternCanvas(template = currentTemplate, modifier = Modifier.fillMaxSize())
                             }
@@ -1463,6 +1469,7 @@ fun PhysicalToolTray(
                     }
 
                     // Subtle centered hide-tray grip placed above Row so taps always register cleanly
+                    val hideTrayDesc = stringResource(R.string.action_hide_tray)
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -1473,6 +1480,7 @@ fun PhysicalToolTray(
                                 openDrawer = TrayDrawer.NONE
                                 onSetTrayExpanded(false)
                             }
+                            .semantics { contentDescription = hideTrayDesc }
                             .testTag("hide_tray_handle"),
                         contentAlignment = Alignment.Center
                     ) {

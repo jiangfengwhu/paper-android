@@ -40,6 +40,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
@@ -64,6 +65,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -83,6 +86,8 @@ import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
 import com.example.engine3d.Unified3DSceneController
 import com.example.ui.AppTier
+import com.example.ui.ExportProgressState
+import com.example.ui.ExportResultEvent
 import com.example.ui.InkPaperViewModel
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
@@ -143,6 +148,8 @@ private fun InkPaperAppRoot(
     val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
     val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
     val syncOperationState by viewModel.syncOperationState.collectAsStateWithLifecycle()
+    val exportProgress by viewModel.exportProgress.collectAsStateWithLifecycle()
+    val shareFailureExport by viewModel.shareFailureExport.collectAsStateWithLifecycle()
     val pendingRestore by viewModel.pendingRestore.collectAsStateWithLifecycle()
     val pendingWebDavOverwrite by viewModel.pendingWebDavOverwrite.collectAsStateWithLifecycle()
 
@@ -151,6 +158,7 @@ private fun InkPaperAppRoot(
     var shelfCoverMenuToken by remember { mutableStateOf(0) }
     var renderErrorMessage by remember { mutableStateOf<String?>(null) }
     var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
+    var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
@@ -338,6 +346,19 @@ private fun InkPaperAppRoot(
         }
     }
 
+    val exportSaveAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val target = pendingSaveAsExport
+        pendingSaveAsExport = null
+        if (uri != null && target != null) {
+            val out = context.contentResolver.openOutputStream(uri)
+            if (out != null) {
+                viewModel.saveExportFileToStream(target, out)
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.snackbarEvent.collectLatest { event ->
             val result = snackbarHostState.showSnackbar(
@@ -367,7 +388,7 @@ private fun InkPaperAppRoot(
                 }
                 context.startActivity(Intent.createChooser(shareIntent, "分享或保存 ${event.label}"))
             }.onFailure {
-                snackbarHostState.showSnackbar("文件已导出至缓存：${event.file.name}")
+                viewModel.onExportShareFailed(event)
             }
         }
     }
@@ -670,12 +691,35 @@ private fun InkPaperAppRoot(
         }
 
         // Touch-blocking staged export/sync progress overlay with cancel action
+        val activeExport = exportProgress
+        if (activeExport != null) {
+            ExportProgressOverlay(
+                state = activeExport,
+                onCancel = { viewModel.cancelActiveExport() },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         val activeSync = syncOperationState
-        if (activeSync != null) {
+        if (activeSync != null && activeExport == null) {
             SyncProgressOverlay(
                 state = activeSync,
                 onCancel = { viewModel.cancelActiveSyncOperation() },
                 modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // System share failure recovery dialog: Save to local via SAF or retry sharing
+        val failedShare = shareFailureExport
+        if (failedShare != null) {
+            ExportShareFallbackDialog(
+                event = failedShare,
+                onSaveToLocal = {
+                    pendingSaveAsExport = failedShare
+                    exportSaveAsLauncher.launch(failedShare.file.name)
+                },
+                onRetryShare = { viewModel.retryShareFailedExport() },
+                onDismiss = { viewModel.dismissShareFailure() }
             )
         }
 
@@ -768,6 +812,147 @@ internal fun RenderErrorRecoveryOverlay(
             }
         }
     }
+}
+
+@Composable
+internal fun ExportProgressOverlay(
+    state: ExportProgressState,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier.testTag("export_progress_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = {}
+                )
+                .testTag("export_progress_scrim")
+        )
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = InkCharcoal.copy(alpha = 0.94f),
+            shadowElevation = 12.dp,
+            modifier = Modifier.widthIn(min = 240.dp, max = 320.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = TerracottaPrimary,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = state.stageMessage,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = InkIvory,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("export_progress_message")
+                )
+                if (state.totalPages > 0) {
+                    val fraction = (state.currentPage.toFloat() / state.totalPages.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        color = TerracottaPrimary,
+                        trackColor = InkWarmSilver.copy(alpha = 0.25f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("export_progress_bar")
+                    )
+                }
+                if (state.cancellable) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, InkWarmSilver.copy(alpha = 0.45f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = InkIvory),
+                        modifier = Modifier.testTag("export_cancel_button")
+                    ) {
+                        Text("取消")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ExportShareFallbackDialog(
+    event: ExportResultEvent,
+    onSaveToLocal: () -> Unit,
+    onRetryShare: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("export_share_fallback_dialog"),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = TerracottaPrimary
+            )
+        },
+        title = {
+            Text(
+                text = "无法唤起系统分享",
+                style = MaterialTheme.typography.titleLarge,
+                color = InkCharcoal
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${event.label}（${event.file.name}）已生成，但当前设备无法打开系统分享菜单。你可以将其保存到本地目录，或重试系统分享。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkCharcoal
+                )
+                if (event.failedPhotos > 0) {
+                    Text(
+                        text = "提示：本次导出中有 ${event.failedPhotos} 张拼贴照片原图缺失或损坏未能加载。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkMuted
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSaveToLocal,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TerracottaPrimary,
+                    contentColor = Color.White
+                ),
+                modifier = Modifier.testTag("export_save_local_button")
+            ) {
+                Text("保存到本地")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = onRetryShare,
+                    modifier = Modifier.testTag("export_retry_share_button")
+                ) {
+                    Text("重试分享", color = TerracottaPrimary)
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("export_fallback_dismiss_button")
+                ) {
+                    Text(stringResource(R.string.cd_close), color = InkCharcoal)
+                }
+            }
+        }
+    )
 }
 
 @Composable

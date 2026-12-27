@@ -1,0 +1,331 @@
+package com.example.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.PageEntity
+import com.example.data.model.CollagePhotoItem
+import com.example.data.model.PageContent
+import com.example.data.model.PaperTemplate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ExportEngineRobustnessTest {
+
+    private class FakePdfDocumentSession : ExportEngine.PdfDocumentSession {
+        var startedPages = 0
+        var finishedPages = 0
+        var closed = false
+        private val backingBitmaps = mutableListOf<Bitmap>()
+
+        override fun startPage(width: Int, height: Int, pageNumber: Int): ExportEngine.PdfPageHandle {
+            startedPages++
+            val bmp = Bitmap.createBitmap(width.coerceAtMost(64), height.coerceAtMost(64), Bitmap.Config.ARGB_8888)
+            backingBitmaps += bmp
+            val c = Canvas(bmp)
+            return object : ExportEngine.PdfPageHandle {
+                override val canvas: Canvas = c
+            }
+        }
+
+        override fun finishPage(page: ExportEngine.PdfPageHandle) {
+            finishedPages++
+        }
+
+        override fun writeTo(out: FileOutputStream) {
+            out.write("%PDF-1.4\n%%pages=$finishedPages\n".toByteArray())
+        }
+
+        override fun close() {
+            closed = true
+            backingBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            backingBitmaps.clear()
+        }
+    }
+
+    private val defaultPdfSessionFactory = ExportEngine.pdfSessionFactory
+    private val createdPdfSessions = mutableListOf<FakePdfDocumentSession>()
+
+    @Before
+    fun setUpPdfSessionFactory() {
+        createdPdfSessions.clear()
+        ExportEngine.pdfSessionFactory = {
+            FakePdfDocumentSession().also { createdPdfSessions += it }
+        }
+    }
+
+    @After
+    fun tearDownPdfSessionFactory() {
+        ExportEngine.pdfSessionFactory = defaultPdfSessionFactory
+    }
+
+    private fun writeSolidPng(color: Int, width: Int = 240, height: Int = 180): File {
+        val file = File.createTempFile("export_robust_", ".png")
+        file.deleteOnExit()
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(color)
+        FileOutputStream(file).use { out ->
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        bmp.recycle()
+        return file
+    }
+
+    private fun samplePageEntity(id: String, index: Int): PageEntity = PageEntity(
+        id = id,
+        journalId = "j_export",
+        pageIndex = index,
+        title = "第 ${index + 1} 页",
+        paperTemplate = PaperTemplate.PURE_WHITE.name,
+        paperGrainEnabled = false,
+        contentJson = "{}",
+        updatedAt = 1000L + index
+    )
+
+    @Test
+    fun computeTargetPhotoDecodeSize_appliesClarityHeadroomAndBoundsOversizedItems() {
+        val halfWidthPhoto = CollagePhotoItem(
+            id = "p_half",
+            filePath = "/tmp/sample.png",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f
+        )
+        val (reqW, reqH) = ExportEngine.computeTargetPhotoDecodeSize(
+            item = halfWidthPhoto,
+            canvasWidth = 1000f,
+            canvasHeight = 1000f
+        )
+        // 500 * 1.25 = 625
+        assertEquals(625, reqW)
+        assertEquals(625, reqH)
+
+        // Extremely zoomed-in photo must stay bounded at 2x max canvas dimension
+        val oversizedPhoto = halfWidthPhoto.copy(widthNorm = 10.0f)
+        val (boundedW, boundedH) = ExportEngine.computeTargetPhotoDecodeSize(
+            item = oversizedPhoto,
+            canvasWidth = 900f,
+            canvasHeight = 1200f
+        )
+        assertEquals(2400, boundedW)
+        assertEquals(2400, boundedH)
+
+        // Tiny thumbnail photo still respects minimum bound
+        val tinyPhoto = halfWidthPhoto.copy(widthNorm = 0.01f)
+        val (minW, minH) = ExportEngine.computeTargetPhotoDecodeSize(
+            item = tinyPhoto,
+            canvasWidth = 300f,
+            canvasHeight = 400f
+        )
+        assertEquals(ExportEngine.MIN_PHOTO_DECODE_DIMENSION, minW)
+        assertEquals(ExportEngine.MIN_PHOTO_DECODE_DIMENSION, minH)
+    }
+
+    @Test
+    fun renderAndExport_explicitlyReportMissingAndCorruptCollagePhotos() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val validFile = writeSolidPng(Color.rgb(30, 140, 210), width = 320, height = 240)
+        val corruptFile = File.createTempFile("corrupt_photo_", ".png").apply {
+            deleteOnExit()
+            writeText("not-a-valid-png")
+        }
+        val missingPath = File(context.cacheDir, "definitely_missing_${System.nanoTime()}.png").absolutePath
+
+        val content = PageContent(
+            photos = listOf(
+                CollagePhotoItem("ok", validFile.absolutePath, 0.3f, 0.3f, 0.35f, 4f / 3f),
+                CollagePhotoItem("missing", missingPath, 0.7f, 0.3f, 0.35f, 1.0f),
+                CollagePhotoItem("corrupt", corruptFile.absolutePath, 0.5f, 0.7f, 0.35f, 1.0f)
+            )
+        )
+
+        val rendered = ExportEngine.renderPageToBitmapWithReport(
+            context = context,
+            content = content,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            width = 360,
+            height = 480
+        )
+        try {
+            assertEquals(3, rendered.report.totalPhotos)
+            assertEquals(1, rendered.report.loadedPhotos)
+            assertEquals(2, rendered.report.failedPhotos)
+            assertTrue(rendered.report.hasMissingPhotos)
+        } finally {
+            rendered.bitmap.recycle()
+        }
+
+        val singleRes = ExportEngine.exportSinglePageImageWithReport(
+            context = context,
+            fileName = "missing_report_test",
+            content = content,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            asPng = true,
+            transparentBackground = false
+        )
+        assertTrue(singleRes.isSuccess)
+        val singleExport = singleRes.getOrThrow()
+        assertTrue(singleExport.file.exists())
+        assertEquals(3, singleExport.totalPhotos)
+        assertEquals(2, singleExport.failedPhotos)
+        assertTrue(singleExport.hasMissingPhotos)
+
+        val pdfRes = ExportEngine.exportJournalPdfWithReport(
+            context = context,
+            journalTitle = "缺失图测试",
+            pages = listOf(samplePageEntity("p1", 0) to content),
+            twoPageSpread = false
+        )
+        assertTrue("PDF export failed: ${pdfRes.exceptionOrNull()}", pdfRes.isSuccess)
+        val pdfExport = pdfRes.getOrThrow()
+        assertTrue(pdfExport.file.exists())
+        assertEquals(3, pdfExport.totalPhotos)
+        assertEquals(2, pdfExport.failedPhotos)
+        assertTrue(pdfExport.hasMissingPhotos)
+    }
+
+    @Test
+    fun exportJournalPdf_rejectsEmptyPageListAndWritesNoFile() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports")
+        val targetName = "空笔记本测试_single.pdf"
+        File(exportDir, targetName).delete()
+
+        val result = ExportEngine.exportJournalPdfWithReport(
+            context = context,
+            journalTitle = "空笔记本测试",
+            pages = emptyList(),
+            twoPageSpread = false
+        )
+
+        assertTrue("Empty journal PDF export must fail", result.isFailure)
+        assertTrue(
+            "Error message should be clear Simplified Chinese",
+            result.exceptionOrNull()?.message?.contains("暂无可导出") == true
+        )
+        assertFalse("No empty PDF file should be created", File(exportDir, targetName).exists())
+    }
+
+    @Test
+    fun cleanupExportCache_evictsExpiredAndExcessFilesWithoutDeletingExcludedCurrentFile() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "export_cache_test_${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        try {
+            val now = 2_000_000_000L
+            val expiredFile = File(tempDir, "expired.pdf").apply {
+                writeText("old")
+                setLastModified(now - ExportEngine.MAX_EXPORT_CACHE_AGE_MS - 60_000L)
+            }
+            val recentFiles = (1..5).map { idx ->
+                File(tempDir, "recent_$idx.png").apply {
+                    writeText("data_$idx")
+                    setLastModified(now - (6 - idx) * 1_000L)
+                }
+            }
+            val currentFile = File(tempDir, "current_export.pdf").apply {
+                writeText("active")
+                setLastModified(now - ExportEngine.MAX_EXPORT_CACHE_AGE_MS - 999_000L) // Even if older, must be excluded!
+            }
+
+            val deleted = ExportEngine.cleanupExportCache(
+                exportDir = tempDir,
+                excludeFile = currentFile,
+                maxRetainedFiles = 2,
+                maxAgeMillis = ExportEngine.MAX_EXPORT_CACHE_AGE_MS,
+                nowMillis = now
+            )
+
+            assertEquals(4, deleted) // 1 expired + 3 excess recent files
+            assertFalse("Expired file must be removed", expiredFile.exists())
+            assertTrue("Excluded current file must NEVER be deleted", currentFile.exists())
+            assertTrue("Newest file 5 should remain", recentFiles[4].exists())
+            assertTrue("Second newest file 4 should remain", recentFiles[3].exists())
+            assertFalse("Older file 1 should be evicted", recentFiles[0].exists())
+            assertFalse("Older file 2 should be evicted", recentFiles[1].exists())
+            assertFalse("Older file 3 should be evicted", recentFiles[2].exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportJournalPdf_reportsPerPageProgressAndCleansUpOnCancellation() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pages = (0 until 4).map { idx -> samplePageEntity("p_$idx", idx) to PageContent() }
+        val progressEvents = mutableListOf<Pair<Int, Int>>()
+
+        val okRes = ExportEngine.exportJournalPdfWithReport(
+            context = context,
+            journalTitle = "进度测试",
+            pages = pages,
+            twoPageSpread = false,
+            onProgress = { completed, total -> progressEvents += completed to total }
+        )
+        assertTrue("PDF export failed: ${okRes.exceptionOrNull()}", okRes.isSuccess)
+        assertEquals(listOf(1 to 4, 2 to 4, 3 to 4, 4 to 4), progressEvents)
+        assertTrue(okRes.getOrThrow().file.exists())
+
+        // Now cancel mid-way after page 1 and verify unfinished temp/output files are cleaned up
+        val exportDir = File(context.cacheDir, "exports")
+        val cancelTitle = "中途取消测试_${System.nanoTime()}"
+        val expectedOutFile = File(exportDir, "${cancelTitle}_single.pdf")
+        val page1Rendered = CountDownLatch(1)
+        val allowContinue = CountDownLatch(1)
+        val progressCount = AtomicInteger(0)
+
+        val job = async(Dispatchers.Default, start = CoroutineStart.DEFAULT) {
+            ExportEngine.exportJournalPdfWithReport(
+                context = context,
+                journalTitle = cancelTitle,
+                pages = pages,
+                twoPageSpread = false,
+                onProgress = { completed, _ ->
+                    progressCount.set(completed)
+                    if (completed == 1) {
+                        page1Rendered.countDown()
+                        allowContinue.await(3, TimeUnit.SECONDS)
+                    }
+                }
+            )
+        }
+
+        assertTrue("First page should finish before cancel", page1Rendered.await(5, TimeUnit.SECONDS))
+        job.cancel(CancellationException("cancel-test"))
+        allowContinue.countDown()
+        job.cancelAndJoin()
+
+        assertTrue("Job should be cancelled", job.isCancelled)
+        assertFalse("Cancelled export must not leave output PDF", expectedOutFile.exists())
+        val leftoverTemps = exportDir.listFiles()?.filter { it.name.startsWith(".tmp_") && it.name.contains(cancelTitle) }.orEmpty()
+        assertTrue("Cancelled export must not leave temp files", leftoverTemps.isEmpty())
+        assertTrue("All PdfDocument sessions must be closed in finally", createdPdfSessions.isNotEmpty() && createdPdfSessions.all { it.closed })
+    }
+}
