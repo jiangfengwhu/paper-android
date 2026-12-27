@@ -20,14 +20,19 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CollagePhotoItem
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
+import com.example.engine.CollagePhotoRenderer
 import com.example.engine.PaperRenderer
 import com.example.engine.SmartShapeRecognizer
 import com.example.engine.StrokeRenderer
 import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -65,6 +70,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
+    private var photos: List<CollagePhotoItem> = emptyList()
     private var paperTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var paperGrainEnabled: Boolean = true
     private var isSpreadGutter: Boolean = false
@@ -101,6 +107,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isDither = false
     }
     internal var totalDryInkStrokesRenderedForTest: Int = 0
+        private set
+
+    // Bounded in-memory collage photo bitmap cache & background async decoder
+    private data class PhotoBitmapEntry(
+        val bitmap: Bitmap,
+        val byteSize: Long,
+        val maxDimension: Int
+    )
+
+    private val photoBitmapCache = LinkedHashMap<String, PhotoBitmapEntry>(16, 0.75f, true)
+    private var photoCacheTotalBytes: Long = 0L
+    private val pendingPhotoDecodeFutures = HashMap<String, Future<*>>()
+    private val pendingPhotoDecodeRunnables = HashSet<Runnable>()
+    private var photoCacheGeneration: Int = 0
+    private var isViewDetached: Boolean = false
+    private val photoRenderScratch = CollagePhotoRenderer.RenderScratch()
+    private var eyedropperSampleBitmap: Bitmap? = null
+    private var eyedropperSampleCanvas: Canvas? = null
+
+    internal var photoDecodeExecutor: ExecutorService = defaultPhotoDecodeExecutor
+    internal var photoDecodeCallCountForTest: Int = 0
+        private set
+    internal var photoDecodeRanOnMainThreadForTest: Boolean = false
         private set
 
     // Offscreen Wet-Ink incremental cache bitmap & stateful live session
@@ -220,6 +249,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     fun updateState(
         strokes: List<CanvasStroke>,
+        photos: List<CollagePhotoItem> = emptyList(),
         template: PaperTemplate,
         grainEnabled: Boolean,
         spreadGutter: Boolean,
@@ -241,6 +271,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (strokesChanged) {
                 dryInkDirty = true
             }
+        }
+        val photosChanged = if (photos !== this.photos) {
+            val changed = this.photos != photos
+            this.photos = photos
+            changed
+        } else {
+            false
+        }
+        if (photosChanged) {
+            syncPhotoBitmapCache()
         }
         val paperChanged = this.paperTemplate != template ||
             this.paperGrainEnabled != grainEnabled ||
@@ -272,7 +312,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             dryInkDirty = true
         }
 
-        if (dryInkDirty || paperChanged || lassoChanged) {
+        if (dryInkDirty || paperChanged || lassoChanged || photosChanged) {
             invalidate()
         }
     }
@@ -328,12 +368,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
             val pts = smartShapePoints ?: activePoints
             rebuildWetInkLayer(pts, isSmartShape = smartShapeApplied)
         }
+        if (photos.isNotEmpty()) {
+            syncPhotoBitmapCache()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        isViewDetached = false
+        if (photos.isNotEmpty()) {
+            syncPhotoBitmapCache()
+        }
     }
 
     override fun onDetachedFromWindow() {
+        isViewDetached = true
         handler.removeCallbacks(smartShapeRunnable)
         springBackAnimator?.cancel()
         springBackAnimator = null
+        clearPhotoBitmapCache()
+        eyedropperSampleBitmap?.recycle()
+        eyedropperSampleBitmap = null
+        eyedropperSampleCanvas = null
         clearDryInkCheckpoints()
         dryInkBitmap?.recycle()
         dryInkBitmap = null
@@ -359,6 +415,144 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getWetInkBitmapForTest(): Bitmap? = wetInkBitmap
 
     internal fun getLiveStrokeSessionForTest(): StrokeRenderer.LiveStrokeSession = liveStrokeSession
+
+    internal fun getCachedPhotoBitmapsForTest(): Map<String, Bitmap> =
+        photoBitmapCache.mapValues { it.value.bitmap }
+
+    internal fun getPhotoCacheTotalBytesForTest(): Long = photoCacheTotalBytes
+
+    internal fun getPendingPhotoDecodeCountForTest(): Int = pendingPhotoDecodeFutures.size
+
+    internal fun setViewportForTest(scale: Float, ox: Float, oy: Float) {
+        viewScale = scale
+        offsetX = ox
+        offsetY = oy
+    }
+
+    private fun syncPhotoBitmapCache() {
+        if (isViewDetached) return
+        val activePaths = photos.asSequence()
+            .map { it.filePath }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+        // Cancel in-flight decode tasks for removed photos
+        val staleFutures = pendingPhotoDecodeFutures.keys.filter { it !in activePaths }
+        for (path in staleFutures) {
+            pendingPhotoDecodeFutures.remove(path)?.cancel(true)
+        }
+
+        if (activePaths.isEmpty()) return
+
+        val targetMaxDim = if (width > 0 && height > 0) {
+            maxOf(width, height).coerceIn(512, MAX_PHOTO_DECODE_DIMENSION)
+        } else {
+            DEFAULT_PHOTO_DECODE_DIMENSION
+        }
+        val generation = photoCacheGeneration
+
+        for (path in activePaths) {
+            val cached = photoBitmapCache[path]
+            if (cached != null && !cached.bitmap.isRecycled) continue
+            if (cached != null && cached.bitmap.isRecycled) {
+                photoBitmapCache.remove(path)
+                photoCacheTotalBytes = (photoCacheTotalBytes - cached.byteSize).coerceAtLeast(0L)
+            }
+            if (pendingPhotoDecodeFutures.containsKey(path)) continue
+
+            val future = photoDecodeExecutor.submit {
+                if (Thread.currentThread().isInterrupted) return@submit
+                if (Looper.getMainLooper().thread === Thread.currentThread()) {
+                    photoDecodeRanOnMainThreadForTest = true
+                }
+                photoDecodeCallCountForTest++
+                val decoded = CollagePhotoRenderer.decodeSampledBitmap(path, targetMaxDim)
+                val deliverRunnable = object : Runnable {
+                    override fun run() {
+                        synchronized(pendingPhotoDecodeRunnables) {
+                            pendingPhotoDecodeRunnables.remove(this)
+                        }
+                        pendingPhotoDecodeFutures.remove(path)
+                        if (decoded == null || decoded.isRecycled) return
+                        val stillNeeded = !isViewDetached &&
+                            generation == photoCacheGeneration &&
+                            photos.any { it.filePath == path }
+                        if (!stillNeeded) {
+                            decoded.recycle()
+                            return
+                        }
+                        putPhotoBitmapInCache(path, decoded, targetMaxDim)
+                        invalidate()
+                    }
+                }
+                var shouldPost = false
+                synchronized(pendingPhotoDecodeRunnables) {
+                    if (!isViewDetached && generation == photoCacheGeneration) {
+                        pendingPhotoDecodeRunnables.add(deliverRunnable)
+                        shouldPost = true
+                    }
+                }
+                if (shouldPost) {
+                    handler.post(deliverRunnable)
+                } else if (decoded != null && !decoded.isRecycled) {
+                    decoded.recycle()
+                }
+            }
+            pendingPhotoDecodeFutures[path] = future
+        }
+    }
+
+    private fun putPhotoBitmapInCache(path: String, bitmap: Bitmap, maxDimension: Int) {
+        val byteSize = bitmap.allocationByteCount.toLong()
+            .coerceAtLeast(bitmap.width.toLong() * bitmap.height.toLong() * 4L)
+        photoBitmapCache.remove(path)?.let { existing ->
+            photoCacheTotalBytes = (photoCacheTotalBytes - existing.byteSize).coerceAtLeast(0L)
+            if (existing.bitmap !== bitmap && !existing.bitmap.isRecycled) {
+                existing.bitmap.recycle()
+            }
+        }
+
+        val activePaths = photos.asSequence().map { it.filePath }.toSet()
+        // First evict inactive LRU entries, then oldest active entries if still over cap
+        while (
+            photoBitmapCache.isNotEmpty() &&
+            (photoBitmapCache.size >= MAX_PHOTO_CACHE_COUNT ||
+                photoCacheTotalBytes + byteSize > MAX_PHOTO_CACHE_BYTES)
+        ) {
+            val victimKey = photoBitmapCache.keys.firstOrNull { it !in activePaths }
+                ?: photoBitmapCache.keys.firstOrNull()
+                ?: break
+            val removed = photoBitmapCache.remove(victimKey) ?: break
+            photoCacheTotalBytes = (photoCacheTotalBytes - removed.byteSize).coerceAtLeast(0L)
+            if (!removed.bitmap.isRecycled) {
+                removed.bitmap.recycle()
+            }
+        }
+
+        photoBitmapCache[path] = PhotoBitmapEntry(bitmap, byteSize, maxDimension)
+        photoCacheTotalBytes += byteSize
+    }
+
+    private fun clearPhotoBitmapCache() {
+        photoCacheGeneration++
+        for (future in pendingPhotoDecodeFutures.values) {
+            future.cancel(true)
+        }
+        pendingPhotoDecodeFutures.clear()
+        synchronized(pendingPhotoDecodeRunnables) {
+            for (runnable in pendingPhotoDecodeRunnables) {
+                handler.removeCallbacks(runnable)
+            }
+            pendingPhotoDecodeRunnables.clear()
+        }
+        for (entry in photoBitmapCache.values) {
+            if (!entry.bitmap.isRecycled) {
+                entry.bitmap.recycle()
+            }
+        }
+        photoBitmapCache.clear()
+        photoCacheTotalBytes = 0L
+    }
 
     private fun usesWetInkBitmap(tool: BrushTool): Boolean {
         return tool == BrushTool.FOUNTAIN_PEN ||
@@ -614,24 +808,62 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkDirty = false
     }
 
-    private fun sampleCompositedColorAt(screenX: Float, screenY: Float): Int {
+    internal fun sampleCompositedColorAt(screenX: Float, screenY: Float): Int {
         rebuildDryInkIfNeeded()
         val basePaper = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
-        val bmp = dryInkBitmap ?: return basePaper
-        if (bmp.isRecycled || width <= 0 || height <= 0) return basePaper
-        val nx = ((screenX - offsetX) / viewScale) / width.toFloat()
-        val ny = ((screenY - offsetY) / viewScale) / height.toFloat()
+        if (width <= 0 || height <= 0) return basePaper
+
+        val canvasX = (screenX - offsetX) / viewScale
+        val canvasY = (screenY - offsetY) / viewScale
+        val underInkColor = if (photos.isNotEmpty()) {
+            samplePaperAndPhotosColorAt(canvasX, canvasY, basePaper)
+        } else {
+            basePaper
+        }
+
+        val bmp = dryInkBitmap ?: return underInkColor
+        if (bmp.isRecycled) return underInkColor
+        val nx = canvasX / width.toFloat()
+        val ny = canvasY / height.toFloat()
         val px = (nx * bmp.width).toInt().coerceIn(0, bmp.width - 1)
         val py = (ny * bmp.height).toInt().coerceIn(0, bmp.height - 1)
         val ink = bmp.getPixel(px, py)
         val a = Color.alpha(ink) / 255f
-        if (a <= 0.02f) return basePaper
+        if (a <= 0.02f) return underInkColor
         val inv = 1f - a
         return Color.rgb(
-            (Color.red(ink) * a + Color.red(basePaper) * inv).toInt().coerceIn(0, 255),
-            (Color.green(ink) * a + Color.green(basePaper) * inv).toInt().coerceIn(0, 255),
-            (Color.blue(ink) * a + Color.blue(basePaper) * inv).toInt().coerceIn(0, 255)
+            (Color.red(ink) * a + Color.red(underInkColor) * inv).toInt().coerceIn(0, 255),
+            (Color.green(ink) * a + Color.green(underInkColor) * inv).toInt().coerceIn(0, 255),
+            (Color.blue(ink) * a + Color.blue(underInkColor) * inv).toInt().coerceIn(0, 255)
         )
+    }
+
+    private fun samplePaperAndPhotosColorAt(canvasX: Float, canvasY: Float, basePaper: Int): Int {
+        val sampleBmp = eyedropperSampleBitmap?.takeIf { !it.isRecycled }
+            ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also {
+                eyedropperSampleBitmap = it
+                eyedropperSampleCanvas = Canvas(it)
+            }
+        val sampleCanvas = eyedropperSampleCanvas ?: Canvas(sampleBmp).also {
+            eyedropperSampleCanvas = it
+        }
+        sampleCanvas.drawColor(basePaper)
+        sampleCanvas.save()
+        sampleCanvas.translate(-canvasX + 0.5f, -canvasY + 0.5f)
+        CollagePhotoRenderer.drawCollagePhotos(
+            canvas = sampleCanvas,
+            photos = photos,
+            width = width.toFloat(),
+            height = height.toFloat(),
+            drawShadow = false,
+            recycleAfterDraw = false,
+            scratch = photoRenderScratch
+        ) { item ->
+            val entry = photoBitmapCache[item.filePath]
+            if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
+        }
+        sampleCanvas.restore()
+        return sampleBmp.getPixel(0, 0)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -677,6 +909,22 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // Layer 1: Tactile paper sheet & template
         PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
+
+        // Layer 1.5: Collage photos underneath ink (shared with ExportEngine for 1:1 WYSIWYG parity)
+        if (photos.isNotEmpty()) {
+            CollagePhotoRenderer.drawCollagePhotos(
+                canvas = canvas,
+                photos = photos,
+                width = wF,
+                height = hF,
+                drawShadow = true,
+                recycleAfterDraw = false,
+                scratch = photoRenderScratch
+            ) { item ->
+                val entry = photoBitmapCache[item.filePath]
+                if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
+            }
+        }
 
         // Layer 2: Cached Dry-Ink offscreen bitmap
         dryInkBitmap?.let { bmp ->
@@ -1342,5 +1590,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val CHECKPOINT_INTERVAL = 20
         internal const val MAX_CHECKPOINT_COUNT = 4
         internal const val MAX_CHECKPOINT_BYTES = 32L * 1024L * 1024L
+        internal const val MAX_PHOTO_CACHE_COUNT = 16
+        internal const val MAX_PHOTO_CACHE_BYTES = 24L * 1024L * 1024L
+        internal const val MAX_PHOTO_DECODE_DIMENSION = 2048
+        internal const val DEFAULT_PHOTO_DECODE_DIMENSION = 1536
+
+        private val defaultPhotoDecodeExecutor: ExecutorService by lazy {
+            Executors.newFixedThreadPool(2) { runnable ->
+                Thread(runnable, "InkPaper-PhotoDecode").apply { isDaemon = true }
+            }
+        }
     }
 }
