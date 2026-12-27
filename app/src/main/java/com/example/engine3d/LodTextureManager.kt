@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.isActive
@@ -59,17 +60,20 @@ internal object AndroidGlTextureOps : GlTextureOps {
 /**
  * 3-Tier LOD GPU Texture Pool (Anti-OOM Streaming Manager):
  * - L0 (512x700 covers / 360x270 pages): Bounded LRU GPU texture pool (default max 64) for Shelf & Grid overview
- * - L1 (960x720 high-res spread): Bounded LRU GPU texture pool (default max 14) for active Fan ±2 window & visible Grid focus;
- *   automatically queues glDeleteTextures on eviction and page invalidation so VRAM stays strictly bounded.
+ * - L1 (960x720 high-res spread): Dynamically sized LRU GPU texture pool (default 20, hard-capped at 24) for active
+ *   Fan ±2 window & visible Grid working set; automatically queues glDeleteTextures on eviction and page invalidation
+ *   so VRAM stays strictly bounded.
  * - L2 (Full-res 2D Drawing Canvas): Handled by DrawingSurfaceView; exiting Canvas invalidates the page key
  *   so old GPU handles are deleted on the GL thread and the latest strokes immediately re-rasterize.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class LodTextureManager internal constructor(
     private val context: Context,
     private val parsePageContent: (String) -> PageContent,
     private val onTextureReady: () -> Unit,
     private val glOps: GlTextureOps = AndroidGlTextureOps,
-    private val coroutineDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val coroutineDispatcher: CoroutineDispatcher =
+        Dispatchers.Default.limitedParallelism(DEFAULT_RASTER_PARALLELISM),
     private val maxL0Capacity: Int = DEFAULT_MAX_L0_CAPACITY,
     private val maxL1Capacity: Int = DEFAULT_MAX_L1_CAPACITY,
     private val coverRenderer: (Context, JournalEntity) -> Bitmap = { ctx, journal ->
@@ -116,9 +120,12 @@ class LodTextureManager internal constructor(
     private val pendingInvalidatedPageIds = ConcurrentLinkedQueue<String>()
     private val pendingTextureDeletes = ConcurrentLinkedQueue<Int>()
 
+    private val baseL1Capacity: Int = maxL1Capacity.coerceIn(1, MAX_L1_CAPACITY_CAP)
+    @Volatile private var effectiveMaxL1Capacity: Int = baseL1Capacity
+
     // GL-thread-only LRU maps (access-ordered)
     private val l0Textures = object : LinkedHashMap<String, Int>(maxL0Capacity + 16, 0.75f, true) {}
-    private val l1Textures = object : LinkedHashMap<String, Int>(maxL1Capacity + 4, 0.75f, true) {}
+    private val l1Textures = object : LinkedHashMap<String, Int>(MAX_L1_CAPACITY_CAP + 4, 0.75f, true) {}
 
     @Volatile private var viewportAspectRatio: Float = DEFAULT_L1_ASPECT
 
@@ -136,17 +143,37 @@ class LodTextureManager internal constructor(
     var coverBadgeTex: Int = 0
         private set
 
+    val currentMaxL1Capacity: Int
+        get() = effectiveMaxL1Capacity
+
     internal val l0CacheSize: Int
         get() = l0Textures.size
 
     internal val l1CacheSize: Int
         get() = l1Textures.size
 
+    internal var l1EvictionCount: Int = 0
+        private set
+
     internal val pendingDeleteCount: Int
         get() = pendingTextureDeletes.size
 
     internal val isScopeActive: Boolean
         get() = synchronized(scopeLock) { isAttached && scope.isActive }
+
+    /**
+     * Dynamically aligns the L1 LRU pool capacity with the active 3D grid working set plus [headroom],
+     * while staying strictly bounded within `[baseL1Capacity, MAX_L1_CAPACITY_CAP]` so VRAM never grows unbounded.
+     */
+    fun updateL1CapacityForWorkingSet(
+        workingSetSize: Int,
+        headroom: Int = DEFAULT_L1_HEADROOM
+    ): Int {
+        val desired = (workingSetSize.coerceAtLeast(0) + headroom.coerceAtLeast(0))
+            .coerceIn(baseL1Capacity, MAX_L1_CAPACITY_CAP)
+        effectiveMaxL1Capacity = desired
+        return desired
+    }
 
     private fun createScope(): CoroutineScope =
         CoroutineScope(SupervisorJob() + coroutineDispatcher)
@@ -221,6 +248,9 @@ class LodTextureManager internal constructor(
             uploaded++
         }
 
+        if (l1Textures.size > effectiveMaxL1Capacity) {
+            evictExcessL1()
+        }
         drainPendingTextureDeletesOnGlThread()
     }
 
@@ -345,35 +375,89 @@ class LodTextureManager internal constructor(
         if (requestHighRes) {
             l1Textures[l1Key]?.let { return ResolvedPageTexture(it, l1Aspect) }
             val activeScope = activeScopeOrNull()
+            if (!matchViewportAspect) {
+                val cachedL0 = l0Textures[l0Key]
+                if (activeScope != null && inFlightKeys.add(l1Key)) {
+                    val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect = false)
+                    val deriveL0 = (cachedL0 == null) && inFlightKeys.add(l0Key)
+                    activeScope.launch {
+                        var l1Bmp: Bitmap? = null
+                        var l0Bmp: Bitmap? = null
+                        try {
+                            val content = parsePageContent(page.contentJson)
+                            val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
+                            val renderedL1 = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
+                            l1Bmp = renderedL1
+                            if (deriveL0) {
+                                val scaled = Bitmap.createScaledBitmap(
+                                    renderedL1,
+                                    DEFAULT_L0_WIDTH,
+                                    DEFAULT_L0_HEIGHT,
+                                    true
+                                )
+                                l0Bmp = if (scaled === renderedL1) {
+                                    renderedL1.copy(renderedL1.config ?: Bitmap.Config.ARGB_8888, false)
+                                } else {
+                                    scaled
+                                }
+                            }
+                            pendingUploads.addLast(PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = renderedL1))
+                            l1Bmp = null
+                            l0Bmp?.let { derived ->
+                                pendingUploads.addLast(
+                                    PendingUpload(l0Key, tier = 0, evictPrefix = "p0_${page.id}_", bitmap = derived)
+                                )
+                                l0Bmp = null
+                            }
+                            onTextureReady()
+                        } catch (ce: CancellationException) {
+                            l0Bmp?.let { if (!it.isRecycled) it.recycle() }
+                            l1Bmp?.let { if (!it.isRecycled) it.recycle() }
+                            inFlightKeys.remove(l1Key)
+                            if (deriveL0) inFlightKeys.remove(l0Key)
+                            throw ce
+                        } catch (_: Throwable) {
+                            l0Bmp?.let { if (!it.isRecycled) it.recycle() }
+                            l1Bmp?.let { if (!it.isRecycled) it.recycle() }
+                            inFlightKeys.remove(l1Key)
+                            if (deriveL0) inFlightKeys.remove(l0Key)
+                        }
+                    }
+                }
+                return if (cachedL0 != null) {
+                    ResolvedPageTexture(cachedL0, DEFAULT_L0_ASPECT)
+                } else {
+                    ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
+                }
+            }
+
             if (activeScope != null && inFlightKeys.add(l1Key)) {
-                val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect)
+                val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect = true)
                 activeScope.launch {
+                    var bmp: Bitmap? = null
                     try {
                         val content = parsePageContent(page.contentJson)
                         val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
-                        val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
-                        val upload = PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = bmp)
-                        if (matchViewportAspect) {
-                            pendingUploads.addFirst(upload)
-                        } else {
-                            pendingUploads.addLast(upload)
-                        }
+                        val rendered = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
+                        bmp = rendered
+                        pendingUploads.addFirst(PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = rendered))
+                        bmp = null
                         onTextureReady()
                     } catch (ce: CancellationException) {
+                        bmp?.let { if (!it.isRecycled) it.recycle() }
                         inFlightKeys.remove(l1Key)
                         throw ce
                     } catch (_: Throwable) {
+                        bmp?.let { if (!it.isRecycled) it.recycle() }
                         inFlightKeys.remove(l1Key)
                     }
                 }
             }
             // If viewport-aspect L1 is still decoding, fall back to crisp cached 4:3 L1 before blurry L0
-            if (matchViewportAspect) {
-                val (l1W43, l1H43) = computeL1Dimensions(matchViewportAspect = false)
-                val bucket43 = l1AspectBucket(matchViewportAspect = false)
-                val key43 = buildL1Key(page, matchViewportAspect = false, aspectBucket = bucket43)
-                l1Textures[key43]?.let { return ResolvedPageTexture(it, l1W43.toFloat() / l1H43.toFloat()) }
-            }
+            val (l1W43, l1H43) = computeL1Dimensions(matchViewportAspect = false)
+            val bucket43 = l1AspectBucket(matchViewportAspect = false)
+            val key43 = buildL1Key(page, matchViewportAspect = false, aspectBucket = bucket43)
+            l1Textures[key43]?.let { return ResolvedPageTexture(it, l1W43.toFloat() / l1H43.toFloat()) }
         }
 
         l0Textures[l0Key]?.let { return ResolvedPageTexture(it, DEFAULT_L0_ASPECT) }
@@ -448,11 +532,12 @@ class LodTextureManager internal constructor(
 
     private fun evictExcessL1() {
         val it = l1Textures.entries.iterator()
-        while (l1Textures.size > maxL1Capacity && it.hasNext()) {
+        while (l1Textures.size > effectiveMaxL1Capacity && it.hasNext()) {
             val oldest = it.next()
             enqueueTextureDelete(oldest.value)
             cachedL1Keys.remove(oldest.key)
             it.remove()
+            l1EvictionCount++
         }
     }
 
@@ -508,7 +593,10 @@ class LodTextureManager internal constructor(
 
     companion object {
         const val DEFAULT_MAX_L0_CAPACITY = 64
-        const val DEFAULT_MAX_L1_CAPACITY = 14
+        const val DEFAULT_MAX_L1_CAPACITY = 20
+        const val MAX_L1_CAPACITY_CAP = 24
+        const val DEFAULT_L1_HEADROOM = 4
+        const val DEFAULT_RASTER_PARALLELISM = 2
         const val DEFAULT_L0_WIDTH = 360
         const val DEFAULT_L0_HEIGHT = 270
         const val DEFAULT_L0_ASPECT = 4f / 3f

@@ -2,11 +2,9 @@ package com.example.engine
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
@@ -94,7 +92,12 @@ object ExportEngine {
             drawShadow = true,
             recycleAfterDraw = true
         ) { item ->
-            runCatching { BitmapFactory.decodeFile(item.filePath) }.getOrNull()
+            val geom = CollagePhotoRenderer.computePhotoGeometry(item, width, height)
+            CollagePhotoRenderer.decodeSampledBitmap(
+                filePath = item.filePath,
+                reqWidth = geom.photoW.toInt().coerceAtLeast(1),
+                reqHeight = geom.photoH.toInt().coerceAtLeast(1)
+            )
         }
     }
 

@@ -199,6 +199,51 @@ object CollagePhotoRenderer {
     }
 
     /**
+     * Computes the largest power-of-2 `inSampleSize` such that both decoded dimensions remain
+     * at least `[reqWidth] x [reqHeight]`, preventing full-resolution OOM spikes during L0/L1 rendering
+     * while preserving full visual fidelity for high-resolution exports.
+     */
+    fun calculateInSampleSize(
+        srcWidth: Int,
+        srcHeight: Int,
+        reqWidth: Int,
+        reqHeight: Int
+    ): Int {
+        if (srcWidth <= 0 || srcHeight <= 0) return 1
+        val targetW = reqWidth.coerceAtLeast(1)
+        val targetH = reqHeight.coerceAtLeast(1)
+        var sampleSize = 1
+        while ((srcWidth / (sampleSize * 2)) >= targetW && (srcHeight / (sampleSize * 2)) >= targetH) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
+    /**
+     * Decodes a local photo file using two-phase `inJustDecodeBounds = true` + power-of-2 `inSampleSize`
+     * matching the target `[reqWidth] x [reqHeight]` pixel dimensions.
+     */
+    fun decodeSampledBitmap(filePath: String, reqWidth: Int, reqHeight: Int): Bitmap? {
+        if (filePath.isBlank()) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeFile(filePath, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+
+            val sampleSize = calculateInSampleSize(srcW, srcH, reqWidth, reqHeight)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(filePath, decodeOpts)
+        }.getOrNull()
+    }
+
+    /**
      * Decodes and power-of-2 downsamples a local photo file so its longest edge stays bounded
      * near [maxDimension] pixels. Intended to be invoked off the UI thread.
      */
