@@ -709,7 +709,7 @@ class Paper3DTextureView(
                 frontUvRect = if (isOpeningBook && coverOpenT > 0.005f) RIGHT_HALF_UV else FULL_UV,
                 backUvRect = FULL_UV,
                 materialType = 0,
-                gutterStrength = if (isOpeningBook && coverOpenT > 0.005f) 0.45f else 0f,
+                gutterStrength = if (isOpeningBook && coverOpenT > 0.005f) 0.20f else 0f,
                 cornerRadius = 0f,
                 leftRound = 0f,
                 selectedBorder = 0f,
@@ -768,7 +768,7 @@ class Paper3DTextureView(
                 frontUvRect = if (isOpeningBook && coverOpenT > 0.005f) LEFT_HALF_UV else FULL_UV,
                 backUvRect = FULL_UV,
                 materialType = 0,
-                gutterStrength = 0.28f,
+                gutterStrength = 0.14f,
                 cornerRadius = 0f,
                 leftRound = 2.0f,
                 selectedBorder = 0f,
@@ -1153,7 +1153,7 @@ class Paper3DTextureView(
 
                 val baseCornerR = Math3D.lerp(0.034f, 0.046f, item.gfEase)
                 val cornerR = Math3D.lerp(baseCornerR, 0.0f, if (item.isZoomTarget) zoomEase else 0f)
-                val gutterAO = if (item.deltaFromFocus == 0) (1f - item.gfEase) * 0.40f * (1f - zoomEase) else 0f
+                val gutterAO = if (item.deltaFromFocus == 0) (1f - item.gfEase) * 0.18f * (1f - zoomEase) else 0f
                 drawStudioMesh(
                     meshDraw = { centeredQuad.draw() },
                     frontTex = tex,
@@ -1248,7 +1248,7 @@ class Paper3DTextureView(
                 frontUvRect = FULL_UV,
                 backUvRect = FULL_UV,
                 materialType = 0,
-                gutterStrength = 0.34f * (1f - zoomEase),
+                gutterStrength = 0.16f * (1f - zoomEase),
                 cornerRadius = cornerR,
                 leftRound = 1.0f,
                 selectedBorder = 0f,
@@ -1282,13 +1282,13 @@ class Paper3DTextureView(
             } else {
                 Math3D.smoothStep(0.35f, 1.0f, s) * 0.80f
             }
-            // Dynamic valley crease AO along each spread's moving spine, deepening naturally as the fold closes
+            // Subtle, airy valley crease AO along each spread's moving spine, deepening gently during a fold
             val elevRad = Math.toRadians(panel.elevationDeg.coerceIn(0f, 90f).toDouble())
             val foldBoost = sin(elevRad).toFloat().coerceIn(0f, 1f)
             val gutterAo = if (panel.isTurningPanel) {
-                0.42f + 0.24f * foldBoost
+                0.18f + 0.14f * foldBoost
             } else {
-                Math3D.lerp(0.42f, 0.22f, (s / 2.0f).coerceIn(0f, 1f))
+                Math3D.lerp(0.18f, 0.08f, (s / 2.0f).coerceIn(0f, 1f))
             }
 
             Matrix.setIdentityM(modelMatrix, 0)

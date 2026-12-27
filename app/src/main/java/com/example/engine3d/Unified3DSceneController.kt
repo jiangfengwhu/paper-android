@@ -67,8 +67,8 @@ class Unified3DSceneController(
         private set
     var safeBottomRatio: Float = 0.14f
         private set
-    val fovYDeg: Float = 38f
-    val baseCameraZ: Float = 8.2f
+    val fovYDeg: Float = 18f
+    val baseCameraZ: Float = 17.8f
 
     // Reusable matrices (GL thread)
     val projMatrix = FloatArray(16)
@@ -821,11 +821,14 @@ class Unified3DSceneController(
         val sgn = if (d >= 0f) 1f else -1f
         val a = abs(d)
         if (a <= 1f) {
+            // Strictly monotonic ease-out in X (derivative 1 + k*(1 - 2a) > 0 for all a in [0, 1]):
+            // separates V[baseIdx] & V[nextIdx] cleanly at midpoint without EVER overshooting dx0
+            // or colliding with already-turned wing layers!
+            val gx = a + FAN_SPINE_MID_EASE_K * a * (1f - a)
             val s = Math3D.smoothStep(0f, 1f, a)
             val arc = kotlin.math.sin(a * PI.toFloat()).coerceIn(0f, 1f)
-            val midBulgeX = leafW * FAN_SPINE_MID_BULGE_X_RATIO
             val midRecessZ = leafW * FAN_SPINE_MID_RECESS_Z_RATIO
-            val ox = sgn * (dx0 * s + midBulgeX * arc)
+            val ox = sgn * (dx0 * gx)
             val oz = -(dz0 * s + midRecessZ * arc)
             return ox to oz
         }
@@ -1890,12 +1893,12 @@ class Unified3DSceneController(
         const val FAN_ACTIVE_HALF_V_DEG: Float = 7.8f
         const val FAN_WING_MIN_OUTWARD_YAW_DEG: Float = 4.5f
         const val FAN_WING_MAX_OUTWARD_YAW_DEG: Float = 11.5f
-        const val FAN_WING_STEP_LANDSCAPE_RATIO: Float = 0.145f
-        const val FAN_WING_STEP_PORTRAIT_RATIO: Float = 0.118f
-        const val FAN_OUTER_WING_STEP_X_MULT: Float = 1.24f
+        const val FAN_WING_STEP_LANDSCAPE_RATIO: Float = 0.172f
+        const val FAN_WING_STEP_PORTRAIT_RATIO: Float = 0.140f
+        const val FAN_OUTER_WING_STEP_X_MULT: Float = 1.14f
         const val FAN_WING_STEP_Z_RATIO: Float = 0.145f
-        const val FAN_WING_SCALE_DECAY: Float = 0.012f
-        const val FAN_SPINE_MID_BULGE_X_RATIO: Float = 0.075f
-        const val FAN_SPINE_MID_RECESS_Z_RATIO: Float = 0.20f
+        const val FAN_WING_SCALE_DECAY: Float = 0.010f
+        const val FAN_SPINE_MID_EASE_K: Float = 0.68f
+        const val FAN_SPINE_MID_RECESS_Z_RATIO: Float = 0.14f
     }
 }
