@@ -28,6 +28,21 @@ private fun getStudioDataStore(context: Context): DataStore<Preferences> {
     }
 }
 
+const val CUSTOM_PALETTE_SLOTS_PER_PAGE = 8
+
+internal val DEFAULT_FAVORITE_COLORS: List<Long> = listOf(
+    0xFFC85D3EL,
+    0xFF5E7A67L,
+    0xFF3E5C76L,
+    0xFFE6A74FL,
+    0xFF2C2A29L
+)
+
+internal fun defaultCustomPalettePages(colors: List<Long>): List<List<Long>> {
+    if (colors.isEmpty()) return listOf(emptyList())
+    return colors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+}
+
 data class StudioSettings(
     val palmRejectionEnabled: Boolean = false,
     val rewindGestureEnabled: Boolean = true,
@@ -35,13 +50,8 @@ data class StudioSettings(
     val defaultPaperGrain: Boolean = true,
     val stylusBarrelEraser: Boolean = true,
     val stylusPreset: StylusPreset = StylusPreset.STANDARD,
-    val favoriteColors: List<Long> = listOf(
-        0xFFC85D3EL,
-        0xFF5E7A67L,
-        0xFF3E5C76L,
-        0xFFE6A74FL,
-        0xFF2C2A29L
-    ),
+    val favoriteColors: List<Long> = DEFAULT_FAVORITE_COLORS,
+    val customPalettePages: List<List<Long>> = defaultCustomPalettePages(favoriteColors),
     val webDavUrl: String = "",
     val webDavUser: String = "",
     val webDavPass: String = "",
@@ -66,6 +76,7 @@ class PreferencesRepository(
         val BARREL_ERASER = booleanPreferencesKey("barrel_eraser")
         val STYLUS_PRESET = stringPreferencesKey("stylus_preset")
         val FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
+        val CUSTOM_PALETTE_PAGES = stringPreferencesKey("custom_palette_pages_v1")
         val WEBDAV_URL = stringPreferencesKey("webdav_url")
         val WEBDAV_USER = stringPreferencesKey("webdav_user")
         val LEGACY_WEBDAV_PASS = stringPreferencesKey("webdav_pass")
@@ -78,6 +89,47 @@ class PreferencesRepository(
         val SHOWCASE_SEEDED = booleanPreferencesKey("showcase_journal_seeded_v1")
     }
 
+    private fun decodeCustomPalettePages(raw: String): List<List<Long>> {
+        val pages = raw.split(";").map { pageRaw ->
+            if (pageRaw.isBlank()) {
+                emptyList()
+            } else {
+                pageRaw.split(",")
+                    .mapNotNull { it.trim().toLongOrNull(16) }
+                    .take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+            }
+        }
+        return pages.ifEmpty { listOf(emptyList()) }
+    }
+
+    private fun encodeCustomPalettePages(pages: List<List<Long>>): String {
+        val normalized = pages.ifEmpty { listOf(emptyList()) }
+        return normalized.joinToString(";") { page ->
+            page.take(CUSTOM_PALETTE_SLOTS_PER_PAGE).joinToString(",") { it.toString(16) }
+        }
+    }
+
+    private fun resolveCustomPalettePages(prefs: Preferences): List<List<Long>> {
+        val multiPageRaw = prefs[Keys.CUSTOM_PALETTE_PAGES]
+        if (multiPageRaw != null) {
+            return decodeCustomPalettePages(multiPageRaw)
+        }
+        val legacyRaw = prefs[Keys.FAVORITE_COLORS]
+        if (legacyRaw != null) {
+            val legacyColors = legacyRaw
+                .split(",")
+                .mapNotNull { it.trim().toLongOrNull(16) }
+            return if (legacyColors.isEmpty()) listOf(emptyList()) else legacyColors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+        }
+        return defaultCustomPalettePages(DEFAULT_FAVORITE_COLORS)
+    }
+
+    private fun writeCustomPalettePages(prefs: androidx.datastore.preferences.core.MutablePreferences, pages: List<List<Long>>) {
+        val normalized = pages.ifEmpty { listOf(emptyList()) }
+        prefs[Keys.CUSTOM_PALETTE_PAGES] = encodeCustomPalettePages(normalized)
+        prefs[Keys.FAVORITE_COLORS] = normalized.flatten().joinToString(",") { it.toString(16) }
+    }
+
     val settingsFlow: Flow<StudioSettings> = combine(
         dataStore.data,
         credentialStore.passwordVersion
@@ -87,12 +139,8 @@ class PreferencesRepository(
             migrateLegacyWebDavPassword(legacyPass)
         }
 
-        val favRaw = prefs[Keys.FAVORITE_COLORS]
-        val favs = favRaw
-            ?.split(",")
-            ?.mapNotNull { it.trim().toLongOrNull(16) }
-            ?.takeIf { it.isNotEmpty() }
-            ?: StudioSettings().favoriteColors
+        val customPages = resolveCustomPalettePages(prefs)
+        val favs = customPages.flatten()
 
         val preset = prefs[Keys.STYLUS_PRESET]?.let { name ->
             StylusPreset.entries.firstOrNull { it.name == name }
@@ -106,6 +154,7 @@ class PreferencesRepository(
             stylusBarrelEraser = prefs[Keys.BARREL_ERASER] ?: true,
             stylusPreset = preset,
             favoriteColors = favs,
+            customPalettePages = customPages,
             webDavUrl = prefs[Keys.WEBDAV_URL] ?: "",
             webDavUser = prefs[Keys.WEBDAV_USER] ?: "",
             webDavPass = credentialStore.readPassword(),
@@ -168,23 +217,109 @@ class PreferencesRepository(
 
     suspend fun addFavoriteColor(argb: Long) {
         dataStore.edit { prefs ->
-            val current = prefs[Keys.FAVORITE_COLORS]
-                ?.split(",")
-                ?.mapNotNull { it.trim().toLongOrNull(16) }
-                ?: StudioSettings().favoriteColors
-            val updated = (listOf(argb) + current.filterNot { it == argb }).take(14)
-            prefs[Keys.FAVORITE_COLORS] = updated.joinToString(",") { it.toString(16) }
+            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            if (pages.any { argb in it }) {
+                writeCustomPalettePages(prefs, pages)
+                return@edit
+            }
+            val targetPageIdx = pages.indexOfFirst { it.size < CUSTOM_PALETTE_SLOTS_PER_PAGE }
+            if (targetPageIdx >= 0) {
+                pages[targetPageIdx].add(argb)
+            } else {
+                pages.add(mutableListOf(argb))
+            }
+            writeCustomPalettePages(prefs, pages)
         }
+    }
+
+    suspend fun addColorToCustomPalettePage(pageIndex: Int, argb: Long) {
+        dataStore.edit { prefs ->
+            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            val safePageIdx = pageIndex.coerceIn(0, pages.lastIndex)
+            val targetPage = pages[safePageIdx]
+            if (argb in targetPage) {
+                writeCustomPalettePages(prefs, pages)
+                return@edit
+            }
+            if (targetPage.size < CUSTOM_PALETTE_SLOTS_PER_PAGE) {
+                targetPage.add(argb)
+            } else {
+                pages.add(mutableListOf(argb))
+            }
+            writeCustomPalettePages(prefs, pages)
+        }
+    }
+
+    suspend fun replaceCustomPaletteColor(pageIndex: Int, slotIndex: Int, argb: Long) {
+        dataStore.edit { prefs ->
+            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            if (pageIndex !in pages.indices) return@edit
+            val targetPage = pages[pageIndex]
+            if (slotIndex !in targetPage.indices) return@edit
+            targetPage[slotIndex] = argb
+            writeCustomPalettePages(prefs, pages)
+        }
+    }
+
+    suspend fun removeCustomPaletteColor(pageIndex: Int, slotIndex: Int) {
+        dataStore.edit { prefs ->
+            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            if (pageIndex !in pages.indices) return@edit
+            val targetPage = pages[pageIndex]
+            if (slotIndex !in targetPage.indices) return@edit
+            targetPage.removeAt(slotIndex)
+            writeCustomPalettePages(prefs, pages)
+        }
+    }
+
+    suspend fun createCustomPalettePage(): Int {
+        var newIndex = 0
+        dataStore.edit { prefs ->
+            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            pages.add(mutableListOf())
+            newIndex = pages.lastIndex
+            writeCustomPalettePages(prefs, pages)
+        }
+        return newIndex
+    }
+
+    suspend fun deleteCustomPalettePage(pageIndex: Int): Int {
+        var remainingCount = 1
+        dataStore.edit { prefs ->
+            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            if (pageIndex in pages.indices) {
+                if (pages.size > 1) {
+                    pages.removeAt(pageIndex)
+                } else {
+                    pages[0].clear()
+                }
+            }
+            remainingCount = pages.size.coerceAtLeast(1)
+            writeCustomPalettePages(prefs, pages)
+        }
+        return remainingCount
     }
 
     suspend fun removeFavoriteColor(argb: Long) {
         dataStore.edit { prefs ->
-            val current = prefs[Keys.FAVORITE_COLORS]
-                ?.split(",")
-                ?.mapNotNull { it.trim().toLongOrNull(16) }
-                ?: StudioSettings().favoriteColors
-            val updated = current.filterNot { it == argb }
-            prefs[Keys.FAVORITE_COLORS] = updated.joinToString(",") { it.toString(16) }
+            val pages = resolveCustomPalettePages(prefs).map { page ->
+                page.filterNot { it == argb }
+            }
+            writeCustomPalettePages(prefs, pages)
+        }
+    }
+
+    internal suspend fun writeLegacyFavoriteColorsForTest(raw: String) {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.CUSTOM_PALETTE_PAGES)
+            prefs[Keys.FAVORITE_COLORS] = raw
+        }
+    }
+
+    internal suspend fun clearFavoriteColorsForTest() {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.CUSTOM_PALETTE_PAGES)
+            prefs.remove(Keys.FAVORITE_COLORS)
         }
     }
 

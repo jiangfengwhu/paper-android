@@ -15,13 +15,16 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,6 +38,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,7 +72,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,6 +102,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
+import com.example.data.local.CUSTOM_PALETTE_SLOTS_PER_PAGE
 import com.example.data.model.BrushTool
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PageTintCatalog
@@ -102,9 +111,56 @@ import com.example.data.model.PaperTemplate
 import com.example.engine.PaperRenderer
 import com.example.ui.CanvasToolState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 private enum class TrayDrawer {
     NONE, COLOR, PHOTO, TEMPLATE
+}
+
+internal data class PaletteDrawerPage(
+    val id: String,
+    val title: String,
+    val colors: List<Long>,
+    val isCustom: Boolean,
+    val customPageIndex: Int = -1
+)
+
+private data class EditingCustomSwatch(
+    val customPageIndex: Int,
+    val slotIndex: Int,
+    val existingArgb: Long,
+    val pageTitle: String
+)
+
+internal fun buildPaletteDrawerPages(
+    favoriteColors: List<Long>,
+    customPalettePages: List<List<Long>>?
+): List<PaletteDrawerPage> {
+    val curated = PaletteCatalog.curatedGroups.map { group ->
+        PaletteDrawerPage(
+            id = "curated_${group.id}",
+            title = group.name,
+            colors = group.colors,
+            isCustom = false
+        )
+    }
+    val resolvedCustomPages = when {
+        customPalettePages != null -> customPalettePages.ifEmpty { listOf(emptyList()) }
+        favoriteColors.isEmpty() -> listOf(emptyList())
+        else -> favoriteColors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+    }
+    val custom = resolvedCustomPages.mapIndexed { idx, colors ->
+        val title = if (resolvedCustomPages.size == 1) "自定义色卡" else "自定义色卡 ${idx + 1}"
+        PaletteDrawerPage(
+            id = "custom_$idx",
+            title = title,
+            colors = colors,
+            isCustom = true,
+            customPageIndex = idx
+        )
+    }
+    return curated + custom
 }
 
 private val TrayDarkTop = Color(0xFF26262B)
@@ -126,6 +182,7 @@ private val TemplatePlusBlue = Color(0xFF2F80ED)
  *   2. Photo & Canvas Studio Strip (Photo Picker, Text Note, Export, Palm Rejection, Spread, Page Flip, Clear)
  *   3. Paper Template Strip (Blue + for rainbow page tints & grain, plus 6 visual paper cards with #34C759 green check badge)
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PhysicalToolTray(
     toolState: CanvasToolState,
@@ -144,6 +201,12 @@ fun PhysicalToolTray(
     onOpenColorMixer: () -> Unit,
     onCloseColorMixer: () -> Unit = {},
     onSaveFavoriteColor: (Long) -> Unit = {},
+    customPalettePages: List<List<Long>>? = null,
+    onAddColorToCustomPalettePage: (Int, Long) -> Unit = { _, argb -> onSaveFavoriteColor(argb) },
+    onReplaceCustomPaletteColor: (Int, Int, Long) -> Unit = { _, _, _ -> },
+    onRemoveCustomPaletteColor: (Int, Int) -> Unit = { _, _ -> },
+    onCreateCustomPalettePage: () -> Unit = {},
+    onDeleteCustomPalettePage: (Int) -> Unit = {},
     onSetTrayExpanded: (Boolean) -> Unit,
     onPickPhoto: () -> Unit,
     hasPhotos: Boolean = false,
@@ -166,6 +229,7 @@ fun PhysicalToolTray(
     var showPaletteGroups by remember { mutableStateOf(false) }
     var showTintSubRow by remember { mutableStateOf(false) }
     var showClearCanvasConfirmDialog by remember { mutableStateOf(false) }
+    var editingCustomSwatch by remember { mutableStateOf<EditingCustomSwatch?>(null) }
     var whisperLabel by remember { mutableStateOf<String?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val animatedDragOffsetY by animateFloatAsState(
@@ -204,11 +268,44 @@ fun PhysicalToolTray(
         }
     }
 
-    val paletteNames = PaletteCatalog.curatedGroups.map { it.name } + "收藏"
-    val activeSwatches: List<Long> = if (toolState.activePaletteIndex < PaletteCatalog.curatedGroups.size) {
-        PaletteCatalog.curatedGroups[toolState.activePaletteIndex].colors
-    } else {
-        favoriteColors
+    val palettePages = remember(favoriteColors, customPalettePages) {
+        buildPaletteDrawerPages(favoriteColors, customPalettePages)
+    }
+    val safePaletteIndex = toolState.activePaletteIndex.coerceIn(0, palettePages.lastIndex)
+    val pagerCoroutineScope = rememberCoroutineScope()
+    val palettePagerState = rememberPagerState(
+        initialPage = safePaletteIndex,
+        pageCount = { palettePages.size }
+    )
+    val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
+
+    // Bidirectional sync: ViewModel/state activePaletteIndex -> HorizontalPager (with bounds safety)
+    LaunchedEffect(palettePages.size, toolState.activePaletteIndex, isColorDrawerActive, toolState.showColorMixer) {
+        val clamped = toolState.activePaletteIndex.coerceIn(0, palettePages.lastIndex)
+        if (clamped != toolState.activePaletteIndex) {
+            onSelectPaletteIndex(clamped)
+        }
+        if (palettePagerState.currentPage != clamped) {
+            if (isColorDrawerActive && !toolState.showColorMixer) {
+                palettePagerState.animateScrollToPage(clamped)
+            } else {
+                palettePagerState.scrollToPage(clamped)
+            }
+        }
+    }
+
+    // Bidirectional sync: HorizontalPager user swipe -> activePaletteIndex
+    val latestActivePaletteIndex by rememberUpdatedState(toolState.activePaletteIndex)
+    val latestOnSelectPaletteIndex by rememberUpdatedState(onSelectPaletteIndex)
+    LaunchedEffect(palettePagerState, palettePages.size) {
+        snapshotFlow { palettePagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { settled ->
+                val clamped = settled.coerceIn(0, palettePages.lastIndex)
+                if (clamped != latestActivePaletteIndex) {
+                    latestOnSelectPaletteIndex(clamped)
+                }
+            }
     }
 
     Box(
@@ -297,7 +394,6 @@ fun PhysicalToolTray(
                 }
 
                 // DRAWER 1: 1:1 Color Swatch Bar & Inline Physical Color Mixer (00:31–00:37)
-                val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
                 AnimatedVisibility(
                     visible = isColorDrawerActive,
                     enter = fadeIn(tween(150)) + expandVertically(
@@ -315,9 +411,9 @@ fun PhysicalToolTray(
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
-                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         AnimatedContent(
                             targetState = toolState.showColorMixer,
@@ -336,41 +432,94 @@ fun PhysicalToolTray(
                                     onClose = { onCloseColorMixer() }
                                 )
                             } else {
+                                val displayedPageIndex = palettePagerState.currentPage.coerceIn(0, palettePages.lastIndex)
+                                val displayedPage = palettePages[displayedPageIndex]
+                                val customPagesCount = palettePages.count { it.isCustom }
+
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    // Optional palette group selector revealed when tapping right ••• button
+                                    // Auxiliary quick-jump & custom palette page management row revealed by right ••• button
                                     AnimatedVisibility(visible = showPaletteGroups) {
                                         Row(
                                             modifier = Modifier
                                                 .widthIn(max = 760.dp)
                                                 .fillMaxWidth()
                                                 .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            paletteNames.forEachIndexed { idx, name ->
-                                                val selected = toolState.activePaletteIndex == idx
+                                            palettePages.forEachIndexed { idx, page ->
+                                                val selected = displayedPageIndex == idx
                                                 Box(
                                                     modifier = Modifier
                                                         .clip(RoundedCornerShape(12.dp))
                                                         .background(if (selected) Color.White else Color(0xFF3A3A40))
-                                                        .clickable { onSelectPaletteIndex(idx) }
+                                                        .clickable {
+                                                            onSelectPaletteIndex(idx)
+                                                            pagerCoroutineScope.launch {
+                                                                palettePagerState.animateScrollToPage(idx)
+                                                            }
+                                                        }
+                                                        .testTag("palette_group_pill_$idx")
                                                         .padding(horizontal = 11.dp, vertical = 5.dp)
                                                 ) {
                                                     Text(
-                                                        text = name,
+                                                        text = page.title,
                                                         fontSize = 11.sp,
                                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                                         color = if (selected) Color(0xFF1D1D20) else Color.White.copy(alpha = 0.85f)
                                                     )
                                                 }
                                             }
+                                            // Create new custom palette page
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(TemplatePlusBlue.copy(alpha = 0.24f))
+                                                    .border(0.8.dp, TemplatePlusBlue.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                                    .clickable {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onCreateCustomPalettePage()
+                                                    }
+                                                    .testTag("palette_add_custom_page_button")
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                            ) {
+                                                Text(
+                                                    text = "+ 新建色卡",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = Color(0xFF9AC5FF)
+                                                )
+                                            }
+                                            // Delete or clear active custom palette page
+                                            if (displayedPage.isCustom && (customPagesCount > 1 || displayedPage.colors.isNotEmpty())) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(Color(0x33D9534F))
+                                                        .border(0.8.dp, Color(0x99D9534F), RoundedCornerShape(12.dp))
+                                                        .clickable {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            onDeleteCustomPalettePage(displayedPage.customPageIndex)
+                                                        }
+                                                        .testTag("palette_delete_custom_page_button")
+                                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (customPagesCount > 1) "删除当前页" else "清空当前页",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = Color(0xFFFFA5A2)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
-                                    // Exact Video Color Strip: [+]  o o o o o o o  [Eyedropper] [•••]
+                                    // 1:1 Paper Color Strip: [+]  <HorizontalPager of 8 swatches>  [Eyedropper] [•••]
                                     Row(
                                         modifier = Modifier
                                             .widthIn(max = 760.dp)
@@ -384,11 +533,13 @@ fun PhysicalToolTray(
                                                 openDrawer = TrayDrawer.COLOR
                                                 onOpenColorMixer()
                                             },
-                                            modifier = Modifier.testTag("open_physical_mixer_button")
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .testTag("open_physical_mixer_button")
                                         ) {
                                             Box(
                                                 modifier = Modifier
-                                                    .size(32.dp)
+                                                    .size(30.dp)
                                                     .clip(CircleShape)
                                                     .background(Color(0xFF3B3B42))
                                                     .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
@@ -403,59 +554,183 @@ fun PhysicalToolTray(
                                             }
                                         }
 
-                                        // Center horizontal row of crisp circular swatches (active swatch has crisp white outer ring!)
-                                        Row(
+                                        // Center HorizontalPager: 1:1 snap-to-page palette swiping without inner horizontalScroll conflict
+                                        HorizontalPager(
+                                            state = palettePagerState,
+                                            beyondViewportPageCount = 1,
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .horizontalScroll(rememberScrollState())
-                                                .padding(horizontal = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            activeSwatches.forEach { argb ->
-                                                val isSelected = argb == toolState.activeColorArgb
-                                                val lift by animateDpAsState(
-                                                    targetValue = if (isSelected) (-2).dp else 0.dp,
-                                                    animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
-                                                    label = "swatchLift"
-                                                )
-                                                val swatchScale by animateFloatAsState(
-                                                    targetValue = if (isSelected) 1.10f else 1.0f,
-                                                    animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
-                                                    label = "swatchScale"
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .minimumInteractiveComponentSize()
-                                                        .offset(y = lift)
-                                                        .graphicsLayer {
-                                                            scaleX = swatchScale
-                                                            scaleY = swatchScale
+                                                .height(42.dp)
+                                                .testTag("palette_horizontal_pager")
+                                        ) { pageIdx ->
+                                            val page = palettePages[pageIdx]
+                                            BoxWithConstraints(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(horizontal = 2.dp)
+                                                    .testTag("palette_page_$pageIdx"),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                val swatchSize = when {
+                                                    maxWidth < 236.dp -> 24.dp
+                                                    maxWidth < 276.dp -> 27.dp
+                                                    else -> 32.dp
+                                                }
+                                                if (page.isCustom && page.colors.isEmpty()) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 4.dp)
+                                                            .testTag("custom_palette_empty_state"),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "点击调色或收藏，将专属色彩保存到自定义色卡",
+                                                            fontSize = 11.sp,
+                                                            color = Color.White.copy(alpha = 0.68f),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                                .background(Color(0xFF3A3A42))
+                                                                .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
+                                                                .clickable {
+                                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                    onAddColorToCustomPalettePage(
+                                                                        page.customPageIndex,
+                                                                        toolState.activeColorArgb
+                                                                    )
+                                                                }
+                                                                .testTag("custom_palette_add_current_color_button")
+                                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(10.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(activeColor)
+                                                                    .border(0.8.dp, Color.White.copy(alpha = 0.8f), CircleShape)
+                                                            )
+                                                            Text(
+                                                                text = "存入",
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = Color.White
+                                                            )
                                                         }
-                                                        .size(34.dp)
-                                                        .clip(CircleShape)
-                                                        .then(
-                                                            if (isSelected) {
-                                                                Modifier
-                                                                    .border(2.2.dp, Color.White, CircleShape)
-                                                                    .padding(3.5.dp)
+                                                    }
+                                                } else {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.SpaceEvenly
+                                                    ) {
+                                                        page.colors.forEachIndexed { slotIdx, argb ->
+                                                            val isSelected = argb == toolState.activeColorArgb
+                                                            val lift by animateDpAsState(
+                                                                targetValue = if (isSelected) (-2).dp else 0.dp,
+                                                                animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                                                label = "swatchLift"
+                                                            )
+                                                            val swatchScale by animateFloatAsState(
+                                                                targetValue = if (isSelected) 1.10f else 1.0f,
+                                                                animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                                                label = "swatchScale"
+                                                            )
+                                                            val swatchTag = if (page.isCustom) {
+                                                                "custom_palette_swatch_${page.customPageIndex}_$slotIdx"
                                                             } else {
-                                                                Modifier.padding(2.dp)
+                                                                "palette_swatch_${pageIdx}_$slotIdx"
                                                             }
-                                                        )
-                                                        .clip(CircleShape)
-                                                        .background(Color(argb))
-                                                        .border(
-                                                            width = 0.9.dp,
-                                                            color = Color.White.copy(alpha = if (isSelected) 0.28f else 0.18f),
-                                                            shape = CircleShape
-                                                        )
-                                                        .clickable {
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            onSelectColor(argb)
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .offset(y = lift)
+                                                                    .graphicsLayer {
+                                                                        scaleX = swatchScale
+                                                                        scaleY = swatchScale
+                                                                    }
+                                                                    .size(swatchSize)
+                                                                    .clip(CircleShape)
+                                                                    .then(
+                                                                        if (isSelected) {
+                                                                            Modifier
+                                                                                .border(2.dp, Color.White, CircleShape)
+                                                                                .padding(3.dp)
+                                                                        } else {
+                                                                            Modifier.padding(1.5.dp)
+                                                                        }
+                                                                    )
+                                                                    .clip(CircleShape)
+                                                                    .background(Color(argb))
+                                                                    .border(
+                                                                        width = 0.9.dp,
+                                                                        color = Color.White.copy(alpha = if (isSelected) 0.28f else 0.18f),
+                                                                        shape = CircleShape
+                                                                    )
+                                                                    .combinedClickable(
+                                                                        onClick = {
+                                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                            onSelectColor(argb)
+                                                                        },
+                                                                        onLongClick = if (page.isCustom) {
+                                                                            {
+                                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                                editingCustomSwatch = EditingCustomSwatch(
+                                                                                    customPageIndex = page.customPageIndex,
+                                                                                    slotIndex = slotIdx,
+                                                                                    existingArgb = argb,
+                                                                                    pageTitle = page.title
+                                                                                )
+                                                                            }
+                                                                        } else {
+                                                                            null
+                                                                        }
+                                                                    )
+                                                                    .testTag(swatchTag)
+                                                                    .semantics {
+                                                                        contentDescription = if (page.isCustom) {
+                                                                            "选择或长按编辑自定义颜色"
+                                                                        } else {
+                                                                            "选择颜色"
+                                                                        }
+                                                                    }
+                                                            )
                                                         }
-                                                        .semantics { contentDescription = "选择颜色" }
-                                                )
+
+                                                        // Empty quick-add slot on custom palette pages with < 8 colors
+                                                        if (page.isCustom && page.colors.size < CUSTOM_PALETTE_SLOTS_PER_PAGE) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(swatchSize)
+                                                                    .clip(CircleShape)
+                                                                    .background(Color(0xFF33333A))
+                                                                    .border(1.dp, Color.White.copy(alpha = 0.32f), CircleShape)
+                                                                    .clickable {
+                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                        onAddColorToCustomPalettePage(
+                                                                            page.customPageIndex,
+                                                                            toolState.activeColorArgb
+                                                                        )
+                                                                    }
+                                                                    .testTag("custom_palette_empty_slot_${page.customPageIndex}"),
+                                                                contentAlignment = Alignment.Center
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.Add,
+                                                                    contentDescription = "存入当前颜色到自定义色卡",
+                                                                    tint = Color.White.copy(alpha = 0.85f),
+                                                                    modifier = Modifier.size(15.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -466,25 +741,94 @@ fun PhysicalToolTray(
                                                     openDrawer = TrayDrawer.NONE
                                                     onToggleEyedropper()
                                                 },
-                                                modifier = Modifier.testTag("canvas_eyedropper_button")
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .testTag("canvas_eyedropper_button")
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.Colorize,
                                                     contentDescription = "画布吸管取色",
                                                     tint = if (isEyedropperActive) TemplatePlusBlue else Color.White.copy(alpha = 0.85f),
-                                                    modifier = Modifier.size(19.dp)
+                                                    modifier = Modifier.size(18.dp)
                                                 )
                                             }
                                             IconButton(
                                                 onClick = { showPaletteGroups = !showPaletteGroups },
-                                                modifier = Modifier.testTag("palette_groups_more_button")
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .testTag("palette_groups_more_button")
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.MoreHoriz,
-                                                    contentDescription = "切换色卡主题分组",
+                                                    contentDescription = "管理色卡与自定义色卡页",
                                                     tint = if (showPaletteGroups) Color.White else Color.White.copy(alpha = 0.78f),
-                                                    modifier = Modifier.size(21.dp)
+                                                    modifier = Modifier.size(20.dp)
                                                 )
+                                            }
+                                        }
+                                    }
+
+                                    // Minimalist page indicator dots + compact current palette micro-badge
+                                    Row(
+                                        modifier = Modifier
+                                            .widthIn(max = 760.dp)
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp)
+                                            .testTag("palette_page_indicator_row"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Text(
+                                            text = displayedPage.title,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color.White.copy(alpha = 0.66f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .padding(end = 8.dp)
+                                                .testTag("palette_active_name_badge")
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.testTag("palette_page_dots")
+                                        ) {
+                                            palettePages.forEachIndexed { idx, page ->
+                                                val isActivePage = idx == displayedPageIndex
+                                                val dotWidth by animateDpAsState(
+                                                    targetValue = if (isActivePage) 12.dp else 5.dp,
+                                                    animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                                                    label = "paletteDotWidth"
+                                                )
+                                                val dotColor = when {
+                                                    isActivePage && page.isCustom -> Color(0xFF7CB4FF)
+                                                    isActivePage -> Color.White
+                                                    page.isCustom -> Color(0xFF7CB4FF).copy(alpha = 0.42f)
+                                                    else -> Color.White.copy(alpha = 0.30f)
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .clickable {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            onSelectPaletteIndex(idx)
+                                                            pagerCoroutineScope.launch {
+                                                                palettePagerState.animateScrollToPage(idx)
+                                                            }
+                                                        }
+                                                        .testTag("palette_page_dot_$idx")
+                                                        .padding(vertical = 3.dp, horizontal = 1.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(dotWidth)
+                                                            .height(5.dp)
+                                                            .clip(CircleShape)
+                                                            .background(dotColor)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1143,6 +1487,64 @@ fun PhysicalToolTray(
                 }
             }
         }
+    }
+
+    val customSwatchTarget = editingCustomSwatch
+    if (customSwatchTarget != null) {
+        AlertDialog(
+            onDismissRequest = { editingCustomSwatch = null },
+            modifier = Modifier.testTag("custom_swatch_action_dialog"),
+            title = { Text("编辑${customSwatchTarget.pageTitle}色球") },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(customSwatchTarget.existingArgb))
+                            .border(1.dp, Color.Gray.copy(alpha = 0.4f), CircleShape)
+                    )
+                    Text(
+                        text = "可将此槽位覆盖为当前画笔颜色，或从自定义色卡中移除。",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            editingCustomSwatch = null
+                            onRemoveCustomPaletteColor(
+                                customSwatchTarget.customPageIndex,
+                                customSwatchTarget.slotIndex
+                            )
+                        },
+                        modifier = Modifier.testTag("custom_swatch_delete_button")
+                    ) { Text("移除此颜色", color = MaterialTheme.colorScheme.error) }
+                    TextButton(
+                        onClick = {
+                            editingCustomSwatch = null
+                            onReplaceCustomPaletteColor(
+                                customSwatchTarget.customPageIndex,
+                                customSwatchTarget.slotIndex,
+                                toolState.activeColorArgb
+                            )
+                        },
+                        modifier = Modifier.testTag("custom_swatch_replace_button")
+                    ) { Text("替换为当前色") }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { editingCustomSwatch = null },
+                    modifier = Modifier.testTag("custom_swatch_cancel_button")
+                ) { Text("取消") }
+            }
+        )
     }
 
     if (showClearCanvasConfirmDialog) {

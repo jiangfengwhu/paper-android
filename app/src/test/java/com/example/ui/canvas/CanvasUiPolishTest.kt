@@ -8,12 +8,16 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
@@ -582,5 +586,185 @@ class CanvasUiPolishTest {
         composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed()
         composeRule.onNodeWithTag("tool_tray_scroll_fade_start").assertDoesNotExist()
         composeRule.onNodeWithTag("tool_tray_scroll_fade_end").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h800dp-xxhdpi")
+    fun paletteDrawer_horizontalPagerSwipeAndPageDotsSyncActivePaletteIndex() {
+        var toolState by mutableStateOf(CanvasToolState(activePaletteIndex = 0))
+        val customPages = listOf(
+            listOf(0xFFE63946L, 0xFF457B9DL),
+            listOf(0xFF2A9D8FL)
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = customPages.flatten(),
+                    customPalettePages = customPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // Open Color Drawer -> HorizontalPager & page indicator dots displayed, 8 swatches visible on 360dp narrow screen
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("palette_horizontal_pager").assertIsDisplayed()
+        composeRule.onNodeWithTag("palette_page_indicator_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("palette_active_name_badge").assertTextEquals(PaletteCatalog.curatedGroups[0].name)
+        for (slot in 0 until 8) {
+            composeRule.onNodeWithTag("palette_swatch_0_$slot").assertIsDisplayed()
+        }
+
+        // Swipe left across HorizontalPager -> snaps to page 1 and updates activePaletteIndex
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeLeft()
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, toolState.activePaletteIndex)
+        composeRule.onNodeWithTag("palette_active_name_badge").assertTextEquals(PaletteCatalog.curatedGroups[1].name)
+
+        // Swipe right back to page 0
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        assertEquals(0, toolState.activePaletteIndex)
+
+        // Click page indicator dot for custom page 1 (index 6) and custom page 2 (index 7)
+        composeRule.onNodeWithTag("palette_page_dot_6").performClick()
+        composeRule.waitForIdle()
+        assertEquals(6, toolState.activePaletteIndex)
+        composeRule.onNodeWithTag("palette_active_name_badge").assertTextEquals("自定义色卡 1")
+
+        composeRule.onNodeWithTag("palette_page_dot_7").performClick()
+        composeRule.waitForIdle()
+        assertEquals(7, toolState.activePaletteIndex)
+        composeRule.onNodeWithTag("palette_active_name_badge").assertTextEquals("自定义色卡 2")
+    }
+
+    @Test
+    fun paletteDrawer_emptyCustomPageRendersGuidanceSafelyAndSupportsSlotAddReplaceRemove() {
+        val activeBrushColor = 0xFF3A86FFL
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = activeBrushColor,
+                activePaletteIndex = 99 // Deliberately out-of-bounds to verify safe clamping
+            )
+        )
+        var customPages by mutableStateOf<List<List<Long>>>(listOf(emptyList()))
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = customPages.flatten(),
+                    customPalettePages = customPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onAddColorToCustomPalettePage = { pageIdx, argb ->
+                        customPages = customPages.mapIndexed { idx, colors ->
+                            if (idx == pageIdx) colors + argb else colors
+                        }
+                    },
+                    onReplaceCustomPaletteColor = { pageIdx, slotIdx, argb ->
+                        customPages = customPages.mapIndexed { idx, colors ->
+                            if (idx == pageIdx) colors.toMutableList().apply { this[slotIdx] = argb } else colors
+                        }
+                    },
+                    onRemoveCustomPaletteColor = { pageIdx, slotIdx ->
+                        customPages = customPages.mapIndexed { idx, colors ->
+                            if (idx == pageIdx) colors.toMutableList().apply { removeAt(slotIdx) } else colors
+                        }
+                    },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // Open Color Drawer -> out-of-bounds index clamped safely to 6 (single custom page titled "自定义色卡")
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(PaletteCatalog.curatedGroups.size, toolState.activePaletteIndex)
+        composeRule.onNodeWithTag("palette_active_name_badge").assertTextEquals("自定义色卡")
+        composeRule.onNodeWithTag("custom_palette_empty_state").assertIsDisplayed()
+
+        // Tap quick-add button on empty custom page -> saves active color
+        composeRule.onNodeWithTag("custom_palette_add_current_color_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(activeBrushColor), customPages[0])
+        composeRule.onNodeWithTag("custom_palette_swatch_0_0").assertIsDisplayed()
+
+        // Change active brush color and tap empty '+' slot -> appends second color
+        val secondColor = 0xFFFF006EL
+        toolState = toolState.copy(activeColorArgb = secondColor)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(activeBrushColor, secondColor), customPages[0])
+
+        // Change active color again, long-press slot 0 -> replace with active color
+        val replacementColor = 0xFF8338ECL
+        toolState = toolState.copy(activeColorArgb = replacementColor)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_palette_swatch_0_0").performTouchInput { longClick() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_swatch_action_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("custom_swatch_replace_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(replacementColor, secondColor), customPages[0])
+
+        // Long-press slot 1 -> remove color
+        composeRule.onNodeWithTag("custom_palette_swatch_0_1").performTouchInput { longClick() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_swatch_delete_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(replacementColor), customPages[0])
     }
 }
