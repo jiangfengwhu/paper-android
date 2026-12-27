@@ -43,6 +43,22 @@ object StrokeRenderer {
     @Volatile
     private var graphiteGrainBitmap: Bitmap? = null
 
+    /**
+     * Thread-safe background pre-warming hook for the procedural graphite paper-tooth grain bitmap.
+     * Reuses the existing synchronized builder while preserving lazy initialization as a fallback.
+     */
+    fun warmUp() {
+        getGraphiteGrainBitmap()
+    }
+
+    internal fun isGraphiteGrainWarmedUpForTest(): Boolean = graphiteGrainBitmap != null
+
+    internal fun resetGraphiteGrainCacheForTest() {
+        synchronized(this) {
+            graphiteGrainBitmap = null
+        }
+    }
+
     private fun getGraphiteGrainBitmap(): Bitmap {
         return graphiteGrainBitmap ?: synchronized(this) {
             graphiteGrainBitmap ?: run {

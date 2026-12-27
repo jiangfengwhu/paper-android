@@ -16,8 +16,44 @@ import kotlin.random.Random
  */
 object PaperRenderer {
 
+    private const val COLOR_PURE_WHITE = 0xFFFCFCFA.toInt()
+    private const val COLOR_CREAM_JOURNAL = 0xFFF7F0E1.toInt()
+    private const val COLOR_DOT_GRID = 0xFFFAF6EE.toInt()
+    private const val COLOR_SQUARE_GRID = 0xFFF9F7F2.toInt()
+    private const val COLOR_RULED_LINES = 0xFFFBF8F1.toInt()
+    private const val COLOR_STORYBOARD = 0xFFF7F4EE.toInt()
+
+    private const val DOT_GRID_LIGHT_COLOR = 0xFFCBC1B3.toInt()
+    private const val DOT_GRID_DARK_COLOR = 0x5FFFFFFF
+    private const val SQUARE_GRID_LIGHT_COLOR = 0xFFE1D9CC.toInt()
+    private const val SQUARE_GRID_DARK_COLOR = 0x41FFFFFF
+    private const val RULED_LINE_LIGHT_COLOR = 0xFFDDD3C5.toInt()
+    private const val RULED_LINE_DARK_COLOR = 0x46FFFFFF
+    private const val RULED_ACCENT_LIGHT_COLOR = 0x5AC85D3E
+    private const val RULED_ACCENT_DARK_COLOR = 0x78FFEBC8
+    private const val STORYBOARD_FRAME_LIGHT_COLOR = 0xFFBFAEA0.toInt()
+    private const val STORYBOARD_FRAME_DARK_COLOR = 0x6EFFFFFF
+    private const val STORYBOARD_CAPTION_LIGHT_COLOR = 0xFFDFD6C8.toInt()
+    private const val STORYBOARD_CAPTION_DARK_COLOR = 0x4BFFFFFF
+
     @Volatile
     private var cachedPaperGrainShader: BitmapShader? = null
+
+    /**
+     * Thread-safe background pre-warming hook for the procedural cotton paper grain shader.
+     * Reuses the existing synchronized builder while preserving lazy initialization as a fallback.
+     */
+    fun warmUp() {
+        getPaperGrainShader()
+    }
+
+    internal fun isPaperGrainWarmedUpForTest(): Boolean = cachedPaperGrainShader != null
+
+    internal fun resetPaperGrainCacheForTest() {
+        synchronized(this) {
+            cachedPaperGrainShader = null
+        }
+    }
 
     private fun getPaperGrainShader(): BitmapShader {
         return cachedPaperGrainShader ?: synchronized(this) {
@@ -54,12 +90,12 @@ object PaperRenderer {
             return customTintArgb.toInt()
         }
         return when (template) {
-            PaperTemplate.PURE_WHITE -> Color.parseColor("#FCFCFA")
-            PaperTemplate.CREAM_JOURNAL -> Color.parseColor("#F7F0E1")
-            PaperTemplate.DOT_GRID -> Color.parseColor("#FAF6EE")
-            PaperTemplate.SQUARE_GRID -> Color.parseColor("#F9F7F2")
-            PaperTemplate.RULED_LINES -> Color.parseColor("#FBF8F1")
-            PaperTemplate.STORYBOARD -> Color.parseColor("#F7F4EE")
+            PaperTemplate.PURE_WHITE -> COLOR_PURE_WHITE
+            PaperTemplate.CREAM_JOURNAL -> COLOR_CREAM_JOURNAL
+            PaperTemplate.DOT_GRID -> COLOR_DOT_GRID
+            PaperTemplate.SQUARE_GRID -> COLOR_SQUARE_GRID
+            PaperTemplate.RULED_LINES -> COLOR_RULED_LINES
+            PaperTemplate.STORYBOARD -> COLOR_STORYBOARD
         }
     }
 
@@ -112,7 +148,7 @@ object PaperRenderer {
         val step = (width / 22f).coerceAtLeast(14f)
         val dotRadius = (width / 560f).coerceIn(1.0f, 3.2f)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (darkBg) Color.argb(95, 255, 255, 255) else Color.parseColor("#CBC1B3")
+            color = if (darkBg) DOT_GRID_DARK_COLOR else DOT_GRID_LIGHT_COLOR
             style = Paint.Style.FILL
         }
         var y = step
@@ -129,7 +165,7 @@ object PaperRenderer {
     private fun drawSquareGrid(canvas: Canvas, width: Float, height: Float, darkBg: Boolean) {
         val step = (width / 22f).coerceAtLeast(16f)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (darkBg) Color.argb(65, 255, 255, 255) else Color.parseColor("#E1D9CC")
+            color = if (darkBg) SQUARE_GRID_DARK_COLOR else SQUARE_GRID_LIGHT_COLOR
             strokeWidth = (width / 900f).coerceIn(0.8f, 2.2f)
             style = Paint.Style.STROKE
         }
@@ -150,11 +186,11 @@ object PaperRenderer {
         val topOffset = height * 0.10f
         val lineSpacing = (height / 26f).coerceAtLeast(20f)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (darkBg) Color.argb(70, 255, 255, 255) else Color.parseColor("#DDD3C5")
+            color = if (darkBg) RULED_LINE_DARK_COLOR else RULED_LINE_LIGHT_COLOR
             strokeWidth = (width / 820f).coerceIn(1.0f, 2.4f)
         }
         val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (darkBg) Color.argb(120, 255, 235, 200) else Color.argb(90, 200, 93, 62)
+            color = if (darkBg) RULED_ACCENT_DARK_COLOR else RULED_ACCENT_LIGHT_COLOR
             strokeWidth = (width / 750f).coerceIn(1.2f, 2.6f)
         }
         canvas.drawLine(marginX, topOffset - lineSpacing * 0.35f, width - marginX, topOffset - lineSpacing * 0.35f, accentPaint)
@@ -167,12 +203,12 @@ object PaperRenderer {
 
     private fun drawStoryboardFrames(canvas: Canvas, width: Float, height: Float, darkBg: Boolean) {
         val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (darkBg) Color.argb(110, 255, 255, 255) else Color.parseColor("#BFAEA0")
+            color = if (darkBg) STORYBOARD_FRAME_DARK_COLOR else STORYBOARD_FRAME_LIGHT_COLOR
             style = Paint.Style.STROKE
             strokeWidth = (width / 480f).coerceIn(1.4f, 3.6f)
         }
         val captionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (darkBg) Color.argb(75, 255, 255, 255) else Color.parseColor("#DFD6C8")
+            color = if (darkBg) STORYBOARD_CAPTION_DARK_COLOR else STORYBOARD_CAPTION_LIGHT_COLOR
             style = Paint.Style.STROKE
             strokeWidth = (width / 820f).coerceIn(1.0f, 2.2f)
         }
@@ -186,14 +222,15 @@ object PaperRenderer {
         val frameH = cellW * 9f / 16f
         val totalCellH = (height - padY * 2f - gapY * (rows - 1)) / rows
         val radius = width * 0.008f
+        val frameRect = RectF()
 
         for (r in 0 until rows) {
             for (c in 0 until cols) {
                 val left = padX + c * (cellW + gapX)
                 val top = padY + r * (totalCellH + gapY)
                 val boxH = frameH.coerceAtMost(totalCellH * 0.68f)
-                val rect = RectF(left, top, left + cellW, top + boxH)
-                canvas.drawRoundRect(rect, radius, radius, framePaint)
+                frameRect.set(left, top, left + cellW, top + boxH)
+                canvas.drawRoundRect(frameRect, radius, radius, framePaint)
 
                 val line1Y = top + boxH + totalCellH * 0.14f
                 val line2Y = top + boxH + totalCellH * 0.25f
