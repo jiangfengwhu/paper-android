@@ -107,6 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.local.PageSearchResult
 import com.example.data.local.StudioSettings
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
@@ -145,8 +146,9 @@ fun PagesOverviewScreen(
     journal: JournalEntity?,
     pages: List<PageEntity>,
     allJournals: List<JournalEntity>,
-    allPages: List<PageEntity>,
     settings: StudioSettings,
+    searchResults: List<PageSearchResult> = emptyList(),
+    onSearchQueryChanged: (String) -> Unit = {},
     openProgress: Float = 1f,
     transparentBackground: Boolean = false,
     parsePageContent: (String) -> PageContent,
@@ -767,7 +769,8 @@ fun PagesOverviewScreen(
     if (showSearchDialog) {
         GlobalSearchDialog(
             journals = allJournals,
-            allPages = allPages,
+            searchResults = searchResults,
+            onSearchQueryChanged = onSearchQueryChanged,
             onDismiss = { showSearchDialog = false },
             onSelectJournal = { jId ->
                 showSearchDialog = false

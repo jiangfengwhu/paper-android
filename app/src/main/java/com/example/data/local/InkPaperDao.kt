@@ -107,8 +107,21 @@ interface InkPaperDao {
     @Query("SELECT journalId, COUNT(*) as pageCount FROM pages GROUP BY journalId")
     fun observeJournalPageCounts(): Flow<List<JournalPageCount>>
 
-    @Query("SELECT * FROM pages ORDER BY updatedAt DESC")
-    fun observeAllPages(): Flow<List<PageEntity>>
+    @Query(
+        """
+        SELECT p.id, p.journalId, p.pageIndex, p.title
+        FROM pages p
+        INNER JOIN journals j ON p.journalId = j.id
+        WHERE j.deletedAt IS NULL
+          AND (
+              INSTR(LOWER(p.title), LOWER(:query)) > 0
+              OR INSTR(LOWER(p.contentJson), LOWER(:query)) > 0
+          )
+        ORDER BY p.updatedAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchActivePages(query: String, limit: Int = 12): List<PageSearchResult>
 
     @Query("DELETE FROM pages")
     suspend fun deleteAllPages()
@@ -120,4 +133,11 @@ interface InkPaperDao {
 data class JournalPageCount(
     val journalId: String,
     val pageCount: Int
+)
+
+data class PageSearchResult(
+    val id: String,
+    val journalId: String,
+    val pageIndex: Int,
+    val title: String
 )

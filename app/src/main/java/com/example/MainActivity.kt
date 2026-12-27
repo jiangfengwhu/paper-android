@@ -132,8 +132,9 @@ private fun InkPaperAppRoot(
     val journals by viewModel.activeJournals.collectAsStateWithLifecycle()
     val trashedJournals by viewModel.trashedJournals.collectAsStateWithLifecycle()
     val journalPageCounts by viewModel.journalPageCounts.collectAsStateWithLifecycle()
-    val allPages by viewModel.allPages.collectAsStateWithLifecycle()
-    val pages by viewModel.activeJournalPages.collectAsStateWithLifecycle()
+    val targetJournalId by viewModel.targetJournalId.collectAsStateWithLifecycle()
+    val targetJournalPages by viewModel.targetJournalPages.collectAsStateWithLifecycle()
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val activePage by viewModel.activePageEntity.collectAsStateWithLifecycle()
     val liveContent by viewModel.livePageContent.collectAsStateWithLifecycle()
     val toolState by viewModel.toolState.collectAsStateWithLifecycle()
@@ -156,7 +157,10 @@ private fun InkPaperAppRoot(
         lateinit var controller: Unified3DSceneController
         controller = Unified3DSceneController(
             onHudSnapshotChanged = { snap ->
-                mainHandler.post { hudSnap = snap }
+                mainHandler.post {
+                    hudSnap = snap
+                    viewModel.setFocusedShelfJournalId(controller.activeJournalId ?: snap.focusedJournalId)
+                }
             },
             onJournalOpened = { journalId ->
                 mainHandler.post { viewModel.openJournalPages(journalId) }
@@ -211,24 +215,29 @@ private fun InkPaperAppRoot(
         ).also { paper3DViewRef = it }
     }
 
-    // Zero-latency page feed: always pass the active OR currently focused shelf journal's pages
-    // into the 3D scene so live two-finger pinch-open from Shelf has pages ready on frame 0!
-    val currentTargetJournalId = (tier as? AppTier.Pages)?.journalId
-        ?: (tier as? AppTier.Canvas)?.journalId
-        ?: sceneController.activeJournalId
-        ?: hudSnap.focusedJournalId
+    // Zero-latency page feed: observe ONLY the active OR currently focused shelf journal's pages
+    // via indexed journalId query so two-finger pinch-open from Shelf has pages ready on frame 0
+    // without loading or filtering unrelated journals.
+    val shelfTargetJournalId = sceneController.activeJournalId ?: hudSnap.focusedJournalId
+    LaunchedEffect(shelfTargetJournalId) {
+        viewModel.setFocusedShelfJournalId(shelfTargetJournalId)
+    }
 
-    val currentTargetPages = remember(allPages, pages, currentTargetJournalId, tier) {
-        if (tier is AppTier.Pages && pages.isNotEmpty() && pages.first().journalId == currentTargetJournalId) {
-            pages
-        } else if (currentTargetJournalId != null) {
-            allPages.filter { it.journalId == currentTargetJournalId }.sortedBy { it.pageIndex }
+    val currentTargetJournalId = targetJournalId
+        ?: (tier as? AppTier.Pages)?.journalId
+        ?: (tier as? AppTier.Canvas)?.journalId
+        ?: shelfTargetJournalId
+
+    val currentTargetPages = remember(targetJournalPages, currentTargetJournalId) {
+        if (currentTargetJournalId != null && targetJournalPages.firstOrNull()?.journalId == currentTargetJournalId) {
+            targetJournalPages
         } else {
             emptyList()
         }
     }
 
-    LaunchedEffect(journals, currentTargetPages, currentTargetJournalId, journalPageCounts) {
+    LaunchedEffect(tier, journals, currentTargetPages, currentTargetJournalId, journalPageCounts) {
+        if (tier is AppTier.Canvas) return@LaunchedEffect
         sceneController.updateData(
             newJournals = journals,
             newPages = currentTargetPages,
@@ -366,7 +375,8 @@ private fun InkPaperAppRoot(
                     journals = journals,
                     trashedJournals = trashedJournals,
                     journalPageCounts = journalPageCounts,
-                    allPages = allPages,
+                    searchResults = searchResults,
+                    onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
                     settings = settings,
                     onSelectJournalFromSearch = { jId ->
                         sceneController.openJournal(jId, preferGrid = false)
@@ -432,7 +442,8 @@ private fun InkPaperAppRoot(
                     journal = activeJournal,
                     pages = currentTargetPages,
                     allJournals = journals,
-                    allPages = allPages,
+                    searchResults = searchResults,
+                    onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
                     settings = settings,
                     parsePageContent = { json -> viewModel.repository.parsePageContent(json) },
                     onBackToShelf = { sceneController.backToShelf() },
@@ -519,8 +530,8 @@ private fun InkPaperAppRoot(
         ) {
             val canvasTier = tier as? AppTier.Canvas
             if (canvasTier != null) {
-                val currentIdx = pages.indexOfFirst { it.id == canvasTier.pageId }.coerceAtLeast(0)
-                val total = pages.size.coerceAtLeast(1)
+                val currentIdx = currentTargetPages.indexOfFirst { it.id == canvasTier.pageId }.coerceAtLeast(0)
+                val total = currentTargetPages.size.coerceAtLeast(1)
                 CanvasScreen(
                     page = activePage,
                     pageIndexLabel = "${currentIdx + 1} / $total",
@@ -539,7 +550,7 @@ private fun InkPaperAppRoot(
                     onFlipPage = { delta ->
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
                         val targetIdx = currentIdx + delta
-                        pages.getOrNull(targetIdx)?.let { targetPage ->
+                        currentTargetPages.getOrNull(targetIdx)?.let { targetPage ->
                             sceneController.syncFanPageToPageId(targetPage.id)
                         }
                         viewModel.navigateToAdjacentPage(delta)

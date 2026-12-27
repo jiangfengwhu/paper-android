@@ -86,6 +86,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -113,7 +114,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
 import com.example.data.local.JournalEntity
-import com.example.data.local.PageEntity
+import com.example.data.local.PageSearchResult
 import com.example.data.local.SeedContentFactory
 import com.example.data.local.StudioSettings
 import com.example.data.model.CoverCatalog
@@ -150,8 +151,9 @@ fun SpaceScreen(
     journals: List<JournalEntity>,
     trashedJournals: List<JournalEntity>,
     journalPageCounts: Map<String, Int>,
-    allPages: List<PageEntity>,
     settings: StudioSettings,
+    searchResults: List<PageSearchResult> = emptyList(),
+    onSearchQueryChanged: (String) -> Unit = {},
     openProgress: Float = 0f,
     openingJournalId: String? = null,
     transparentBackground: Boolean = false,
@@ -561,7 +563,8 @@ fun SpaceScreen(
     if (showSearchDialog) {
         GlobalSearchDialog(
             journals = journals,
-            allPages = allPages,
+            searchResults = searchResults,
+            onSearchQueryChanged = onSearchQueryChanged,
             onDismiss = { showSearchDialog = false },
             onSelectJournal = { jId ->
                 showSearchDialog = false
@@ -846,7 +849,8 @@ internal fun WhiteActionCircleButton(
 @Composable
 internal fun GlobalSearchDialog(
     journals: List<JournalEntity>,
-    allPages: List<PageEntity>,
+    searchResults: List<PageSearchResult>,
+    onSearchQueryChanged: (String) -> Unit,
     onDismiss: () -> Unit,
     onSelectJournal: (String) -> Unit,
     onSelectPage: (journalId: String, pageId: String) -> Unit
@@ -855,17 +859,22 @@ internal fun GlobalSearchDialog(
     val trimmed = query.trim()
     val journalById = remember(journals) { journals.associateBy { it.id } }
 
+    LaunchedEffect(trimmed) {
+        onSearchQueryChanged(trimmed)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onSearchQueryChanged("")
+        }
+    }
+
     val matchingJournals = remember(journals, trimmed) {
         if (trimmed.isEmpty()) journals
         else journals.filter { it.title.contains(trimmed, ignoreCase = true) }
     }
-    val matchingPages = remember(allPages, journals, trimmed) {
-        if (trimmed.isEmpty()) emptyList()
-        else allPages.filter { p ->
-            journalById.containsKey(p.journalId) &&
-                (p.title.contains(trimmed, ignoreCase = true) ||
-                    p.contentJson.contains(trimmed, ignoreCase = true))
-        }.take(12)
+    val matchingPages = remember(searchResults, trimmed) {
+        if (trimmed.isEmpty()) emptyList() else searchResults
     }
 
     AlertDialog(

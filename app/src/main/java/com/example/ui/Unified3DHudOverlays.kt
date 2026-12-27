@@ -118,6 +118,7 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.local.PageSearchResult
 import com.example.data.local.StudioSettings
 import com.example.data.model.CoverCatalog
 import com.example.data.model.NoteFontStyle
@@ -155,8 +156,9 @@ fun SpaceHudOverlay(
     journals: List<JournalEntity>,
     trashedJournals: List<JournalEntity>,
     journalPageCounts: Map<String, Int>,
-    allPages: List<PageEntity>,
     settings: StudioSettings,
+    searchResults: List<PageSearchResult> = emptyList(),
+    onSearchQueryChanged: (String) -> Unit = {},
     onSelectJournalFromSearch: (String) -> Unit,
     onOpenFocusedJournalGrid: (String) -> Unit,
     onOpenPageDirect: (journalId: String, pageId: String) -> Unit,
@@ -598,7 +600,8 @@ fun SpaceHudOverlay(
     if (showSearchDialog) {
         GlobalSearchDialog(
             journals = journals,
-            allPages = allPages,
+            searchResults = searchResults,
+            onSearchQueryChanged = onSearchQueryChanged,
             onDismiss = { showSearchDialog = false },
             onSelectJournal = { jId ->
                 showSearchDialog = false
@@ -824,8 +827,9 @@ fun PagesHudOverlay(
     journal: JournalEntity?,
     pages: List<PageEntity>,
     allJournals: List<JournalEntity>,
-    allPages: List<PageEntity>,
     settings: StudioSettings,
+    searchResults: List<PageSearchResult> = emptyList(),
+    onSearchQueryChanged: (String) -> Unit = {},
     parsePageContent: (String) -> PageContent,
     onBackToShelf: () -> Unit,
     onToggleGridAndFan: () -> Unit,
@@ -1439,7 +1443,8 @@ fun PagesHudOverlay(
     if (showSearchDialog) {
         GlobalSearchDialog(
             journals = allJournals,
-            allPages = allPages,
+            searchResults = searchResults,
+            onSearchQueryChanged = onSearchQueryChanged,
             onDismiss = { showSearchDialog = false },
             onSelectJournal = { jId ->
                 showSearchDialog = false

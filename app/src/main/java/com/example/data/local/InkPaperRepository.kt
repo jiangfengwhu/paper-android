@@ -177,13 +177,20 @@ class InkPaperRepository(
     val activeJournals: Flow<List<JournalEntity>> = dao.observeActiveJournals()
     val trashedJournals: Flow<List<JournalEntity>> = dao.observeTrashedJournals()
     val journalPageCounts: Flow<List<JournalPageCount>> = dao.observeJournalPageCounts()
-    val allPages: Flow<List<PageEntity>> = dao.observeAllPages()
 
     fun observePages(journalId: String): Flow<List<PageEntity>> =
         dao.observePagesForJournal(journalId)
 
     fun observePage(pageId: String): Flow<PageEntity?> =
         dao.observePage(pageId)
+
+    suspend fun searchPages(query: String, limit: Int = 12): List<PageSearchResult> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return withContext(Dispatchers.IO) {
+            dao.searchActivePages(trimmed, limit)
+        }
+    }
 
     suspend fun ensureSeededAndPurgeTrash() = withContext(Dispatchers.IO) {
         val thirtyDaysAgo = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
