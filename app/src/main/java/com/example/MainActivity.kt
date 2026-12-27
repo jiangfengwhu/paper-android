@@ -375,7 +375,7 @@ private fun InkPaperAppRoot(
                     onPermanentDeleteJournal = { j -> viewModel.permanentlyDeleteJournal(j) },
                     onImportCustomCover = { uri, cb -> viewModel.importCustomCoverPhoto(uri, cb) },
                     onReportSafeAreaRatios = { topR, botR ->
-                        sceneController.setSafeAreaRatios(topR, botR)
+                        sceneController.setShelfSafeAreaRatios(topR, botR)
                     },
                     onTogglePalmRejection = { viewModel.setPalmRejection(it) },
                     onToggleRewind = { viewModel.setRewindGesture(it) },
@@ -455,7 +455,7 @@ private fun InkPaperAppRoot(
                     onExportPageImage = { pg, asPng, trans -> viewModel.exportPageEntity(pg, asPng, trans) },
                     onExportPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
                     onReportSafeAreaRatios = { topR, botR ->
-                        sceneController.setSafeAreaRatios(topR, botR)
+                        sceneController.setPagesSafeAreaRatios(topR, botR)
                     },
                     onTogglePalmRejection = { viewModel.setPalmRejection(it) },
                     onToggleRewind = { viewModel.setRewindGesture(it) },

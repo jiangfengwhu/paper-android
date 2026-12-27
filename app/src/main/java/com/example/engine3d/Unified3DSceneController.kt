@@ -67,8 +67,32 @@ class Unified3DSceneController(
         private set
     var safeBottomRatio: Float = 0.14f
         private set
+    private var shelfSafeTopRatio: Float = 0.13f
+    private var shelfSafeBottomRatio: Float = 0.14f
+    private var pagesSafeTopRatio: Float = 0.13f
+    private var pagesSafeBottomRatio: Float = 0.14f
     val fovYDeg: Float = 18f
     val baseCameraZ: Float = 17.8f
+
+    /** Immutable per-frame physics snapshot captured atomically under `lock` for tear-free GL rendering. */
+    data class RenderSnapshot(
+        val mode: SceneMode,
+        val openP: Float,
+        val gridFan: Float,
+        val fanPage: Float,
+        val canvasZoom: Float,
+        val dragLift: Float,
+        val shelfScroll: Float,
+        val gridScroll: Float,
+        val activeJournalId: String?,
+        val zoomingPageId: String?,
+        val draggingPageId: String?,
+        val dragCardWorldX: Float,
+        val dragCardWorldY: Float,
+        val dragCardVelX: Float,
+        val dragCardVelY: Float,
+        val isDraggingFan: Boolean
+    )
 
     // Reusable matrices (GL thread)
     val projMatrix = FloatArray(16)
@@ -84,7 +108,7 @@ class Unified3DSceneController(
     val gridFanSpring = SpringScalar(0f, stiffness = 165f, damping = 24.5f)  // 1 = Grid, 0 = Accordion Spread
     val fanPageSpring = SpringScalar(0f, stiffness = 185f, damping = 25.5f)  // Continuous page index in Accordion mode
     val gridScrollSpring = SpringScalar(0f, stiffness = 210f, damping = 27f) // World Y offset in Grid mode
-    val canvasZoomSpring = SpringScalar(0f, stiffness = 205f, damping = 28.5f) // Critically damped: 0 = Pages, 1 = Exact Full-Screen Canvas
+    val canvasZoomSpring = SpringScalar(0f, stiffness = 230f, damping = 30.0f) // Critically damped: 0 = Pages, 1 = Exact Full-Screen Canvas
     val touchCurlBiasY = SpringScalar(0f, stiffness = 180f, damping = 24f)
 
     // 3D Grid Drag-and-Drop Reorder State
@@ -123,14 +147,19 @@ class Unified3DSceneController(
 
     // Live interactive gesture flags & Accordion ballistic curve state
     private var isDragging = false
+    private var isDraggingFan = false
     private var dragStartScreenX = 0f
     private var dragStartFanPos = 0f
+    private var fanDragTargetPage = 0f
     private var smoothedDragOmega = 0f
     private var accordionFlipActive = false
     private var accordionFlipStart = 0f
     private var accordionFlipTarget = 0f
     private var accordionFlipElapsed = 0f
     private var accordionFlipDuration = 0.44f
+    private var accordionFlipInitSlope = 0f
+    private var lastBadgeNormX = 0.68f
+    private var lastBadgeNormY = 0.28f
     private var bookOpenAnimActive = false
     private var bookOpenAnimStart = 0f
     private var bookOpenAnimTarget = 0f
@@ -162,16 +191,63 @@ class Unified3DSceneController(
     }
 
     /**
-     * Synchronizes actual top/bottom Compose HUD heights (normalized 0..0.40) into the 3D scene
-     * so Shelf books, Grid cards, and Landscape Accordion spreads never collide with titles or docks!
+     * Synchronizes actual top/bottom Compose HUD heights (normalized 0..0.40) into BOTH shelf & pages
+     * safe areas (retained for compatibility with existing callers/tests).
      */
     fun setSafeAreaRatios(topRatio: Float, bottomRatio: Float) {
         synchronized(lock) {
             val nextTop = topRatio.coerceIn(0.06f, 0.34f)
             val nextBot = bottomRatio.coerceIn(0.08f, 0.30f)
-            if (abs(nextTop - safeTopRatio) > 0.004f || abs(nextBot - safeBottomRatio) > 0.004f) {
+            val changed = abs(nextTop - safeTopRatio) > 0.004f ||
+                abs(nextBot - safeBottomRatio) > 0.004f ||
+                abs(nextTop - shelfSafeTopRatio) > 0.004f ||
+                abs(nextBot - shelfSafeBottomRatio) > 0.004f ||
+                abs(nextTop - pagesSafeTopRatio) > 0.004f ||
+                abs(nextBot - pagesSafeBottomRatio) > 0.004f
+            if (changed) {
                 safeTopRatio = nextTop
                 safeBottomRatio = nextBot
+                shelfSafeTopRatio = nextTop
+                shelfSafeBottomRatio = nextBot
+                pagesSafeTopRatio = nextTop
+                pagesSafeBottomRatio = nextBot
+                clampGridScroll(snap = false)
+                emitHudIfChanged(force = true)
+                onRequestFrame()
+            }
+        }
+    }
+
+    /** Updates ONLY Shelf HUD safe-area insets so switching between Shelf and Pages never jumps 3D layout mid-open. */
+    fun setShelfSafeAreaRatios(topRatio: Float, bottomRatio: Float) {
+        synchronized(lock) {
+            val nextTop = topRatio.coerceIn(0.06f, 0.34f)
+            val nextBot = bottomRatio.coerceIn(0.08f, 0.30f)
+            if (abs(nextTop - shelfSafeTopRatio) > 0.004f || abs(nextBot - shelfSafeBottomRatio) > 0.004f) {
+                shelfSafeTopRatio = nextTop
+                shelfSafeBottomRatio = nextBot
+                if (mode == SceneMode.SHELF) {
+                    safeTopRatio = nextTop
+                    safeBottomRatio = nextBot
+                }
+                emitHudIfChanged(force = true)
+                onRequestFrame()
+            }
+        }
+    }
+
+    /** Updates ONLY Pages (Fan/Grid) HUD safe-area insets without disturbing Shelf book geometry. */
+    fun setPagesSafeAreaRatios(topRatio: Float, bottomRatio: Float) {
+        synchronized(lock) {
+            val nextTop = topRatio.coerceIn(0.06f, 0.34f)
+            val nextBot = bottomRatio.coerceIn(0.08f, 0.30f)
+            if (abs(nextTop - pagesSafeTopRatio) > 0.004f || abs(nextBot - pagesSafeBottomRatio) > 0.004f) {
+                pagesSafeTopRatio = nextTop
+                pagesSafeBottomRatio = nextBot
+                if (mode != SceneMode.SHELF) {
+                    safeTopRatio = nextTop
+                    safeBottomRatio = nextBot
+                }
                 clampGridScroll(snap = false)
                 emitHudIfChanged(force = true)
                 onRequestFrame()
@@ -336,9 +412,11 @@ class Unified3DSceneController(
 
     private fun launchAccordionFlipTo(targetPage: Float, initialSpeed: Float) {
         val start = fanPageSpring.value
-        val dist = abs(targetPage - start)
+        val signedDist = targetPage - start
+        val dist = abs(signedDist)
         if (dist < 0.002f) {
             accordionFlipActive = false
+            accordionFlipInitSlope = 0f
             fanPageSpring.snapTo(targetPage)
             return
         }
@@ -348,6 +426,9 @@ class Unified3DSceneController(
         // Fast decisive flip across 90° + silky weighted settle (shorter when already past halfway or flicked swiftly)
         val speedBoost = (abs(initialSpeed) * 0.032f).coerceIn(0f, 0.14f)
         accordionFlipDuration = (0.30f + dist.coerceAtMost(1.5f) * 0.20f - speedBoost).coerceIn(0.24f, 0.54f)
+        // Compute normalized C1 initial slope du/dt = (initialSpeed * duration) / signedDist when moving toward target
+        val rawSlope = (initialSpeed * accordionFlipDuration) / signedDist
+        accordionFlipInitSlope = if (rawSlope > 0.05f) rawSlope.coerceIn(0f, 2.80f) else 0f
         accordionFlipActive = true
         fanPageSpring.target = targetPage
     }
@@ -446,12 +527,13 @@ class Unified3DSceneController(
     // region Continuous Physics Step & Camera Computation
 
     /**
-     * Advances all semi-fixed 1/240s springs and updates camera matrices.
-     * Returns true if animation is still active and another frame is needed.
+     * Advances all semi-fixed 1/240s springs and returns both `keepAnimating` and an atomic [RenderSnapshot]
+     * captured under the same lock so the GL thread renders a 100% tear-free, jitter-free frame.
      */
-    fun stepPhysics(dtSec: Float): Boolean {
+    fun stepPhysicsAndCaptureSnapshot(dtSec: Float): Pair<Boolean, RenderSnapshot> {
         var keepAnimating = false
         var notifyCanvasPair: Pair<String, String>? = null
+        val snapshot: RenderSnapshot
 
         synchronized(lock) {
             if (!isDragging && !isPinching) {
@@ -459,16 +541,22 @@ class Unified3DSceneController(
                 keepAnimating = stepBookOpenTransitionLocked(dtSec) or keepAnimating
                 keepAnimating = gridFanSpring.step(dtSec) or keepAnimating
                 if (accordionFlipActive) {
-                    accordionFlipElapsed += dtSec
+                    val clampedDt = dtSec.coerceIn(0f, 0.032f)
+                    accordionFlipElapsed += clampedDt
                     val rawT = (accordionFlipElapsed / accordionFlipDuration.coerceAtLeast(0.05f)).coerceIn(0f, 1f)
-                    val easedT = Math3D.accordionFlipCurve(rawT)
+                    val easedT = if (accordionFlipInitSlope > 0.01f) {
+                        Math3D.monotoneHermiteProgress(rawT, accordionFlipInitSlope)
+                    } else {
+                        Math3D.accordionFlipCurve(rawT)
+                    }
                     val prevVal = fanPageSpring.value
                     val nextVal = Math3D.lerp(accordionFlipStart, accordionFlipTarget, easedT)
                     fanPageSpring.value = nextVal
                     fanPageSpring.target = accordionFlipTarget
-                    fanPageSpring.velocity = if (dtSec > 0.0005f) (nextVal - prevVal) / dtSec else 0f
+                    fanPageSpring.velocity = if (clampedDt > 0.0005f) (nextVal - prevVal) / clampedDt else 0f
                     if (rawT >= 1f) {
                         accordionFlipActive = false
+                        accordionFlipInitSlope = 0f
                         fanPageSpring.snapTo(accordionFlipTarget)
                     } else {
                         keepAnimating = true
@@ -480,12 +568,24 @@ class Unified3DSceneController(
                 keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
                 keepAnimating = touchCurlBiasY.step(dtSec) or keepAnimating
             } else {
-                // While pinching/dragging, still smoothly run non-driven springs
+                // While pinching/dragging, still smoothly run non-driven springs and VSYNC-aligned fan tracking
                 if (!isPinching) {
                     keepAnimating = stepBookOpenTransitionLocked(dtSec) or keepAnimating
                     keepAnimating = gridFanSpring.step(dtSec) or keepAnimating
                     keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
                     keepAnimating = touchCurlBiasY.step(dtSec) or keepAnimating
+                    if (isDragging && isDraggingFan) {
+                        val clampedDt = dtSec.coerceIn(0f, 0.032f)
+                        val followAlpha = (1f - exp(-clampedDt * 42f)).coerceIn(0.25f, 1f)
+                        val prevVal = fanPageSpring.value
+                        val nextVal = Math3D.lerp(prevVal, fanDragTargetPage, followAlpha)
+                        fanPageSpring.value = nextVal
+                        fanPageSpring.target = fanDragTargetPage
+                        fanPageSpring.velocity = if (clampedDt > 0.0005f) (nextVal - prevVal) / clampedDt else 0f
+                        if (abs(fanDragTargetPage - nextVal) > 0.0004f) {
+                            keepAnimating = true
+                        }
+                    }
                 }
             }
 
@@ -536,11 +636,11 @@ class Unified3DSceneController(
                 onHapticTick()
             }
 
-            // Check 1:1 pixel alignment convergence for 3D -> 2D Canvas handoff (< 0.5px error!)
+            // Check 1:1 pixel alignment convergence for 3D -> 2D Canvas handoff (crisp, zero frozen tail)
             if (mode == SceneMode.CANVAS_HANDOFF && !canvasAlignedNotified && !isPinching) {
                 val remaining = abs(1f - canvasZoomSpring.value)
                 val speed = abs(canvasZoomSpring.velocity)
-                if (remaining < 0.004f && speed < 0.08f) {
+                if (remaining < 0.012f && speed < 0.25f) {
                     canvasZoomSpring.snapTo(1f)
                     canvasAlignedNotified = true
                     val jId = activeJournalId ?: focusedJournal()?.id
@@ -553,14 +653,40 @@ class Unified3DSceneController(
 
             recomputeCameraMatrices()
             emitHudIfChanged(force = false)
+
+            snapshot = RenderSnapshot(
+                mode = mode,
+                openP = bookOpenSpring.value.coerceIn(0f, 1f),
+                gridFan = gridFanSpring.value.coerceIn(0f, 1f),
+                fanPage = fanPageSpring.value,
+                canvasZoom = canvasZoomSpring.value.coerceIn(0f, 1f),
+                dragLift = dragLiftSpring.value.coerceIn(0f, 1f),
+                shelfScroll = shelfScroll.value,
+                gridScroll = gridScrollSpring.value,
+                activeJournalId = activeJournalId,
+                zoomingPageId = zoomingPageId,
+                draggingPageId = draggingPageId,
+                dragCardWorldX = dragCardWorldX,
+                dragCardWorldY = dragCardWorldY,
+                dragCardVelX = dragCardVelX,
+                dragCardVelY = dragCardVelY,
+                isDraggingFan = isDragging && isDraggingFan
+            )
         }
 
         notifyCanvasPair?.let { (jId, pId) ->
             onCanvasAligned(jId, pId)
         }
 
-        return keepAnimating || isDragging || isPinching || draggingPageId != null
+        val active = keepAnimating || isDragging || isPinching || draggingPageId != null
+        return active to snapshot
     }
+
+    /**
+     * Advances all semi-fixed 1/240s springs and updates camera matrices.
+     * Returns true if animation is still active and another frame is needed.
+     */
+    fun stepPhysics(dtSec: Float): Boolean = stepPhysicsAndCaptureSnapshot(dtSec).first
 
     private fun stepBookOpenTransitionLocked(dtSec: Float): Boolean {
         if (!bookOpenAnimActive) {
@@ -717,7 +843,7 @@ class Unified3DSceneController(
     fun computeShelfMetrics(): Triple<Float, Float, Float> {
         val (visW, visH) = visibleWorldSizeAtZ0()
         val isWide = visW >= visH * 0.92f
-        val safeH = visH * (1f - safeTopRatio - safeBottomRatio).coerceIn(0.45f, 0.85f)
+        val safeH = visH * (1f - shelfSafeTopRatio - shelfSafeBottomRatio).coerceIn(0.45f, 0.85f)
         val bookW = if (isWide) (visW * 0.22f).coerceIn(1.10f, 1.85f) else (visW * 0.50f).coerceIn(1.25f, 1.85f)
         val maxBookH = if (isWide) safeH * 0.86f else safeH * 0.78f
         val bookH = (bookW / 0.72f).coerceAtMost(maxBookH)
@@ -735,8 +861,8 @@ class Unified3DSceneController(
         val scale = Math3D.lerp(0.86f, 1.14f, focusEase)
 
         // Vertically center the shelf row cleanly inside the unobstructed safe band between top & bottom HUDs
-        val topSafeY = visH * (0.5f - safeTopRatio)
-        val bottomSafeY = visH * (-0.5f + safeBottomRatio)
+        val topSafeY = visH * (0.5f - shelfSafeTopRatio)
+        val bottomSafeY = visH * (-0.5f + shelfSafeBottomRatio)
         val safeCenterY = (topSafeY + bottomSafeY) * 0.5f
         val bottomY = safeCenterY - (bookH * 1.04f) * 0.5f - (1f - focusEase) * 0.045f
 
@@ -786,7 +912,7 @@ class Unified3DSceneController(
         val row = index / cols
 
         val startX = -visW * 0.5f + marginX + cardW * 0.5f
-        val topSafeY = visH * (0.5f - (safeTopRatio + 0.025f))
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
         val topStartY = topSafeY - cardH * 0.5f
         val cx = startX + col * (cardW + gap)
         val cy = topStartY - row * (cardH + gap) + gridScrollSpring.value
@@ -797,18 +923,18 @@ class Unified3DSceneController(
 
     /**
      * Computes exact Accordion / Concertina Dual-Page Spread size & center strictly inside the unobstructed
-     * safe area between top HUD and bottom dock — guaranteeing ZERO overlap in Landscape or Portrait
-     * while filling the Landscape viewport boldly like iOS Paper!
+     * safe area between top HUD and bottom dock — using strict 4:3 geometry aspect matching 4:3 L1 page
+     * textures 1:1 for 0% stretch across portrait, landscape, and tablet!
      */
     fun computeFanSpreadMetrics(): FanSpreadMetrics {
         val (visW, visH) = visibleWorldSizeAtZ0()
         val isLandscape = isLandscapeViewport()
-        val topSafeY = visH * (0.5f - safeTopRatio)
-        val bottomSafeY = visH * (-0.5f + safeBottomRatio)
+        val topSafeY = visH * (0.5f - pagesSafeTopRatio)
+        val bottomSafeY = visH * (-0.5f + pagesSafeBottomRatio)
         val safeH = (topSafeY - bottomSafeY).coerceAtLeast(visH * 0.42f)
         val centerY = (topSafeY + bottomSafeY) * 0.5f
 
-        val aspect = if (isLandscape) 1.46f else 1.40f
+        val aspect = 4f / 3f
         // Reserve generous horizontal breathing room for the 6-layer stepped concertina wing stack while keeping
         // the Landscape spread commanding inside the safe band with headroom for the 90° turning leaf!
         val maxW = if (isLandscape) visW * 0.58f else visW * 0.65f
@@ -1072,10 +1198,10 @@ class Unified3DSceneController(
         val fanCenterX = computeFanSpreadCenterX(clampedPos) * unfold
         val dx0 = computeFanWingStepX(leafW)
         val dz0 = computeFirstWingRecessZ(leafW, dx0)
-        // During direct cover-to-fan unfold (unfold < 1), compress the concertina tightly from the 86° edge-on
-        // standing book at (0, 0) and expand continuously into the exact resting SteppedFanLayout at unfold == 1.
-        val unfoldSpineScale = Math3D.lerp(0.14f, 1f, unfold)
-        val unfoldClosedElevDeg = 86f
+        // During direct cover-to-fan unfold (unfold < 1), hand off cleanly from the opened hardcover spread
+        // (gentle 26° V-fold) with side wings tucked neatly behind in -Z so wings fan out with ZERO clipping!
+        val unfoldSpineScale = Math3D.lerp(0.28f, 1f, unfold)
+        val unfoldClosedElevDeg = 26f
         val activeHalfV = Math3D.lerp(unfoldClosedElevDeg, FAN_ACTIVE_HALF_V_DEG, unfold)
 
         // Precompute active pair's moving valley spines and exact 2-bar shared mountain ridge M
@@ -1106,7 +1232,10 @@ class Unified3DSceneController(
             val absD = abs(d)
             val (rawOffX, rawOffZ) = computeSpreadSpineOffset(d, leafW, dx0, dz0)
             val spineX = fanCenterX + rawOffX * unfoldSpineScale
-            val spineZ = rawOffZ * unfoldSpineScale
+            val unfoldWingBackZ = if (unfold < 0.999f && absD > 0.01f) {
+                -(1f - unfold) * leafW * 0.22f * absD.coerceAtMost(3f)
+            } else 0f
+            val spineZ = rawOffZ * unfoldSpineScale + unfoldWingBackZ
             if (spineZ < minSpineZ) minSpineZ = spineZ
 
             val wingSide = when {
@@ -1411,9 +1540,9 @@ class Unified3DSceneController(
         val gap = visW * 0.028f
         val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
         val cardH = cardW / 1.33f
-        val topSafeY = visH * (0.5f - (safeTopRatio + 0.025f))
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
         // Reserve generous bottom clearance above the floating white Dock buttons + bottom gradient scrim
-        val bottomSafeY = visH * (-0.5f + (safeBottomRatio + 0.055f))
+        val bottomSafeY = visH * (-0.5f + (pagesSafeBottomRatio + 0.055f))
         val visibleBandH = (topSafeY - bottomSafeY).coerceAtLeast(0.01f)
         val contentH = totalRows * cardH + (totalRows - 1).coerceAtLeast(0) * gap
         val extraBottomClearance = cardH * 0.24f + gap
@@ -1583,7 +1712,7 @@ class Unified3DSceneController(
                         if (tPlane > 0f) {
                             val wx = ray.origin.x + ray.dir.x * tPlane
                             val wy = ray.origin.y + ray.dir.y * tPlane
-                            val wingPad = fanLayout.leafW * 0.38f
+                            val wingPad = fanLayout.leafW * 0.55f
                             if (abs(wy - fanLayout.centerY) <= fanLayout.leafH * 0.56f &&
                                 wx >= fanLayout.bookMinX - wingPad &&
                                 wx <= fanLayout.bookMaxX + wingPad
@@ -1654,8 +1783,8 @@ class Unified3DSceneController(
             dragCardWorldY = wy
 
             // Smooth edge auto-scroll when dragging near top or bottom of Grid viewport
-            val topZone = viewportH * (safeTopRatio + 0.08f)
-            val botZone = viewportH * (1f - safeBottomRatio - 0.08f)
+            val topZone = viewportH * (pagesSafeTopRatio + 0.08f)
+            val botZone = viewportH * (1f - pagesSafeBottomRatio - 0.08f)
             dragEdgeScrollDir = when {
                 screenY < topZone -> -1f
                 screenY > botZone -> 1f
@@ -1741,9 +1870,12 @@ class Unified3DSceneController(
     fun onDragStart(startScreenX: Float, startScreenY: Float) {
         synchronized(lock) {
             isDragging = true
+            isDraggingFan = (mode == SceneMode.FAN_SPREAD)
             accordionFlipActive = false
+            accordionFlipInitSlope = 0f
             dragStartScreenX = startScreenX
             dragStartFanPos = fanPageSpring.value
+            fanDragTargetPage = fanPageSpring.value
             smoothedDragOmega = 0f
             updateTouchCurlBiasY(startScreenY)
         }
@@ -1780,17 +1912,16 @@ class Unified3DSceneController(
                 SceneMode.FAN_SPREAD -> {
                     val fm = computeFanSpreadMetrics()
                     val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
-                    // 1:1 Direct horizontal Z-fold strip tracking: dragging left folds spread i into left bellows
-                    // while smoothly unfolding spread i+1 from right bellows (supports continuous multi-spread glide).
+                    // 1:1 Direct horizontal Z-fold strip tracking: target updates on touch, VSYNC-paced
+                    // in stepPhysics() to eliminate touch-to-GL sampling beat jitter!
                     val spreadSpanPx = (fm.spreadW / visW.coerceAtLeast(0.1f)) * viewportW * 0.82f
                     val totalDeltaPages = -(curScreenX - dragStartScreenX) / spreadSpanPx.coerceAtLeast(120f)
                     val next = (dragStartFanPos + totalDeltaPages).coerceIn(0f, maxPage)
-                    val stepDelta = next - fanPageSpring.value
+                    val stepDelta = next - fanDragTargetPage
                     smoothedDragOmega = smoothedDragOmega * 0.65f + (stepDelta * 55f) * 0.35f
 
-                    fanPageSpring.value = next
+                    fanDragTargetPage = next
                     fanPageSpring.target = next
-                    fanPageSpring.velocity = smoothedDragOmega
                     updateTouchCurlBiasY(curScreenY)
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
@@ -1808,6 +1939,7 @@ class Unified3DSceneController(
     fun onDragEnd(velXPxPerSec: Float, velYPxPerSec: Float) {
         synchronized(lock) {
             isDragging = false
+            isDraggingFan = false
             touchCurlBiasY.target = 0f
             val (visW, visH) = visibleWorldSizeAtZ0()
             when (mode) {
@@ -1836,7 +1968,8 @@ class Unified3DSceneController(
                 SceneMode.FAN_SPREAD -> {
                     val fm = computeFanSpreadMetrics()
                     val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
-                    val pageVel = -worldVelX / (fm.spreadW * 0.85f).coerceAtLeast(0.5f)
+                    val rawPageVel = -worldVelX / (fm.spreadW * 0.85f).coerceAtLeast(0.5f)
+                    val pageVel = if (abs(rawPageVel) > 0.08f) rawPageVel else smoothedDragOmega
                     val cur = fanPageSpring.value
                     val targetIdx = when {
                         pageVel > 0.55f -> ceil(cur).toInt()
@@ -1855,6 +1988,7 @@ class Unified3DSceneController(
         synchronized(lock) {
             isPinching = true
             isDragging = false
+            isDraggingFan = false
             bookOpenAnimActive = false
             if (mode == SceneMode.FAN_SPREAD) {
                 accordionFlipActive = false
@@ -2007,11 +2141,11 @@ class Unified3DSceneController(
         val jIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
         val pIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
 
-        // Project top-right corner of the focused 3D shelf book so the Screenshot 3 circular sliders badge
-        // locks seamlessly onto the cover corner!
-        var badgeNx = 0.68f
-        var badgeNy = 0.28f
-        if (journals.isNotEmpty()) {
+        // Project top-right corner of the focused 3D shelf book ONLY while in/near Shelf mode
+        // (avoids redundant matrix projections & HUD churn during Fan Spread page flips).
+        var badgeNx = lastBadgeNormX
+        var badgeNy = lastBadgeNormY
+        if (journals.isNotEmpty() && bookOpenSpring.value < 0.20f) {
             val slot = computeShelfSlot(jIdx)
             val sw = slot.width * slot.scale
             val sh = slot.height * slot.scale
@@ -2021,6 +2155,8 @@ class Unified3DSceneController(
             val projected = projectWorldToScreenNorm(cornerWx, cornerWy, cornerWz)
             badgeNx = (projected.first * 200f).roundToInt() / 200f
             badgeNy = (projected.second * 200f).roundToInt() / 200f
+            lastBadgeNormX = badgeNx
+            lastBadgeNormY = badgeNy
         }
 
         val snap = SceneHudSnapshot(
@@ -2043,9 +2179,9 @@ class Unified3DSceneController(
     }
 
     companion object {
-        const val BOOK_OPEN_DURATION_SEC: Float = 0.70f
-        const val BOOK_CLOSE_DURATION_SEC: Float = 0.68f
-        const val BOOK_OPEN_UNFOLD_START: Float = 0.28f
+        const val BOOK_OPEN_DURATION_SEC: Float = 0.96f
+        const val BOOK_CLOSE_DURATION_SEC: Float = 0.82f
+        const val BOOK_OPEN_UNFOLD_START: Float = 0.50f
         const val FAN_ACTIVE_HALF_V_DEG: Float = 8.4f
         const val FAN_WING_MIN_OUTWARD_YAW_DEG: Float = 4.1f
         const val FAN_WING_MAX_OUTWARD_YAW_DEG: Float = 11.0f

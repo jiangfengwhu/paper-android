@@ -105,7 +105,7 @@ object ExportEngine {
         width: Float,
         height: Float
     ) {
-        val scale = width / 420f
+        val scale = minOf(width, height) / 315f
         for (note in notes) {
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
