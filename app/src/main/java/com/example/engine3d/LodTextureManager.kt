@@ -173,7 +173,9 @@ class LodTextureManager internal constructor(
     private val latestRequestedSignatures = ConcurrentHashMap<String, String>()
     private val cachedL1Signatures = ConcurrentHashMap<String, String>()
     private val invalidationGenerations = ConcurrentHashMap<String, Long>()
+    private val coverInvalidationGenerations = ConcurrentHashMap<String, Long>()
     private val pendingInvalidatedPageIds = ConcurrentLinkedQueue<String>()
+    private val pendingInvalidatedCoverJournalIds = ConcurrentLinkedQueue<String>()
     private val pendingTextureDeletes = ConcurrentLinkedQueue<Int>()
 
     private val effectiveMaxL0CoverCapacity: Int = maxL0CoverCapacity.coerceAtLeast(1)
@@ -305,6 +307,7 @@ class LodTextureManager internal constructor(
      */
     fun processPendingUploadsOnGlThread(maxPerFrame: Int = 2) {
         drainInvalidatedPagesOnGlThread()
+        drainInvalidatedCoversOnGlThread()
 
         var uploaded = 0
         while (uploaded < maxPerFrame) {
@@ -353,6 +356,11 @@ class LodTextureManager internal constructor(
     }
 
     private fun isStaleUpload(item: PendingUpload): Boolean {
+        if (item.tier == TIER_L0_COVER) {
+            val journalId = item.key.removePrefix("cover_")
+            val currentGen = coverInvalidationGenerations[journalId] ?: 0L
+            if (item.invalidationGeneration < currentGen) return true
+        }
         val pageId = item.pageId
         if (pageId != null) {
             val currentGen = invalidationGenerations[pageId] ?: 0L
@@ -387,15 +395,16 @@ class LodTextureManager internal constructor(
     fun getCoverTexture(journal: JournalEntity): Int {
         val stableKey = buildCoverKey(journal.id)
         val signature = buildCoverSignature(journal)
+        val gen = coverInvalidationGenerations[journal.id] ?: 0L
         latestRequestedSignatures[stableKey] = signature
 
         val cached = l0CoverTextures[stableKey]
-        if (cached != null && cached.signature == signature) {
+        if (cached != null && cached.signature == signature && cached.invalidationGeneration == gen) {
             return cached.texId
         }
 
         val activeScope = activeScopeOrNull()
-        val flightKey = buildInFlightKey(stableKey, signature)
+        val flightKey = buildInFlightKey(stableKey, signature, gen)
         if (activeScope != null && inFlightKeys.add(flightKey)) {
             activeScope.launch {
                 try {
@@ -406,7 +415,8 @@ class LodTextureManager internal constructor(
                             signature = signature,
                             inFlightKey = flightKey,
                             tier = TIER_L0_COVER,
-                            bitmap = bmp
+                            bitmap = bmp,
+                            invalidationGeneration = gen
                         )
                     )
                     onTextureReady()
@@ -734,6 +744,21 @@ class LodTextureManager internal constructor(
         pendingInvalidatedPageIds.offer(pageId)
     }
 
+    fun invalidateCover(journalId: String) {
+        coverInvalidationGenerations.compute(journalId) { _, prev -> (prev ?: 0L) + 1L }
+        val coverPrefix = "${buildCoverKey(journalId)}#"
+        inFlightKeys.removeAll { it.startsWith(coverPrefix) }
+        pendingInvalidatedCoverJournalIds.offer(journalId)
+    }
+
+    private fun drainInvalidatedCoversOnGlThread() {
+        while (true) {
+            val journalId = pendingInvalidatedCoverJournalIds.poll() ?: break
+            val currentGen = coverInvalidationGenerations[journalId] ?: 0L
+            removeInvalidatedEntry(l0CoverTextures, buildCoverKey(journalId), currentGen)
+        }
+    }
+
     private fun drainInvalidatedPagesOnGlThread() {
         while (true) {
             val pageId = pendingInvalidatedPageIds.poll() ?: break
@@ -824,6 +849,7 @@ class LodTextureManager internal constructor(
         latestRequestedSignatures.clear()
         cachedL1Signatures.clear()
         pendingInvalidatedPageIds.clear()
+        pendingInvalidatedCoverJournalIds.clear()
         l0CoverTextures.values.forEach { enqueueTextureDelete(it.texId) }
         l0CoverTextures.clear()
         l0PageTextures.values.forEach { enqueueTextureDelete(it.texId) }

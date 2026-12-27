@@ -58,7 +58,8 @@ class Unified3DSceneController(
     private val onFocusedCoverBadgeTapped: (journalId: String) -> Unit = {},
     private val onGridPageReordered: (journalId: String, pageId: String, targetIndex: Int) -> Unit = { _, _, _ -> },
     private val onShelfJournalReordered: (journalId: String, targetIndex: Int) -> Unit = { _, _ -> },
-    private val onRequestCreateNewPage: (journalId: String, insertAfterIndex: Int?) -> Unit = { _, _ -> }
+    private val onRequestCreateNewPage: (journalId: String, insertAfterIndex: Int?) -> Unit = { _, _ -> },
+    private val onJournalLastPageChanged: (journalId: String, pageIndex: Int) -> Unit = { _, _ -> }
 ) {
     // Scene datasets (mutated safely via synchronized lock from UI thread, read on GL thread)
     private val lock = Any()
@@ -154,6 +155,8 @@ class Unified3DSceneController(
     var zoomingPageId: String? = null
         private set
     private var pendingReturnPageId: String? = null
+    private var pendingRestoreJournalId: String? = null
+    private val rememberedPageIndexByJournal = HashMap<String, Int>()
     private var canvasAlignedNotified = false
     private var didInitialFocus = false
     private var lastHapticPageIndex = -1
@@ -179,7 +182,7 @@ class Unified3DSceneController(
     private var accordionFlipDuration = 0.44f
     private var accordionFlipInitSlope = 0f
     private var boundaryThresholdHapticFired = false
-    private var pendingAutoFlipPageId: String? = null
+    private var pendingFocusPageId: String? = null
     private var pendingAutoFlipNewPageFromCount: Int = -1
     private var lastBadgeNormX = 0.68f
     private var lastBadgeNormY = 0.28f
@@ -278,12 +281,51 @@ class Unified3DSceneController(
         }
     }
 
+    /**
+     * Seeds persisted per-journal remembered page indices into memory without overwriting
+     * indices already updated during the active session.
+     */
+    fun seedRememberedPageIndices(indices: Map<String, Int>) {
+        if (indices.isEmpty()) return
+        synchronized(lock) {
+            indices.forEach { (journalId, pageIdx) ->
+                if (journalId.isNotBlank() && pageIdx >= 0 && !rememberedPageIndexByJournal.containsKey(journalId)) {
+                    rememberedPageIndexByJournal[journalId] = pageIdx
+                }
+            }
+        }
+    }
+
+    fun getRememberedPageIndex(journalId: String): Int = synchronized(lock) {
+        rememberedPageIndexByJournal[journalId] ?: 0
+    }
+
+    private fun recordRememberedPageIndexLocked(
+        journalId: String?,
+        pageIndex: Int,
+        notifyOut: MutableList<Pair<String, Int>>? = null
+    ) {
+        if (journalId.isNullOrBlank()) return
+        val safeIdx = pageIndex.coerceAtLeast(0)
+        val prev = rememberedPageIndexByJournal[journalId]
+        if (prev != safeIdx) {
+            rememberedPageIndexByJournal[journalId] = safeIdx
+            if (notifyOut != null) {
+                notifyOut.add(journalId to safeIdx)
+            } else {
+                onJournalLastPageChanged(journalId, safeIdx)
+            }
+        }
+    }
+
     fun updateData(
         newJournals: List<JournalEntity>,
         newPages: List<PageEntity>,
         currentJournalId: String?,
-        pageCounts: Map<String, Int> = emptyMap()
+        pageCounts: Map<String, Int> = emptyMap(),
+        requestFrame: Boolean = true
     ) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             if (draggingJournalId == null) {
                 journals = newJournals
@@ -298,8 +340,19 @@ class Unified3DSceneController(
 
             if (draggingJournalId == null) {
                 if (!didInitialFocus && newJournals.isNotEmpty()) {
+                    val activeIdx = if (mode != SceneMode.SHELF) {
+                        currentJournalId?.let { targetId ->
+                            newJournals.indexOfFirst { it.id == targetId }
+                        } ?: -1
+                    } else {
+                        -1
+                    }
                     val idx2025 = newJournals.indexOfFirst { it.id == SeedContentFactory.FEATURED_2025_JOURNAL_ID }
-                    val startIdx = if (idx2025 >= 0) idx2025 else (newJournals.size / 2)
+                    val startIdx = when {
+                        activeIdx >= 0 -> activeIdx
+                        idx2025 >= 0 -> idx2025
+                        else -> (newJournals.size / 2)
+                    }
                     shelfScroll.snapTo(startIdx.toFloat())
                     lastHapticBookIndex = startIdx
                     didInitialFocus = true
@@ -316,24 +369,36 @@ class Unified3DSceneController(
                     if (matchIdx >= 0) {
                         accordionFlipActive = false
                         fanPageSpring.snapTo(matchIdx.toFloat())
+                        gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(matchIdx))
+                        lastHapticPageIndex = matchIdx
+                        recordRememberedPageIndexLocked(currentJournalId, matchIdx, pageChangesToNotify)
                         pendingReturnPageId = null
+                        pendingRestoreJournalId = null
                     }
                 }
-                val autoFlipId = pendingAutoFlipPageId
-                if (autoFlipId != null) {
-                    val autoIdx = newPages.indexOfFirst { it.id == autoFlipId }
-                    if (autoIdx >= 0) {
-                        pendingAutoFlipPageId = null
+
+                val restoreJournalId = pendingRestoreJournalId
+                if (restoreJournalId != null && newPages.firstOrNull()?.journalId == restoreJournalId) {
+                    val remembered = (rememberedPageIndexByJournal[restoreJournalId] ?: 0)
+                        .coerceIn(0, newPages.lastIndex)
+                    accordionFlipActive = false
+                    fanPageSpring.snapTo(remembered.toFloat())
+                    gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(remembered))
+                    lastHapticPageIndex = remembered
+                    pendingRestoreJournalId = null
+                }
+
+                val focusId = pendingFocusPageId
+                if (focusId != null) {
+                    val focusIdx = newPages.indexOfFirst { it.id == focusId }
+                    if (focusIdx >= 0) {
+                        pendingFocusPageId = null
                         pendingAutoFlipNewPageFromCount = -1
-                        if (mode == SceneMode.FAN_SPREAD) {
-                            launchAccordionFlipTo(autoIdx.toFloat(), initialSpeed = 0f)
-                        }
+                        applyFocusToPageIndexLocked(focusIdx, pageChangesToNotify)
                     }
                 } else if (pendingAutoFlipNewPageFromCount >= 0 && newPages.size > pendingAutoFlipNewPageFromCount) {
                     pendingAutoFlipNewPageFromCount = -1
-                    if (mode == SceneMode.FAN_SPREAD) {
-                        launchAccordionFlipTo(newPages.lastIndex.toFloat(), initialSpeed = 0f)
-                    }
+                    applyFocusToPageIndexLocked(newPages.lastIndex, pageChangesToNotify)
                 }
                 if (!(isDragging && isDraggingFan)) {
                     fanPageSpring.target = fanPageSpring.target.coerceIn(0f, (newPages.size - 1).toFloat())
@@ -349,7 +414,35 @@ class Unified3DSceneController(
             clampGridScroll(snap = false)
             emitHudIfChanged(force = true)
         }
-        onRequestFrame()
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        if (requestFrame) {
+            onRequestFrame()
+        }
+    }
+
+    private fun applyFocusToPageIndexLocked(
+        targetIdx: Int,
+        notifyOut: MutableList<Pair<String, Int>>? = null
+    ) {
+        if (pages.isEmpty()) return
+        val clampedIdx = targetIdx.coerceIn(0, pages.lastIndex)
+        recordRememberedPageIndexLocked(activeJournalId, clampedIdx, notifyOut)
+        when (mode) {
+            SceneMode.FAN_SPREAD -> {
+                launchAccordionFlipTo(clampedIdx.toFloat(), initialSpeed = 0f)
+                gridScrollSpring.target = computeGridScrollToCenterPageLocked(clampedIdx)
+            }
+            SceneMode.GRID -> {
+                accordionFlipActive = false
+                fanPageSpring.snapTo(clampedIdx.toFloat())
+                gridScrollSpring.target = computeGridScrollToCenterPageLocked(clampedIdx)
+            }
+            else -> {
+                accordionFlipActive = false
+                fanPageSpring.snapTo(clampedIdx.toFloat())
+                gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(clampedIdx))
+            }
+        }
     }
 
     // region Programmatic Commands from Compose HUD Buttons
@@ -374,12 +467,27 @@ class Unified3DSceneController(
             canvasAlignedNotified = false
             zoomingPageId = null
             canvasZoomSpring.snapTo(0f)
-            gridScrollSpring.snapTo(0f)
-            fanPageSpring.snapTo(0f)
-            lastHapticPageIndex = 0
+            accordionFlipActive = false
+            accordionFlipInitSlope = 0f
             boundaryThresholdHapticFired = false
-            pendingAutoFlipPageId = null
+            pendingFocusPageId = null
             pendingAutoFlipNewPageFromCount = -1
+
+            val rememberedRaw = rememberedPageIndexByJournal[journalId] ?: 0
+            val pagesMatchJournal = pages.isNotEmpty() && pages.first().journalId == journalId
+            if (pagesMatchJournal) {
+                val restoredIdx = rememberedRaw.coerceIn(0, pages.lastIndex)
+                fanPageSpring.snapTo(restoredIdx.toFloat())
+                gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(restoredIdx))
+                lastHapticPageIndex = restoredIdx
+                pendingRestoreJournalId = null
+            } else {
+                fanPageSpring.snapTo(0f)
+                gridScrollSpring.snapTo(0f)
+                lastHapticPageIndex = 0
+                pendingRestoreJournalId = journalId
+            }
+
             mode = if (preferGrid) SceneMode.GRID else SceneMode.FAN_SPREAD
             gridFanSpring.snapTo(if (preferGrid) 1f else 0f)
             launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
@@ -390,14 +498,30 @@ class Unified3DSceneController(
     }
 
     fun backToShelf() {
+        var pageChangeToNotify: Pair<String, Int>? = null
         synchronized(lock) {
-            backToShelfLocked()
+            pageChangeToNotify = backToShelfLocked()
         }
+        pageChangeToNotify?.let { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onReturnedToShelf()
         onRequestFrame()
     }
 
-    private fun backToShelfLocked() {
+    private fun backToShelfLocked(): Pair<String, Int>? {
+        val prevMode = mode
+        val jId = activeJournalId
+        var notified: Pair<String, Int>? = null
+        if (!jId.isNullOrBlank() && pages.isNotEmpty()) {
+            val saveIdx = if (prevMode == SceneMode.GRID) {
+                computeGridVisibleCenterPageIndexLocked()
+            } else {
+                fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
+            }
+            if (rememberedPageIndexByJournal[jId] != saveIdx) {
+                rememberedPageIndexByJournal[jId] = saveIdx
+                notified = jId to saveIdx
+            }
+        }
         isMultiSelectMode = false
         selectedPageIds = emptySet()
         zoomingPageId = null
@@ -405,35 +529,46 @@ class Unified3DSceneController(
         accordionFlipActive = false
         accordionFlipInitSlope = 0f
         boundaryThresholdHapticFired = false
-        pendingAutoFlipPageId = null
+        pendingFocusPageId = null
         pendingAutoFlipNewPageFromCount = -1
+        pendingRestoreJournalId = null
         fanDragTargetPage = fanPageSpring.value.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
         fanPageSpring.target = fanDragTargetPage
         canvasZoomSpring.target = 0f
         mode = SceneMode.SHELF
         launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
         emitHudIfChanged(force = true)
+        return notified
+    }
+
+    /**
+     * Registers [pageId] as the pending focus target for both 3D Fan Spread and 3D Grid views.
+     * If [pageId] is already present in [pages], focuses it immediately; otherwise arms
+     * [pendingFocusPageId] so [updateData] smoothly flips or scrolls to it as soon as Room emits it.
+     */
+    fun requestFocusPageWhenAvailable(pageId: String) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        synchronized(lock) {
+            val matchIdx = pages.indexOfFirst { it.id == pageId }
+            if (matchIdx >= 0) {
+                pendingFocusPageId = null
+                pendingAutoFlipNewPageFromCount = -1
+                applyFocusToPageIndexLocked(matchIdx, pageChangesToNotify)
+                emitHudIfChanged(force = true)
+            } else {
+                pendingFocusPageId = pageId
+            }
+        }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        onRequestFrame()
     }
 
     /**
      * Called once the ViewModel finishes creating a new page requested via last-page overscroll pull.
-     * Smoothly flips the accordion to the newly created page immediately if already in [pages],
-     * or arms [pendingAutoFlipPageId] so [updateData] flips to it as soon as the list arrives.
+     * Delegates to [requestFocusPageWhenAvailable] while keeping compatibility with existing callers.
      */
     fun onNewPageCreatedForFan(pageId: String) {
-        synchronized(lock) {
-            if (mode != SceneMode.FAN_SPREAD) return
-            val matchIdx = pages.indexOfFirst { it.id == pageId }
-            if (matchIdx >= 0) {
-                pendingAutoFlipPageId = null
-                pendingAutoFlipNewPageFromCount = -1
-                launchAccordionFlipTo(matchIdx.toFloat(), initialSpeed = 0f)
-                emitHudIfChanged(force = true)
-            } else {
-                pendingAutoFlipPageId = pageId
-            }
-        }
-        onRequestFrame()
+        requestFocusPageWhenAvailable(pageId)
     }
 
     private fun launchBookOpenTransition(target: Float, baseDurationSec: Float) {
@@ -455,20 +590,39 @@ class Unified3DSceneController(
     }
 
     fun toggleGridAndFanMode() {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             if (mode == SceneMode.SHELF || mode == SceneMode.CANVAS_HANDOFF) return
             isMultiSelectMode = false
             selectedPageIds = emptySet()
             if (mode == SceneMode.GRID) {
+                val centerIdx = computeGridVisibleCenterPageIndexLocked()
                 mode = SceneMode.FAN_SPREAD
                 gridFanSpring.target = 0f
+                if (pages.isNotEmpty()) {
+                    accordionFlipActive = false
+                    fanPageSpring.snapTo(centerIdx.toFloat())
+                    lastHapticPageIndex = centerIdx
+                    recordRememberedPageIndexLocked(activeJournalId, centerIdx, pageChangesToNotify)
+                }
             } else {
+                val focusedIdx = if (pages.isNotEmpty()) {
+                    fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
+                } else {
+                    0
+                }
                 mode = SceneMode.GRID
                 gridFanSpring.target = 1f
-                clampGridScroll(snap = false)
+                if (pages.isNotEmpty()) {
+                    gridScrollSpring.target = computeGridScrollToCenterPageLocked(focusedIdx)
+                    recordRememberedPageIndexLocked(activeJournalId, focusedIdx, pageChangesToNotify)
+                } else {
+                    clampGridScroll(snap = false)
+                }
             }
             emitHudIfChanged(force = true)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()
     }
 
@@ -482,12 +636,15 @@ class Unified3DSceneController(
     }
 
     fun scrollToFanPage(index: Int) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             if (pages.isEmpty()) return
-            val target = index.coerceIn(0, pages.lastIndex).toFloat()
-            launchAccordionFlipTo(target, initialSpeed = 0f)
+            val clampedIdx = index.coerceIn(0, pages.lastIndex)
+            recordRememberedPageIndexLocked(activeJournalId, clampedIdx, pageChangesToNotify)
+            launchAccordionFlipTo(clampedIdx.toFloat(), initialSpeed = 0f)
             emitHudIfChanged(force = true)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()
     }
 
@@ -521,15 +678,19 @@ class Unified3DSceneController(
     }
 
     fun zoomIntoPage(pageId: String) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             val jId = activeJournalId ?: focusedJournal()?.id ?: return
             activeJournalId = jId
             zoomingPageId = pageId
             canvasAlignedNotified = false
             val pIdx = pages.indexOfFirst { it.id == pageId }
-            if (pIdx >= 0 && mode == SceneMode.FAN_SPREAD) {
-                accordionFlipActive = false
-                fanPageSpring.target = pIdx.toFloat()
+            if (pIdx >= 0) {
+                recordRememberedPageIndexLocked(jId, pIdx, pageChangesToNotify)
+                if (mode == SceneMode.FAN_SPREAD) {
+                    accordionFlipActive = false
+                    fanPageSpring.target = pIdx.toFloat()
+                }
             }
             mode = SceneMode.CANVAS_HANDOFF
             bookOpenAnimActive = false
@@ -537,7 +698,45 @@ class Unified3DSceneController(
             canvasZoomSpring.target = 1f
             emitHudIfChanged(force = true)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()
+    }
+
+    /**
+     * Synchronizes controller state to a programmatically opened Canvas session (such as cold-start
+     * resume or global search jump) WITHOUT requesting an EGL render frame so Paper3DTextureView
+     * remains paused in AppTier.Canvas.
+     */
+    fun syncToCanvasSession(journalId: String, pageId: String) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        synchronized(lock) {
+            activeJournalId = journalId
+            val jIdx = journals.indexOfFirst { it.id == journalId }
+            if (jIdx >= 0) {
+                shelfScroll.snapTo(jIdx.toFloat())
+                lastHapticBookIndex = jIdx
+                didInitialFocus = true
+            }
+            zoomingPageId = pageId
+            canvasAlignedNotified = true
+            bookOpenAnimActive = false
+            bookOpenSpring.snapTo(1f)
+            canvasZoomSpring.snapTo(1f)
+            mode = SceneMode.CANVAS_HANDOFF
+            val pIdx = pages.indexOfFirst { it.id == pageId }
+            if (pIdx >= 0) {
+                accordionFlipActive = false
+                fanPageSpring.snapTo(pIdx.toFloat())
+                gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(pIdx))
+                lastHapticPageIndex = pIdx
+                recordRememberedPageIndexLocked(journalId, pIdx, pageChangesToNotify)
+                pendingReturnPageId = null
+            } else {
+                pendingReturnPageId = pageId
+            }
+            emitHudIfChanged(force = false)
+        }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
     }
 
     /**
@@ -546,18 +745,23 @@ class Unified3DSceneController(
      */
     fun syncFanPageToPageId(pageId: String?) {
         if (pageId == null) return
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             zoomingPageId = pageId
             val pIdx = pages.indexOfFirst { it.id == pageId }
             if (pIdx >= 0) {
                 accordionFlipActive = false
                 fanPageSpring.snapTo(pIdx.toFloat())
+                gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(pIdx))
+                lastHapticPageIndex = pIdx
+                recordRememberedPageIndexLocked(activeJournalId, pIdx, pageChangesToNotify)
                 pendingReturnPageId = null
             } else {
                 pendingReturnPageId = pageId
             }
             emitHudIfChanged(force = false)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
     }
 
     /**
@@ -579,6 +783,7 @@ class Unified3DSceneController(
     }
 
     fun returnFromCanvas(journalId: String?, pageId: String?) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             if (journalId != null) {
                 activeJournalId = journalId
@@ -593,6 +798,9 @@ class Unified3DSceneController(
                 if (pIdx >= 0) {
                     accordionFlipActive = false
                     fanPageSpring.snapTo(pIdx.toFloat())
+                    gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(pIdx))
+                    lastHapticPageIndex = pIdx
+                    recordRememberedPageIndexLocked(journalId ?: activeJournalId, pIdx, pageChangesToNotify)
                     pendingReturnPageId = null
                 } else {
                     pendingReturnPageId = pageId
@@ -606,6 +814,7 @@ class Unified3DSceneController(
             canvasZoomSpring.target = 0f
             emitHudIfChanged(force = true)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()
     }
 
@@ -1718,6 +1927,55 @@ class Unified3DSceneController(
         launchAccordionFlipTo(nearest, initialSpeed = 0f)
     }
 
+    internal fun computeGridScrollToCenterPage(pageIndex: Int): Float = synchronized(lock) {
+        computeGridScrollToCenterPageLocked(pageIndex)
+    }
+
+    private fun computeGridScrollToCenterPageLocked(pageIndex: Int): Float {
+        if (pages.isEmpty()) return 0f
+        val clampedIdx = pageIndex.coerceIn(0, pages.lastIndex)
+        val cols = computeGridColumns()
+        val row = clampedIdx / cols
+        val (visW, visH) = visibleWorldSizeAtZ0()
+        val marginX = visW * 0.045f
+        val gap = visW * 0.028f
+        val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
+        val cardH = cardW / 1.33f
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
+        val bottomSafeY = visH * (-0.5f + (pagesSafeBottomRatio + 0.055f))
+        val visibleCenterY = (topSafeY + bottomSafeY) * 0.5f
+        val topStartY = topSafeY - cardH * 0.5f
+        val unScrolledCy = topStartY - row * (cardH + gap)
+        val desiredScroll = visibleCenterY - unScrolledCy
+        return desiredScroll.coerceIn(0f, computeMaxGridScroll())
+    }
+
+    internal fun computeGridVisibleCenterPageIndex(): Int = synchronized(lock) {
+        computeGridVisibleCenterPageIndexLocked()
+    }
+
+    private fun computeGridVisibleCenterPageIndexLocked(): Int {
+        if (pages.isEmpty()) return 0
+        val (_, visH) = visibleWorldSizeAtZ0()
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
+        val bottomSafeY = visH * (-0.5f + (pagesSafeBottomRatio + 0.055f))
+        val visibleCenterY = (topSafeY + bottomSafeY) * 0.5f
+
+        var bestIdx = 0
+        var bestScore = Float.POSITIVE_INFINITY
+        for (i in pages.indices) {
+            val slot = computeGridCardSlot(i)
+            val dy = abs(slot.cy - visibleCenterY)
+            // Primary metric: closest row vertically to viewport center; tie-break: closer to horizontal center
+            val score = dy * 10f + abs(slot.cx)
+            if (score < bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        return bestIdx.coerceIn(0, pages.lastIndex)
+    }
+
     private fun clampGridScroll(snap: Boolean) {
         val maxScroll = computeMaxGridScroll()
         val clamped = gridScrollSpring.target.coerceIn(0f, maxScroll)
@@ -1853,6 +2111,7 @@ class Unified3DSceneController(
                                 }
                                 if (nextIdx != curIdx) {
                                     launchAccordionFlipTo(nextIdx.toFloat(), initialSpeed = 0f)
+                                    recordRememberedPageIndexLocked(activeJournalId, nextIdx)
                                     onHapticTick()
                                     emitHudIfChanged(force = true)
                                 }
@@ -2244,6 +2503,7 @@ class Unified3DSceneController(
     fun onDragEnd(velXPxPerSec: Float, velYPxPerSec: Float) {
         var didReturnToShelf = false
         var createNewPageRequest: Pair<String, Int?>? = null
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             isDragging = false
             isDraggingFan = false
@@ -2283,19 +2543,20 @@ class Unified3DSceneController(
                     }
                     when {
                         boundaryPos <= -FAN_BOUNDARY_TRIGGER_THRESHOLD -> {
-                            backToShelfLocked()
+                            backToShelfLocked()?.let { pageChangesToNotify.add(it) }
                             didReturnToShelf = true
                         }
                         boundaryPos < 0f -> {
                             fanDragTargetPage = 0f
                             launchAccordionFlipTo(0f, initialSpeed = 0f)
+                            recordRememberedPageIndexLocked(activeJournalId, 0, pageChangesToNotify)
                         }
                         boundaryPos >= maxPage + FAN_BOUNDARY_TRIGGER_THRESHOLD -> {
                             fanDragTargetPage = maxPage
                             launchAccordionFlipTo(maxPage, initialSpeed = 0f)
                             val jId = activeJournalId ?: focusedJournal()?.id
                             if (jId != null) {
-                                pendingAutoFlipPageId = null
+                                pendingFocusPageId = null
                                 pendingAutoFlipNewPageFromCount = pages.size
                                 createNewPageRequest = jId to pages.lastIndex.takeIf { it >= 0 }
                             }
@@ -2303,6 +2564,7 @@ class Unified3DSceneController(
                         boundaryPos > maxPage -> {
                             fanDragTargetPage = maxPage
                             launchAccordionFlipTo(maxPage, initialSpeed = 0f)
+                            recordRememberedPageIndexLocked(activeJournalId, maxPage.toInt(), pageChangesToNotify)
                         }
                         else -> {
                             val fm = computeFanSpreadMetrics()
@@ -2326,6 +2588,7 @@ class Unified3DSceneController(
                             } else {
                                 pageVel
                             }
+                            recordRememberedPageIndexLocked(activeJournalId, targetIdx, pageChangesToNotify)
                             launchAccordionFlipTo(targetIdx.toFloat(), initialSpeed = releaseSpeed)
                         }
                     }
@@ -2334,6 +2597,7 @@ class Unified3DSceneController(
             }
             emitHudIfChanged(force = false)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         if (didReturnToShelf) {
             onReturnedToShelf()
         }
@@ -2422,6 +2686,7 @@ class Unified3DSceneController(
     }
 
     fun onPinchEnd() {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             if (!isPinching) return
             isPinching = false
@@ -2451,7 +2716,13 @@ class Unified3DSceneController(
                             mode = SceneMode.GRID
                             gridFanSpring.target = 1f
                             settleFanPageToNearestLocked()
-                            clampGridScroll(snap = false)
+                            if (pages.isNotEmpty()) {
+                                val focusedIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
+                                gridScrollSpring.target = computeGridScrollToCenterPageLocked(focusedIdx)
+                                recordRememberedPageIndexLocked(activeJournalId, focusedIdx, pageChangesToNotify)
+                            } else {
+                                clampGridScroll(snap = false)
+                            }
                         }
                         canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
                         else -> {
@@ -2465,6 +2736,7 @@ class Unified3DSceneController(
             }
             emitHudIfChanged(force = true)
         }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()
     }
 

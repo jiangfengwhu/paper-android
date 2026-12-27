@@ -16,6 +16,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -72,6 +75,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -114,12 +118,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
 import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
 import com.example.data.local.PageSearchResult
 import com.example.data.local.SeedContentFactory
 import com.example.data.local.StudioSettings
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
+import com.example.engine3d.CoverBitmapFactory
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkMuted
 import com.example.ui.theme.PaperDockIconCharcoal
@@ -133,7 +139,10 @@ import com.example.ui.theme.PlusJakartaSansFont
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
+import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.absoluteValue
 import kotlin.math.sign
 
@@ -964,12 +973,25 @@ internal fun JournalCoverStudioSheet(
     isEditing: Boolean,
     onDismiss: () -> Unit,
     onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
-    onConfirm: (String, String, String, PaperTemplate) -> Unit
+    onConfirm: (String, String, String, PaperTemplate) -> Unit,
+    journalPages: List<PageEntity> = emptyList(),
+    onSelectPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
 ) {
-    var title by remember { mutableStateOf(initialTitle) }
-    var coverType by remember { mutableStateOf(initialCoverType) }
-    var coverValue by remember { mutableStateOf(initialCoverValue) }
-    var template by remember { mutableStateOf(initialTemplate) }
+    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
+    var coverType by remember(initialCoverType) { mutableStateOf(initialCoverType) }
+    var coverValue by remember(initialCoverValue) { mutableStateOf(initialCoverValue) }
+    var template by remember(initialTemplate) { mutableStateOf(initialTemplate) }
+    var renderingPageCoverId by remember { mutableStateOf<String?>(null) }
+    var resolvedSpineColor by remember {
+        mutableStateOf(Color(CoverBitmapFactory.FALLBACK_CUSTOM_SPINE_COLOR))
+    }
+
+    LaunchedEffect(coverType, coverValue) {
+        val spineArgb = withContext(Dispatchers.IO) {
+            CoverBitmapFactory.resolveSpineColorForCover(coverType, coverValue)
+        }
+        resolvedSpineColor = Color(spineArgb)
+    }
 
     val coverPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -989,6 +1011,7 @@ internal fun JournalCoverStudioSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -997,6 +1020,176 @@ internal fun JournalCoverStudioSheet(
                 style = MaterialTheme.typography.headlineMedium,
                 color = InkCharcoal
             )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Live 2D Cover Preview Card (synced with 3D cover + coordinated cloth spine)
+            val isCustomCover = coverType == "CUSTOM_PHOTO"
+            val builtInCover = remember(coverValue) { CoverCatalog.findById(coverValue) }
+            val customCoverFile = remember(coverType, coverValue) {
+                if (coverType == "CUSTOM_PHOTO" && coverValue.isNotBlank()) {
+                    File(coverValue).takeIf { it.exists() && it.length() > 0L }
+                } else {
+                    null
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(
+                        topStart = 4.dp,
+                        bottomStart = 4.dp,
+                        topEnd = 12.dp,
+                        bottomEnd = 12.dp
+                    ),
+                    shadowElevation = 8.dp,
+                    border = BorderStroke(1.dp, StudioTrayBorder),
+                    modifier = Modifier
+                        .width(104.dp)
+                        .height(142.dp)
+                        .testTag("cover_studio_preview_card")
+                ) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        // Left coordinated matte cloth spine strip
+                        Box(
+                            modifier = Modifier
+                                .width(16.dp)
+                                .fillMaxHeight()
+                                .background(resolvedSpineColor)
+                                .testTag("cover_studio_preview_spine")
+                        )
+                        // Subtle binding crease
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(Color.Black.copy(alpha = 0.22f))
+                        )
+                        // Cover artwork panel
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .background(
+                                    if (isCustomCover) Color(0xFF3E3B39) else builtInCover.primaryColor
+                                )
+                        ) {
+                            when {
+                                isCustomCover && customCoverFile != null -> {
+                                    AsyncImage(
+                                        model = customCoverFile,
+                                        contentDescription = "自定义封面预览",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                !isCustomCover && builtInCover.drawableRes != null -> {
+                                    AsyncImage(
+                                        model = builtInCover.drawableRes,
+                                        contentDescription = builtInCover.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .fillMaxWidth()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Transparent,
+                                                Color.Black.copy(alpha = 0.62f)
+                                            )
+                                        )
+                                    )
+                                    .padding(horizontal = 7.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = title.ifBlank { "未命名手帐" },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("cover_studio_preview_title")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = title.ifBlank { "未命名手帐" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = InkCharcoal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (isCustomCover) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = TerracottaPrimary.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("cover_studio_custom_selected_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = TerracottaPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "已选自定义封面",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TerracottaPrimary
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "内置封面：${builtInCover.title}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkMuted
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(resolvedSpineColor)
+                                .border(0.75.dp, StudioTrayBorder, CircleShape)
+                        )
+                        Text(
+                            text = "书脊自动配色 · ${template.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InkMuted
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(12.dp))
 
             OutlinedTextField(
@@ -1010,7 +1203,50 @@ internal fun JournalCoverStudioSheet(
                     .testTag("journal_title_input")
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Default Paper Template Selector (all 6 templates)
+            Text("默认纸张模板", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PaperTemplate.entries.forEach { tmpl ->
+                    val selected = template == tmpl
+                    Surface(
+                        onClick = { template = tmpl },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
+                        border = BorderStroke(
+                            width = if (selected) 2.dp else 1.dp,
+                            color = if (selected) TerracottaPrimary else StudioTrayBorder
+                        ),
+                        modifier = Modifier.testTag("cover_studio_template_${tmpl.name}")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = tmpl.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) TerracottaPrimary else InkCharcoal
+                            )
+                            Text(
+                                text = tmpl.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1023,7 +1259,8 @@ internal fun JournalCoverStudioSheet(
                         coverPicker.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
-                    }
+                    },
+                    modifier = Modifier.testTag("cover_studio_pick_album_button")
                 ) {
                     Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -1037,7 +1274,7 @@ internal fun JournalCoverStudioSheet(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(230.dp)
+                    .height(210.dp)
             ) {
                 items(CoverCatalog.builtInCovers, key = { it.id }) { cover ->
                     val selected = coverType == "BUILTIN" && coverValue == cover.id
@@ -1055,6 +1292,7 @@ internal fun JournalCoverStudioSheet(
                                 coverType = "BUILTIN"
                                 coverValue = cover.id
                             }
+                            .testTag("cover_studio_builtin_${cover.id}")
                     ) {
                         if (cover.drawableRes != null) {
                             AsyncImage(
@@ -1085,6 +1323,77 @@ internal fun JournalCoverStudioSheet(
                                 color = Color.White,
                                 maxLines = 1
                             )
+                        }
+                    }
+                }
+            }
+
+            // Pick any existing page of this journal as cover when editing
+            if (isEditing && journalPages.isNotEmpty() && onSelectPageAsCover != null) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("从画页选择", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("cover_studio_page_picker_row"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    journalPages.forEach { page ->
+                        val isRendering = renderingPageCoverId == page.id
+                        Surface(
+                            onClick = {
+                                if (renderingPageCoverId == null) {
+                                    renderingPageCoverId = page.id
+                                    onSelectPageAsCover(page) { savedPath ->
+                                        renderingPageCoverId = null
+                                        coverType = "CUSTOM_PHOTO"
+                                        coverValue = savedPath
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, StudioTrayBorder),
+                            modifier = Modifier
+                                .width(88.dp)
+                                .height(68.dp)
+                                .testTag("cover_studio_page_item_${page.id}")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(8.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.align(Alignment.CenterStart),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "第 ${page.pageIndex + 1} 页",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TerracottaPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = page.title.ifBlank { "画页 ${page.pageIndex + 1}" },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = InkCharcoal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isRendering) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = TerracottaPrimary,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(14.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

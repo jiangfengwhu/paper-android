@@ -34,6 +34,137 @@ import kotlin.math.sin
  */
 object CoverBitmapFactory {
 
+    val FALLBACK_CUSTOM_SPINE_COLOR: Int = Color.parseColor("#2C2A29")
+    private val FALLBACK_CUSTOM_CLOTH_PRIMARY: Int = Color.parseColor("#3B3836")
+    private val FALLBACK_CUSTOM_CLOTH_SECONDARY: Int = Color.parseColor("#2E2C2A")
+
+    /**
+     * Samples the left spine-adjacent edge (weighted higher for visual continuity with the binding)
+     * and the dominant interior area of [bitmap], then clamps HSV saturation and value into a tactile
+     * matte bookbinding cloth range so custom photo/page covers always pair with a harmonious spine.
+     */
+    fun extractCoordinatedSpineColor(bitmap: Bitmap): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return FALLBACK_CUSTOM_SPINE_COLOR
+
+        val stepX = (w / 24).coerceAtLeast(1)
+        val stepY = (h / 32).coerceAtLeast(1)
+        val leftEdgeMaxX = (w * 0.24f).toInt().coerceAtLeast(1)
+        val hsv = FloatArray(3)
+
+        var weightedR = 0.0
+        var weightedG = 0.0
+        var weightedB = 0.0
+        var totalWeight = 0.0
+
+        var fallbackR = 0.0
+        var fallbackG = 0.0
+        var fallbackB = 0.0
+        var fallbackWeight = 0.0
+
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val pixel = bitmap.getPixel(x, y)
+                val alpha = Color.alpha(pixel)
+                if (alpha >= 64) {
+                    val r = Color.red(pixel)
+                    val g = Color.green(pixel)
+                    val b = Color.blue(pixel)
+                    Color.RGBToHSV(r, g, b, hsv)
+
+                    val regionWeight = if (x <= leftEdgeMaxX) 2.4 else 1.0
+                    fallbackR += r * regionWeight
+                    fallbackG += g * regionWeight
+                    fallbackB += b * regionWeight
+                    fallbackWeight += regionWeight
+
+                    // Prefer chromatic mid-tone pixels; softly down-weight near-white paper or near-black ink
+                    val isExtremeNeutral = hsv[2] > 0.94f || hsv[2] < 0.06f
+                    val chromaBoost = 0.35 + hsv[1] * 1.65
+                    val weight = regionWeight * (if (isExtremeNeutral) 0.15 else chromaBoost)
+                    weightedR += r * weight
+                    weightedG += g * weight
+                    weightedB += b * weight
+                    totalWeight += weight
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+
+        val avgR: Int
+        val avgG: Int
+        val avgB: Int
+        when {
+            totalWeight > 1e-3 -> {
+                avgR = (weightedR / totalWeight).toInt().coerceIn(0, 255)
+                avgG = (weightedG / totalWeight).toInt().coerceIn(0, 255)
+                avgB = (weightedB / totalWeight).toInt().coerceIn(0, 255)
+            }
+            fallbackWeight > 1e-3 -> {
+                avgR = (fallbackR / fallbackWeight).toInt().coerceIn(0, 255)
+                avgG = (fallbackG / fallbackWeight).toInt().coerceIn(0, 255)
+                avgB = (fallbackB / fallbackWeight).toInt().coerceIn(0, 255)
+            }
+            else -> return FALLBACK_CUSTOM_SPINE_COLOR
+        }
+
+        Color.RGBToHSV(avgR, avgG, avgB, hsv)
+        // If the image is almost completely monochrome/neutral (e.g. blank white sketch page), keep low saturation
+        val targetSat = if (hsv[1] < 0.08f) {
+            hsv[1].coerceIn(0.02f, 0.08f)
+        } else {
+            (hsv[1] * 0.72f).coerceIn(0.14f, 0.44f)
+        }
+        val targetVal = (hsv[2] * 0.62f + 0.12f).coerceIn(0.22f, 0.50f)
+        hsv[1] = targetSat
+        hsv[2] = targetVal
+        return Color.HSVToColor(255, hsv)
+    }
+
+    /**
+     * Resolves the exact spine ARGB color for both the 3D bookshelf renderer and the 2D Cover Studio
+     * preview card so both surfaces remain 100% visually consistent.
+     */
+    fun resolveSpineColorForCover(coverType: String, coverValue: String): Int {
+        if (coverType != "CUSTOM_PHOTO") {
+            return CoverCatalog.findById(coverValue).spineColor.toArgb()
+        }
+        if (coverValue.isBlank()) return FALLBACK_CUSTOM_SPINE_COLOR
+        val file = File(coverValue)
+        if (!file.exists() || !file.isFile) return FALLBACK_CUSTOM_SPINE_COLOR
+
+        val sampled = decodeDownsampledBitmap(file, maxDim = 96) ?: return FALLBACK_CUSTOM_SPINE_COLOR
+        return try {
+            extractCoordinatedSpineColor(sampled)
+        } finally {
+            if (!sampled.isRecycled) sampled.recycle()
+        }
+    }
+
+    private fun decodeDownsampledBitmap(file: File, maxDim: Int): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return@runCatching BitmapFactory.decodeFile(file.absolutePath)
+            }
+            var sampleSize = 1
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            while (longest / sampleSize > maxDim * 2) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull()
+    }
+
     fun renderJournalCover(
         context: Context,
         journal: JournalEntity,
@@ -45,13 +176,31 @@ object CoverBitmapFactory {
         val w = width.toFloat()
         val h = height.toFloat()
 
-        val builtIn = CoverCatalog.findById(journal.coverValue)
+        val isCustomPhoto = journal.coverType == "CUSTOM_PHOTO"
+        val customPhoto: Bitmap? = if (isCustomPhoto && journal.coverValue.isNotBlank()) {
+            val file = File(journal.coverValue)
+            if (file.exists() && file.isFile) {
+                runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val builtIn = if (!isCustomPhoto) CoverCatalog.findById(journal.coverValue) else null
+        val resolvedSpineColor = when {
+            isCustomPhoto && customPhoto != null -> extractCoordinatedSpineColor(customPhoto)
+            isCustomPhoto -> FALLBACK_CUSTOM_SPINE_COLOR
+            else -> builtIn!!.spineColor.toArgb()
+        }
+
         val spineW = w * 0.095f
         val panelLeft = spineW
         val panelW = w - spineW
 
         // 1. Clean Matte Cloth Spine Strip with subtle cylindrical wrap highlight & tactile hinge groove
-        val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = builtIn.spineColor.toArgb() }
+        val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = resolvedSpineColor }
         canvas.drawRect(0f, 0f, spineW, h, spinePaint)
         val spineSheen = Paint().apply {
             shader = LinearGradient(
@@ -73,18 +222,15 @@ object CoverBitmapFactory {
         canvas.translate(panelLeft, 0f)
         canvas.clipRect(0f, 0f, panelW, h)
 
-        val customFile = if (journal.coverType == "CUSTOM_PHOTO") File(journal.coverValue) else null
         when {
-            customFile != null && customFile.exists() -> {
-                val photo = runCatching { BitmapFactory.decodeFile(customFile.absolutePath) }.getOrNull()
-                if (photo != null) {
-                    drawCenterCropBitmap(canvas, photo, panelW, h)
-                    photo.recycle()
-                } else {
-                    drawProceduralCloth(canvas, builtIn, panelW, h)
-                }
+            isCustomPhoto && customPhoto != null -> {
+                drawCenterCropBitmap(canvas, customPhoto, panelW, h)
+                customPhoto.recycle()
             }
-            builtIn.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
+            isCustomPhoto -> {
+                drawNeutralFallbackCloth(canvas, panelW, h)
+            }
+            builtIn!!.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
             builtIn.type == CoverArtType.VIDEO_2024_MEADOW -> draw2024Meadow(context, canvas, panelW, h)
             builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h)
             builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h)
@@ -115,6 +261,24 @@ object CoverBitmapFactory {
         canvas.restore()
 
         return bmp
+    }
+
+    private fun drawNeutralFallbackCloth(canvas: Canvas, w: Float, h: Float) {
+        val bg = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, w, h,
+                FALLBACK_CUSTOM_CLOTH_PRIMARY,
+                FALLBACK_CUSTOM_CLOTH_SECONDARY,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, bg)
+        val linePaint = Paint().apply { color = Color.argb(14, 255, 255, 255); strokeWidth = 1.4f }
+        var y = 0f
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, linePaint)
+            y += 10f
+        }
     }
 
     /**
