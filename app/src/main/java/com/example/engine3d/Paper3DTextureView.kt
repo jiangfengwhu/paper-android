@@ -132,6 +132,7 @@ class Paper3DTextureView(
         }
 
         override fun onLongPress(e: MotionEvent) {
+            if (pinchActiveInGesture || scaleDetector.isInProgress) return
             controller.onLongPress(e.x, e.y)
         }
     }).apply {
@@ -239,7 +240,7 @@ class Paper3DTextureView(
             }
             MotionEvent.ACTION_MOVE -> {
                 val pIdx = event.findPointerIndex(activePointerId)
-                if (pIdx >= 0 && event.pointerCount == 1) {
+                if (pIdx >= 0 && event.pointerCount == 1 && !pinchActiveInGesture && !scaleDetector.isInProgress) {
                     val x = event.getX(pIdx)
                     val y = event.getY(pIdx)
                     if (controller.isDraggingReorderItem) {
@@ -673,8 +674,18 @@ class Paper3DTextureView(
         val draggingJournalId = snap.draggingJournalId
         val dragLift = snap.dragLift
         val (visW, _) = controller.visibleWorldSizeAtZ0()
-        val firstPage = controller.pages.firstOrNull()
-        val firstPageTex = if (firstPage != null) lodTextures.getPageTexture(firstPage, requestHighRes = true, matchViewportAspect = false) else lodTextures.endpaperTex
+        val openingPage = resolveShelfOpeningPage(
+            pages = controller.pages,
+            openingJournalId = openingId,
+            mode = snap.mode,
+            fanPage = snap.fanPage,
+            rememberedPageIndex = openingId?.let { controller.getRememberedPageIndex(it) }
+        )
+        val openingPageTex = if (openingPage != null) {
+            lodTextures.getPageTexture(openingPage, requestHighRes = true, matchViewportAspect = false)
+        } else {
+            lodTextures.endpaperTex
+        }
         val fanMetrics = if (directToFan) controller.computeFanSpreadMetrics() else null
 
         GLES30.glEnable(GLES30.GL_CULL_FACE)
@@ -940,10 +951,10 @@ class Paper3DTextureView(
                 alpha = bookAlpha,
                 tintR = 0.995f, tintG = 0.988f, tintB = 0.970f
             )
-            // Top surface of PaperBlock reveals Page 0 Right-Half continuously throughout Stage 2 cover opening!
+            // Top surface of PaperBlock reveals target/remembered page Right-Half continuously throughout Stage 2 cover opening!
             drawStudioMesh(
                 meshDraw = { paperBlockMesh.drawFrontFace() },
-                frontTex = if (isOpeningBook && coverOpenT > 0.005f) firstPageTex else lodTextures.whiteFallbackTex,
+                frontTex = if (isOpeningBook && coverOpenT > 0.005f) openingPageTex else lodTextures.whiteFallbackTex,
                 backTex = lodTextures.whiteFallbackTex,
                 useBackTex = false,
                 frontUvRect = if (isOpeningBook && coverOpenT > 0.005f) RIGHT_HALF_UV else FULL_UV,
@@ -1006,7 +1017,7 @@ class Paper3DTextureView(
             )
             drawStudioMesh(
                 meshDraw = { bookBoardMesh.drawBackFace() },
-                frontTex = if (isOpeningBook && coverOpenT > 0.005f) firstPageTex else lodTextures.endpaperTex,
+                frontTex = if (isOpeningBook && coverOpenT > 0.005f) openingPageTex else lodTextures.endpaperTex,
                 backTex = lodTextures.endpaperTex,
                 useBackTex = false,
                 frontUvRect = if (isOpeningBook && coverOpenT > 0.005f) LEFT_HALF_UV else FULL_UV,
@@ -1102,13 +1113,13 @@ class Paper3DTextureView(
         val dragLift = snap.dragLift
         val zoomP = snap.canvasZoom
         val zoomEase = Math3D.easeOutCubic(zoomP)
-        val focusIdx = snap.fanPage.toInt().coerceIn(0, pages.lastIndex)
+        val focusIdx = snap.fanPage.roundToInt().coerceIn(0, pages.lastIndex)
 
         val isLandscape = controller.isLandscapeViewport()
         // Smooth opened-book anchor aligned with Stage 2 cover opening — when opening directly into Grid,
         // cards emerge cleanly at single-book width (never flashing a 1-frame 2x-wide static spread!).
         val openingBookIdx = controller.journals.indexOfFirst { it.id == snap.activeJournalId }
-            .takeIf { it >= 0 } ?: snap.shelfScroll.toInt().coerceIn(0, (controller.journals.size - 1).coerceAtLeast(0))
+            .takeIf { it >= 0 } ?: snap.shelfScroll.roundToInt().coerceIn(0, (controller.journals.size - 1).coerceAtLeast(0))
         val bookSlot = controller.computeShelfSlot(openingBookIdx)
         val bookW = bookSlot.width * bookSlot.scale * 1.055f
         val bookH = bookSlot.height * bookSlot.scale * 1.055f
@@ -2293,6 +2304,29 @@ class Paper3DTextureView(
                 elevationDeg.coerceIn(0f, 90f)
             )
             return baseAo + 0.14f * foldBoost
+        }
+
+        /**
+         * Resolves the target/remembered page to display on the opening book's inner cover and
+         * paper-block top surface during Shelf <-> Fan/Grid open & close transitions so non-first
+         * pages never flash Page 0.
+         */
+        internal fun resolveShelfOpeningPage(
+            pages: List<com.example.data.local.PageEntity>,
+            openingJournalId: String?,
+            mode: SceneMode,
+            fanPage: Float,
+            rememberedPageIndex: Int?
+        ): com.example.data.local.PageEntity? {
+            if (pages.isEmpty()) return null
+            if (openingJournalId != null && pages.first().journalId != openingJournalId) {
+                return null
+            }
+            val rawIdx = when (mode) {
+                SceneMode.FAN_SPREAD, SceneMode.CANVAS_HANDOFF -> fanPage.roundToInt()
+                SceneMode.SHELF, SceneMode.GRID -> rememberedPageIndex ?: fanPage.roundToInt()
+            }
+            return pages[rawIdx.coerceIn(0, pages.lastIndex)]
         }
     }
 }
