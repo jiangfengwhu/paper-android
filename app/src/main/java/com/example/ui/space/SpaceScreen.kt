@@ -609,13 +609,18 @@ fun SpaceScreen(
     // Export Journal PDF Sheet
     exportingJournal?.let { target ->
         val count = journalPageCounts[target.id] ?: 0
+        val exportPdfSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { exportingJournal = null },
+            sheetState = exportPdfSheetState,
             containerColor = StudioCardSurface
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp)
             ) {
@@ -708,13 +713,18 @@ fun SpaceScreen(
     }
 
     if (showTrashSheet) {
+        val trashSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showTrashSheet = false },
+            sheetState = trashSheetState,
             containerColor = StudioCardSurface
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 10.dp)
             ) {
                 Text("回收站（保留 30 天）", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
@@ -1173,13 +1183,17 @@ internal fun JournalCoverStudioSheet(
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = StudioCardSurface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
