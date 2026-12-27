@@ -44,6 +44,18 @@ object CollagePhotoRenderer {
         val cornerRadiusPx: Float
     )
 
+    data class PhotoScreenBounds(
+        val leftPx: Float,
+        val topPx: Float,
+        val rightPx: Float,
+        val bottomPx: Float
+    ) {
+        val centerX: Float get() = (leftPx + rightPx) * 0.5f
+        val centerY: Float get() = (topPx + bottomPx) * 0.5f
+        val widthPx: Float get() = (rightPx - leftPx).coerceAtLeast(0f)
+        val heightPx: Float get() = (bottomPx - topPx).coerceAtLeast(0f)
+    }
+
     class RenderScratch {
         val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -274,6 +286,57 @@ object CollagePhotoRenderer {
             cornerRadiusPx = cornerRadiusCanvas * viewScale
         )
     }
+
+    /**
+     * Computes the axis-aligned bounding box (AABB) in screen pixels enclosing the rotated
+     * photo frame described by [transform].
+     */
+    fun computeScreenBounds(transform: PhotoScreenTransform): PhotoScreenBounds {
+        val pivotX = transform.leftPx + transform.widthPx * transform.pivotFractionX
+        val pivotY = transform.topPx + transform.heightPx * transform.pivotFractionY
+        val rad = Math.toRadians(transform.rotationDeg.toDouble())
+        val cosR = kotlin.math.cos(rad).toFloat()
+        val sinR = kotlin.math.sin(rad).toFloat()
+
+        val dxLeft = transform.leftPx - pivotX
+        val dxRight = transform.leftPx + transform.widthPx - pivotX
+        val dyTop = transform.topPx - pivotY
+        val dyBottom = transform.topPx + transform.heightPx - pivotY
+
+        val x0 = pivotX + dxLeft * cosR - dyTop * sinR
+        val y0 = pivotY + dxLeft * sinR + dyTop * cosR
+        val x1 = pivotX + dxRight * cosR - dyTop * sinR
+        val y1 = pivotY + dxRight * sinR + dyTop * cosR
+        val x2 = pivotX + dxRight * cosR - dyBottom * sinR
+        val y2 = pivotY + dxRight * sinR + dyBottom * cosR
+        val x3 = pivotX + dxLeft * cosR - dyBottom * sinR
+        val y3 = pivotY + dxLeft * sinR + dyBottom * cosR
+
+        return PhotoScreenBounds(
+            leftPx = minOf(x0, x1, x2, x3),
+            topPx = minOf(y0, y1, y2, y3),
+            rightPx = maxOf(x0, x1, x2, x3),
+            bottomPx = maxOf(y0, y1, y2, y3)
+        )
+    }
+
+    fun computeScreenBounds(
+        item: CollagePhotoItem,
+        containerWidth: Float,
+        containerHeight: Float,
+        viewScale: Float,
+        viewOffsetX: Float,
+        viewOffsetY: Float
+    ): PhotoScreenBounds = computeScreenBounds(
+        computeScreenTransform(
+            item = item,
+            containerWidth = containerWidth,
+            containerHeight = containerHeight,
+            viewScale = viewScale,
+            viewOffsetX = viewOffsetX,
+            viewOffsetY = viewOffsetY
+        )
+    )
 
     fun drawCollagePhotos(
         canvas: Canvas,

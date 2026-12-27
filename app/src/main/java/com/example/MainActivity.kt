@@ -620,8 +620,8 @@ private fun InkPaperAppRoot(
                     onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
                     onRewindDelta = { viewModel.updateRewindIndicator(it) },
                     onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
-                    onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py ->
-                        viewModel.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py)
+                    onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
+                        viewModel.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspectRatio)
                     },
                     onDuplicateLasso = { viewModel.duplicateSelectedStrokes() },
                     onDeleteLasso = { viewModel.deleteSelectedStrokes() },

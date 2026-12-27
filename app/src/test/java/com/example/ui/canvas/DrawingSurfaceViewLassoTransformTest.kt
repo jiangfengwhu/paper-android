@@ -33,7 +33,8 @@ class DrawingSurfaceViewLassoTransformTest {
         val scaleFactor: Float,
         val rotationRad: Float,
         val pivotX: Float,
-        val pivotY: Float
+        val pivotY: Float,
+        val aspectRatio: Float
     )
 
     private fun createViewWithSelection(
@@ -118,8 +119,8 @@ class DrawingSurfaceViewLassoTransformTest {
         val view = createViewWithSelection()
         var committed: CommittedTransform? = null
         var viewportChanged = false
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
         view.onViewportChanged = { _, _, _ -> viewportChanged = true }
 
@@ -171,11 +172,10 @@ class DrawingSurfaceViewLassoTransformTest {
     fun twoFingerPinch_clampsScaleBetweenMinAndMax() {
         val view = createViewWithSelection()
         var committed: CommittedTransform? = null
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
-        }
-
         // Expand 10x -> clamped to 5.0f
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
+        }
         val t0 = 2000L
         view.onTouchEvent(multiTouchEvent(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 450f, 500f)))
         view.onTouchEvent(
@@ -249,8 +249,8 @@ class DrawingSurfaceViewLassoTransformTest {
         var committed: CommittedTransform? = null
         var undoTriggered = false
         var rewindAngleTriggered = false
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
         view.onUndoRequested = { undoTriggered = true }
         view.onRewindAngleChanged = { rewindAngleTriggered = true }
@@ -315,8 +315,8 @@ class DrawingSurfaceViewLassoTransformTest {
     fun twoFingerCombinedGesture_commitsDragScaleAndRotationTogether() {
         val view = createViewWithSelection(width = 1000, height = 1000)
         var committed: CommittedTransform? = null
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
 
         // Start outside lasso bounds to also verify pivot computation when !isDraggingLasso
@@ -368,8 +368,8 @@ class DrawingSurfaceViewLassoTransformTest {
     fun pointerUpDuringTwoFingerLassoTransform_reanchorsSingleFingerDragWithoutJump() {
         val view = createViewWithSelection(width = 1000, height = 1000)
         var committed: CommittedTransform? = null
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
 
         val t0 = 6000L
@@ -422,8 +422,8 @@ class DrawingSurfaceViewLassoTransformTest {
     fun actionCancelDuringTwoFingerLassoTransform_resetsWithoutCommit() {
         val view = createViewWithSelection(width = 1000, height = 1000)
         var committed: CommittedTransform? = null
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
 
         val t0 = 7000L
@@ -476,8 +476,8 @@ class DrawingSurfaceViewLassoTransformTest {
         val view = createViewWithSelection()
         var committed: CommittedTransform? = null
         var undoCount = 0
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
         view.onUndoRequested = { undoCount++ }
 
@@ -521,8 +521,8 @@ class DrawingSurfaceViewLassoTransformTest {
     fun tinyTwoFingerSpan_guardsAgainstDivisionSpike() {
         val view = createViewWithSelection()
         var committed: CommittedTransform? = null
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
 
         val t0 = 10000L
@@ -568,8 +568,8 @@ class DrawingSurfaceViewLassoTransformTest {
     fun clearingSelectionMidTransform_resetsLassoTransformStateWithoutCommit() {
         val view = createViewWithSelection()
         var committed: CommittedTransform? = null
-        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py ->
-            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py)
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
 
         val t0 = 11000L
@@ -613,5 +613,51 @@ class DrawingSurfaceViewLassoTransformTest {
         view.onTouchEvent(multiTouchEvent(t0, t0 + 100, MotionEvent.ACTION_UP, Triple(0, 300f, 500f)))
 
         assertNull("Clearing selectedLassoIds mid-transform must not commit", committed)
+    }
+
+    @Test
+    fun twoFingerRotateOnPortrait1080x2400_passesExactCanvasAspectRatio() {
+        val view = createViewWithSelection(width = 1080, height = 2400)
+        var committed: CommittedTransform? = null
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
+        }
+
+        val t0 = 12000L
+        view.onTouchEvent(multiTouchEvent(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 440f, 1200f)))
+        view.onTouchEvent(
+            multiTouchEvent(
+                t0,
+                t0 + 20,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 440f, 1200f),
+                Triple(1, 640f, 1200f)
+            )
+        )
+        // Rotate 90 deg around (540, 1200)
+        view.onTouchEvent(
+            multiTouchEvent(
+                t0,
+                t0 + 80,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 540f, 1100f),
+                Triple(1, 540f, 1300f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouchEvent(
+                t0,
+                t0 + 100,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 540f, 1100f),
+                Triple(1, 540f, 1300f)
+            )
+        )
+        view.onTouchEvent(multiTouchEvent(t0, t0 + 120, MotionEvent.ACTION_UP, Triple(0, 540f, 1100f)))
+
+        val result = committed
+        assertNotNull("Expected transform commit on portrait canvas", result)
+        assertEquals(1080f / 2400f, result!!.aspectRatio, 0.0001f)
+        assertEquals((PI / 2.0).toFloat(), result.rotationRad, 0.02f)
     }
 }

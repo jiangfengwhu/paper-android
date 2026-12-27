@@ -5,9 +5,13 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.PageEntity
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CollagePhotoItem
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
+import kotlin.math.PI
+import kotlin.math.hypot
+import kotlin.math.sqrt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -319,5 +323,166 @@ class InkPaperViewModelPageCoordinationTest {
         assertEquals(listOf("pA"), loaderCalls)
         assertEquals("pA", vm.loadedPageId.value)
         assertEquals(listOf("s1"), vm.livePageContent.value.strokes.map { it.id })
+    }
+
+    @Test
+    fun transformSelectedStrokes_onPortrait1080x2400_preservesEuclideanDistanceAndSquareGeometry() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val canvasW = 1080f
+        val canvasH = 2400f
+        val aspectRatio = canvasW / canvasH // 0.45f
+        val halfSidePx = 100f
+        val dx = halfSidePx / canvasW
+        val dy = halfSidePx / canvasH
+        val squareStroke = CanvasStroke(
+            id = "s_square",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 8f,
+            points = listOf(
+                StrokePoint(0.5f - dx, 0.5f - dy, 0.5f, 0f),
+                StrokePoint(0.5f + dx, 0.5f - dy, 0.5f, 1f),
+                StrokePoint(0.5f + dx, 0.5f + dy, 0.5f, 2f),
+                StrokePoint(0.5f - dx, 0.5f + dy, 0.5f, 3f)
+            )
+        )
+        vm.pageLoader = { pageId -> pageEntity(vm, pageId, listOf(squareStroke)) }
+        vm.pageContentSaver = { _, _ -> }
+
+        vm.openPageCanvas("j_test", "p_lasso")
+        advanceUntilIdle()
+
+        vm.transformSelectedStrokes(
+            selectedIds = setOf("s_square"),
+            dxNorm = 0f,
+            dyNorm = 0f,
+            scaleFactor = 1f,
+            rotationRad = (PI / 2.0).toFloat(),
+            pivotX = 0.5f,
+            pivotY = 0.5f,
+            aspectRatio = aspectRatio
+        )
+
+        val pts = vm.livePageContent.value.strokes.first().points
+        val pxCoords = pts.map { (it.x * canvasW) to (it.y * canvasH) }
+        for (i in 0 until 4) {
+            val (x1, y1) = pxCoords[i]
+            val (x2, y2) = pxCoords[(i + 1) % 4]
+            val edgeLen = hypot(x2 - x1, y2 - y1)
+            assertEquals("Edge $i must remain 200px after 90deg rotation", 200f, edgeLen, 0.1f)
+        }
+        val diag1 = hypot(pxCoords[2].first - pxCoords[0].first, pxCoords[2].second - pxCoords[0].second)
+        val diag2 = hypot(pxCoords[3].first - pxCoords[1].first, pxCoords[3].second - pxCoords[1].second)
+        val expectedDiag = (200.0 * sqrt(2.0)).toFloat()
+        assertEquals(expectedDiag, diag1, 0.1f)
+        assertEquals(expectedDiag, diag2, 0.1f)
+    }
+
+    @Test
+    fun transformSelectedStrokes_scalesBaseSizeProportionallyAndClampsWithinSafeRange() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val stroke = sampleStroke("s_scale").copy(baseSize = 10f)
+        vm.pageLoader = { pageId -> pageEntity(vm, pageId, listOf(stroke)) }
+        vm.pageContentSaver = { _, _ -> }
+
+        vm.openPageCanvas("j_test", "p_scale")
+        advanceUntilIdle()
+
+        vm.transformSelectedStrokes(setOf("s_scale"), 0f, 0f, 2.5f, 0f, 0.5f, 0.5f, 0.45f)
+        assertEquals(25f, vm.livePageContent.value.strokes.first().baseSize, 0.001f)
+
+        // Upper clamp to 120f
+        vm.transformSelectedStrokes(setOf("s_scale"), 0f, 0f, 10f, 0f, 0.5f, 0.5f, 0.45f)
+        assertEquals(120f, vm.livePageContent.value.strokes.first().baseSize, 0.001f)
+
+        // Lower clamp to 0.5f
+        vm.transformSelectedStrokes(setOf("s_scale"), 0f, 0f, 0.001f, 0f, 0.5f, 0.5f, 0.45f)
+        assertEquals(0.5f, vm.livePageContent.value.strokes.first().baseSize, 0.001f)
+    }
+
+    @Test
+    fun transformSelectedStrokes_invalidAspectRatio_fallsBackSafelyWithoutNaN() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val stroke = sampleStroke("s_guard")
+        vm.pageLoader = { pageId -> pageEntity(vm, pageId, listOf(stroke)) }
+        vm.pageContentSaver = { _, _ -> }
+
+        vm.openPageCanvas("j_test", "p_guard")
+        advanceUntilIdle()
+
+        for (badAspect in listOf(0f, -1.5f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            vm.transformSelectedStrokes(setOf("s_guard"), 0.01f, 0.01f, 1.1f, 0.5f, 0.5f, 0.5f, badAspect)
+            val updated = vm.livePageContent.value.strokes.first()
+            assertTrue("baseSize must be finite for aspect=$badAspect", updated.baseSize.isFinite())
+            updated.points.forEach { p ->
+                assertTrue("x must be finite for aspect=$badAspect", p.x.isFinite())
+                assertTrue("y must be finite for aspect=$badAspect", p.y.isFinite())
+            }
+        }
+    }
+
+    @Test
+    fun updateCollagePhoto_singleCommitAddsOneUndoStepAndOneSave_andNoOpShortCircuits() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val initialPhoto = CollagePhotoItem(
+            id = "ph_1",
+            filePath = "/tmp/ph_1.png",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.44f,
+            aspectRatio = 1.0f,
+            rotationDeg = 0f,
+            cropShape = "RECT"
+        )
+        val initialPage = PageEntity(
+            id = "p_photo",
+            journalId = "j_test",
+            pageIndex = 0,
+            title = "Photo Page",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(PageContent(photos = listOf(initialPhoto))),
+            updatedAt = 1000L
+        )
+        var saveCount = 0
+        vm.pageLoader = { initialPage }
+        vm.pageContentSaver = { _, _ -> saveCount++ }
+
+        vm.openPageCanvas("j_test", "p_photo")
+        advanceUntilIdle()
+
+        // Draw 5 strokes first so we can verify photo edit does not evict prior drawing history
+        repeat(5) { idx ->
+            vm.addStroke(sampleStroke("s_$idx"))
+        }
+        advanceUntilIdle()
+        saveCount = 0
+
+        // No-op update with identical item must not save or push to undo stack
+        vm.updateCollagePhoto(initialPhoto.copy())
+        advanceUntilIdle()
+        assertEquals("Identical photo update must not trigger persistence", 0, saveCount)
+
+        // Missing photo id must not save or push to undo stack
+        vm.updateCollagePhoto(initialPhoto.copy(id = "ph_missing", centerX = 0.7f))
+        advanceUntilIdle()
+        assertEquals("Missing photo update must not trigger persistence", 0, saveCount)
+
+        // Single real update -> exactly 1 save and 1 undo step
+        val movedPhoto = initialPhoto.copy(centerX = 0.72f, centerY = 0.64f, widthNorm = 0.60f, rotationDeg = 25f)
+        vm.updateCollagePhoto(movedPhoto)
+        advanceUntilIdle()
+        assertEquals("Single photo commit must trigger exactly 1 save", 1, saveCount)
+        assertEquals(movedPhoto, vm.livePageContent.value.photos.first())
+
+        // Single undo reverts the photo completely and leaves all 5 prior drawing strokes intact
+        assertTrue(vm.undo())
+        assertEquals(initialPhoto, vm.livePageContent.value.photos.first())
+        assertEquals(5, vm.livePageContent.value.strokes.size)
+
+        // All 5 prior drawing strokes remain individually undoable
+        repeat(5) {
+            assertTrue(vm.undo())
+        }
+        assertTrue(vm.livePageContent.value.strokes.isEmpty())
     }
 }
