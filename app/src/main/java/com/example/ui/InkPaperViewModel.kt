@@ -151,6 +151,12 @@ class InkPaperViewModel internal constructor(
         data class Flush(val ack: CompletableDeferred<Unit>) : PageWriteCommand
     }
 
+    private data class PageHistorySnapshot(
+        val content: PageContent,
+        val paperTemplate: PaperTemplate,
+        val paperGrainEnabled: Boolean
+    )
+
     private val database = InkPaperDatabase.getInstance(application)
     val repository = InkPaperRepository(
         application,
@@ -254,6 +260,12 @@ class InkPaperViewModel internal constructor(
     private val _loadedPageId = MutableStateFlow<String?>(null)
     internal val loadedPageId: StateFlow<String?> = _loadedPageId.asStateFlow()
 
+    private val _isPageLoading = MutableStateFlow(false)
+    val isPageLoading: StateFlow<Boolean> = _isPageLoading.asStateFlow()
+
+    private var currentPageTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
+    private var currentPageGrainEnabled: Boolean = true
+
     companion object {
         private const val TAG = "InkPaperViewModel"
         internal const val DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS = 350L
@@ -282,6 +294,16 @@ class InkPaperViewModel internal constructor(
     internal var pageContentSaver: suspend (String, PageContent) -> Unit = { pageId, content ->
         repository.savePageContent(pageId, content)
     }
+    internal var pageTemplateSaver: suspend (String, PaperTemplate, String?) -> Unit =
+        { pageId, template, applyToJournalId ->
+            repository.setPageTemplate(pageId, template, applyToJournalId)
+        }
+    internal var pageGrainSaver: suspend (String, Boolean) -> Unit = { pageId, enabled ->
+        repository.setPageGrain(pageId, enabled)
+    }
+    internal var photoImporter: suspend (Uri) -> Pair<String, Float>? = { uri ->
+        repository.importPickedImage(uri, "collage")
+    }
     internal var lastLocationSaver: suspend (String, String) -> Unit = { journalId, pageId ->
         preferencesRepository.saveLastLocation(journalId, pageId)
     }
@@ -294,8 +316,8 @@ class InkPaperViewModel internal constructor(
     internal var enableColdStartRestore: Boolean = autoSeed
     private var coldStartRestoreAttempted: Boolean = false
 
-    private val _undoStack = MutableStateFlow<List<PageContent>>(emptyList())
-    private val _redoStack = MutableStateFlow<List<PageContent>>(emptyList())
+    private val _undoStack = MutableStateFlow<List<PageHistorySnapshot>>(emptyList())
+    private val _redoStack = MutableStateFlow<List<PageHistorySnapshot>>(emptyList())
     val canUndo: StateFlow<Boolean> = MutableStateFlow(false)
     val canRedo: StateFlow<Boolean> = MutableStateFlow(false)
 
@@ -695,7 +717,9 @@ class InkPaperViewModel internal constructor(
         pageLoadJob?.cancel()
         pageLoadJob = null
         _loadedPageId.value = null
+        _isPageLoading.value = false
         _activePageId.value = null
+        _livePageContent.value = PageContent()
         _activeJournalId.value = journalId
         _tier.value = AppTier.Pages(journalId)
     }
@@ -704,6 +728,8 @@ class InkPaperViewModel internal constructor(
         flushPendingPageSave()
         pageLoadJob?.cancel()
         _loadedPageId.value = null
+        _isPageLoading.value = true
+        _livePageContent.value = PageContent()
         _activeJournalId.value = journalId
         _activePageId.value = pageId
         _tier.value = AppTier.Canvas(journalId, pageId)
@@ -718,8 +744,12 @@ class InkPaperViewModel internal constructor(
             if (!isActive || _activePageId.value != pageId) return@launch
             val parsed = page?.let { repository.parsePageContentAsync(it.contentJson) } ?: PageContent()
             if (!isActive || _activePageId.value != pageId) return@launch
+            currentPageTemplate = PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate }
+                ?: PaperTemplate.PURE_WHITE
+            currentPageGrainEnabled = page?.paperGrainEnabled ?: true
             _livePageContent.value = parsed
             _loadedPageId.value = pageId
+            _isPageLoading.value = false
             _undoStack.value = emptyList()
             _redoStack.value = emptyList()
             updateUndoRedoFlags()
@@ -734,7 +764,9 @@ class InkPaperViewModel internal constructor(
             pageLoadJob?.cancel()
             pageLoadJob = null
             _loadedPageId.value = null
+            _isPageLoading.value = false
             _activePageId.value = null
+            _livePageContent.value = PageContent()
             _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
             _tier.value = AppTier.Pages(current.journalId)
         }
@@ -745,7 +777,9 @@ class InkPaperViewModel internal constructor(
         pageLoadJob?.cancel()
         pageLoadJob = null
         _loadedPageId.value = null
+        _isPageLoading.value = false
         _activePageId.value = null
+        _livePageContent.value = PageContent()
         _tier.value = AppTier.Space
     }
 
@@ -1083,8 +1117,21 @@ class InkPaperViewModel internal constructor(
 
     fun applyPaperTemplate(pageId: String, template: PaperTemplate, applyToWholeJournal: Boolean) {
         val journalId = if (applyToWholeJournal) _activeJournalId.value else null
+        if (_loadedPageId.value == pageId && _activePageId.value == pageId && !_isPageLoading.value) {
+            val previousTemplate = currentPageTemplate
+            if (previousTemplate != template) {
+                pushPageHistorySnapshot(
+                    PageHistorySnapshot(
+                        content = _livePageContent.value,
+                        paperTemplate = previousTemplate,
+                        paperGrainEnabled = currentPageGrainEnabled
+                    )
+                )
+                currentPageTemplate = template
+            }
+        }
         viewModelScope.launch {
-            repository.setPageTemplate(pageId, template, journalId)
+            pageTemplateSaver(pageId, template, journalId)
             showSnackbar(
                 if (applyToWholeJournal) "已为整本应用「${template.label}」"
                 else "已切换为「${template.label}」"
@@ -1093,8 +1140,21 @@ class InkPaperViewModel internal constructor(
     }
 
     fun togglePageGrain(pageId: String, enabled: Boolean) {
+        if (_loadedPageId.value == pageId && _activePageId.value == pageId && !_isPageLoading.value) {
+            val previousGrain = currentPageGrainEnabled
+            if (previousGrain != enabled) {
+                pushPageHistorySnapshot(
+                    PageHistorySnapshot(
+                        content = _livePageContent.value,
+                        paperTemplate = currentPageTemplate,
+                        paperGrainEnabled = previousGrain
+                    )
+                )
+                currentPageGrainEnabled = enabled
+            }
+        }
         viewModelScope.launch {
-            repository.setPageGrain(pageId, enabled)
+            pageGrainSaver(pageId, enabled)
         }
     }
 
@@ -1116,16 +1176,23 @@ class InkPaperViewModel internal constructor(
 
     // region Canvas Tools, Undo/Redo, Collage, Text & Instant Async Persistence (Tier 3)
 
+    private fun pushPageHistorySnapshot(snapshot: PageHistorySnapshot) {
+        _undoStack.value = (_undoStack.value + snapshot).takeLast(maxHistorySteps)
+        _redoStack.value = emptyList()
+        updateUndoRedoFlags()
+    }
+
     private fun commitContentMutation(newContent: PageContent): Boolean {
         val pageId = _loadedPageId.value
-        if (pageId == null || pageId != _activePageId.value) return false
+        if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
 
-        val previous = _livePageContent.value
-        val updatedUndo = (_undoStack.value + previous).takeLast(maxHistorySteps)
-        _undoStack.value = updatedUndo
-        _redoStack.value = emptyList()
+        val previous = PageHistorySnapshot(
+            content = _livePageContent.value,
+            paperTemplate = currentPageTemplate,
+            paperGrainEnabled = currentPageGrainEnabled
+        )
+        pushPageHistorySnapshot(previous)
         _livePageContent.value = newContent
-        updateUndoRedoFlags()
 
         scheduleDebouncedPageSave(pageId, newContent)
         return true
@@ -1201,38 +1268,74 @@ class InkPaperViewModel internal constructor(
 
     fun undo(): Boolean {
         val pageId = _loadedPageId.value
-        if (pageId == null || pageId != _activePageId.value) return false
+        if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
         val stack = _undoStack.value
         if (stack.isEmpty()) return false
         val previous = stack.last()
-        val current = _livePageContent.value
+        val current = PageHistorySnapshot(
+            content = _livePageContent.value,
+            paperTemplate = currentPageTemplate,
+            paperGrainEnabled = currentPageGrainEnabled
+        )
         _undoStack.value = stack.dropLast(1)
         _redoStack.value = (_redoStack.value + current).takeLast(maxHistorySteps)
-        _livePageContent.value = previous
+        applyHistorySnapshot(pageId, current, previous)
         updateUndoRedoFlags()
-        persistLiveContentAsync(previous)
         return true
     }
 
     fun redo(): Boolean {
         val pageId = _loadedPageId.value
-        if (pageId == null || pageId != _activePageId.value) return false
+        if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
         val stack = _redoStack.value
         if (stack.isEmpty()) return false
         val next = stack.last()
-        val current = _livePageContent.value
+        val current = PageHistorySnapshot(
+            content = _livePageContent.value,
+            paperTemplate = currentPageTemplate,
+            paperGrainEnabled = currentPageGrainEnabled
+        )
         _redoStack.value = stack.dropLast(1)
         _undoStack.value = (_undoStack.value + current).takeLast(maxHistorySteps)
-        _livePageContent.value = next
+        applyHistorySnapshot(pageId, current, next)
         updateUndoRedoFlags()
-        persistLiveContentAsync(next)
         return true
+    }
+
+    private fun applyHistorySnapshot(
+        pageId: String,
+        from: PageHistorySnapshot,
+        to: PageHistorySnapshot
+    ) {
+        if (to.content != from.content) {
+            _livePageContent.value = to.content
+            persistLiveContentAsync(to.content)
+        }
+        if (to.paperTemplate != from.paperTemplate) {
+            currentPageTemplate = to.paperTemplate
+            viewModelScope.launch {
+                pageTemplateSaver(pageId, to.paperTemplate, null)
+            }
+        }
+        if (to.paperGrainEnabled != from.paperGrainEnabled) {
+            currentPageGrainEnabled = to.paperGrainEnabled
+            viewModelScope.launch {
+                pageGrainSaver(pageId, to.paperGrainEnabled)
+            }
+        }
     }
 
     fun clearPageStrokes() {
         val current = _livePageContent.value
         if (current.strokes.isEmpty() && current.photos.isEmpty() && current.notes.isEmpty()) return
-        if (commitContentMutation(PageContent())) {
+        if (commitContentMutation(
+                current.copy(
+                    strokes = emptyList(),
+                    photos = emptyList(),
+                    notes = emptyList()
+                )
+            )
+        ) {
             showSnackbar(
                 message = "已清空画布",
                 actionLabel = "撤销",
@@ -1254,8 +1357,9 @@ class InkPaperViewModel internal constructor(
 
     // Collage Photos
     fun addCollagePhoto(uri: Uri) {
+        val targetPageId = _activePageId.value ?: return
         viewModelScope.launch {
-            val imported = repository.importPickedImage(uri, "collage")
+            val imported = photoImporter(uri)
             if (imported != null) {
                 val (path, aspect) = imported
                 val item = CollagePhotoItem(
@@ -1268,8 +1372,26 @@ class InkPaperViewModel internal constructor(
                     rotationDeg = (-4..4).random().toFloat(),
                     cropShape = "RECT"
                 )
-                val current = _livePageContent.value
-                if (commitContentMutation(current.copy(photos = current.photos + item))) {
+                if (_activePageId.value == targetPageId &&
+                    _loadedPageId.value == targetPageId &&
+                    !_isPageLoading.value
+                ) {
+                    val current = _livePageContent.value
+                    if (commitContentMutation(current.copy(photos = current.photos + item))) {
+                        showSnackbar("已添加拼贴照片，可双指缩放或拖动")
+                    }
+                } else {
+                    flushPendingPageSaveAndAwait()
+                    val page = pageLoader(targetPageId) ?: return@launch
+                    val targetContent = repository.parsePageContentAsync(page.contentJson)
+                    val updatedTarget = targetContent.copy(photos = targetContent.photos + item)
+                    enqueuePageSave(targetPageId, updatedTarget)
+                    if (_activePageId.value == targetPageId &&
+                        _loadedPageId.value == targetPageId &&
+                        !_isPageLoading.value
+                    ) {
+                        _livePageContent.value = updatedTarget
+                    }
                     showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                 }
             } else {

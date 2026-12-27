@@ -1,10 +1,12 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.PageEntity
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
@@ -490,5 +492,246 @@ class InkPaperViewModelPageCoordinationTest {
             assertTrue(vm.undo())
         }
         assertTrue(vm.livePageContent.value.strokes.isEmpty())
+    }
+
+    @Test
+    fun openPageCanvas_clearsPreviousPageContentImmediatelyAndTracksIsPageLoading() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val deferredB = CompletableDeferred<PageEntity?>()
+        val pageAContent = PageContent(
+            strokes = listOf(sampleStroke("sA")),
+            notes = listOf(CanvasTextNote(id = "nA", text = "旧页便签", x = 0.2f, y = 0.2f)),
+            pageBackgroundArgb = 0xFFC9262FL
+        )
+        val pageBContent = PageContent(
+            strokes = listOf(sampleStroke("sB")),
+            pageBackgroundArgb = 0xFF28A994L
+        )
+        val pageA = PageEntity(
+            id = "pA",
+            journalId = "j_test",
+            pageIndex = 0,
+            title = "Page A",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(pageAContent),
+            updatedAt = 1000L
+        )
+        val pageB = PageEntity(
+            id = "pB",
+            journalId = "j_test",
+            pageIndex = 1,
+            title = "Page B",
+            paperTemplate = PaperTemplate.DOT_GRID.name,
+            contentJson = vm.repository.serializePageContent(pageBContent),
+            updatedAt = 1001L
+        )
+
+        vm.pageLoader = { pageId ->
+            when (pageId) {
+                "pA" -> pageA
+                "pB" -> deferredB.await()
+                else -> null
+            }
+        }
+
+        vm.openPageCanvas("j_test", "pA")
+        advanceUntilIdle()
+        assertFalse(vm.isPageLoading.value)
+        assertEquals(listOf("sA"), vm.livePageContent.value.strokes.map { it.id })
+        assertEquals(0xFFC9262FL, vm.livePageContent.value.pageBackgroundArgb)
+
+        // Switch to page B while load is suspended: stale content from page A must clear immediately
+        vm.openPageCanvas("j_test", "pB")
+        assertTrue("isPageLoading must become true immediately when switching pages", vm.isPageLoading.value)
+        assertEquals(
+            "Previous page content must be cleared immediately to avoid flashing old strokes/notes/tint",
+            PageContent(),
+            vm.livePageContent.value
+        )
+        runCurrent()
+        assertTrue(vm.isPageLoading.value)
+        assertNull(vm.loadedPageId.value)
+
+        // Complete page B load
+        deferredB.complete(pageB)
+        advanceUntilIdle()
+        assertFalse(vm.isPageLoading.value)
+        assertEquals("pB", vm.loadedPageId.value)
+        assertEquals(listOf("sB"), vm.livePageContent.value.strokes.map { it.id })
+        assertEquals(0xFF28A994L, vm.livePageContent.value.pageBackgroundArgb)
+    }
+
+    @Test
+    fun addCollagePhoto_locksTargetPageIdWhenUserSwitchesPageMidImport() = runTest(testDispatcher) {
+        val vm = createViewModel().apply {
+            pageSaveDebounceMillis = 0L
+        }
+        val persisted = mutableMapOf(
+            "pA" to pageEntity(vm, "pA", listOf(sampleStroke("sA"))),
+            "pB" to pageEntity(vm, "pB", listOf(sampleStroke("sB")))
+        )
+        val savedByPage = mutableListOf<Pair<String, PageContent>>()
+        val importGate = CompletableDeferred<Pair<String, Float>?>()
+
+        vm.pageLoader = { pageId -> persisted[pageId] }
+        vm.pageContentSaver = { pageId, content ->
+            savedByPage += pageId to content
+            persisted[pageId] = PageEntity(
+                id = pageId,
+                journalId = "j_test",
+                pageIndex = 0,
+                title = "Page $pageId",
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                contentJson = vm.repository.serializePageContent(content),
+                updatedAt = 2000L
+            )
+        }
+        vm.photoImporter = { importGate.await() }
+
+        // Open page A and trigger photo import
+        vm.openPageCanvas("j_test", "pA")
+        advanceUntilIdle()
+        vm.addCollagePhoto(Uri.parse("content://test/photo_for_a.jpg"))
+        runCurrent()
+
+        // User switches to page B before photo import finishes
+        vm.openPageCanvas("j_test", "pB")
+        advanceUntilIdle()
+        assertEquals("pB", vm.loadedPageId.value)
+        assertTrue(vm.livePageContent.value.photos.isEmpty())
+
+        // Photo import finishes now -> must persist strictly to pA and never pollute pB
+        importGate.complete("/tmp/imported_for_a.jpg" to 1.5f)
+        advanceUntilIdle()
+
+        assertTrue("Active page B must not receive page A's imported photo", vm.livePageContent.value.photos.isEmpty())
+        assertEquals(1, savedByPage.size)
+        assertEquals("pA", savedByPage.first().first)
+        assertEquals(listOf("/tmp/imported_for_a.jpg"), savedByPage.first().second.photos.map { it.filePath })
+        assertEquals(listOf("sA"), savedByPage.first().second.strokes.map { it.id })
+    }
+
+    @Test
+    fun clearPageStrokes_clearsStrokesPhotosNotesWhilePreservingPageBackgroundArgb() = runTest(testDispatcher) {
+        val vm = createViewModel().apply {
+            pageSaveDebounceMillis = 0L
+        }
+        val customTint = 0xFFC9262FL
+        val initialContent = PageContent(
+            strokes = listOf(sampleStroke("s1")),
+            photos = listOf(CollagePhotoItem("ph1", "/tmp/p.png", 0.5f, 0.5f)),
+            notes = listOf(CanvasTextNote("nt1", "便签", 0.2f, 0.3f)),
+            pageBackgroundArgb = customTint
+        )
+        val initialPage = PageEntity(
+            id = "p_clear",
+            journalId = "j_test",
+            pageIndex = 0,
+            title = "Clear Page",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(initialContent),
+            updatedAt = 1000L
+        )
+        val savedContents = mutableListOf<PageContent>()
+        vm.pageLoader = { initialPage }
+        vm.pageContentSaver = { _, content -> savedContents += content }
+
+        vm.openPageCanvas("j_test", "p_clear")
+        advanceUntilIdle()
+
+        vm.clearPageStrokes()
+        advanceUntilIdle()
+
+        val cleared = vm.livePageContent.value
+        assertTrue(cleared.strokes.isEmpty())
+        assertTrue(cleared.photos.isEmpty())
+        assertTrue(cleared.notes.isEmpty())
+        assertEquals("Custom pageBackgroundArgb must be preserved when clearing canvas", customTint, cleared.pageBackgroundArgb)
+        assertEquals(customTint, savedContents.last().pageBackgroundArgb)
+
+        // Undo restores all cleared items and keeps the custom tint
+        assertTrue(vm.undo())
+        assertEquals(initialContent, vm.livePageContent.value)
+    }
+
+    @Test
+    fun applyPaperTemplateAndTogglePageGrain_areUndoableAndRedoableInOrder() = runTest(testDispatcher) {
+        val vm = createViewModel().apply {
+            pageSaveDebounceMillis = 0L
+        }
+        val initialPage = PageEntity(
+            id = "p_style_undo",
+            journalId = "j_test",
+            pageIndex = 0,
+            title = "Style Undo Page",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            paperGrainEnabled = true,
+            contentJson = vm.repository.serializePageContent(PageContent()),
+            updatedAt = 1000L
+        )
+        val templateSaves = mutableListOf<Pair<String, PaperTemplate>>()
+        val grainSaves = mutableListOf<Pair<String, Boolean>>()
+        val contentSaves = mutableListOf<List<String>>()
+
+        vm.pageLoader = { initialPage }
+        vm.pageTemplateSaver = { pageId, template, _ -> templateSaves += pageId to template }
+        vm.pageGrainSaver = { pageId, enabled -> grainSaves += pageId to enabled }
+        vm.pageContentSaver = { _, content -> contentSaves += content.strokes.map { it.id } }
+
+        vm.openPageCanvas("j_test", "p_style_undo")
+        advanceUntilIdle()
+        assertFalse(vm.canUndo.value)
+
+        // 1. Change template PURE_WHITE -> DOT_GRID
+        vm.applyPaperTemplate("p_style_undo", PaperTemplate.DOT_GRID, applyToWholeJournal = false)
+        // 2. Toggle grain true -> false
+        vm.togglePageGrain("p_style_undo", enabled = false)
+        // 3. Draw a stroke
+        vm.addStroke(sampleStroke("s_after_style"))
+        advanceUntilIdle()
+
+        assertTrue(vm.canUndo.value)
+        assertEquals(listOf("p_style_undo" to PaperTemplate.DOT_GRID), templateSaves)
+        assertEquals(listOf("p_style_undo" to false), grainSaves)
+        assertEquals(listOf("s_after_style"), vm.livePageContent.value.strokes.map { it.id })
+
+        // Undo step 3 (stroke)
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+        assertTrue(vm.livePageContent.value.strokes.isEmpty())
+        assertEquals(1, grainSaves.size)
+        assertEquals(1, templateSaves.size)
+
+        // Undo step 2 (grain -> true)
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+        assertEquals(listOf("p_style_undo" to false, "p_style_undo" to true), grainSaves)
+        assertEquals(1, templateSaves.size)
+
+        // Undo step 1 (template -> PURE_WHITE)
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+        assertEquals(
+            listOf("p_style_undo" to PaperTemplate.DOT_GRID, "p_style_undo" to PaperTemplate.PURE_WHITE),
+            templateSaves
+        )
+        assertFalse(vm.canUndo.value)
+        assertTrue(vm.canRedo.value)
+
+        // Redo step 1 (template -> DOT_GRID)
+        assertTrue(vm.redo())
+        advanceUntilIdle()
+        assertEquals(PaperTemplate.DOT_GRID, templateSaves.last().second)
+
+        // Redo step 2 (grain -> false)
+        assertTrue(vm.redo())
+        advanceUntilIdle()
+        assertEquals(false, grainSaves.last().second)
+
+        // Redo step 3 (stroke restored)
+        assertTrue(vm.redo())
+        advanceUntilIdle()
+        assertEquals(listOf("s_after_style"), vm.livePageContent.value.strokes.map { it.id })
+        assertFalse(vm.canRedo.value)
     }
 }

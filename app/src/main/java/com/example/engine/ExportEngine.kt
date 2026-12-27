@@ -45,6 +45,68 @@ object ExportEngine {
     internal const val MAX_CACHED_EXPORT_FILES = 10
     internal const val MAX_EXPORT_CACHE_AGE_MS = 24L * 60L * 60L * 1000L
 
+    /**
+     * Normalized reference canvas width (in logical note units) shared by both live Compose
+     * rendering ([FloatingTextNoteItem]/[InlineCanvasTextNoteEditor]) and offscreen export /
+     * 3D thumbnail rendering ([drawTextNotes]) so note typography and padding stay WYSIWYG
+     * across phone, tablet, thumbnail, PNG/JPG, and PDF resolutions.
+     */
+    internal const val NOTE_REFERENCE_CANVAS_WIDTH = 390f
+    internal const val NOTE_BOX_PAD_X_UNITS = 8f
+    internal const val NOTE_BOX_PAD_Y_UNITS = 5f
+    internal const val NOTE_BOX_CORNER_RADIUS_UNITS = 10f
+    internal const val CHECKED_TEXT_COLOR_ARGB = 0xFF8E8A84.toInt()
+
+    internal data class NoteBoxMetrics(
+        val scale: Float,
+        val boxLeft: Float,
+        val boxTop: Float,
+        val padX: Float,
+        val padY: Float,
+        val cornerRadius: Float,
+        val contentLeft: Float,
+        val contentTop: Float
+    )
+
+    internal fun computeNoteCanvasScale(canvasWidth: Float): Float {
+        val safeWidth = if (canvasWidth.isFinite() && canvasWidth > 0f) {
+            canvasWidth
+        } else {
+            NOTE_REFERENCE_CANVAS_WIDTH
+        }
+        return safeWidth / NOTE_REFERENCE_CANVAS_WIDTH
+    }
+
+    internal fun computeNoteEffectiveTextSizePx(
+        baseFontSizeSp: Float,
+        blockStyle: NoteBlockStyle,
+        canvasWidth: Float
+    ): Float = PaperNoteFormatter.effectiveFontSizeSp(baseFontSizeSp, blockStyle) *
+        computeNoteCanvasScale(canvasWidth)
+
+    internal fun computeNoteBoxMetrics(
+        note: CanvasTextNote,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): NoteBoxMetrics {
+        val scale = computeNoteCanvasScale(canvasWidth)
+        val boxLeft = note.x * canvasWidth
+        val boxTop = note.y * canvasHeight
+        val padX = NOTE_BOX_PAD_X_UNITS * scale
+        val padY = NOTE_BOX_PAD_Y_UNITS * scale
+        val cornerRadius = NOTE_BOX_CORNER_RADIUS_UNITS * scale
+        return NoteBoxMetrics(
+            scale = scale,
+            boxLeft = boxLeft,
+            boxTop = boxTop,
+            padX = padX,
+            padY = padY,
+            cornerRadius = cornerRadius,
+            contentLeft = boxLeft + padX,
+            contentTop = boxTop + padY
+        )
+    }
+
     data class PageRenderReport(
         val totalPhotos: Int = 0,
         val loadedPhotos: Int = 0,
@@ -206,13 +268,17 @@ object ExportEngine {
         width: Float,
         height: Float
     ) {
-        val scale = minOf(width, height) / 315f
         for (note in notes) {
+            val metrics = computeNoteBoxMetrics(note, width, height)
+            val scale = metrics.scale
+            val padX = metrics.padX
+            val padY = metrics.padY
+            val cornerRadius = metrics.cornerRadius
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
             val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
             val baseTypeface = resolveTypeface(context, noteFontStyle)
-            val effectiveSizePx = PaperNoteFormatter.effectiveFontSizeSp(note.fontSizeSp, blockStyle) * scale
+            val effectiveSizePx = computeNoteEffectiveTextSizePx(note.fontSizeSp, blockStyle, width)
             val isBold = PaperNoteFormatter.isBold(blockStyle)
             val resolvedTypeface = if (isBold) {
                 Typeface.create(baseTypeface, Typeface.BOLD)
@@ -220,10 +286,8 @@ object ExportEngine {
                 baseTypeface
             }
 
-            val x = note.x * width
-            val y = note.y * height
             canvas.save()
-            canvas.translate(x, y)
+            canvas.translate(metrics.boxLeft, metrics.boxTop)
 
             if (blockStyle == NoteBlockStyle.CHECKLIST) {
                 val items = PaperNoteFormatter.parseChecklistItems(note.text)
@@ -233,13 +297,13 @@ object ExportEngine {
                 }
                 val circleRadius = (effectiveSizePx * 0.34f).coerceIn(5f * scale, 11f * scale)
                 val circleGap = circleRadius * 2.8f
-                val maxItemTextW = (width * 0.72f - circleGap).toInt().coerceAtLeast(80)
+                val maxItemTextW = (width * 0.72f - circleGap - padX * 2f).toInt().coerceAtLeast(80)
                 val rowSpacing = 6f * scale
 
                 val layouts = items.map { item ->
                     val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = if (item.checked) {
-                            blendCheckedTextColor(note.colorArgb.toInt())
+                            CHECKED_TEXT_COLOR_ARGB
                         } else {
                             note.colorArgb.toInt()
                         }
@@ -269,14 +333,15 @@ object ExportEngine {
                         color = note.backgroundTintArgb.toInt()
                         style = Paint.Style.FILL
                     }
-                    val pad = 10f * scale
                     canvas.drawRoundRect(
-                        RectF(-pad, -pad * 0.6f, contentW + pad, totalH + pad * 0.6f),
-                        10f * scale,
-                        10f * scale,
+                        RectF(0f, 0f, contentW + padX * 2f, totalH + padY * 2f),
+                        cornerRadius,
+                        cornerRadius,
                         bgPaint
                     )
                 }
+
+                canvas.translate(padX, padY)
 
                 val uncheckedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.argb(
@@ -343,7 +408,7 @@ object ExportEngine {
                 }
                 val dotRadius = (effectiveSizePx * 0.16f).coerceIn(2.6f * scale, 5.2f * scale)
                 val dotGap = (effectiveSizePx * 0.85f).coerceIn(14f * scale, 28f * scale)
-                val maxItemTextW = (width * 0.72f - dotGap).toInt().coerceAtLeast(80)
+                val maxItemTextW = (width * 0.72f - dotGap - padX * 2f).toInt().coerceAtLeast(80)
                 val rowSpacing = 5f * scale
 
                 val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -371,14 +436,15 @@ object ExportEngine {
                         color = note.backgroundTintArgb.toInt()
                         style = Paint.Style.FILL
                     }
-                    val pad = 10f * scale
                     canvas.drawRoundRect(
-                        RectF(-pad, -pad * 0.6f, contentW + pad, totalH + pad * 0.6f),
-                        10f * scale,
-                        10f * scale,
+                        RectF(0f, 0f, contentW + padX * 2f, totalH + padY * 2f),
+                        cornerRadius,
+                        cornerRadius,
                         bgPaint
                     )
                 }
+
+                canvas.translate(padX, padY)
 
                 val bulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.argb(
@@ -416,7 +482,7 @@ object ExportEngine {
                         letterSpacing = -0.015f
                     }
                 }
-                val maxTextW = (width * 0.76f).toInt().coerceAtLeast(100)
+                val maxTextW = (width * 0.76f - padX * 2f).toInt().coerceAtLeast(100)
                 val layout = StaticLayout.Builder
                     .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
@@ -428,31 +494,21 @@ object ExportEngine {
                         color = note.backgroundTintArgb.toInt()
                         style = Paint.Style.FILL
                     }
-                    val pad = 10f * scale
                     val maxLineW = (0 until layout.lineCount)
                         .maxOfOrNull { line -> layout.getLineWidth(line) }
                         ?: layout.width.toFloat()
                     canvas.drawRoundRect(
-                        RectF(-pad, -pad * 0.6f, maxLineW + pad, layout.height + pad * 0.6f),
-                        10f * scale,
-                        10f * scale,
+                        RectF(0f, 0f, maxLineW + padX * 2f, layout.height + padY * 2f),
+                        cornerRadius,
+                        cornerRadius,
                         bgPaint
                     )
                 }
+                canvas.translate(padX, padY)
                 layout.draw(canvas)
             }
             canvas.restore()
         }
-    }
-
-    private fun blendCheckedTextColor(baseColor: Int): Int {
-        val alpha = (Color.alpha(baseColor) * 0.48f).toInt().coerceIn(96, 150)
-        return Color.argb(
-            alpha,
-            (Color.red(baseColor) * 0.55f + 130f * 0.45f).toInt().coerceIn(0, 255),
-            (Color.green(baseColor) * 0.55f + 126f * 0.45f).toInt().coerceIn(0, 255),
-            (Color.blue(baseColor) * 0.55f + 120f * 0.45f).toInt().coerceIn(0, 255)
-        )
     }
 
     private fun resolveTypeface(context: Context, style: NoteFontStyle): Typeface {
@@ -759,7 +815,15 @@ object ExportEngine {
                             } else {
                                 // Clean matching blank facing sheet
                                 blankBitmap = Bitmap.createBitmap(singleW, singleH, Bitmap.Config.ARGB_8888)
-                                PaperRenderer.drawPaperBackground(Canvas(blankBitmap), singleW.toFloat(), singleH.toFloat(), leftTemplate, true)
+                                PaperRenderer.drawPaperBackground(
+                                    canvas = Canvas(blankBitmap),
+                                    width = singleW.toFloat(),
+                                    height = singleH.toFloat(),
+                                    template = leftTemplate,
+                                    grainEnabled = leftEntity.paperGrainEnabled,
+                                    isSpreadGutter = false,
+                                    customTintArgb = leftContent.pageBackgroundArgb
+                                )
                                 pdfPage.canvas.drawBitmap(blankBitmap, singleW.toFloat(), 0f, null)
                             }
 

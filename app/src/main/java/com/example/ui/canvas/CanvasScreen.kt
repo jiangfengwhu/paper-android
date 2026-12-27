@@ -136,6 +136,7 @@ import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
 import com.example.engine.CollagePhotoRenderer
+import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.CaveatFont
@@ -229,7 +230,8 @@ fun CanvasScreen(
     onCreateCustomPalettePage: (() -> Unit)? = null,
     onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
     onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
-    onToggleChecklistItem: ((String, Int) -> Unit)? = null
+    onToggleChecklistItem: ((String, Int) -> Unit)? = null,
+    isPageLoading: Boolean = false
 ) {
     val context = LocalContext.current
     val canvasCoroutineScope = rememberCoroutineScope()
@@ -443,6 +445,22 @@ fun CanvasScreen(
                 )
             }
         )
+
+        // Shield premature touch/drawing input while async page content is loading
+        if (isPageLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent().changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                    .testTag("canvas_page_loading_shield")
+            )
+        }
 
         // Explicit Photo Edit Mode Overlay (only active when editing photos; normal mode lets DrawingSurfaceView handle all touches)
         if (isPhotoEditMode && content.photos.isNotEmpty()) {
@@ -2000,7 +2018,8 @@ private fun FloatingTextNoteItem(
     var dragPreviewDy by remember(note.id) { mutableFloatStateOf(0f) }
 
     val haptic = LocalHapticFeedback.current
-    val swipeThresholdPx = with(LocalDensity.current) { 32.dp.toPx() }
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { 32.dp.toPx() }
     val currentOnEdit by rememberUpdatedState(onEdit)
     val currentOnMove by rememberUpdatedState(onMove)
     val currentOnCycleBlockStyle by rememberUpdatedState(onCycleBlockStyle)
@@ -2011,11 +2030,22 @@ private fun FloatingTextNoteItem(
     val fontFamily = resolveNoteFontFamily(fontStyle)
 
     val clampedScale = viewScale.coerceIn(0.75f, 1.8f)
-    val effectiveSizeSp = PaperNoteFormatter.effectiveFontSizeSp(note.fontSizeSp, blockStyle) * clampedScale
+    val referenceWidthPx = if (containerWidthPx > 0f) {
+        containerWidthPx
+    } else {
+        ExportEngine.NOTE_REFERENCE_CANVAS_WIDTH * density.density
+    }
+    val noteScalePx = ExportEngine.computeNoteCanvasScale(referenceWidthPx) * clampedScale
+    val effectiveSizePx = PaperNoteFormatter.effectiveFontSizeSp(note.fontSizeSp, blockStyle) * noteScalePx
+    val effectiveFontSize = with(density) { effectiveSizePx.toSp() }
+    val boxCornerRadius = with(density) { (ExportEngine.NOTE_BOX_CORNER_RADIUS_UNITS * noteScalePx).toDp() }
+    val boxPadX = with(density) { (ExportEngine.NOTE_BOX_PAD_X_UNITS * noteScalePx).toDp() }
+    val boxPadY = with(density) { (ExportEngine.NOTE_BOX_PAD_Y_UNITS * noteScalePx).toDp() }
     val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
     val yPx = (ny * containerHeightPx * viewScale + viewOffsetY).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
     val inkColor = Color(note.colorArgb)
+    val checkedInkColor = Color(ExportEngine.CHECKED_TEXT_COLOR_ARGB)
 
     Box(
         modifier = Modifier
@@ -2087,23 +2117,25 @@ private fun FloatingTextNoteItem(
                 translationX = dragPreviewDx
                 translationY = dragPreviewDy
             }
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(boxCornerRadius))
             .background(bgTint)
-            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .padding(horizontal = boxPadX, vertical = boxPadY)
             .testTag("floating_text_note_${note.id}")
     ) {
         if (blockStyle == NoteBlockStyle.CHECKLIST) {
             val checklistItems = remember(note.text) { PaperNoteFormatter.parseChecklistItems(note.text) }
-            Column(verticalArrangement = Arrangement.spacedBy((5f * clampedScale).dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(with(density) { (6f * noteScalePx).toDp() })) {
                 checklistItems.forEach { item ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy((8f * clampedScale).dp)
+                        horizontalArrangement = Arrangement.spacedBy(with(density) { (8f * noteScalePx).toDp() })
                     ) {
-                        val circleSize = (18f * clampedScale).coerceIn(14f, 28f).dp
+                        val circleSize = with(density) {
+                            (effectiveSizePx * 0.68f).coerceIn(10f * noteScalePx, 22f * noteScalePx).toDp()
+                        }
                         Box(
                             modifier = Modifier
-                                .size((24f * clampedScale).coerceIn(20f, 34f).dp)
+                                .size(with(density) { (24f * noteScalePx).coerceIn(20f * density.density, 36f * density.density).toDp() })
                                 .clip(CircleShape)
                                 .clickable { onToggleChecklistItem(item.lineIndex) }
                                 .testTag("checklist_toggle_${note.id}_${item.lineIndex}"),
@@ -2126,17 +2158,17 @@ private fun FloatingTextNoteItem(
                                         imageVector = Icons.Rounded.Check,
                                         contentDescription = "已完成",
                                         tint = Color.White,
-                                        modifier = Modifier.size((12f * clampedScale).coerceIn(10f, 18f).dp)
+                                        modifier = Modifier.size(circleSize * 0.66f)
                                     )
                                 }
                             }
                         }
                         Text(
                             text = item.text,
-                            color = if (item.checked) Color(0xFF8E8A84) else inkColor,
+                            color = if (item.checked) checkedInkColor else inkColor,
                             fontFamily = fontFamily,
-                            fontSize = effectiveSizeSp.sp,
-                            lineHeight = (effectiveSizeSp * 1.26f).sp,
+                            fontSize = effectiveFontSize,
+                            lineHeight = effectiveFontSize * 1.26f,
                             textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
                             modifier = Modifier.testTag("checklist_item_text_${note.id}_${item.lineIndex}")
                         )
@@ -2145,13 +2177,17 @@ private fun FloatingTextNoteItem(
             }
         } else if (blockStyle == NoteBlockStyle.BULLET) {
             val bulletItems = remember(note.text) { PaperNoteFormatter.parseBulletItems(note.text) }
-            val dotSize = (6f * clampedScale).coerceIn(4.5f, 10f).dp
-            val dotTopPadding = (effectiveSizeSp * 0.44f).coerceIn(5f, 16f).dp
-            Column(verticalArrangement = Arrangement.spacedBy((4f * clampedScale).dp)) {
+            val dotSize = with(density) {
+                (effectiveSizePx * 0.32f).coerceIn(5.2f * noteScalePx, 10.4f * noteScalePx).toDp()
+            }
+            val dotTopPadding = with(density) {
+                (effectiveSizePx * 0.44f).coerceIn(5f * noteScalePx, 16f * noteScalePx).toDp()
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(with(density) { (5f * noteScalePx).toDp() })) {
                 bulletItems.forEach { item ->
                     Row(
                         verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy((8f * clampedScale).dp)
+                        horizontalArrangement = Arrangement.spacedBy(with(density) { (8f * noteScalePx).toDp() })
                     ) {
                         Box(
                             modifier = Modifier
@@ -2164,8 +2200,8 @@ private fun FloatingTextNoteItem(
                             text = item.text,
                             color = inkColor,
                             fontFamily = fontFamily,
-                            fontSize = effectiveSizeSp.sp,
-                            lineHeight = (effectiveSizeSp * 1.28f).sp,
+                            fontSize = effectiveFontSize,
+                            lineHeight = effectiveFontSize * 1.28f,
                             modifier = Modifier.testTag("bullet_item_text_${note.id}_${item.lineIndex}")
                         )
                     }
@@ -2177,9 +2213,9 @@ private fun FloatingTextNoteItem(
                 color = inkColor,
                 fontFamily = fontFamily,
                 fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
-                fontSize = effectiveSizeSp.sp,
+                fontSize = effectiveFontSize,
                 letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) (-0.3).sp else 0.sp,
-                lineHeight = (effectiveSizeSp * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f).sp
+                lineHeight = effectiveFontSize * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f
             )
         }
     }
@@ -2255,7 +2291,17 @@ internal fun InlineCanvasTextNoteEditor(
     val viewOffsetX = viewportState.offsetX
     val viewOffsetY = viewportState.offsetY
     val clampedScale = viewScale.coerceIn(0.75f, 1.8f)
-    val effectiveSizeSp = PaperNoteFormatter.effectiveFontSizeSp(fontSize, blockStyle) * clampedScale
+    val referenceWidthPx = if (containerWidthPx > 0f) {
+        containerWidthPx
+    } else {
+        ExportEngine.NOTE_REFERENCE_CANVAS_WIDTH * density.density
+    }
+    val noteScalePx = ExportEngine.computeNoteCanvasScale(referenceWidthPx) * clampedScale
+    val effectiveSizePx = PaperNoteFormatter.effectiveFontSizeSp(fontSize, blockStyle) * noteScalePx
+    val effectiveFontSize = with(density) { effectiveSizePx.toSp() }
+    val boxCornerRadius = with(density) { (ExportEngine.NOTE_BOX_CORNER_RADIUS_UNITS * noteScalePx).toDp() }
+    val boxPadX = with(density) { (ExportEngine.NOTE_BOX_PAD_X_UNITS * noteScalePx).toDp() }
+    val boxPadY = with(density) { (ExportEngine.NOTE_BOX_PAD_Y_UNITS * noteScalePx).toDp() }
     val fontFamily = resolveNoteFontFamily(fontStyle)
     val inkColor = Color(colorArgb)
 
@@ -2303,12 +2349,12 @@ internal fun InlineCanvasTextNoteEditor(
             modifier = Modifier
                 .offset { IntOffset(clampedXPx, clampedYPx) }
                 .widthIn(min = 140.dp, max = maxEditorWidthDp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(boxCornerRadius))
                 .background(Color(bgTintArgb))
                 .border(
                     width = 1.dp,
                     color = inkColor.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(boxCornerRadius)
                 )
                 .pointerInput(initial?.id) {
                     var horizontalAccumulator = 0f
@@ -2330,7 +2376,7 @@ internal fun InlineCanvasTextNoteEditor(
                         }
                     )
                 }
-                .padding(horizontal = 8.dp, vertical = 5.dp)
+                .padding(horizontal = boxPadX, vertical = boxPadY)
                 .testTag("inline_note_editor_block")
         ) {
             BasicTextField(
@@ -2340,9 +2386,9 @@ internal fun InlineCanvasTextNoteEditor(
                     color = inkColor,
                     fontFamily = fontFamily,
                     fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
-                    fontSize = effectiveSizeSp.sp,
+                    fontSize = effectiveFontSize,
                     letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) (-0.3).sp else 0.sp,
-                    lineHeight = (effectiveSizeSp * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f).sp
+                    lineHeight = effectiveFontSize * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f
                 ),
                 cursorBrush = SolidColor(TerracottaPrimary),
                 decorationBox = { innerTextField ->
@@ -2353,8 +2399,8 @@ internal fun InlineCanvasTextNoteEditor(
                                 color = inkColor.copy(alpha = 0.42f),
                                 fontFamily = fontFamily,
                                 fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
-                                fontSize = effectiveSizeSp.sp,
-                                lineHeight = (effectiveSizeSp * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f).sp
+                                fontSize = effectiveFontSize,
+                                lineHeight = effectiveFontSize * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f
                             )
                         }
                         innerTextField()
