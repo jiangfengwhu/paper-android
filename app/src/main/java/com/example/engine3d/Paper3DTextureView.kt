@@ -1057,7 +1057,8 @@ class Paper3DTextureView(
             val gfEase: Float,
             val uvRect: FloatArray,
             val cardLeftRound: Float,
-            val requestHighRes: Boolean,
+            val withinHighResBand: Boolean,
+            val gridAbsCenterY: Float,
             val resolvedTexId: Int?,
             val overlayTexId: Int?,
             val overlayUvRect: FloatArray?,
@@ -1257,7 +1258,7 @@ class Paper3DTextureView(
 
             if (finalAlpha <= 0.01f) continue
 
-            val requestHighRes = isZoomTarget || isDragCard || deltaFromFocus == 0 || (abs(gridSlot.cy) < visH * 0.45f && pages.size <= 24)
+            val withinHighResBand = abs(gridSlot.cy) < visH * 0.45f
             val uvRect = zoomUvRect ?: if (gfEase < 0.35f && fanUvRect !== FULL_UV) {
                 val uBlend = Math3D.smoothStep(0.0f, 0.35f, gfEase)
                 floatArrayOf(
@@ -1295,7 +1296,8 @@ class Paper3DTextureView(
                     gfEase = gfEase,
                     uvRect = uvRect,
                     cardLeftRound = cardLeftRound,
-                    requestHighRes = requestHighRes,
+                    withinHighResBand = withinHighResBand,
+                    gridAbsCenterY = abs(gridSlot.cy),
                     resolvedTexId = zoomResolvedTexId,
                     overlayTexId = zoomOverlayTexId,
                     overlayUvRect = zoomOverlayUvRect,
@@ -1319,6 +1321,20 @@ class Paper3DTextureView(
             if (cmp != 0) cmp else (b.index - a.index)
         }
 
+        // Align L1 pool capacity with visible grid working set (capped at MAX_L1_CAPACITY_CAP) and enforce a hard
+        // per-frame cap so requestHighRes cards never exceed currentMaxL1Capacity (eliminates idle LRU thrashing).
+        val highResCandidates = items.map { item ->
+            GridHighResCandidate(
+                index = item.index,
+                isPriority = item.isZoomTarget || item.isDragCard || item.deltaFromFocus == 0,
+                absCenterY = item.gridAbsCenterY,
+                withinHighResBand = item.withinHighResBand
+            )
+        }
+        val desiredHighResCount = highResCandidates.count { it.isPriority || it.withinHighResBand }
+        val allowedHighResCap = lodTextures.updateL1CapacityForWorkingSet(desiredHighResCount)
+        val highResCardIndices = selectHighResCardIndices(highResCandidates, allowedHighResCap)
+
         // Render flat SDF-antialiased morphing cards in strict painter's order with depth test disabled:
         // guarantees 100% ZERO Z-fighting and ZERO card-through-card clipping during Shelf<->Grid & Grid<->Book transitions!
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -1326,7 +1342,7 @@ class Paper3DTextureView(
             for (item in items) {
                 val tex = item.resolvedTexId ?: lodTextures.getPageTexture(
                     item.page,
-                    requestHighRes = item.requestHighRes,
+                    requestHighRes = item.index in highResCardIndices,
                     matchViewportAspect = false
                 )
 
@@ -1889,6 +1905,13 @@ class Paper3DTextureView(
         val leftRoundFactor: Float
     )
 
+    internal data class GridHighResCandidate(
+        val index: Int,
+        val isPriority: Boolean,
+        val absCenterY: Float,
+        val withinHighResBand: Boolean
+    )
+
     companion object {
         private const val TAG = "Paper3DTextureView"
         internal const val EGL_INIT_ERROR_MESSAGE = "无法初始化 3D 图形环境，请点击重试或重启应用。"
@@ -1992,6 +2015,36 @@ class Paper3DTextureView(
             val safeH = fullVisH.coerceAtLeast(0.01f)
             val uv = computeAspectPreservingUvForPanel(safeW, safeH, textureAspect)
             return AspectZoomTarget(safeW, safeH, uv)
+        }
+
+        /**
+         * Selects which visible morphing cards may request L1 high-res textures in a single frame,
+         * strictly capped at [maxL1Capacity] so no frame can exceed the L1 LRU pool and cause idle thrashing.
+         * Priority cards (zoom target, dragged card, focused card) are always selected first, followed by
+         * cards in the high-res vertical band closest to the viewport center.
+         */
+        internal fun selectHighResCardIndices(
+            candidates: List<GridHighResCandidate>,
+            maxL1Capacity: Int
+        ): Set<Int> {
+            val budget = maxL1Capacity.coerceAtLeast(0)
+            if (budget == 0 || candidates.isEmpty()) return emptySet()
+
+            val eligible = candidates.filter { it.isPriority || it.withinHighResBand }
+            if (eligible.size <= budget) {
+                return eligible.mapTo(HashSet(eligible.size)) { it.index }
+            }
+
+            val ordered = eligible.sortedWith(
+                compareByDescending<GridHighResCandidate> { it.isPriority }
+                    .thenBy { it.absCenterY }
+                    .thenBy { it.index }
+            )
+            val selected = HashSet<Int>(budget)
+            for (i in 0 until budget) {
+                selected.add(ordered[i].index)
+            }
+            return selected
         }
     }
 }

@@ -215,4 +215,80 @@ class CollagePhotoRendererTest {
             rendered.recycle()
         }
     }
+
+    @Test
+    fun decodeSampledBitmap_downsamples4000x3000PhotoForL0AndL1Under25PercentMemoryAndPreservesFullResExport() {
+        val fullW = 4000
+        val fullH = 3000
+        val fullResBytes = fullW.toLong() * fullH.toLong() * 4L
+
+        // 1. Verify power-of-2 inSampleSize calculation for L0 (360x270), L1 (960x720), and full-res export (1536x2048)
+        val l0Sample = CollagePhotoRenderer.calculateInSampleSize(fullW, fullH, reqWidth = 360, reqHeight = 270)
+        val l1Sample = CollagePhotoRenderer.calculateInSampleSize(fullW, fullH, reqWidth = 960, reqHeight = 720)
+        val exportExactSample = CollagePhotoRenderer.calculateInSampleSize(1536, 2048, reqWidth = 1536, reqHeight = 2048)
+        assertTrue("L0 (360x270) must choose inSampleSize >= 2 for 4000x3000 photo, got $l0Sample", l0Sample >= 2)
+        assertTrue("L1 (960x720) must choose inSampleSize >= 2 for 4000x3000 photo, got $l1Sample", l1Sample >= 2)
+        assertEquals("1536x2048 export of 1536x2048 photo must keep full resolution (inSampleSize == 1)", 1, exportExactSample)
+
+        // 2. Decode real 4000x3000 PNG file at L0 & L1 target dimensions and verify allocation < 25% of full resolution
+        val largePhotoFile = writeSolidPng(Color.rgb(40, 120, 210), width = fullW, height = fullH)
+
+        val l0Decoded = CollagePhotoRenderer.decodeSampledBitmap(largePhotoFile.absolutePath, reqWidth = 360, reqHeight = 270)
+        assertNotNull("L0 sampled bitmap should decode", l0Decoded)
+        try {
+            val l0Bytes = l0Decoded!!.allocationByteCount.toLong()
+            assertTrue(
+                "L0 decoded memory ($l0Bytes B) must be < 25% of full-res ($fullResBytes B)",
+                l0Bytes * 4L < fullResBytes
+            )
+            assertTrue("L0 decoded width (${l0Decoded.width}) must stay >= 360", l0Decoded.width >= 360)
+            assertTrue("L0 decoded height (${l0Decoded.height}) must stay >= 270", l0Decoded.height >= 270)
+        } finally {
+            l0Decoded?.recycle()
+        }
+
+        val l1Decoded = CollagePhotoRenderer.decodeSampledBitmap(largePhotoFile.absolutePath, reqWidth = 960, reqHeight = 720)
+        assertNotNull("L1 sampled bitmap should decode", l1Decoded)
+        try {
+            val l1Bytes = l1Decoded!!.allocationByteCount.toLong()
+            assertTrue(
+                "L1 decoded memory ($l1Bytes B) must be < 25% of full-res ($fullResBytes B)",
+                l1Bytes * 4L < fullResBytes
+            )
+            assertTrue("L1 decoded width (${l1Decoded.width}) must stay >= 960", l1Decoded.width >= 960)
+            assertTrue("L1 decoded height (${l1Decoded.height}) must stay >= 720", l1Decoded.height >= 720)
+        } finally {
+            l1Decoded?.recycle()
+        }
+
+        // 3. Verify ExportEngine.renderPageToBitmap renders the 4000x3000 photo cleanly at L1 (960x720)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val photoItem = CollagePhotoItem(
+            id = "ph_4k",
+            filePath = largePhotoFile.absolutePath,
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.6f,
+            aspectRatio = 4f / 3f,
+            rotationDeg = 0f,
+            cropShape = "ROUNDED"
+        )
+        val renderedL1 = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = PageContent(photos = listOf(photoItem)),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            width = 960,
+            height = 720
+        )
+        try {
+            val centerPixel = renderedL1.getPixel(480, 360)
+            assertTrue(
+                "Rendered L1 center pixel should contain the blue 4000x3000 photo, got ${Integer.toHexString(centerPixel)}",
+                Color.blue(centerPixel) > 180 && Color.red(centerPixel) < 80
+            )
+        } finally {
+            renderedL1.recycle()
+        }
+    }
 }

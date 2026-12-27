@@ -448,4 +448,201 @@ class LodTextureManagerTest {
             assertEquals(1f, canvasFrameUv[3], 1e-4f)
         }
     }
+
+    @Test
+    fun `4-column landscape viewport 40-frame simulation has zero idle L1 evictions and zero idle onTextureReady callbacks`() {
+        val pages = (0 until 16).map { idx -> samplePage("p-grid-$idx", updatedAt = 1L) }
+
+        // Baseline check: fixed maxL1Capacity = 14 with 16 uncapped high-res requests thrashes continuously when idle
+        val baselineDispatcher = StandardTestDispatcher()
+        val baselineGl = FakeGlTextureOps()
+        var baselineReadyCount = 0
+        val baselineManager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = { baselineReadyCount++ },
+            glOps = baselineGl,
+            coroutineDispatcher = baselineDispatcher,
+            maxL1Capacity = 14,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        baselineManager.initSystemTextures()
+        var baselineEvictionsAfterWarmup = 0
+        var baselineReadyAfterWarmup = 0
+        for (frame in 1..40) {
+            baselineManager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+            for (page in pages) {
+                baselineManager.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
+            }
+            baselineDispatcher.scheduler.advanceUntilIdle()
+            if (frame == 20) {
+                baselineEvictionsAfterWarmup = baselineManager.l1EvictionCount
+                baselineReadyAfterWarmup = baselineReadyCount
+            }
+        }
+        val baselineIdleEvictions = baselineManager.l1EvictionCount - baselineEvictionsAfterWarmup
+        val baselineIdleReady = baselineReadyCount - baselineReadyAfterWarmup
+        assertTrue("Baseline (cap=14, 16 cards) must exhibit idle L1 thrashing evictions", baselineIdleEvictions > 0)
+        assertTrue("Baseline (cap=14, 16 cards) must keep firing onTextureReady while idle", baselineIdleReady > 0)
+
+        // Fixed behavior: dynamic L1 working set + hard cap guard -> zero idle evictions & zero idle callbacks
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var readyCount = 0
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = { readyCount++ },
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val candidates = pages.indices.map { idx ->
+            Paper3DTextureView.GridHighResCandidate(
+                index = idx,
+                isPriority = idx == 0,
+                absCenterY = (idx / 4) * 0.1f,
+                withinHighResBand = true
+            )
+        }
+
+        var warmupEvictions = 0
+        var warmupReady = 0
+        for (frame in 1..40) {
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+            val allowedCap = manager.updateL1CapacityForWorkingSet(workingSetSize = pages.size)
+            val highResIndices = Paper3DTextureView.selectHighResCardIndices(candidates, allowedCap)
+            assertTrue("Single-frame high-res cards must never exceed currentMaxL1Capacity", highResIndices.size <= manager.currentMaxL1Capacity)
+            assertEquals("All 16 visible tablet cards fit within dynamic L1 pool", 16, highResIndices.size)
+
+            for (idx in pages.indices) {
+                manager.getPageTexture(
+                    pages[idx],
+                    requestHighRes = idx in highResIndices,
+                    matchViewportAspect = false
+                )
+            }
+            dispatcher.scheduler.advanceUntilIdle()
+            if (frame == 18) {
+                // 16 pages * 2 uploads (L1 + derived L0) / 2 per frame = 16 frames to finish warm-up
+                warmupEvictions = manager.l1EvictionCount
+                warmupReady = readyCount
+            }
+        }
+
+        val idleEvictions = manager.l1EvictionCount - warmupEvictions
+        val idleReady = readyCount - warmupReady
+        assertEquals("Idle frames after warm-up must perform 0 L1 evictions", 0, idleEvictions)
+        assertEquals("Idle frames after warm-up must trigger 0 onTextureReady callbacks", 0, idleReady)
+        assertEquals("All 16 visible L1 textures must stay resident", 16, manager.l1CacheSize)
+        assertEquals("All 16 derived L0 textures must stay resident", 16, manager.l0CacheSize)
+    }
+
+    @Test
+    fun `16-page cold miss high-res load invokes parsePageContent and pageRenderer only 16 times total`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var parseCalls = 0
+        var renderCalls = 0
+        val renderedSizes = mutableListOf<Pair<Int, Int>>()
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = {
+                parseCalls++
+                PageContent()
+            },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, w, h ->
+                renderCalls++
+                renderedSizes.add(w to h)
+                Bitmap.createBitmap(w.coerceAtMost(64), h.coerceAtMost(48), Bitmap.Config.ARGB_8888)
+            }
+        )
+        manager.initSystemTextures()
+
+        val pages = (0 until 16).map { idx -> samplePage("p-cold-$idx", updatedAt = 7L) }
+        for (page in pages) {
+            // Request high-res twice before upload to ensure no duplicate L0/L1 coroutines spawn
+            manager.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
+            manager.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+
+        // Drain all 32 pending uploads (16 L1 + 16 derived L0)
+        for (frame in 1..20) {
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+        }
+
+        assertEquals("Single-pass cold miss must parse JSON exactly once per page (16, not 32)", 16, parseCalls)
+        assertEquals("Single-pass cold miss must call ExportEngine.renderPageToBitmap once per page (16, not 32)", 16, renderCalls)
+        assertTrue("All direct renders must be L1 (960x720)", renderedSizes.all { it == (960 to 720) })
+        assertEquals("All 16 L1 textures must be cached", 16, manager.l1CacheSize)
+        assertEquals("All 16 derived L0 thumbnails must be cached", 16, manager.l0CacheSize)
+
+        // Verify both L1 and derived L0 resolve to non-fallback textures without any extra parse/render
+        for (page in pages) {
+            assertNotEquals(manager.whiteFallbackTex, manager.getPageTexture(page, requestHighRes = true))
+            assertNotEquals(manager.whiteFallbackTex, manager.getPageTexture(page, requestHighRes = false))
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+        assertEquals(16, parseCalls)
+        assertEquals(16, renderCalls)
+    }
+
+    @Test
+    fun `grid high-res selection hard cap never exceeds maxL1Capacity and 50-page journal evicts offscreen L1 textures`() {
+        // 1. Hard cap guard on Paper3DTextureView.selectHighResCardIndices
+        val candidates30 = (0 until 30).map { idx ->
+            Paper3DTextureView.GridHighResCandidate(
+                index = idx,
+                isPriority = (idx == 0 || idx == 29),
+                absCenterY = idx * 0.05f,
+                withinHighResBand = true
+            )
+        }
+        val selectedAt14 = Paper3DTextureView.selectHighResCardIndices(candidates30, maxL1Capacity = 14)
+        assertEquals(14, selectedAt14.size)
+        assertTrue("Priority index 0 must be included", 0 in selectedAt14)
+        assertTrue("Priority index 29 must be included", 29 in selectedAt14)
+
+        val selectedAt24 = Paper3DTextureView.selectHighResCardIndices(candidates30, maxL1Capacity = 24)
+        assertEquals(24, selectedAt24.size)
+
+        // 2. 50-page journal VRAM cap: dynamic capacity clamps at MAX_L1_CAPACITY_CAP (24) and evicts offscreen L1
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val cappedCapacity = manager.updateL1CapacityForWorkingSet(workingSetSize = 50)
+        assertEquals(LodTextureManager.MAX_L1_CAPACITY_CAP, cappedCapacity)
+        assertEquals(LodTextureManager.MAX_L1_CAPACITY_CAP, manager.currentMaxL1Capacity)
+
+        val pages50 = (0 until 50).map { idx -> samplePage("p-50-$idx", updatedAt = 1L) }
+        for (page in pages50) {
+            manager.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        }
+
+        assertEquals("L1 cache must stay strictly bounded at MAX_L1_CAPACITY_CAP (24)", 24, manager.l1CacheSize)
+        assertEquals("Offscreen 26 L1 textures from 50-page journal must be evicted", 26, manager.l1EvictionCount)
+        assertEquals("Deleted GL texture count must match evicted L1 count", 26, fakeGl.deletedIds.size)
+    }
 }
