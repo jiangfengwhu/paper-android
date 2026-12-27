@@ -15,7 +15,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowLooper
 import org.robolectric.annotation.Config
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
@@ -465,5 +467,154 @@ class Paper3DTextureViewTouchTest {
         down.recycle()
         move.recycle()
         cancel.recycle()
+    }
+
+    @Test
+    fun `lifting one finger after pinch suppresses single-finger drag and long-press until all fingers lift`() {
+        val (controller, view) = createTestHarness()
+        controller.scrollToJournalIndex(1)
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        val baseScroll = controller.shelfScroll.value
+        val downTime = SystemClock.uptimeMillis()
+
+        // 1. Two fingers down and pinch slightly (below open threshold) so ScaleGestureDetector enters active pinch
+        val down = obtainMultiPointerEvent(
+            downTime, downTime,
+            MotionEvent.ACTION_DOWN,
+            intArrayOf(0), floatArrayOf(440f), floatArrayOf(960f)
+        )
+        val pDown = obtainMultiPointerEvent(
+            downTime, downTime + 10L,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            intArrayOf(0, 1), floatArrayOf(440f, 640f), floatArrayOf(960f, 960f)
+        )
+        val pinchMove1 = obtainMultiPointerEvent(
+            downTime, downTime + 25L,
+            MotionEvent.ACTION_MOVE,
+            intArrayOf(0, 1), floatArrayOf(400f, 680f), floatArrayOf(960f, 960f)
+        )
+        val pinchMove2 = obtainMultiPointerEvent(
+            downTime, downTime + 40L,
+            MotionEvent.ACTION_MOVE,
+            intArrayOf(0, 1), floatArrayOf(380f, 700f), floatArrayOf(960f, 960f)
+        )
+        view.onTouchEvent(down)
+        view.onTouchEvent(pDown)
+        view.onTouchEvent(pinchMove1)
+        view.onTouchEvent(pinchMove2)
+
+        // 2. Lift second finger -> remaining finger stays down past long-press timeout and moves past touchSlop:
+        //    must NOT trigger long-press or single-finger drag!
+        val pUp = obtainMultiPointerEvent(
+            downTime, downTime + 55L,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            intArrayOf(0, 1), floatArrayOf(380f, 700f), floatArrayOf(960f, 960f)
+        )
+        view.onTouchEvent(pUp)
+        ShadowLooper.idleMainLooper(
+            ViewConfiguration.getLongPressTimeout().toLong() + 100L,
+            TimeUnit.MILLISECONDS
+        )
+        assertNull(
+            "Holding remaining finger after pinch must not trigger onLongPress shelf reorder",
+            controller.draggingJournalId
+        )
+
+        val dragDist = view.touchSlopPx + 120f
+        val strayMove = obtainMultiPointerEvent(
+            downTime, downTime + 75L,
+            MotionEvent.ACTION_MOVE,
+            intArrayOf(0), floatArrayOf(380f - dragDist), floatArrayOf(960f)
+        )
+        view.onTouchEvent(strayMove)
+
+        assertEquals(
+            "Remaining finger moving after pinch must not drag shelfScroll",
+            baseScroll,
+            controller.shelfScroll.value,
+            1e-4f
+        )
+        assertNull(
+            "Post-pinch remaining finger must not trigger long-press shelf reorder",
+            controller.draggingJournalId
+        )
+
+        // 3. Lift final finger -> clears pinchActiveInGesture so next fresh single-finger drag works
+        val finalUp = obtainMultiPointerEvent(
+            downTime, downTime + 90L,
+            MotionEvent.ACTION_UP,
+            intArrayOf(0), floatArrayOf(380f - dragDist), floatArrayOf(960f)
+        )
+        view.onTouchEvent(finalUp)
+
+        val nextDownTime = downTime + 200L
+        val freshDown = obtainSingleEvent(nextDownTime, nextDownTime, MotionEvent.ACTION_DOWN, 540f, 960f)
+        val freshMove = obtainSingleEvent(nextDownTime, nextDownTime + 20L, MotionEvent.ACTION_MOVE, 540f - dragDist, 960f)
+        val freshUp = obtainSingleEvent(nextDownTime, nextDownTime + 40L, MotionEvent.ACTION_UP, 540f - dragDist, 960f)
+        view.onTouchEvent(freshDown)
+        view.onTouchEvent(freshMove)
+        assertTrue(
+            "Fresh single-finger drag after all fingers lift must work normally",
+            abs(controller.shelfScroll.value - baseScroll) > 0.01f
+        )
+        view.onTouchEvent(freshUp)
+
+        down.recycle()
+        pDown.recycle()
+        pinchMove1.recycle()
+        pinchMove2.recycle()
+        pUp.recycle()
+        strayMove.recycle()
+        finalUp.recycle()
+        freshDown.recycle()
+        freshMove.recycle()
+        freshUp.recycle()
+    }
+
+    @Test
+    fun `resolveShelfOpeningPage binds to target or remembered page instead of first page`() {
+        val pages = samplePages("j-0", 6)
+
+        // Opening in SHELF mode with remembered page 4 selects page index 4 (not 0)
+        val shelfResolved = Paper3DTextureView.resolveShelfOpeningPage(
+            pages = pages,
+            openingJournalId = "j-0",
+            mode = SceneMode.SHELF,
+            fanPage = 0f,
+            rememberedPageIndex = 4
+        )
+        assertEquals("j-0-p-4", shelfResolved?.id)
+
+        // Opening in FAN_SPREAD mode rounds fractional fanPage (3.6f -> index 4)
+        val fanResolved = Paper3DTextureView.resolveShelfOpeningPage(
+            pages = pages,
+            openingJournalId = "j-0",
+            mode = SceneMode.FAN_SPREAD,
+            fanPage = 3.6f,
+            rememberedPageIndex = 1
+        )
+        assertEquals("j-0-p-4", fanResolved?.id)
+
+        // Out-of-bounds remembered index clamps cleanly to lastIndex
+        val clamped = Paper3DTextureView.resolveShelfOpeningPage(
+            pages = pages,
+            openingJournalId = "j-0",
+            mode = SceneMode.SHELF,
+            fanPage = 0f,
+            rememberedPageIndex = 99
+        )
+        assertEquals("j-0-p-5", clamped?.id)
+
+        // Mismatched journal pages return null so another journal's page is never flashed
+        val mismatched = Paper3DTextureView.resolveShelfOpeningPage(
+            pages = pages,
+            openingJournalId = "j-1",
+            mode = SceneMode.SHELF,
+            fanPage = 0f,
+            rememberedPageIndex = 2
+        )
+        assertNull(mismatched)
     }
 }

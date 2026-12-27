@@ -196,6 +196,7 @@ class Unified3DSceneController(
     private var pinchStartOpen = 0f
     private var pinchStartGridFan = 1f
     private var pinchStartZoom = 0f
+    private var pinchTargetJournalId: String? = null
     private var pinchTargetPageId: String? = null
     private var pinchAccumScale = 1f
 
@@ -2607,6 +2608,32 @@ class Unified3DSceneController(
         onRequestFrame()
     }
 
+    private fun syncFanPageToRememberedLocked(journalId: String) {
+        if (pages.isEmpty() || pages.first().journalId != journalId) return
+        val restoredIdx = (rememberedPageIndexByJournal[journalId] ?: 0).coerceIn(0, pages.lastIndex)
+        accordionFlipActive = false
+        fanPageSpring.snapTo(restoredIdx.toFloat())
+        lastHapticPageIndex = restoredIdx
+    }
+
+    private fun isPointInFocusedShelfPinchRegionLocked(focusX: Float, focusY: Float, ray: Ray3D): Boolean {
+        if (journals.isEmpty()) return false
+        val topPx = viewportH * shelfSafeTopRatio
+        val bottomPx = viewportH * (1f - shelfSafeBottomRatio)
+        if (focusY < topPx || focusY > bottomPx) return false
+        val focusedIdx = shelfScroll.value.roundToInt().coerceIn(0, journals.lastIndex)
+        val slot = computeShelfSlot(focusedIdx)
+        if (abs(ray.dir.z) < 1e-5f) return false
+        val t = (slot.z - ray.origin.z) / ray.dir.z
+        if (t <= 0f) return false
+        val wx = ray.origin.x + ray.dir.x * t
+        val wy = ray.origin.y + ray.dir.y * t
+        val sw = slot.width * slot.scale
+        val sh = slot.height * slot.scale
+        val centerY = slot.bottomY + sh * 0.5f
+        return abs(wx - slot.centerX) <= sw * 0.65f && abs(wy - centerY) <= sh * 0.60f
+    }
+
     fun onPinchBegin(focusX: Float, focusY: Float) {
         if (isDraggingReorderItem) {
             onReorderDragEnd()
@@ -2627,10 +2654,24 @@ class Unified3DSceneController(
             pinchStartGridFan = gridFanSpring.value
             pinchStartZoom = canvasZoomSpring.value
             pinchAccumScale = 1f
+            pinchTargetJournalId = null
 
             updateRaycastObbTables()
             val ray = Math3D.screenPointToRay(focusX, focusY, viewportW, viewportH, invViewProjMatrix)
             pinchTargetPageId = when (mode) {
+                SceneMode.SHELF -> {
+                    val focused = focusedJournal()
+                    val hit = pickClosest(ray, shelfObbList)
+                    if (focused != null) {
+                        val hitFocused = hit != null && hit.id == focused.id
+                        val inValidArea = hit == null && isPointInFocusedShelfPinchRegionLocked(focusX, focusY, ray)
+                        if (hitFocused || inValidArea) {
+                            pinchTargetJournalId = focused.id
+                            syncFanPageToRememberedLocked(focused.id)
+                        }
+                    }
+                    null
+                }
                 SceneMode.GRID -> pickClosest(ray, gridObbList)?.id ?: pages.firstOrNull()?.id
                 SceneMode.FAN_SPREAD -> fanSpreadObb?.id ?: pages.firstOrNull()?.id
                 else -> null
@@ -2647,35 +2688,51 @@ class Unified3DSceneController(
 
             when (pinchStartMode) {
                 SceneMode.SHELF -> {
-                    if (delta > 0f) {
-                        val p = (pinchStartOpen + delta * 1.1f).coerceIn(0f, 1f)
-                        bookOpenSpring.snapTo(p)
-                        gridFanSpring.snapTo(0f)
-                        activeJournalId = focusedJournal()?.id
+                    val targetJournalId = pinchTargetJournalId
+                    if (targetJournalId != null) {
+                        if (delta > 0f) {
+                            val p = (pinchStartOpen + delta * 1.1f).coerceIn(0f, 1f)
+                            bookOpenSpring.snapTo(p)
+                            gridFanSpring.snapTo(0f)
+                            activeJournalId = targetJournalId
+                            syncFanPageToRememberedLocked(targetJournalId)
+                        } else {
+                            bookOpenSpring.snapTo(0f)
+                        }
                     }
                 }
                 SceneMode.GRID -> {
                     if (delta < 0f) {
-                        // Pinch in -> continuously fold grid back to Shelf!
+                        // Pinch in -> continuously fold grid back to Shelf; zero conflicting canvas zoom spring
+                        canvasZoomSpring.snapTo(0f)
+                        zoomingPageId = null
                         val p = (pinchStartOpen + delta * 1.4f).coerceIn(0f, 1f)
                         bookOpenSpring.snapTo(p)
-                    } else if (delta > 0f && pinchTargetPageId != null) {
-                        // Pinch out -> continuously zoom target 3D card into 1:1 Canvas!
-                        zoomingPageId = pinchTargetPageId
-                        val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
-                        canvasZoomSpring.snapTo(z)
+                    } else if (delta > 0f) {
+                        // Pinch out -> keep book fully open and continuously zoom target 3D card into 1:1 Canvas
+                        bookOpenSpring.snapTo(1f)
+                        if (pinchTargetPageId != null) {
+                            zoomingPageId = pinchTargetPageId
+                            val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
+                            canvasZoomSpring.snapTo(z)
+                        }
                     }
                 }
                 SceneMode.FAN_SPREAD -> {
                     if (delta < 0f) {
-                        // Pinch in -> continuously scatter Fan Spread into 3D Plane Grid!
+                        // Pinch in -> continuously scatter Fan Spread into 3D Plane Grid; zero conflicting canvas zoom spring
+                        canvasZoomSpring.snapTo(0f)
+                        zoomingPageId = null
                         val gf = (pinchStartGridFan - delta * 1.5f).coerceIn(0f, 1f)
                         gridFanSpring.snapTo(gf)
-                    } else if (delta > 0f && pinchTargetPageId != null) {
-                        // Pinch out -> zoom into Canvas!
-                        zoomingPageId = pinchTargetPageId
-                        val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
-                        canvasZoomSpring.snapTo(z)
+                    } else if (delta > 0f) {
+                        // Pinch out -> zero conflicting grid fan spring and zoom into Canvas
+                        gridFanSpring.snapTo(0f)
+                        if (pinchTargetPageId != null) {
+                            zoomingPageId = pinchTargetPageId
+                            val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
+                            canvasZoomSpring.snapTo(z)
+                        }
                     }
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
@@ -2687,26 +2744,35 @@ class Unified3DSceneController(
 
     fun onPinchEnd() {
         val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        var pendingOpenJournalId: String? = null
+        var shouldBackToShelf = false
+        var pendingZoomPageId: String? = null
         synchronized(lock) {
             if (!isPinching) return
             isPinching = false
+            val targetShelfJournalId = pinchTargetJournalId
+            pinchTargetJournalId = null
 
             when (pinchStartMode) {
                 SceneMode.SHELF -> {
-                    val jId = focusedJournal()?.id
-                    if (bookOpenSpring.value > 0.34f && jId != null) {
-                        openJournal(jId, preferGrid = false)
-                    } else {
+                    if (bookOpenSpring.value > 0.34f && targetShelfJournalId != null) {
+                        pendingOpenJournalId = targetShelfJournalId
+                    } else if (bookOpenSpring.value > 0.001f) {
                         launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
                     }
                 }
                 SceneMode.GRID -> {
                     when {
-                        bookOpenSpring.value < 0.66f -> backToShelf()
-                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
+                        bookOpenSpring.value < 0.66f -> {
+                            shouldBackToShelf = true
+                        }
+                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> {
+                            pendingZoomPageId = zoomingPageId
+                        }
                         else -> {
                             launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
                             canvasZoomSpring.target = 0f
+                            zoomingPageId = null
                         }
                     }
                 }
@@ -2715,6 +2781,8 @@ class Unified3DSceneController(
                         gridFanSpring.value > 0.38f -> {
                             mode = SceneMode.GRID
                             gridFanSpring.target = 1f
+                            canvasZoomSpring.target = 0f
+                            zoomingPageId = null
                             settleFanPageToNearestLocked()
                             if (pages.isNotEmpty()) {
                                 val focusedIdx = fanPageSpring.target.roundToInt().coerceIn(0, pages.lastIndex)
@@ -2724,17 +2792,27 @@ class Unified3DSceneController(
                                 clampGridScroll(snap = false)
                             }
                         }
-                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
+                        canvasZoomSpring.value > 0.34f && zoomingPageId != null -> {
+                            pendingZoomPageId = zoomingPageId
+                        }
                         else -> {
                             gridFanSpring.target = 0f
                             canvasZoomSpring.target = 0f
+                            zoomingPageId = null
                             settleFanPageToNearestLocked()
                         }
                     }
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
             }
-            emitHudIfChanged(force = true)
+            if (pendingOpenJournalId == null && !shouldBackToShelf && pendingZoomPageId == null) {
+                emitHudIfChanged(force = true)
+            }
+        }
+        when {
+            pendingOpenJournalId != null -> openJournal(pendingOpenJournalId, preferGrid = false)
+            shouldBackToShelf -> backToShelf()
+            pendingZoomPageId != null -> zoomIntoPage(pendingZoomPageId)
         }
         pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()

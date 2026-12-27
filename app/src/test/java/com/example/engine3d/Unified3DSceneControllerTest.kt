@@ -2209,4 +2209,144 @@ class Unified3DSceneControllerTest {
             )
         )
     }
+
+    @Test
+    fun `shelf pinch out restores remembered page immediately and ignores invalid regions`() {
+        var openedId: String? = null
+        val controller = createController(onOpened = { openedId = it })
+        val pages = samplePages("j-0", 6)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 6, "j-1" to 4, "j-2" to 2)
+        )
+        controller.scrollToJournalIndex(0)
+        settlePhysics(controller)
+
+        // Open j-0, flip to page 4, then return to shelf so rememberedPageIndexByJournal["j-0"] == 4
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.scrollToFanPage(4)
+        settlePhysics(controller)
+        controller.backToShelf()
+        settlePhysics(controller)
+        assertEquals(4, controller.getRememberedPageIndex("j-0"))
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        // Simulate stale fanPageSpring = 0f before pinching out from shelf
+        controller.fanPageSpring.snapTo(0f)
+        openedId = null
+
+        // 1. Pinching outside valid shelf region (top corner HUD margin) must NOT expand or open
+        controller.onPinchBegin(20f, 20f)
+        repeat(5) { controller.onPinchScale(1.15f) }
+        assertEquals("Pinch outside valid shelf region must not advance bookOpenSpring", 0f, controller.bookOpenSpring.value, 1e-4f)
+        controller.onPinchEnd()
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(null, openedId)
+
+        // 2. Pinching on focused shelf book center restores fanPageSpring to remembered page 4 immediately
+        controller.onPinchBegin(540f, 960f)
+        assertEquals("onPinchBegin must sync fanPageSpring to remembered page", 4f, controller.fanPageSpring.value, 1e-4f)
+        repeat(5) { controller.onPinchScale(1.12f) }
+        assertTrue("bookOpenSpring should advance when pinching focused shelf book", controller.bookOpenSpring.value > 0.34f)
+        assertEquals("onPinchScale must keep fanPageSpring aligned to remembered page", 4f, controller.fanPageSpring.value, 1e-4f)
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals("j-0", openedId)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals("Opened fan spread must stay on remembered page 4", 4f, controller.fanPageSpring.value, 0.01f)
+    }
+
+    @Test
+    fun `bidirectional pinch reversal in grid and fan spread zeros conflicting springs`() {
+        val controller = createController()
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+        assertEquals(SceneMode.GRID, controller.mode)
+
+        // GRID: pinch out -> reverse to pinch in -> reverse back to pinch out
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(1.30f) // delta > 0
+        assertTrue("GRID pinch out must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        assertEquals("GRID pinch out must keep bookOpenSpring at 1f", 1f, controller.bookOpenSpring.value, 1e-4f)
+
+        controller.onPinchScale(0.55f) // accum = 0.715 -> delta < 0
+        assertEquals("GRID pinch in reversal must zero canvasZoomSpring", 0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertTrue("GRID pinch in reversal must fold bookOpenSpring below 1f", controller.bookOpenSpring.value < 0.9f)
+
+        controller.onPinchScale(1.80f) // accum = 1.287 -> delta > 0 again
+        assertEquals("GRID pinch out reversal must restore bookOpenSpring to 1f", 1f, controller.bookOpenSpring.value, 1e-4f)
+        assertTrue("GRID pinch out reversal must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        controller.onPinchEnd()
+
+        // Switch to FAN_SPREAD and test pinch out <-> pinch in reversal
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(1.30f) // delta > 0
+        assertTrue("FAN_SPREAD pinch out must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        assertEquals("FAN_SPREAD pinch out must keep gridFanSpring at 0f", 0f, controller.gridFanSpring.value, 1e-4f)
+
+        controller.onPinchScale(0.55f) // accum = 0.715 -> delta < 0
+        assertEquals("FAN_SPREAD pinch in reversal must zero canvasZoomSpring", 0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertTrue("FAN_SPREAD pinch in reversal must advance gridFanSpring", controller.gridFanSpring.value > 0.1f)
+
+        controller.onPinchScale(1.80f) // accum = 1.287 -> delta > 0 again
+        assertEquals("FAN_SPREAD pinch out reversal must zero gridFanSpring", 0f, controller.gridFanSpring.value, 1e-4f)
+        assertTrue("FAN_SPREAD pinch out reversal must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        controller.onPinchEnd()
+    }
+
+    @Test
+    fun `onPinchEnd runs external callbacks outside synchronized lock`() {
+        lateinit var controller: Unified3DSceneController
+        var openCallbackRanOffLock = false
+        var backCallbackRanOffLock = false
+
+        fun verifyControllerLockIsFree(): Boolean {
+            var acquired = false
+            val worker = Thread {
+                controller.getRememberedPageIndex("j-0")
+                acquired = true
+            }
+            worker.start()
+            worker.join(1000L)
+            return acquired
+        }
+
+        controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = { openCallbackRanOffLock = verifyControllerLockIsFree() },
+            onReturnedToShelf = { backCallbackRanOffLock = verifyControllerLockIsFree() },
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 1)
+        )
+        settlePhysics(controller, 60)
+
+        // SHELF -> pinch out -> onJournalOpened must run outside synchronized(lock)
+        controller.onPinchBegin(540f, 960f)
+        repeat(6) { controller.onPinchScale(1.12f) }
+        controller.onPinchEnd()
+        assertTrue("onJournalOpened must be invoked outside synchronized(lock)", openCallbackRanOffLock)
+
+        // GRID -> pinch in -> onReturnedToShelf must run outside synchronized(lock)
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+        controller.onPinchBegin(540f, 960f)
+        repeat(6) { controller.onPinchScale(0.88f) }
+        controller.onPinchEnd()
+        assertTrue("onReturnedToShelf must be invoked outside synchronized(lock)", backCallbackRanOffLock)
+    }
 }
