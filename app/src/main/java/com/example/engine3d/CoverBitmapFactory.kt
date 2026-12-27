@@ -19,6 +19,7 @@ import com.example.data.local.JournalEntity
 import com.example.data.model.BuiltInCover
 import com.example.data.model.CoverArtType
 import com.example.data.model.CoverCatalog
+import com.example.engine.CollagePhotoRenderer
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.cos
@@ -149,19 +150,21 @@ object CoverBitmapFactory {
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                return@runCatching BitmapFactory.decodeFile(file.absolutePath)
-            }
-            var sampleSize = 1
-            val longest = maxOf(bounds.outWidth, bounds.outHeight)
-            while (longest / sampleSize > maxDim * 2) {
-                sampleSize *= 2
-            }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
+            val decoded = if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                BitmapFactory.decodeFile(file.absolutePath)
+            } else {
+                var sampleSize = 1
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                while (longest / sampleSize > maxDim * 2) {
+                    sampleSize *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeFile(file.absolutePath, opts)
+            } ?: return@runCatching null
+            CollagePhotoRenderer.applyExifOrientation(file.absolutePath, decoded)
         }.getOrNull()
     }
 
@@ -198,9 +201,13 @@ object CoverBitmapFactory {
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                 return@runCatching null
             }
+            val orientation = CollagePhotoRenderer.readExifOrientation(file.absolutePath)
+            val isTransposed = CollagePhotoRenderer.isExifTransposed(orientation)
+            val orientedSrcW = if (isTransposed) bounds.outHeight else bounds.outWidth
+            val orientedSrcH = if (isTransposed) bounds.outWidth else bounds.outHeight
             val sampleSize = calculateCoverInSampleSize(
-                srcWidth = bounds.outWidth,
-                srcHeight = bounds.outHeight,
+                srcWidth = orientedSrcW,
+                srcHeight = orientedSrcH,
                 reqWidth = reqWidth.coerceAtLeast(1),
                 reqHeight = reqHeight.coerceAtLeast(1)
             )
@@ -208,7 +215,8 @@ object CoverBitmapFactory {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
+            val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@runCatching null
+            CollagePhotoRenderer.applyExifOrientation(file.absolutePath, decoded)
         }.getOrNull()
     }
 

@@ -108,6 +108,32 @@ object ExportEngine {
         )
     }
 
+    /**
+     * Computes the maximum [StaticLayout] text wrap width for a note anchored at [boxLeft],
+     * capping by both the default canvas width ratio and the remaining horizontal space to the
+     * canvas right edge so right-aligned notes wrap cleanly without clipping.
+     */
+    internal fun computeNoteMaxTextWidthPx(
+        boxLeft: Float,
+        canvasWidth: Float,
+        scale: Float,
+        padX: Float,
+        leadingDecorationWidth: Float,
+        defaultWidthRatio: Float,
+        minWrapWidthPx: Int
+    ): Int {
+        val rightMarginPx = NOTE_BOX_PAD_X_UNITS * scale
+        val defaultBoxW = canvasWidth * defaultWidthRatio
+        val remainingBoxW = (canvasWidth - boxLeft - rightMarginPx).coerceAtLeast(0f)
+        val effectiveBoxW = minOf(defaultBoxW, remainingBoxW)
+        val availableTextW = (effectiveBoxW - leadingDecorationWidth - padX * 2f).toInt()
+        val hardRightBoundTextW = (canvasWidth - boxLeft - leadingDecorationWidth - padX * 2f - rightMarginPx)
+            .toInt()
+            .coerceAtLeast(1)
+        val safeMinWrapW = minOf(minWrapWidthPx, hardRightBoundTextW).coerceAtLeast(1)
+        return availableTextW.coerceAtLeast(safeMinWrapW)
+    }
+
     data class PageRenderReport(
         val totalPhotos: Int = 0,
         val loadedPhotos: Int = 0,
@@ -309,7 +335,15 @@ object ExportEngine {
                 }
                 val circleRadius = (effectiveSizePx * 0.34f).coerceIn(5f * scale, 11f * scale)
                 val circleGap = circleRadius * 2.8f
-                val maxItemTextW = (width * 0.72f - circleGap - padX * 2f).toInt().coerceAtLeast(80)
+                val maxItemTextW = computeNoteMaxTextWidthPx(
+                    boxLeft = metrics.boxLeft,
+                    canvasWidth = width,
+                    scale = scale,
+                    padX = padX,
+                    leadingDecorationWidth = circleGap,
+                    defaultWidthRatio = 0.72f,
+                    minWrapWidthPx = 80
+                )
                 val rowSpacing = 6f * scale
 
                 val layouts = items.map { item ->
@@ -420,7 +454,15 @@ object ExportEngine {
                 }
                 val dotRadius = (effectiveSizePx * 0.16f).coerceIn(2.6f * scale, 5.2f * scale)
                 val dotGap = (effectiveSizePx * 0.85f).coerceIn(14f * scale, 28f * scale)
-                val maxItemTextW = (width * 0.72f - dotGap - padX * 2f).toInt().coerceAtLeast(80)
+                val maxItemTextW = computeNoteMaxTextWidthPx(
+                    boxLeft = metrics.boxLeft,
+                    canvasWidth = width,
+                    scale = scale,
+                    padX = padX,
+                    leadingDecorationWidth = dotGap,
+                    defaultWidthRatio = 0.72f,
+                    minWrapWidthPx = 80
+                )
                 val rowSpacing = 5f * scale
 
                 val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -494,7 +536,15 @@ object ExportEngine {
                         letterSpacing = -0.015f
                     }
                 }
-                val maxTextW = (width * 0.76f - padX * 2f).toInt().coerceAtLeast(100)
+                val maxTextW = computeNoteMaxTextWidthPx(
+                    boxLeft = metrics.boxLeft,
+                    canvasWidth = width,
+                    scale = scale,
+                    padX = padX,
+                    leadingDecorationWidth = 0f,
+                    defaultWidthRatio = 0.76f,
+                    minWrapWidthPx = 100
+                )
                 val layout = StaticLayout.Builder
                     .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)

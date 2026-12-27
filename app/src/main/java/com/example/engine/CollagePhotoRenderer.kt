@@ -4,9 +4,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.media.ExifInterface
 import com.example.data.model.CollagePhotoItem
 
 /**
@@ -449,8 +451,77 @@ object CollagePhotoRenderer {
     }
 
     /**
+     * Reads the EXIF `TAG_ORIENTATION` value from [filePath], returning [ExifInterface.ORIENTATION_NORMAL]
+     * on non-JPEG files, missing tags, or I/O errors.
+     */
+    internal fun readExifOrientation(filePath: String): Int {
+        if (filePath.isBlank()) return ExifInterface.ORIENTATION_NORMAL
+        return runCatching {
+            ExifInterface(filePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    }
+
+    /**
+     * Returns true when the given EXIF [orientation] swaps image width and height (90°/270° rotations
+     * and diagonal transpositions).
+     */
+    internal fun isExifTransposed(orientation: Int): Boolean = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90,
+        ExifInterface.ORIENTATION_ROTATE_270,
+        ExifInterface.ORIENTATION_TRANSPOSE,
+        ExifInterface.ORIENTATION_TRANSVERSE -> true
+        else -> false
+    }
+
+    /**
+     * Applies the EXIF orientation matrix for [filePath] to [bitmap], recycling the original
+     * [bitmap] when a transformed copy is produced. Falls back silently to [bitmap] on error.
+     */
+    fun applyExifOrientation(filePath: String, bitmap: Bitmap): Bitmap {
+        if (filePath.isBlank() || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return bitmap
+        }
+        val orientation = readExifOrientation(filePath)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return runCatching {
+            val transformed = Bitmap.createBitmap(
+                bitmap,
+                0,
+                0,
+                bitmap.width,
+                bitmap.height,
+                matrix,
+                true
+            )
+            if (transformed !== bitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+            transformed
+        }.getOrDefault(bitmap)
+    }
+
+    /**
      * Decodes a local photo file using two-phase `inJustDecodeBounds = true` + power-of-2 `inSampleSize`
-     * matching the target `[reqWidth] x [reqHeight]` pixel dimensions.
+     * matching the target `[reqWidth] x [reqHeight]` pixel dimensions, and corrects EXIF orientation.
      */
     fun decodeSampledBitmap(filePath: String, reqWidth: Int, reqHeight: Int): Bitmap? {
         if (filePath.isBlank()) return null
@@ -463,18 +534,22 @@ object CollagePhotoRenderer {
             val srcH = bounds.outHeight
             if (srcW <= 0 || srcH <= 0) return null
 
-            val sampleSize = calculateInSampleSize(srcW, srcH, reqWidth, reqHeight)
+            val orientation = readExifOrientation(filePath)
+            val orientedSrcW = if (isExifTransposed(orientation)) srcH else srcW
+            val orientedSrcH = if (isExifTransposed(orientation)) srcW else srcH
+            val sampleSize = calculateInSampleSize(orientedSrcW, orientedSrcH, reqWidth, reqHeight)
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            BitmapFactory.decodeFile(filePath, decodeOpts)
+            val decoded = BitmapFactory.decodeFile(filePath, decodeOpts) ?: return@runCatching null
+            applyExifOrientation(filePath, decoded)
         }.getOrNull()
     }
 
     /**
      * Decodes and power-of-2 downsamples a local photo file so its longest edge stays bounded
-     * near [maxDimension] pixels. Intended to be invoked off the UI thread.
+     * near [maxDimension] pixels, and corrects EXIF orientation. Intended to be invoked off the UI thread.
      */
     fun decodeSampledBitmap(filePath: String, maxDimension: Int): Bitmap? {
         if (filePath.isBlank()) return null
@@ -498,7 +573,8 @@ object CollagePhotoRenderer {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            BitmapFactory.decodeFile(filePath, decodeOpts)
+            val decoded = BitmapFactory.decodeFile(filePath, decodeOpts) ?: return@runCatching null
+            applyExifOrientation(filePath, decoded)
         }.getOrNull()
     }
 }
