@@ -45,6 +45,17 @@ object StrokeRenderer {
     @Volatile
     private var graphiteGrainBitmap: Bitmap? = null
 
+    private const val ROLLER_TILE_SIZE = 64
+    private const val MAX_ROLLER_TINTED_TILE_CACHE = 24
+    internal const val SPOTLIGHT_DIM_ALPHA = 140 // ~55% black dimming mask
+
+    private val rollerPatternMasks = HashMap<RollerPattern, ByteArray>(4)
+    private val rollerTintedTileCache = object : LinkedHashMap<Long, Bitmap>(MAX_ROLLER_TINTED_TILE_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Bitmap>?): Boolean {
+            return size > MAX_ROLLER_TINTED_TILE_CACHE
+        }
+    }
+
     /**
      * Thread-safe background pre-warming hook for the procedural graphite paper-tooth grain bitmap.
      * Reuses the existing synchronized builder while preserving lazy initialization as a fallback.
@@ -58,6 +69,279 @@ object StrokeRenderer {
     internal fun resetGraphiteGrainCacheForTest() {
         synchronized(this) {
             graphiteGrainBitmap = null
+        }
+    }
+
+    internal fun getRollerPatternAlphaMask(pattern: RollerPattern): ByteArray {
+        synchronized(rollerPatternMasks) {
+            rollerPatternMasks[pattern]?.let { return it }
+            val size = ROLLER_TILE_SIZE
+            val mask = ByteArray(size * size)
+            val twoPi = (2.0 * PI).toFloat()
+            when (pattern) {
+                RollerPattern.DIAGONAL_STRIPE -> {
+                    // 45° crisp vintage diagonal stripes, period = 16px (divides 64 evenly -> seamless)
+                    val period = 16f
+                    val stripeWidth = 6.2f
+                    val aa = 1.35f
+                    for (y in 0 until size) {
+                        for (x in 0 until size) {
+                            val d = ((x + y) % period)
+                            val distFromStripe = min(
+                                abs(d - stripeWidth * 0.5f),
+                                min(abs(d - period - stripeWidth * 0.5f), abs(d + period - stripeWidth * 0.5f))
+                            )
+                            val halfW = stripeWidth * 0.5f
+                            val coverage = when {
+                                distFromStripe <= halfW - aa -> 1f
+                                distFromStripe >= halfW + aa -> 0f
+                                else -> 1f - smoothStep((distFromStripe - (halfW - aa)) / (2f * aa))
+                            }
+                            mask[y * size + x] = (coverage * 238f).toInt().coerceIn(0, 255).toByte()
+                        }
+                    }
+                }
+                RollerPattern.POLKA_DOTS -> {
+                    // Staggered polka dots repeating every 32px (2x2 in 64x64 -> seamless)
+                    val cell = 32f
+                    val radius = 5.4f
+                    val aa = 1.25f
+                    val centers = arrayOf(8f to 8f, 24f to 24f)
+                    for (y in 0 until size) {
+                        val ly = y % cell
+                        for (x in 0 until size) {
+                            val lx = x % cell
+                            var maxCov = 0f
+                            for ((cx, cy) in centers) {
+                                var dx = abs(lx - cx)
+                                var dy = abs(ly - cy)
+                                if (dx > cell * 0.5f) dx = cell - dx
+                                if (dy > cell * 0.5f) dy = cell - dy
+                                val dist = hypot(dx, dy)
+                                val cov = when {
+                                    dist <= radius - aa -> 1f
+                                    dist >= radius + aa -> 0f
+                                    else -> 1f - smoothStep((dist - (radius - aa)) / (2f * aa))
+                                }
+                                if (cov > maxCov) maxCov = cov
+                            }
+                            mask[y * size + x] = (maxCov * 240f).toInt().coerceIn(0, 255).toByte()
+                        }
+                    }
+                }
+                RollerPattern.HALFTONE_GRID -> {
+                    // Retro diamond halftone print screen, period = 16px (4x4 in 64x64 -> seamless)
+                    for (y in 0 until size) {
+                        val ny = y.toFloat() / size
+                        for (x in 0 until size) {
+                            val nx = x.toFloat() / size
+                            val screen = (cos(nx * 4f * twoPi) * cos(ny * 4f * twoPi) + 1f) * 0.5f
+                            val fine = (sin((nx + ny) * 4f * twoPi) * 0.5f + 0.5f) * 0.14f
+                            val value = (screen * 0.86f + fine).coerceIn(0f, 1f)
+                            val cov = smoothStep((value - 0.34f) / 0.38f)
+                            mask[y * size + x] = (cov * 232f).toInt().coerceIn(0, 255).toByte()
+                        }
+                    }
+                }
+                RollerPattern.PAPER_GRAIN -> {
+                    // Seamless cold-press cotton paper fiber grain texture
+                    val rng = Random(8419)
+                    for (y in 0 until size) {
+                        val ny = y.toFloat() / size
+                        for (x in 0 until size) {
+                            val nx = x.toFloat() / size
+                            val weaveA = sin((nx * 6f + ny * 3f) * twoPi) * 0.5f + 0.5f
+                            val weaveB = cos((nx * 3f - ny * 7f) * twoPi) * 0.5f + 0.5f
+                            val fiber = weaveA * 0.50f + weaveB * 0.50f
+                            val noise = rng.nextFloat()
+                            val combined = fiber * 0.42f + noise * 0.58f
+                            val alpha = when {
+                                combined > 0.32f -> (((combined - 0.32f) / 0.68f).pow(0.95f) * 224f).toInt()
+                                else -> ((combined / 0.32f) * 28f).toInt()
+                            }
+                            mask[y * size + x] = alpha.coerceIn(0, 255).toByte()
+                        }
+                    }
+                }
+            }
+            rollerPatternMasks[pattern] = mask
+            return mask
+        }
+    }
+
+    internal fun getRollerPatternTileBitmap(pattern: RollerPattern, colorInt: Int): Bitmap {
+        val rgb = colorInt and 0x00FFFFFF
+        val cacheKey = (pattern.ordinal.toLong() shl 24) or rgb.toLong()
+        synchronized(rollerTintedTileCache) {
+            rollerTintedTileCache[cacheKey]?.let { existing ->
+                if (!existing.isRecycled) return existing
+            }
+            val mask = getRollerPatternAlphaMask(pattern)
+            val size = ROLLER_TILE_SIZE
+            val pixels = IntArray(size * size)
+            val r = Color.red(colorInt)
+            val g = Color.green(colorInt)
+            val b = Color.blue(colorInt)
+            for (i in pixels.indices) {
+                val a = mask[i].toInt() and 0xFF
+                pixels[i] = if (a == 0) Color.TRANSPARENT else Color.argb(a, r, g, b)
+            }
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            bmp.setPixels(pixels, 0, size, 0, 0, size, size)
+            rollerTintedTileCache[cacheKey] = bmp
+            return bmp
+        }
+    }
+
+    internal fun createRollerPatternShader(
+        pattern: RollerPattern,
+        colorInt: Int,
+        scale: Float
+    ): BitmapShader {
+        val tile = getRollerPatternTileBitmap(pattern, colorInt)
+        val shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        val safeScale = (if (scale.isFinite()) scale else 1f).coerceAtLeast(0.35f)
+        val matrix = Matrix().apply { setScale(safeScale, safeScale) }
+        shader.setLocalMatrix(matrix)
+        return shader
+    }
+
+    internal fun computeRollerWidthPx(baseSize: Float, scale: Float, avgPressureRaw: Float): Float {
+        val avgPressure = sanitizePressure(avgPressureRaw).coerceIn(0.15f, 1f)
+        val safeBase = if (baseSize.isFinite()) baseSize.coerceAtLeast(2f) else BrushTool.ROLLER.defaultSize
+        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+        return (safeBase * safeScale * (0.88f + avgPressure * 0.24f)).coerceAtLeast(10f)
+    }
+
+    internal fun computeSpotlightWidthPx(baseSize: Float, scale: Float, avgPressureRaw: Float): Float {
+        val avgPressure = sanitizePressure(avgPressureRaw).coerceIn(0.15f, 1f)
+        val safeBase = if (baseSize.isFinite()) baseSize.coerceAtLeast(4f) else BrushTool.SPOTLIGHT.defaultSize
+        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+        return (safeBase * safeScale * (0.85f + avgPressure * 0.30f)).coerceAtLeast(14f)
+    }
+
+    fun hasSpotlightStrokes(strokes: List<CanvasStroke>): Boolean =
+        strokes.any { it.tool == BrushTool.SPOTLIGHT.name }
+
+    internal fun isClosedSpotlightLoop(
+        pts: List<StrokePoint>,
+        width: Float,
+        height: Float,
+        strokeWidthPx: Float
+    ): Boolean {
+        if (pts.size < 4) return false
+        val firstX = sanitizeCoord(pts.first().x) * width
+        val firstY = sanitizeCoord(pts.first().y) * height
+        val lastX = sanitizeCoord(pts.last().x) * width
+        val lastY = sanitizeCoord(pts.last().y) * height
+        val endGap = hypot(lastX - firstX, lastY - firstY)
+
+        var perimeter = 0f
+        var minX = firstX
+        var maxX = firstX
+        var minY = firstY
+        var maxY = firstY
+        var px = firstX
+        var py = firstY
+        for (i in 1 until pts.size) {
+            val nx = sanitizeCoord(pts[i].x) * width
+            val ny = sanitizeCoord(pts[i].y) * height
+            perimeter += hypot(nx - px, ny - py)
+            if (nx < minX) minX = nx
+            if (nx > maxX) maxX = nx
+            if (ny < minY) minY = ny
+            if (ny > maxY) maxY = ny
+            px = nx
+            py = ny
+        }
+        val bboxDiag = hypot(maxX - minX, maxY - minY)
+        if (bboxDiag < strokeWidthPx * 1.35f || perimeter < strokeWidthPx * 3.0f) return false
+        val closeThreshold = max(strokeWidthPx * 1.85f, perimeter * 0.22f)
+        return endGap <= closeThreshold
+    }
+
+    /**
+     * Renders Paper's signature Spotlight overlay in an isolated offscreen saveLayer:
+     * dims the underlying paper/photos with ~55% black and punches out illuminated highlight regions
+     * along each spotlight stroke (and closed-loop interior) via PorterDuff.Mode.CLEAR.
+     * Returns immediately with zero overhead when no spotlight strokes or live points exist.
+     */
+    fun renderSpotlightOverlay(
+        canvas: Canvas,
+        spotlightStrokes: List<CanvasStroke>,
+        livePoints: List<StrokePoint>? = null,
+        liveBaseSize: Float = BrushTool.SPOTLIGHT.defaultSize,
+        width: Float,
+        height: Float
+    ) {
+        if (spotlightStrokes.isEmpty() && livePoints.isNullOrEmpty()) return
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
+
+        val scale = (width / 1000f).coerceAtLeast(0.001f)
+        val saveCount = canvas.saveLayer(0f, 0f, width, height, null)
+        try {
+            val dimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(SPOTLIGHT_DIM_ALPHA, 0, 0, 0)
+                style = Paint.Style.FILL
+            }
+            canvas.drawRect(0f, 0f, width, height, dimPaint)
+
+            val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            val allowBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P || !canvas.isHardwareAccelerated
+
+            for (stroke in spotlightStrokes) {
+                punchSpotlightStroke(canvas, stroke.points, stroke.baseSize, scale, width, height, clearPaint, allowBlur)
+            }
+            if (!livePoints.isNullOrEmpty()) {
+                punchSpotlightStroke(canvas, livePoints, liveBaseSize, scale, width, height, clearPaint, allowBlur)
+            }
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
+    }
+
+    private fun punchSpotlightStroke(
+        canvas: Canvas,
+        rawPoints: List<StrokePoint>,
+        baseSize: Float,
+        scale: Float,
+        width: Float,
+        height: Float,
+        clearPaint: Paint,
+        allowBlur: Boolean
+    ) {
+        if (rawPoints.isEmpty()) return
+        val pts = smoothPoints(rawPoints)
+        val avgPressure = pts.map { sanitizePressure(it.pressure) }.average().toFloat().coerceIn(0.15f, 1f)
+        val widthPx = computeSpotlightWidthPx(baseSize, scale, avgPressure)
+        clearPaint.maskFilter = if (allowBlur) {
+            BlurMaskFilter(max(2f, widthPx * 0.14f), BlurMaskFilter.Blur.NORMAL)
+        } else {
+            null
+        }
+        if (pts.size == 1) {
+            clearPaint.style = Paint.Style.FILL
+            canvas.drawCircle(
+                sanitizeCoord(pts[0].x) * width,
+                sanitizeCoord(pts[0].y) * height,
+                widthPx * 0.5f,
+                clearPaint
+            )
+            return
+        }
+        val path = buildSmoothPath(pts, width, height)
+        clearPaint.style = Paint.Style.STROKE
+        clearPaint.strokeWidth = widthPx
+        canvas.drawPath(path, clearPaint)
+
+        if (isClosedSpotlightLoop(pts, width, height, widthPx)) {
+            val fillPath = Path(path).apply { close() }
+            clearPaint.style = Paint.Style.FILL
+            canvas.drawPath(fillPath, clearPaint)
         }
     }
 
@@ -593,8 +877,46 @@ object StrokeRenderer {
             BrushTool.FILL -> drawFillSilhouette(canvas, stroke, width, height)
             BrushTool.ERASER -> drawEraser(canvas, stroke, width, height, scale)
             BrushTool.SMUDGE -> drawSmudge(canvas, stroke, width, height, scale, sourceInkBitmap)
+            BrushTool.ROLLER -> drawRoller(canvas, stroke, width, height, scale)
+            BrushTool.SPOTLIGHT -> Unit
             BrushTool.CUT_LASSO -> Unit
         }
+    }
+
+    private fun drawRoller(
+        canvas: Canvas,
+        stroke: CanvasStroke,
+        width: Float,
+        height: Float,
+        scale: Float
+    ) {
+        val pts = smoothPoints(stroke.points)
+        if (pts.isEmpty()) return
+        val pattern = RollerPattern.fromIdOrDefault(stroke.patternId)
+        val colorInt = stroke.colorArgb.toInt()
+        val avgPressure = pts.map { sanitizePressure(it.pressure) }.average().toFloat().coerceIn(0.15f, 1f)
+        val widthPx = computeRollerWidthPx(stroke.baseSize, scale, avgPressure)
+        val shader = createRollerPatternShader(pattern, colorInt, scale)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.shader = shader
+            alpha = (stroke.opacity.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = widthPx
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        if (pts.size == 1) {
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(
+                sanitizeCoord(pts[0].x) * width,
+                sanitizeCoord(pts[0].y) * height,
+                widthPx * 0.5f,
+                paint
+            )
+            return
+        }
+        val path = buildSmoothPath(pts, width, height)
+        canvas.drawPath(path, paint)
     }
 
     private fun drawFountainPen(
@@ -1136,6 +1458,23 @@ object StrokeRenderer {
         private var eraserTailCachedWidthPx: Float = -1f
         private var eraserTailCachedSoft: Boolean = false
 
+        // Roller unified full-path seamless pattern state
+        private var rollerPattern: RollerPattern = RollerPattern.DEFAULT
+        private var rollerNextQuadIndex: Int = 1
+        private var rollerLastX: Float = 0f
+        private var rollerLastY: Float = 0f
+        private var rollerStrokeWidthPx: Float = 16f
+        private var rollerTailAppended: Boolean = false
+        private val rollerFullPath = Path()
+        private val rollerStrokeBounds = RectF()
+        private val rollerPrevDirtyRect = RectF()
+        private var rollerHasBounds: Boolean = false
+        private val rollerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
         // Reusable scratch & graphics objects (allocated once per session instance)
         private val reusablePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val markerCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1214,7 +1553,8 @@ object StrokeRenderer {
             width: Float,
             height: Float,
             strokeSeed: Int = "wet_live".hashCode(),
-            isSoftEraser: Boolean = false
+            isSoftEraser: Boolean = false,
+            patternId: String? = null
         ) {
             this.tool = tool
             this.colorArgb = colorArgb
@@ -1342,6 +1682,24 @@ object StrokeRenderer {
                     eraserTailPaint.maskFilter = null
                     updateEraserWidth(0.5f)
                 }
+                BrushTool.ROLLER -> {
+                    pressureSum = 0f
+                    pressureCount = 0
+                    rollerPattern = RollerPattern.fromIdOrDefault(patternId)
+                    rollerNextQuadIndex = 1
+                    rollerLastX = 0f
+                    rollerLastY = 0f
+                    rollerTailAppended = false
+                    rollerFullPath.reset()
+                    rollerStrokeBounds.setEmpty()
+                    rollerPrevDirtyRect.setEmpty()
+                    rollerHasBounds = false
+                    compositeAlpha = 255
+                    rollerPaint.shader = createRollerPatternShader(rollerPattern, colorInt, scale)
+                    rollerPaint.alpha = (this.opacity * 255f).toInt().coerceIn(0, 255)
+                    rollerPaint.style = Paint.Style.STROKE
+                    updateRollerWidth(0.5f)
+                }
                 else -> {
                     compositeAlpha = 255
                 }
@@ -1377,6 +1735,14 @@ object StrokeRenderer {
             eraserBlurRadius = 0f
             eraserTailCachedWidthPx = -1f
             eraserTailCachedSoft = false
+            rollerNextQuadIndex = 1
+            rollerLastX = 0f
+            rollerLastY = 0f
+            rollerTailAppended = false
+            rollerFullPath.reset()
+            rollerStrokeBounds.setEmpty()
+            rollerPrevDirtyRect.setEmpty()
+            rollerHasBounds = false
             carriedColor = null
             carriedStrength = 0f
             compositeAlpha = 255
@@ -1401,13 +1767,14 @@ object StrokeRenderer {
                 val p0 = rawPoints[0]
                 smoothedPoints.add(p0)
                 finalizedSmoothCount = 1
-                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
+                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER || tool == BrushTool.ROLLER) {
                     pressureSum += sanitizePressure(p0.pressure)
                     pressureCount++
-                    if (tool == BrushTool.WATERCOLOR) {
-                        updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
-                    } else {
-                        updateEraserWidth(pressureSum / pressureCount)
+                    when (tool) {
+                        BrushTool.WATERCOLOR -> updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                        BrushTool.ERASER -> updateEraserWidth(pressureSum / pressureCount)
+                        BrushTool.ROLLER -> updateRollerWidth(pressureSum / pressureCount)
+                        else -> Unit
                     }
                 }
             }
@@ -1418,7 +1785,7 @@ object StrokeRenderer {
                 val c = rawPoints[i + 1]
                 val smoothed = smoothInteriorPoint(a, b, c)
                 smoothedPoints.add(smoothed)
-                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
+                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER || tool == BrushTool.ROLLER) {
                     pressureSum += sanitizePressure(smoothed.pressure)
                     pressureCount++
                 }
@@ -1426,10 +1793,11 @@ object StrokeRenderer {
             if (targetFinalized > finalizedSmoothCount) {
                 finalizedSmoothCount = targetFinalized
                 if (pressureCount > 0) {
-                    if (tool == BrushTool.WATERCOLOR) {
-                        updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
-                    } else if (tool == BrushTool.ERASER) {
-                        updateEraserWidth(pressureSum / pressureCount)
+                    when (tool) {
+                        BrushTool.WATERCOLOR -> updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                        BrushTool.ERASER -> updateEraserWidth(pressureSum / pressureCount)
+                        BrushTool.ROLLER -> updateRollerWidth(pressureSum / pressureCount)
+                        else -> Unit
                     }
                 }
             }
@@ -1438,13 +1806,14 @@ object StrokeRenderer {
                 val last = rawPoints.last()
                 smoothedPoints.add(last)
                 finalizedSmoothCount = smoothedPoints.size
-                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER) {
+                if (tool == BrushTool.WATERCOLOR || tool == BrushTool.ERASER || tool == BrushTool.ROLLER) {
                     pressureSum += sanitizePressure(last.pressure)
                     pressureCount++
-                    if (tool == BrushTool.WATERCOLOR) {
-                        updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
-                    } else {
-                        updateEraserWidth(pressureSum / pressureCount)
+                    when (tool) {
+                        BrushTool.WATERCOLOR -> updateWatercolorWidthAndAlpha(pressureSum / pressureCount)
+                        BrushTool.ERASER -> updateEraserWidth(pressureSum / pressureCount)
+                        BrushTool.ROLLER -> updateRollerWidth(pressureSum / pressureCount)
+                        else -> Unit
                     }
                 }
             }
@@ -1457,6 +1826,7 @@ object StrokeRenderer {
                 BrushTool.WATERCOLOR -> appendWatercolor(wetCanvas, includeTail)
                 BrushTool.SMUDGE -> appendSmudge(wetCanvas, sourceInkBitmap)
                 BrushTool.ERASER -> appendEraser(wetCanvas, includeTail)
+                BrushTool.ROLLER -> appendRoller(wetCanvas, includeTail)
                 else -> Unit
             }
         }
@@ -1477,9 +1847,10 @@ object StrokeRenderer {
             points: List<StrokePoint>,
             sourceInkBitmap: Bitmap? = null,
             strokeSeed: Int = "wet_live".hashCode(),
-            isSoftEraser: Boolean = false
+            isSoftEraser: Boolean = false,
+            patternId: String? = null
         ) {
-            begin(tool, colorArgb, baseSize, opacity, isSmartShape, width, height, strokeSeed, isSoftEraser)
+            begin(tool, colorArgb, baseSize, opacity, isSmartShape, width, height, strokeSeed, isSoftEraser, patternId)
             appendPoints(wetCanvas, points, sourceInkBitmap, includeTail = isSmartShape)
         }
 
@@ -1506,7 +1877,7 @@ object StrokeRenderer {
             val x1 = sanitizeCoord(p1.x) * viewWidth
             val y1 = sanitizeCoord(p1.y) * viewHeight
             val dist = hypot(x1 - x0, y1 - y0)
-            if (tool != BrushTool.ERASER && tool != BrushTool.WATERCOLOR && dist < 0.25f) return
+            if (tool != BrushTool.ERASER && tool != BrushTool.WATERCOLOR && tool != BrushTool.ROLLER && dist < 0.25f) return
 
             when (tool) {
                 BrushTool.FOUNTAIN_PEN -> {
@@ -1704,7 +2075,134 @@ object StrokeRenderer {
                     }
                     canvas.drawPath(reusablePath, eraserTailPaint)
                 }
+                BrushTool.ROLLER -> {
+                    val ratioX = viewWidth / width.coerceAtLeast(1f)
+                    val ratioY = viewHeight / height.coerceAtLeast(1f)
+                    val bx0 = sanitizeCoord(p0.x) * width
+                    val by0 = sanitizeCoord(p0.y) * height
+                    val bx1 = sanitizeCoord(p1.x) * width
+                    val by1 = sanitizeCoord(p1.y) * height
+                    val startX = if (initialDotDrawn) rollerLastX else bx0
+                    val startY = if (initialDotDrawn) rollerLastY else by0
+                    if (hypot(bx0 - startX, by0 - startY) + hypot(bx1 - bx0, by1 - by0) < 0.25f) return
+
+                    reusablePath.reset()
+                    reusablePath.moveTo(startX, startY)
+                    if (finalizedSmoothCount >= 2) {
+                        reusablePath.quadTo(bx0, by0, (bx0 + bx1) * 0.5f, (by0 + by1) * 0.5f)
+                        reusablePath.lineTo(bx1, by1)
+                    } else {
+                        reusablePath.lineTo(bx1, by1)
+                    }
+                    canvas.save()
+                    canvas.scale(ratioX, ratioY)
+                    rollerPaint.style = Paint.Style.STROKE
+                    canvas.drawPath(reusablePath, rollerPaint)
+                    canvas.restore()
+                }
                 else -> Unit
+            }
+        }
+
+        private fun updateRollerWidth(avgPressureRaw: Float) {
+            val widthPx = computeRollerWidthPx(baseSize, scale, avgPressureRaw)
+            rollerStrokeWidthPx = widthPx
+            rollerPaint.strokeWidth = widthPx
+        }
+
+        private fun includeRollerBounds(x: Float, y: Float) {
+            if (!rollerHasBounds) {
+                rollerStrokeBounds.set(x, y, x, y)
+                rollerHasBounds = true
+            } else {
+                if (x < rollerStrokeBounds.left) rollerStrokeBounds.left = x
+                if (y < rollerStrokeBounds.top) rollerStrokeBounds.top = y
+                if (x > rollerStrokeBounds.right) rollerStrokeBounds.right = x
+                if (y > rollerStrokeBounds.bottom) rollerStrokeBounds.bottom = y
+            }
+        }
+
+        private fun appendRoller(canvas: Canvas, includeTail: Boolean) {
+            if (finalizedSmoothCount == 0) return
+            var needsRedraw = false
+
+            if (!initialDotDrawn) {
+                val p0 = smoothedPoints[0]
+                val x0 = sanitizeCoord(p0.x) * width
+                val y0 = sanitizeCoord(p0.y) * height
+                rollerLastX = x0
+                rollerLastY = y0
+                rollerNextQuadIndex = 1
+                rollerFullPath.reset()
+                rollerFullPath.moveTo(x0, y0)
+                includeRollerBounds(x0, y0)
+                initialDotDrawn = true
+                needsRedraw = true
+            }
+
+            val quadEnd = finalizedSmoothCount - 1
+            while (rollerNextQuadIndex < quadEnd) {
+                val i = rollerNextQuadIndex
+                val ctrlX = sanitizeCoord(smoothedPoints[i].x) * width
+                val ctrlY = sanitizeCoord(smoothedPoints[i].y) * height
+                val nextX = sanitizeCoord(smoothedPoints[i + 1].x) * width
+                val nextY = sanitizeCoord(smoothedPoints[i + 1].y) * height
+                val midX = (ctrlX + nextX) * 0.5f
+                val midY = (ctrlY + nextY) * 0.5f
+
+                rollerFullPath.quadTo(ctrlX, ctrlY, midX, midY)
+                includeRollerBounds(ctrlX, ctrlY)
+                includeRollerBounds(midX, midY)
+
+                rollerLastX = midX
+                rollerLastY = midY
+                rollerNextQuadIndex++
+                totalSegmentsProcessed++
+                needsRedraw = true
+            }
+
+            if (includeTail && !rollerTailAppended && finalizedSmoothCount >= 2) {
+                val last = smoothedPoints[finalizedSmoothCount - 1]
+                val lx = sanitizeCoord(last.x) * width
+                val ly = sanitizeCoord(last.y) * height
+                rollerFullPath.lineTo(lx, ly)
+                includeRollerBounds(lx, ly)
+                rollerLastX = lx
+                rollerLastY = ly
+                rollerTailAppended = true
+                totalSegmentsProcessed++
+                needsRedraw = true
+            }
+
+            if (needsRedraw && rollerHasBounds) {
+                val pad = rollerStrokeWidthPx * 1.25f
+                dirtyRect.set(
+                    (rollerStrokeBounds.left - pad).coerceAtLeast(0f),
+                    (rollerStrokeBounds.top - pad).coerceAtLeast(0f),
+                    (rollerStrokeBounds.right + pad).coerceAtMost(width),
+                    (rollerStrokeBounds.bottom + pad).coerceAtMost(height)
+                )
+                reusableRectF.set(dirtyRect)
+                if (!rollerPrevDirtyRect.isEmpty) {
+                    reusableRectF.union(rollerPrevDirtyRect)
+                }
+                val clearSave = canvas.save()
+                canvas.clipRect(reusableRectF)
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                canvas.restoreToCount(clearSave)
+
+                val drawSave = canvas.save()
+                canvas.clipRect(dirtyRect)
+                if (rollerNextQuadIndex == 1 && !rollerTailAppended) {
+                    rollerPaint.style = Paint.Style.FILL
+                    canvas.drawCircle(rollerLastX, rollerLastY, rollerStrokeWidthPx * 0.5f, rollerPaint)
+                    rollerPaint.style = Paint.Style.STROKE
+                } else {
+                    rollerPaint.style = Paint.Style.STROKE
+                    canvas.drawPath(rollerFullPath, rollerPaint)
+                }
+                canvas.restoreToCount(drawSave)
+                rollerPrevDirtyRect.set(dirtyRect)
             }
         }
 
