@@ -31,18 +31,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,11 +71,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -336,22 +342,28 @@ fun CanvasScreen(
 
         // Explicit Photo Edit Mode Overlay (only active when editing photos; normal mode lets DrawingSurfaceView handle all touches)
         if (isPhotoEditMode && content.photos.isNotEmpty()) {
-            content.photos.forEach { photo ->
-                PhotoEditSelectionOverlay(
-                    item = photo,
-                    isSelected = selectedPhotoId == photo.id,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    viewScale = viewScale,
-                    viewOffsetX = viewOffsetX,
-                    viewOffsetY = viewOffsetY,
-                    onSelect = { selectedPhotoId = photo.id },
-                    onUpdate = onUpdateCollagePhoto,
-                    onDelete = {
-                        if (selectedPhotoId == photo.id) selectedPhotoId = null
-                        onDeleteCollagePhoto(photo.id)
-                    }
-                )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+            ) {
+                content.photos.forEach { photo ->
+                    PhotoEditSelectionOverlay(
+                        item = photo,
+                        isSelected = selectedPhotoId == photo.id,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        viewScale = viewScale,
+                        viewOffsetX = viewOffsetX,
+                        viewOffsetY = viewOffsetY,
+                        onSelect = { selectedPhotoId = photo.id },
+                        onUpdate = onUpdateCollagePhoto,
+                        onDelete = {
+                            if (selectedPhotoId == photo.id) selectedPhotoId = null
+                            onDeleteCollagePhoto(photo.id)
+                        }
+                    )
+                }
             }
         }
 
@@ -686,7 +698,15 @@ fun CanvasScreen(
             }
         }
 
-        // Photo Edit Mode Floating Banner
+        // Photo Edit Mode Floating Action Bar (always visible inside viewport even when photo fills page)
+        val activeEditPhoto = content.photos.firstOrNull { it.id == selectedPhotoId }
+            ?: content.photos.lastOrNull()
+        val isActivePhotoFilled = activeEditPhoto != null &&
+            CollagePhotoRenderer.isPhotoCoveringPage(
+                item = activeEditPhoto,
+                canvasWidth = containerWidthPx,
+                canvasHeight = containerHeightPx
+            )
         AnimatedVisibility(
             visible = isPhotoEditMode && content.photos.isNotEmpty(),
             enter = fadeIn(),
@@ -694,48 +714,135 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 56.dp)
+                .padding(top = 56.dp, start = 12.dp, end = 12.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = InkCharcoal.copy(alpha = 0.90f),
+                shape = RoundedCornerShape(18.dp),
+                color = InkCharcoal.copy(alpha = 0.92f),
                 shadowElevation = 8.dp,
                 modifier = Modifier.testTag("photo_edit_banner")
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "照片编辑模式 · 拖动/双指缩放旋转",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White
-                    )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF34C759).copy(alpha = 0.24f))
-                            .clickable {
-                                isPhotoEditMode = false
-                                selectedPhotoId = null
-                            }
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .testTag("photo_edit_done_button")
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = "完成照片编辑",
-                            tint = Color(0xFF9DE0AD),
-                            modifier = Modifier.size(16.dp)
-                        )
                         Text(
-                            text = "完成",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color(0xFF9DE0AD)
+                            text = "照片编辑 · 拖动/双指缩放旋转",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.92f)
                         )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF34C759).copy(alpha = 0.24f))
+                                .clickable {
+                                    isPhotoEditMode = false
+                                    selectedPhotoId = null
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .testTag("photo_edit_done_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "完成照片编辑",
+                                tint = Color(0xFF9DE0AD),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "完成",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color(0xFF9DE0AD)
+                            )
+                        }
+                    }
+
+                    if (activeEditPhoto != null) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            PhotoEditActionChip(
+                                icon = Icons.Rounded.Fullscreen,
+                                label = "铺满页面",
+                                highlighted = isActivePhotoFilled,
+                                accent = TerracottaPrimary,
+                                testTag = "photo_edit_fill_page_button",
+                                onClick = {
+                                    selectedPhotoId = activeEditPhoto.id
+                                    onUpdateCollagePhoto(
+                                        CollagePhotoRenderer.computeFillPageItem(
+                                            item = activeEditPhoto,
+                                            canvasWidth = containerWidthPx,
+                                            canvasHeight = containerHeightPx
+                                        )
+                                    )
+                                }
+                            )
+                            PhotoEditActionChip(
+                                icon = Icons.Rounded.FitScreen,
+                                label = "适应页面",
+                                highlighted = false,
+                                accent = Color.White,
+                                testTag = "photo_edit_fit_page_button",
+                                onClick = {
+                                    selectedPhotoId = activeEditPhoto.id
+                                    onUpdateCollagePhoto(
+                                        CollagePhotoRenderer.computeFitPageItem(
+                                            item = activeEditPhoto,
+                                            canvasWidth = containerWidthPx,
+                                            canvasHeight = containerHeightPx
+                                        )
+                                    )
+                                }
+                            )
+                            PhotoEditActionChip(
+                                icon = Icons.AutoMirrored.Rounded.RotateRight,
+                                label = "旋转 90°",
+                                highlighted = false,
+                                accent = Color.White,
+                                testTag = "photo_edit_rotate_button",
+                                onClick = {
+                                    selectedPhotoId = activeEditPhoto.id
+                                    val nextRot = ((activeEditPhoto.rotationDeg + 90f) % 360f + 360f) % 360f
+                                    onUpdateCollagePhoto(activeEditPhoto.copy(rotationDeg = nextRot))
+                                }
+                            )
+                            PhotoEditActionChip(
+                                icon = Icons.Rounded.Crop,
+                                label = "轮廓",
+                                highlighted = false,
+                                accent = Color.White,
+                                testTag = "photo_edit_crop_banner_button",
+                                onClick = {
+                                    selectedPhotoId = activeEditPhoto.id
+                                    val nextShape = when (activeEditPhoto.cropShape) {
+                                        "RECT" -> "ROUNDED"
+                                        "ROUNDED" -> "FREEHAND_OVAL"
+                                        else -> "RECT"
+                                    }
+                                    onUpdateCollagePhoto(activeEditPhoto.copy(cropShape = nextShape))
+                                }
+                            )
+                            PhotoEditActionChip(
+                                icon = Icons.Rounded.DeleteOutline,
+                                label = "删除",
+                                highlighted = false,
+                                accent = Color(0xFFFFA599),
+                                testTag = "photo_edit_delete_banner_button",
+                                onClick = {
+                                    if (selectedPhotoId == activeEditPhoto.id) selectedPhotoId = null
+                                    onDeleteCollagePhoto(activeEditPhoto.id)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -1087,6 +1194,47 @@ private fun PaperRewindClockDial(
 }
 
 @Composable
+private fun PhotoEditActionChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    highlighted: Boolean,
+    accent: Color,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val bgColor = if (highlighted) {
+        accent
+    } else if (accent == TerracottaPrimary) {
+        TerracottaPrimary.copy(alpha = 0.28f)
+    } else {
+        Color.White.copy(alpha = 0.12f)
+    }
+    val contentColor = if (highlighted) Color.White else accent
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgColor)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = contentColor,
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = contentColor
+        )
+    }
+}
+
+@Composable
 private fun PhotoEditSelectionOverlay(
     item: CollagePhotoItem,
     isSelected: Boolean,
@@ -1103,6 +1251,7 @@ private fun PhotoEditSelectionOverlay(
     var localCy by remember(item.id, item.centerY) { mutableFloatStateOf(item.centerY) }
     var localWidth by remember(item.id, item.widthNorm) { mutableFloatStateOf(item.widthNorm) }
     var localRot by remember(item.id, item.rotationDeg) { mutableFloatStateOf(item.rotationDeg) }
+    val latestItem by rememberUpdatedState(item)
 
     val density = LocalDensity.current
     val previewItem = item.copy(
@@ -1130,6 +1279,7 @@ private fun PhotoEditSelectionOverlay(
 
     Box(
         modifier = Modifier
+            .wrapContentSize(align = Alignment.TopStart, unbounded = true)
             .graphicsLayer {
                 translationX = transform.leftPx
                 translationY = transform.topPx
@@ -1151,6 +1301,7 @@ private fun PhotoEditSelectionOverlay(
             .pointerInput(item.id, isSelected, containerWidthPx, containerHeightPx, viewScale) {
                 detectTransformGestures { _, pan, zoom, rotation ->
                     if (!isSelected) onSelect()
+                    val current = latestItem
                     val rad = Math.toRadians(localRot.toDouble())
                     val cosR = cos(rad).toFloat()
                     val sinR = sin(rad).toFloat()
@@ -1158,12 +1309,26 @@ private fun PhotoEditSelectionOverlay(
                     val screenDy = pan.x * sinR + pan.y * cosR
                     val denomW = (containerWidthPx * viewScale).coerceAtLeast(1f)
                     val denomH = (containerHeightPx * viewScale).coerceAtLeast(1f)
-                    localCx = (localCx + screenDx / denomW).coerceIn(0.05f, 0.95f)
-                    localCy = (localCy + screenDy / denomH).coerceIn(0.05f, 0.95f)
-                    localWidth = (localWidth * zoom).coerceIn(0.16f, 0.88f)
+                    val maxWidthNorm = CollagePhotoRenderer.computeMaxWidthNorm(
+                        photoAspectRatio = current.aspectRatio,
+                        canvasWidth = containerWidthPx,
+                        canvasHeight = containerHeightPx
+                    )
+                    localWidth = (localWidth * zoom).coerceIn(
+                        CollagePhotoRenderer.MIN_PHOTO_WIDTH_NORM,
+                        maxWidthNorm
+                    )
+                    val centerBounds = CollagePhotoRenderer.computeCenterBounds(
+                        widthNorm = localWidth,
+                        photoAspectRatio = current.aspectRatio,
+                        canvasWidth = containerWidthPx,
+                        canvasHeight = containerHeightPx
+                    )
+                    localCx = (localCx + screenDx / denomW).coerceIn(centerBounds.left, centerBounds.right)
+                    localCy = (localCy + screenDy / denomH).coerceIn(centerBounds.top, centerBounds.bottom)
                     localRot += rotation
                     onUpdate(
-                        item.copy(
+                        current.copy(
                             centerX = localCx,
                             centerY = localCy,
                             widthNorm = localWidth,

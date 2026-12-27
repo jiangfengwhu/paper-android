@@ -314,4 +314,79 @@ class DrawingSurfaceViewCollagePhotoTest {
             Color.blue(zoomedPhotoSample) > 180 && Color.red(zoomedPhotoSample) < 60
         )
     }
+
+    @Test
+    fun onDraw_filledPagePhotoCoversAllCornersWithoutMarginsAndPreservesInkAndLoupe() {
+        val photoFile = writeSolidPng(Color.rgb(35, 130, 205), width = 320, height = 180)
+        val basePhoto = CollagePhotoItem(
+            id = "ph_fill_live",
+            filePath = photoFile.absolutePath,
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.44f,
+            aspectRatio = 16f / 9f
+        )
+        val filledPhoto = com.example.engine.CollagePhotoRenderer.computeFillPageItem(
+            item = basePhoto,
+            canvasWidth = 360f,
+            canvasHeight = 480f
+        )
+        val redStroke = CanvasStroke(
+            id = "s_over_fill",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFD62828L,
+            baseSize = 36f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.30f, 0.50f, 0.9f, timestamp = 10L),
+                StrokePoint(0.70f, 0.50f, 0.9f, timestamp = 40L)
+            )
+        )
+
+        val view = createView(360, 480)
+        syncState(view, strokes = listOf(redStroke), photos = listOf(filledPhoto))
+        awaitAsyncPhotoDecode(view, filledPhoto.filePath)
+
+        val screen = Bitmap.createBitmap(360, 480, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(screen))
+        try {
+            // All 4 corners of the live canvas must be blue photo (zero margins, zero Polaroid border)
+            for ((x, y) in listOf(2 to 2, 357 to 2, 2 to 477, 357 to 477)) {
+                val px = screen.getPixel(x, y)
+                assertTrue(
+                    "Live canvas corner ($x,$y) must be blue photo, got ${Integer.toHexString(px)}",
+                    Color.blue(px) > 170 && Color.red(px) < 70
+                )
+            }
+            // Dry ink renders cleanly above filled photo
+            val inkPx = screen.getPixel(180, 240)
+            assertTrue(
+                "Dry ink must render above filled photo on live canvas, got ${Integer.toHexString(inkPx)}",
+                Color.red(inkPx) > Color.blue(inkPx)
+            )
+        } finally {
+            screen.recycle()
+        }
+
+        // Also verify Circular Zoom Loupe renders filled photo cleanly without crashing or bleeding
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.2f,
+                centerYNorm = 0.2f,
+                magnification = 2.0f
+            )
+        )
+        val loupeScreen = Bitmap.createBitmap(360, 480, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(loupeScreen))
+        try {
+            val loupeCenterPx = loupeScreen.getPixel((0.2f * 360).toInt(), (0.2f * 480).toInt())
+            assertTrue(
+                "Loupe center over filled photo should show blue photo, got ${Integer.toHexString(loupeCenterPx)}",
+                Color.blue(loupeCenterPx) > 150 && Color.red(loupeCenterPx) < 90
+            )
+        } finally {
+            loupeScreen.recycle()
+        }
+    }
 }

@@ -15,6 +15,13 @@ import com.example.data.model.CollagePhotoItem
  */
 object CollagePhotoRenderer {
 
+    const val MIN_ASPECT_RATIO = 0.1f
+    const val MAX_ASPECT_RATIO = 10.0f
+    const val MIN_PHOTO_WIDTH_NORM = 0.16f
+    const val MIN_FIT_WIDTH_NORM = 0.05f
+    const val MAX_BASE_PHOTO_WIDTH_NORM = 2.0f
+    const val MAX_PHOTO_WIDTH_NORM = 12.0f
+
     data class PhotoGeometry(
         val cx: Float,
         val cy: Float,
@@ -48,13 +55,160 @@ object CollagePhotoRenderer {
         val innerRect = RectF()
     }
 
+    fun sanitizeAspectRatio(aspectRatio: Float): Float {
+        if (!aspectRatio.isFinite() || aspectRatio <= 0f) return 1.0f
+        return aspectRatio.coerceIn(MIN_ASPECT_RATIO, MAX_ASPECT_RATIO)
+    }
+
+    /**
+     * Computes normalized width (`widthNorm`) for center-crop Fill Page (铺满页面):
+     * preserves original aspect ratio with zero blank margins and zero stretching.
+     */
+    fun computeFillPageWidthNorm(
+        photoAspectRatio: Float,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Float {
+        if (!canvasWidth.isFinite() || !canvasHeight.isFinite() || canvasWidth <= 0f || canvasHeight <= 0f) {
+            return 1.0f
+        }
+        val safePhotoAspect = sanitizeAspectRatio(photoAspectRatio).toDouble()
+        val canvasAspect = canvasWidth.toDouble() / canvasHeight.toDouble()
+        return maxOf(1.0, safePhotoAspect / canvasAspect).toFloat().coerceAtMost(MAX_PHOTO_WIDTH_NORM)
+    }
+
+    /**
+     * Computes normalized width (`widthNorm`) for center-fit Fit Page (适应页面):
+     * displays the entire photo centered inside the page with zero cropping and zero stretching.
+     */
+    fun computeFitPageWidthNorm(
+        photoAspectRatio: Float,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Float {
+        if (!canvasWidth.isFinite() || !canvasHeight.isFinite() || canvasWidth <= 0f || canvasHeight <= 0f) {
+            return 1.0f
+        }
+        val safePhotoAspect = sanitizeAspectRatio(photoAspectRatio).toDouble()
+        val canvasAspect = canvasWidth.toDouble() / canvasHeight.toDouble()
+        return minOf(1.0, safePhotoAspect / canvasAspect).toFloat().coerceIn(MIN_FIT_WIDTH_NORM, 1.0f)
+    }
+
+    /**
+     * Returns a copy of [item] centered, unrotated, rectangular, and proportionally scaled to fill the entire page.
+     */
+    fun computeFillPageItem(
+        item: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): CollagePhotoItem {
+        val fillWidthNorm = computeFillPageWidthNorm(item.aspectRatio, canvasWidth, canvasHeight)
+        return item.copy(
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = fillWidthNorm,
+            rotationDeg = 0f,
+            cropShape = "RECT"
+        )
+    }
+
+    /**
+     * Returns a copy of [item] centered, unrotated, rectangular, and proportionally fitted inside the page without cropping.
+     */
+    fun computeFitPageItem(
+        item: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): CollagePhotoItem {
+        val fitWidthNorm = computeFitPageWidthNorm(item.aspectRatio, canvasWidth, canvasHeight)
+        return item.copy(
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = fitWidthNorm,
+            rotationDeg = 0f,
+            cropShape = "RECT"
+        )
+    }
+
+    /**
+     * Computes the maximum allowed `widthNorm` during interactive pinch-zoom so wide/tall images
+     * can always fill the page and be zoomed further to adjust crop focus without truncation.
+     */
+    fun computeMaxWidthNorm(
+        photoAspectRatio: Float,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Float {
+        val fillNorm = computeFillPageWidthNorm(photoAspectRatio, canvasWidth, canvasHeight)
+        return maxOf(MAX_BASE_PHOTO_WIDTH_NORM, fillNorm * 2.5f).coerceAtMost(MAX_PHOTO_WIDTH_NORM)
+    }
+
+    /**
+     * Computes safe normalized center bounds `[left=minCx, top=minCy, right=maxCx, bottom=maxCy]`
+     * so small photos stay within `[0.05, 0.95]` while oversized/filled photos can pan freely
+     * across their entire image extent to adjust crop focal position without getting lost offscreen.
+     */
+    fun computeCenterBounds(
+        widthNorm: Float,
+        photoAspectRatio: Float,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): RectF {
+        val safeWidthNorm = if (widthNorm.isFinite() && widthNorm > 0f) widthNorm else MIN_PHOTO_WIDTH_NORM
+        val safePhotoAspect = sanitizeAspectRatio(photoAspectRatio)
+        val canvasAspect = if (canvasWidth.isFinite() && canvasHeight.isFinite() && canvasWidth > 0f && canvasHeight > 0f) {
+            canvasWidth / canvasHeight
+        } else {
+            1.0f
+        }
+        val halfW = safeWidthNorm * 0.5f
+        val halfH = (safeWidthNorm * canvasAspect / safePhotoAspect) * 0.5f
+        val minCx = minOf(0.05f, 1.0f - halfW)
+        val maxCx = maxOf(0.95f, halfW)
+        val minCy = minOf(0.05f, 1.0f - halfH)
+        val maxCy = maxOf(0.95f, halfH)
+        return RectF(minCx, minCy, maxCx, maxCy)
+    }
+
+    /**
+     * Returns true when [item] is rectangular, axis-aligned (0/90/180/270 deg), and its image bounds
+     * completely cover `[0, 0, canvasWidth, canvasHeight]` within [tolerancePx].
+     */
+    fun isPhotoCoveringPage(
+        item: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float,
+        tolerancePx: Float = 1.0f
+    ): Boolean {
+        if (item.cropShape != "RECT" || canvasWidth <= 0f || canvasHeight <= 0f) return false
+        val normalizedRot = ((item.rotationDeg % 360f) + 360f) % 360f
+        val is0Or180 = normalizedRot < 0.01f ||
+            kotlin.math.abs(normalizedRot - 360f) < 0.01f ||
+            kotlin.math.abs(normalizedRot - 180f) < 0.01f
+        val is90Or270 = kotlin.math.abs(normalizedRot - 90f) < 0.01f ||
+            kotlin.math.abs(normalizedRot - 270f) < 0.01f
+        if (!is0Or180 && !is90Or270) return false
+
+        val geom = computePhotoGeometry(item, canvasWidth, canvasHeight)
+        val halfW = if (is0Or180) geom.photoW * 0.5f else geom.photoH * 0.5f
+        val halfH = if (is0Or180) geom.photoH * 0.5f else geom.photoW * 0.5f
+        val left = geom.cx - halfW
+        val right = geom.cx + halfW
+        val top = geom.cy - halfH
+        val bottom = geom.cy + halfH
+        return left <= tolerancePx &&
+            top <= tolerancePx &&
+            right >= canvasWidth - tolerancePx &&
+            bottom >= canvasHeight - tolerancePx
+    }
+
     fun computePhotoGeometry(
         item: CollagePhotoItem,
         canvasWidth: Float,
         canvasHeight: Float
     ): PhotoGeometry {
         val photoW = item.widthNorm * canvasWidth
-        val photoH = photoW / item.aspectRatio.coerceIn(0.3f, 3.0f)
+        val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
         val cx = item.centerX * canvasWidth
         val cy = item.centerY * canvasHeight
         val border = photoW * 0.032f
@@ -142,59 +296,71 @@ object CollagePhotoRenderer {
             framePaint.clearShadowLayer()
         }
 
-        for (item in photos) {
-            val bmp = bitmapProvider(item) ?: continue
-            if (bmp.isRecycled) continue
+        // Strictly clip collage photo layer to page boundaries so full-bleed / oversized photos
+        // never bleed outside the paper sheet in live canvas, circular loupe, or offscreen export.
+        val pageClipSave = canvas.save()
+        canvas.clipRect(0f, 0f, width, height)
+        try {
+            for (item in photos) {
+                val bmp = bitmapProvider(item) ?: continue
+                if (bmp.isRecycled) continue
 
-            val photoW = item.widthNorm * width
-            val photoH = photoW / item.aspectRatio.coerceIn(0.3f, 3.0f)
-            val cx = item.centerX * width
-            val cy = item.centerY * height
-            val border = photoW * 0.032f
+                val photoW = item.widthNorm * width
+                val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
+                val cx = item.centerX * width
+                val cy = item.centerY * height
+                val border = photoW * 0.032f
 
-            state.outerRect.set(
-                -photoW * 0.5f - border,
-                -photoH * 0.5f - border,
-                photoW * 0.5f + border,
-                photoH * 0.5f + border * 2.0f
-            )
-            state.innerRect.set(
-                -photoW * 0.5f,
-                -photoH * 0.5f,
-                photoW * 0.5f,
-                photoH * 0.5f
-            )
+                state.outerRect.set(
+                    -photoW * 0.5f - border,
+                    -photoH * 0.5f - border,
+                    photoW * 0.5f + border,
+                    photoH * 0.5f + border * 2.0f
+                )
+                state.innerRect.set(
+                    -photoW * 0.5f,
+                    -photoH * 0.5f,
+                    photoW * 0.5f,
+                    photoH * 0.5f
+                )
 
-            canvas.save()
-            canvas.translate(cx, cy)
-            canvas.rotate(item.rotationDeg)
+                val fullBleed = isPhotoCoveringPage(item, width, height)
 
-            when (item.cropShape) {
-                "FREEHAND_OVAL" -> {
-                    canvas.drawOval(state.outerRect, framePaint)
-                    state.clipPath.reset()
-                    state.clipPath.addOval(state.innerRect, Path.Direction.CW)
-                    canvas.clipPath(state.clipPath)
-                    canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                canvas.save()
+                canvas.translate(cx, cy)
+                canvas.rotate(item.rotationDeg)
+
+                when (item.cropShape) {
+                    "FREEHAND_OVAL" -> {
+                        canvas.drawOval(state.outerRect, framePaint)
+                        state.clipPath.reset()
+                        state.clipPath.addOval(state.innerRect, Path.Direction.CW)
+                        canvas.clipPath(state.clipPath)
+                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                    }
+                    "ROUNDED" -> {
+                        val r = photoW * 0.08f
+                        canvas.drawRoundRect(state.outerRect, r, r, framePaint)
+                        state.clipPath.reset()
+                        state.clipPath.addRoundRect(state.innerRect, r * 0.8f, r * 0.8f, Path.Direction.CW)
+                        canvas.clipPath(state.clipPath)
+                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                    }
+                    else -> {
+                        if (!fullBleed) {
+                            canvas.drawRoundRect(state.outerRect, width * 0.006f, width * 0.006f, framePaint)
+                        }
+                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                    }
                 }
-                "ROUNDED" -> {
-                    val r = photoW * 0.08f
-                    canvas.drawRoundRect(state.outerRect, r, r, framePaint)
-                    state.clipPath.reset()
-                    state.clipPath.addRoundRect(state.innerRect, r * 0.8f, r * 0.8f, Path.Direction.CW)
-                    canvas.clipPath(state.clipPath)
-                    canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
-                }
-                else -> {
-                    canvas.drawRoundRect(state.outerRect, width * 0.006f, width * 0.006f, framePaint)
-                    canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+
+                canvas.restore()
+                if (recycleAfterDraw && !bmp.isRecycled) {
+                    bmp.recycle()
                 }
             }
-
-            canvas.restore()
-            if (recycleAfterDraw && !bmp.isRecycled) {
-                bmp.recycle()
-            }
+        } finally {
+            canvas.restoreToCount(pageClipSave)
         }
     }
 
