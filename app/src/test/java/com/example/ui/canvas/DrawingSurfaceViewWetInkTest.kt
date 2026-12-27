@@ -38,7 +38,9 @@ class DrawingSurfaceViewWetInkTest {
         width: Int = 800,
         height: Int = 800,
         strokes: List<CanvasStroke> = emptyList(),
-        smartShape: Boolean = true
+        smartShape: Boolean = true,
+        eraserSoftness: EraserSoftness = EraserSoftness.SOFT,
+        pageBackgroundArgb: Long? = null
     ): DrawingSurfaceView {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val view = DrawingSurfaceView(context)
@@ -48,10 +50,10 @@ class DrawingSurfaceViewWetInkTest {
             template = PaperTemplate.PURE_WHITE,
             grainEnabled = false,
             spreadGutter = false,
-            pageBackgroundArgb = null,
+            pageBackgroundArgb = pageBackgroundArgb,
             tool = tool,
             colorArgb = 0xFF1F4E79L,
-            eraserSoftness = EraserSoftness.SOFT,
+            eraserSoftness = eraserSoftness,
             palmRejection = false,
             rewindEnabled = true,
             smartShape = smartShape,
@@ -235,5 +237,422 @@ class DrawingSurfaceViewWetInkTest {
 
         assertTrue("wetInkBitmap must be recycled on detach", secondWet.isRecycled)
         assertNull("wetInkBitmap reference must be nulled on detach", view.getWetInkBitmapForTest())
+    }
+
+    private fun obtainStylusTouch(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_STYLUS
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0.8f
+                size = 0.1f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            buttonState,
+            1f,
+            1f,
+            0,
+            0,
+            android.view.InputDevice.SOURCE_STYLUS,
+            0
+        )
+    }
+
+    private fun obtainTwoPointerDown(
+        downTime: Long,
+        eventTime: Long,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            },
+            MotionEvent.PointerProperties().apply {
+                id = 1
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x0
+                this.y = y0
+                pressure = 0.6f
+                size = 0.2f
+            },
+            MotionEvent.PointerCoords().apply {
+                this.x = x1
+                this.y = y1
+                pressure = 0.6f
+                size = 0.2f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            2,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            android.view.InputDevice.SOURCE_TOUCHSCREEN,
+            0
+        )
+    }
+
+    private fun countSemiTransparentPixels(bmp: Bitmap): Int {
+        val pixels = IntArray(bmp.width * bmp.height)
+        bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        var count = 0
+        for (p in pixels) {
+            val a = Color.alpha(p)
+            if (a in 10..245) count++
+        }
+        return count
+    }
+
+    @Test
+    fun eraserLivePreview_hardAndSoftEdge_erasesDryInkOnScreenWithoutMutatingDryInkBitmap() {
+        val paperBg = 0xFFFAF6EEL
+        val paperBgInt = paperBg.toInt()
+        val drySeedStroke = CanvasStroke(
+            id = "dry_seed_ink",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFD84315L,
+            baseSize = 60f,
+            points = listOf(
+                StrokePoint(0.15f, 0.5f, 0.9f),
+                StrokePoint(0.5f, 0.5f, 0.9f),
+                StrokePoint(0.85f, 0.5f, 0.9f)
+            )
+        )
+        val featheredCounts = mutableMapOf<EraserSoftness, Int>()
+
+        for (softness in listOf(EraserSoftness.HARD, EraserSoftness.SOFT)) {
+            val view = createView(
+                tool = BrushTool.ERASER,
+                width = 800,
+                height = 800,
+                strokes = listOf(drySeedStroke),
+                smartShape = false,
+                eraserSoftness = softness,
+                pageBackgroundArgb = paperBg
+            )
+            var committedStroke: CanvasStroke? = null
+            view.onStrokeCompleted = { committedStroke = it }
+
+            val screenBmp = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+            val screenCanvas = Canvas(screenBmp)
+
+            // Initial draw populates dryInkBitmap
+            view.draw(screenCanvas)
+            val dryBmp = view.getDryInkBitmapForTest()!!
+            val dryPixelBefore = dryBmp.getPixel(400, 400)
+            val screenPixelBefore = screenBmp.getPixel(400, 400)
+            assertTrue(
+                "Expected dry ink at center before erasing ($softness)",
+                Color.alpha(dryPixelBefore) > 200
+            )
+            assertTrue(
+                "Expected screen pixel at center to differ from paper before erasing ($softness)",
+                screenPixelBefore != paperBgInt
+            )
+
+            val downTime = SystemClock.uptimeMillis()
+            val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 200f, 400f)
+            view.onTouchEvent(down)
+            down.recycle()
+
+            for (i in 1..12) {
+                val x = 200f + i * 30f
+                val move = obtainTouch(downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, x, 400f)
+                view.onTouchEvent(move)
+                move.recycle()
+            }
+
+            // Render mid-stroke without ACTION_UP
+            screenBmp.eraseColor(Color.TRANSPARENT)
+            view.draw(screenCanvas)
+
+            // Screen pixel at erased center must reveal paper background (opaque, not punched through)
+            val screenPixelDuring = screenBmp.getPixel(400, 400)
+            assertEquals(
+                "Paper background must remain opaque (Layer 1 preserved) for $softness",
+                255,
+                Color.alpha(screenPixelDuring)
+            )
+            assertEquals(
+                "Erased center pixel must reveal paper background during ACTION_MOVE for $softness",
+                paperBgInt,
+                screenPixelDuring
+            )
+
+            // Live tail tip near the latest move point (560, 400) should also be erased without lag
+            val screenTailPixel = screenBmp.getPixel(545, 400)
+            assertEquals(
+                "Live tail segment should be erased during ACTION_MOVE for $softness",
+                paperBgInt,
+                screenTailPixel
+            )
+
+            // dryInkBitmap itself must NOT be mutated during live preview
+            assertEquals(
+                "dryInkBitmap must remain unmutated during live erase for $softness",
+                dryPixelBefore,
+                dryBmp.getPixel(400, 400)
+            )
+
+            val wetBmp = view.getWetInkBitmapForTest()!!
+            assertTrue("wetInkBitmap should hold eraser mask during drag", countNonTransparentPixels(wetBmp) > 0)
+            featheredCounts[softness] = countSemiTransparentPixels(wetBmp)
+
+            // Commit on ACTION_UP
+            val up = obtainTouch(downTime, downTime + 120L, MotionEvent.ACTION_UP, 560f, 400f)
+            view.onTouchEvent(up)
+            up.recycle()
+
+            assertNotNull("Expected eraser stroke to commit on ACTION_UP", committedStroke)
+            val committed = committedStroke!!
+            assertEquals(BrushTool.ERASER.name, committed.tool)
+            assertEquals(softness == EraserSoftness.SOFT, committed.isSoftEraser)
+            assertEquals(0, countNonTransparentPixels(wetBmp))
+            screenBmp.recycle()
+        }
+
+        assertTrue(
+            "Soft eraser should produce significantly more feathered semi-transparent mask pixels than hard eraser " +
+                "(soft=${featheredCounts[EraserSoftness.SOFT]}, hard=${featheredCounts[EraserSoftness.HARD]})",
+            (featheredCounts[EraserSoftness.SOFT] ?: 0) > (featheredCounts[EraserSoftness.HARD] ?: 0) * 2
+        )
+    }
+
+    @Test
+    fun stylusBarrelEraser_showsLiveErasePreviewAndCommitsEraserStroke() {
+        val paperBg = 0xFFFAF6EEL
+        val paperBgInt = paperBg.toInt()
+        val drySeedStroke = CanvasStroke(
+            id = "dry_seed_stylus",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F4E79L,
+            baseSize = 60f,
+            points = listOf(
+                StrokePoint(0.2f, 0.5f, 0.9f),
+                StrokePoint(0.8f, 0.5f, 0.9f)
+            )
+        )
+        // Active toolbar tool is FOUNTAIN_PEN, NOT ERASER
+        val view = createView(
+            tool = BrushTool.FOUNTAIN_PEN,
+            width = 800,
+            height = 800,
+            strokes = listOf(drySeedStroke),
+            smartShape = false,
+            eraserSoftness = EraserSoftness.HARD,
+            pageBackgroundArgb = paperBg
+        )
+        var committedStroke: CanvasStroke? = null
+        view.onStrokeCompleted = { committedStroke = it }
+
+        val screenBmp = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+        val screenCanvas = Canvas(screenBmp)
+        view.draw(screenCanvas)
+
+        val dryBmp = view.getDryInkBitmapForTest()!!
+        val dryPixelBefore = dryBmp.getPixel(400, 400)
+        assertTrue(Color.alpha(dryPixelBefore) > 200)
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainStylusTouch(
+            downTime, downTime, MotionEvent.ACTION_DOWN, 250f, 400f, MotionEvent.BUTTON_STYLUS_PRIMARY
+        )
+        view.onTouchEvent(down)
+        down.recycle()
+
+        for (i in 1..10) {
+            val x = 250f + i * 30f
+            val move = obtainStylusTouch(
+                downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, x, 400f, MotionEvent.BUTTON_STYLUS_PRIMARY
+            )
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        screenBmp.eraseColor(Color.TRANSPARENT)
+        view.draw(screenCanvas)
+
+        assertEquals(
+            "Stylus barrel eraser should erase dry ink in real time during ACTION_MOVE",
+            paperBgInt,
+            screenBmp.getPixel(400, 400)
+        )
+        assertEquals(
+            "dryInkBitmap must remain untouched during stylus barrel live erase",
+            dryPixelBefore,
+            dryBmp.getPixel(400, 400)
+        )
+
+        val up = obtainStylusTouch(
+            downTime, downTime + 100L, MotionEvent.ACTION_UP, 550f, 400f, MotionEvent.BUTTON_STYLUS_PRIMARY
+        )
+        view.onTouchEvent(up)
+        up.recycle()
+
+        assertNotNull(committedStroke)
+        assertEquals(BrushTool.ERASER.name, committedStroke!!.tool)
+        screenBmp.recycle()
+    }
+
+    @Test
+    fun eraserLivePreview_cancelAndPointerDown_restoresDryInkCleanly() {
+        val paperBg = 0xFFFAF6EEL
+        val paperBgInt = paperBg.toInt()
+        val drySeedStroke = CanvasStroke(
+            id = "dry_seed_cancel",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFD84315L,
+            baseSize = 60f,
+            points = listOf(
+                StrokePoint(0.2f, 0.5f, 0.9f),
+                StrokePoint(0.8f, 0.5f, 0.9f)
+            )
+        )
+
+        for (usePointerDown in listOf(false, true)) {
+            val view = createView(
+                tool = BrushTool.ERASER,
+                width = 800,
+                height = 800,
+                strokes = listOf(drySeedStroke),
+                smartShape = false,
+                eraserSoftness = EraserSoftness.SOFT,
+                pageBackgroundArgb = paperBg
+            )
+            val screenBmp = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+            val screenCanvas = Canvas(screenBmp)
+            view.draw(screenCanvas)
+            val originalScreenPixel = screenBmp.getPixel(400, 400)
+            assertTrue(originalScreenPixel != paperBgInt)
+
+            val downTime = SystemClock.uptimeMillis()
+            val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 250f, 400f)
+            view.onTouchEvent(down)
+            down.recycle()
+
+            for (i in 1..10) {
+                val move = obtainTouch(downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, 250f + i * 30f, 400f)
+                view.onTouchEvent(move)
+                move.recycle()
+            }
+
+            screenBmp.eraseColor(Color.TRANSPARENT)
+            view.draw(screenCanvas)
+            assertEquals(paperBgInt, screenBmp.getPixel(400, 400))
+
+            if (usePointerDown) {
+                val ptrDown = obtainTwoPointerDown(downTime, downTime + 90L, 550f, 400f, 200f, 200f)
+                view.onTouchEvent(ptrDown)
+                ptrDown.recycle()
+            } else {
+                val cancel = obtainTouch(downTime, downTime + 90L, MotionEvent.ACTION_CANCEL, 550f, 400f)
+                view.onTouchEvent(cancel)
+                cancel.recycle()
+            }
+
+            val wetBmp = view.getWetInkBitmapForTest()!!
+            assertEquals(0, countNonTransparentPixels(wetBmp))
+            assertFalse(view.getLiveStrokeSessionForTest().isActive)
+
+            screenBmp.eraseColor(Color.TRANSPARENT)
+            view.draw(screenCanvas)
+            assertEquals(
+                "Dry ink must be fully restored after ${if (usePointerDown) "ACTION_POINTER_DOWN" else "ACTION_CANCEL"}",
+                originalScreenPixel,
+                screenBmp.getPixel(400, 400)
+            )
+            screenBmp.recycle()
+        }
+    }
+
+    @Test
+    fun eraserLivePreview_midStrokeResize_rebuildsWetMaskCleanly() {
+        val paperBg = 0xFFFAF6EEL
+        val paperBgInt = paperBg.toInt()
+        val drySeedStroke = CanvasStroke(
+            id = "dry_seed_resize",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFD84315L,
+            baseSize = 60f,
+            points = listOf(
+                StrokePoint(0.2f, 0.5f, 0.9f),
+                StrokePoint(0.8f, 0.5f, 0.9f)
+            )
+        )
+        val view = createView(
+            tool = BrushTool.ERASER,
+            width = 800,
+            height = 800,
+            strokes = listOf(drySeedStroke),
+            smartShape = false,
+            eraserSoftness = EraserSoftness.SOFT,
+            pageBackgroundArgb = paperBg
+        )
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 250f, 400f)
+        view.onTouchEvent(down)
+        down.recycle()
+        for (i in 1..8) {
+            val move = obtainTouch(downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, 250f + i * 35f, 400f)
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        // Trigger mid-stroke resize -> wetInkBitmap should be recreated and rebuilt with eraser mask
+        view.layout(0, 0, 600, 600)
+        val resizedWet = view.getWetInkBitmapForTest()!!
+        assertEquals(600, resizedWet.width)
+        assertTrue(
+            "Rebuilt wetInkBitmap should retain eraser mask after mid-stroke resize",
+            countNonTransparentPixels(resizedWet) > 0
+        )
+
+        val screenBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        val screenCanvas = Canvas(screenBmp)
+        view.draw(screenCanvas)
+        assertEquals(
+            "Resized canvas should still show live eraser preview at center",
+            paperBgInt,
+            screenBmp.getPixel(300, 300)
+        )
+        screenBmp.recycle()
     }
 }
