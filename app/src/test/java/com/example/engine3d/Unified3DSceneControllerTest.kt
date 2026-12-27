@@ -1640,7 +1640,12 @@ class Unified3DSceneControllerTest {
     }
 
     @Test
-    fun `fan outer hardcover boards stay strictly behind outermost wings and fade cleanly during canvas zoom`() {
+    fun `first middle and last pages share identical geometry in fan spread with zero protruding hardcover boards`() {
+        assertFalse(
+            "Fan spread must never draw protruding outer hardcover boards",
+            Paper3DTextureView.shouldDrawFanHardcoverBoards()
+        )
+
         val controller = createController()
         val pages10 = samplePages("j-0", 10)
         controller.updateData(
@@ -1649,58 +1654,195 @@ class Unified3DSceneControllerTest {
             currentJournalId = "j-0",
             pageCounts = mapOf("j-0" to 10)
         )
-        controller.setViewport(2400, 1080)
+
+        for ((vw, vh) in listOf(1080 to 1920, 2400 to 1080)) {
+            controller.setViewport(vw, vh)
+            controller.openJournal("j-0", preferGrid = false)
+            settlePhysics(controller)
+
+            val firstLayout = controller.computeSteppedFanLayout(0f, unfoldProgress = 1f)
+            val middleLayout = controller.computeSteppedFanLayout(4f, unfoldProgress = 1f)
+            val lastLayout = controller.computeSteppedFanLayout(9f, unfoldProgress = 1f)
+
+            assertEquals("leafW must match between first and middle page", firstLayout.leafW, middleLayout.leafW, 1e-4f)
+            assertEquals("leafW must match between middle and last page", middleLayout.leafW, lastLayout.leafW, 1e-4f)
+            assertEquals("leafH must match between first and middle page", firstLayout.leafH, middleLayout.leafH, 1e-4f)
+            assertEquals("leafH must match between middle and last page", middleLayout.leafH, lastLayout.leafH, 1e-4f)
+
+            val firstSpread = firstLayout.spreads[0]
+            val middleSpread = middleLayout.spreads[4]
+            val lastSpread = lastLayout.spreads[9]
+
+            assertEquals("First page left scale must equal 1f", 1f, firstSpread.leftPanel.scale, 1e-4f)
+            assertEquals("Middle page left scale must equal 1f", 1f, middleSpread.leftPanel.scale, 1e-4f)
+            assertEquals("Last page left scale must equal 1f", 1f, lastSpread.leftPanel.scale, 1e-4f)
+            assertEquals("First page right scale must equal 1f", 1f, firstSpread.rightPanel.scale, 1e-4f)
+            assertEquals("Middle page right scale must equal 1f", 1f, middleSpread.rightPanel.scale, 1e-4f)
+            assertEquals("Last page right scale must equal 1f", 1f, lastSpread.rightPanel.scale, 1e-4f)
+
+            fun panelSpan(p: Unified3DSceneController.AccordionPanelPose): Float =
+                kotlin.math.hypot(p.tipX - p.hingeX, p.tipZ - p.hingeZ)
+
+            val expectedSpan = middleLayout.leafW
+            assertEquals("First page left panel width must match leafW", expectedSpan, panelSpan(firstSpread.leftPanel), 1e-3f)
+            assertEquals("First page right panel width must match leafW", expectedSpan, panelSpan(firstSpread.rightPanel), 1e-3f)
+            assertEquals("Middle page left panel width must match leafW", expectedSpan, panelSpan(middleSpread.leftPanel), 1e-3f)
+            assertEquals("Middle page right panel width must match leafW", expectedSpan, panelSpan(middleSpread.rightPanel), 1e-3f)
+            assertEquals("Last page left panel width must match leafW", expectedSpan, panelSpan(lastSpread.leftPanel), 1e-3f)
+            assertEquals("Last page right panel width must match leafW", expectedSpan, panelSpan(lastSpread.rightPanel), 1e-3f)
+        }
+    }
+
+    @Test
+    fun `renderSnapshot fan flip stepping is monotonic and jitter-free across flick inertia and touch brake`() {
+        val controller = createController()
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 12),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 12)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.scrollToFanPage(2)
+        settlePhysics(controller)
+
+        // 1. Single flick forward: snapshot fanPage must advance monotonically without oscillation
+        controller.onDragStart(760f, 960f)
+        controller.onDragMove(620f, 960f, -140f, 0f)
+        val (_, preReleaseSnap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        controller.onDragEnd(-1100f, 0f)
+
+        var prevPos = preReleaseSnap.fanPage
+        repeat(90) { step ->
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertTrue(
+                "Single flick must advance monotonically at step $step: prev=$prevPos curr=${snap.fanPage}",
+                snap.fanPage >= prevPos - 1e-4f
+            )
+            assertTrue(
+                "Single flick must not overshoot target page 3 at step $step: curr=${snap.fanPage}",
+                snap.fanPage <= 3.005f
+            )
+            prevPos = snap.fanPage
+        }
+        assertEquals(3f, prevPos, 1e-2f)
+
+        // 2. High-speed multi-page inertia fling + mid-flight touch-down brake
+        controller.onDragStart(860f, 960f)
+        controller.onDragMove(520f, 960f, -340f, 0f)
+        val (_, preFlingSnap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        controller.onDragEnd(-5200f, 0f)
+
+        var lastInertiaPos = preFlingSnap.fanPage
+        repeat(10) { step ->
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertTrue(
+                "Multi-page fling must be monotonic at step $step: prev=$lastInertiaPos curr=${snap.fanPage}",
+                snap.fanPage >= lastInertiaPos - 1e-4f
+            )
+            lastInertiaPos = snap.fanPage
+        }
+        val beforeBrake = lastInertiaPos
+        controller.onDragStart(540f, 960f)
+        val (_, afterBrakeSnap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        assertEquals("Touch-down brake must halt inertia without jumping", beforeBrake, afterBrakeSnap.fanPage, 1e-2f)
+    }
+
+    @Test
+    fun `fan spread metrics stay strictly invariant during flipping boundary pulls and HUD changes`() {
+        val hudHistory = mutableListOf<SceneHudSnapshot>()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { hudHistory.add(it) },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.setShelfSafeAreaRatios(topRatio = 0.08f, bottomRatio = 0.14f)
+        controller.setPagesSafeAreaRatios(topRatio = 0.09f, bottomRatio = 0.11f)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 6),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 6)
+        )
         controller.openJournal("j-0", preferGrid = false)
         settlePhysics(controller)
 
-        for (fanPos in listOf(0f, 0.5f, 4f, 4.5f, 9f)) {
-            val layout = controller.computeSteppedFanLayout(fanPos, unfoldProgress = 1f)
-            val minVis = (layout.baseIdx - 7).coerceAtLeast(0)
-            val maxVis = (layout.nextIdx + 7).coerceAtMost(layout.spreads.lastIndex)
-            val (frontBoard, backBoard) = Paper3DTextureView.computeFanHardcoverBoardPoses(
-                layout = layout,
-                minVis = minVis,
-                maxVis = maxVis,
-                unfoldProgress = 1f,
-                alpha = 1f,
-                bgFade = 1f
-            )
+        val baseline = controller.computeFanSpreadMetrics()
 
-            val outerLeft = layout.spreads[minVis].leftPanel
-            val outerRight = layout.spreads[maxVis].rightPanel
-            val minClearance = Paper3DTextureView.FAN_HARDCOVER_BOARD_DEPTH * 0.5f + 0.01f
+        // Flip through pages and perform boundary pull at page 0; metrics must never shift
+        controller.onDragStart(200f, 960f)
+        controller.onDragMove(520f, 960f, 320f, 0f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        val duringBoundaryPull = controller.computeFanSpreadMetrics()
+        assertEquals(baseline.leafW, duringBoundaryPull.leafW, 1e-5f)
+        assertEquals(baseline.spreadH, duringBoundaryPull.spreadH, 1e-5f)
+        assertEquals(baseline.spreadW, duringBoundaryPull.spreadW, 1e-5f)
+        controller.onDragEnd(0f, 0f)
+        settlePhysics(controller)
 
-            assertTrue(
-                "Front hardcover hingeZ (${frontBoard.hingeZ}) must sit strictly behind outerLeft hingeZ (${outerLeft.hingeZ}) at pos=$fanPos",
-                frontBoard.hingeZ < outerLeft.hingeZ - minClearance
-            )
-            assertTrue(
-                "Front hardcover tipZ (${frontBoard.tipZ}) must sit strictly behind outerLeft tipZ (${outerLeft.tipZ}) at pos=$fanPos",
-                frontBoard.tipZ < outerLeft.tipZ - minClearance
-            )
-            assertTrue(
-                "Back hardcover hingeZ (${backBoard.hingeZ}) must sit strictly behind outerRight hingeZ (${outerRight.hingeZ}) at pos=$fanPos",
-                backBoard.hingeZ < outerRight.hingeZ - minClearance
-            )
-            assertTrue(
-                "Back hardcover tipZ (${backBoard.tipZ}) must sit strictly behind outerRight tipZ (${outerRight.tipZ}) at pos=$fanPos",
-                backBoard.tipZ < outerRight.tipZ - minClearance
-            )
-            assertTrue("Hardcover boards must overhang paper height", frontBoard.height > layout.leafH * outerLeft.scale)
-            assertTrue("Hardcover boards must overhang paper width", backBoard.width > layout.leafW * outerRight.scale)
+        controller.scrollToFanPage(4)
+        repeat(20) {
+            controller.stepPhysics(1f / 60f)
+            val midFlip = controller.computeFanSpreadMetrics()
+            assertEquals(baseline.leafW, midFlip.leafW, 1e-5f)
+            assertEquals(baseline.spreadH, midFlip.spreadH, 1e-5f)
+            assertEquals(baseline.spreadW, midFlip.spreadW, 1e-5f)
         }
+        assertTrue("HUD snapshots should have been emitted during interactions", hudHistory.isNotEmpty())
+    }
 
-        // During Canvas zoom (bgFade = 0), both hardcover boards must fade completely to 0 alpha
-        val zoomLayout = controller.computeSteppedFanLayout(2f, unfoldProgress = 1f)
-        val (zoomFront, zoomBack) = Paper3DTextureView.computeFanHardcoverBoardPoses(
-            layout = zoomLayout,
-            minVis = 0,
-            maxVis = 9,
-            unfoldProgress = 1f,
-            alpha = 1f,
-            bgFade = 0f
+    @Test
+    fun `canvas entry and exit maintain 1 to 1 aspect-preserving UV and zero crease in edit mode`() {
+        // 1. Zero crease during any Canvas zoom or CANVAS_HANDOFF state
+        assertEquals(
+            0f,
+            Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.FAN_SPREAD, zoomP = 0.01f, baseGutter = 0.72f),
+            1e-6f
         )
-        assertEquals(0f, zoomFront.alpha, 1e-4f)
-        assertEquals(0f, zoomBack.alpha, 1e-4f)
+        assertEquals(
+            0f,
+            Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.FAN_SPREAD, zoomP = 0.5f, baseGutter = 0.72f),
+            1e-6f
+        )
+        assertEquals(
+            0f,
+            Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.CANVAS_HANDOFF, zoomP = 0f, baseGutter = 0.72f),
+            1e-6f
+        )
+        assertEquals(
+            0.72f,
+            Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.FAN_SPREAD, zoomP = 0f, baseGutter = 0.72f),
+            1e-6f
+        )
+
+        // 2. Aspect-preserving UV per frame across portrait and landscape viewports, settling on 4:3 FULL_UV
+        val pageAspect = 4f / 3f
+        for ((targetW, targetH) in listOf(0.5625f to 1f, 2.222f to 1f)) {
+            for (step in 0..10) {
+                val t = step / 10f
+                val panelW = pageAspect + (targetW - pageAspect) * t
+                val panelH = 1f + (targetH - 1f) * t
+                val uv = Paper3DTextureView.computeAspectPreservingUvForPanel(panelW, panelH, pageAspect)
+                val sampledAspect = (uv[2] * pageAspect) / uv[3]
+                val panelAspect = panelW / panelH
+                assertEquals(
+                    "Sampled texture aspect must match panel aspect 1:1 at zoom t=$t",
+                    panelAspect,
+                    sampledAspect,
+                    0.02f
+                )
+            }
+            val settledUv = Paper3DTextureView.computeAspectPreservingUvForPanel(pageAspect, 1f, pageAspect)
+            assertEquals(0f, settledUv[0], 1e-5f)
+            assertEquals(0f, settledUv[1], 1e-5f)
+            assertEquals(1f, settledUv[2], 1e-5f)
+            assertEquals(1f, settledUv[3], 1e-5f)
+        }
     }
 }

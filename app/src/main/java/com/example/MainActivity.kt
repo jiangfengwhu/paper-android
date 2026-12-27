@@ -155,11 +155,16 @@ private fun InkPaperAppRoot(
 
     val sceneController = remember {
         lateinit var controller: Unified3DSceneController
+        var lastReportedShelfJournalId: String? = null
         controller = Unified3DSceneController(
             onHudSnapshotChanged = { snap ->
                 mainHandler.post {
                     hudSnap = snap
-                    viewModel.setFocusedShelfJournalId(controller.activeJournalId ?: snap.focusedJournalId)
+                    val nextJournalId = controller.activeJournalId ?: snap.focusedJournalId
+                    if (nextJournalId != lastReportedShelfJournalId) {
+                        lastReportedShelfJournalId = nextJournalId
+                        viewModel.setFocusedShelfJournalId(nextJournalId)
+                    }
                 }
             },
             onJournalOpened = { journalId ->
