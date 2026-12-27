@@ -221,7 +221,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
     private var smartShapeApplied = false
     private var smartShapePoints: List<StrokePoint>? = null
+    private var smartShapeBaseResult: SmartShapeRecognizer.RecognitionResult? = null
+    private var smartShapeAdjustBaseDist = 0f
+    private var smartShapeAdjustBaseAngle = 0f
+    private var smartShapeLastLabel: String? = null
     private var smartShapeSnapAnchors: List<StrokePoint> = emptyList()
+    private var liveSnapPreviewAnchors: List<StrokePoint> = emptyList()
     private var lastMovementX = 0f
     private var lastMovementY = 0f
 
@@ -268,17 +273,31 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val smartShapeRunnable = Runnable {
         if (!isDrawingStroke || !smartShapeEnabled || smartShapeApplied) return@Runnable
-        if (activeDrawingTool !in setOf(BrushTool.FOUNTAIN_PEN, BrushTool.PENCIL, BrushTool.MARKER)) return@Runnable
+        if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
         val recognized = SmartShapeRecognizer.recognize(
             raw = activePoints.toList(),
             canvasAspectRatio = aspect,
-            existingStrokes = strokes
+            existingStrokes = strokes,
+            closedShapesOnly = activeDrawingTool == BrushTool.FILL
         )
         if (recognized != null) {
             smartShapeApplied = true
+            smartShapeBaseResult = recognized
             smartShapePoints = recognized.points
             smartShapeSnapAnchors = recognized.snappedAnchorPoints
+            liveSnapPreviewAnchors = emptyList()
+            smartShapeLastLabel = recognized.shapeLabel
+            val anchorPt = activePoints.lastOrNull()
+            if (anchorPt != null && recognized.shapeKind == SmartShapeRecognizer.ShapeKind.CLOSED_SHAPE) {
+                val dx = (anchorPt.x - recognized.centerX) * aspect
+                val dy = anchorPt.y - recognized.centerY
+                smartShapeAdjustBaseDist = hypot(dx, dy)
+                smartShapeAdjustBaseAngle = atan2(dy.toDouble(), dx.toDouble()).toFloat()
+            } else {
+                smartShapeAdjustBaseDist = 0f
+                smartShapeAdjustBaseAngle = 0f
+            }
             rebuildWetInkLayer(recognized.points, isSmartShape = true)
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             onSmartShapeRecognized?.invoke(recognized.shapeLabel)
@@ -555,6 +574,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     internal fun getSmartShapeSnapAnchorsForTest(): List<StrokePoint> = smartShapeSnapAnchors
+
+    internal fun getLiveSnapPreviewAnchorsForTest(): List<StrokePoint> = liveSnapPreviewAnchors
+
+    internal fun isSmartShapeAppliedForTest(): Boolean = smartShapeApplied
+
+    internal fun getSmartShapePointsForTest(): List<StrokePoint>? = smartShapePoints
+
+    internal fun getSmartShapeHoldTolerancePxForTest(): Float = smartShapeHoldTolerancePx()
 
     internal fun isDrawingStrokeForTest(): Boolean = isDrawingStroke
 
@@ -1209,6 +1236,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     if (!smartShapeApplied) {
                         liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
+                        if (liveSnapPreviewAnchors.isNotEmpty()) {
+                            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                            val dotRadius = 3.2f * density
+                            val haloRadius = 8.4f * density
+                            for (anchor in liveSnapPreviewAnchors) {
+                                val ax = anchor.x * wF
+                                val ay = anchor.y * hF
+                                canvas.drawCircle(ax, ay, haloRadius, snapAnchorHaloPaint)
+                                canvas.drawCircle(ax, ay, dotRadius, snapAnchorFillPaint)
+                            }
+                        }
                     } else if (smartShapeSnapAnchors.isNotEmpty()) {
                         val density = resources.displayMetrics.density.coerceAtLeast(1f)
                         val dotRadius = 4.2f * density
@@ -1368,6 +1406,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 isActiveStrokeStylus = false
                 smartShapeApplied = false
                 smartShapePoints = null
+                smartShapeBaseResult = null
+                smartShapeAdjustBaseDist = 0f
+                smartShapeAdjustBaseAngle = 0f
+                smartShapeLastLabel = null
+                smartShapeSnapAnchors = emptyList()
+                liveSnapPreviewAnchors = emptyList()
                 onSmartShapeRecognized?.invoke(null)
 
                 val downIndex = event.actionIndex.takeIf { it in 0 until pointerCount } ?: 0
@@ -1680,6 +1724,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val strokeIndex = findActiveStrokePointerIndex(event)
                     if (strokeIndex < 0) return true
                     val strokeIsStylus = isActiveStrokeStylus || isStylusAtIndex(event, strokeIndex)
+                    val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
+
+                    if (smartShapeApplied) {
+                        lastMovementX = event.getX(strokeIndex)
+                        lastMovementY = event.getY(strokeIndex)
+                        updateSmartShapeAdjustment(cur)
+                        invalidate()
+                        return true
+                    }
+
                     val histSize = event.historySize
                     for (h in 0 until histSize) {
                         val (hCanvasX, hCanvasY) = screenToCanvasCoords(
@@ -1696,25 +1750,27 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             StrokePoint(hx, hy, hp, hTilt, hOrient, event.getHistoricalEventTime(h))
                         )
                     }
-                    val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
                     activePoints.add(cur)
+
+                    if (smartShapeEnabled && activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS && strokes.isNotEmpty()) {
+                        val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
+                        liveSnapPreviewAnchors = SmartShapeRecognizer.findLiveConnectorSnapAnchors(
+                            raw = activePoints,
+                            canvasAspectRatio = aspect,
+                            existingStrokes = strokes
+                        )
+                    } else if (liveSnapPreviewAnchors.isNotEmpty()) {
+                        liveSnapPreviewAnchors = emptyList()
+                    }
 
                     val curScreenX = event.getX(strokeIndex)
                     val curScreenY = event.getY(strokeIndex)
-                    if (hypot(curScreenX - lastMovementX, curScreenY - lastMovementY) > 10f) {
+                    if (hypot(curScreenX - lastMovementX, curScreenY - lastMovementY) > smartShapeHoldTolerancePx()) {
                         lastMovementX = curScreenX
                         lastMovementY = curScreenY
-                        if (smartShapeApplied) {
-                            smartShapeApplied = false
-                            smartShapePoints = null
-                            smartShapeSnapAnchors = emptyList()
-                            onSmartShapeRecognized?.invoke(null)
-                            rebuildWetInkLayer(activePoints, isSmartShape = false)
-                        } else {
-                            appendWetInkPoints()
-                        }
+                        appendWetInkPoints()
                         scheduleSmartShapeCheck()
-                    } else if (!smartShapeApplied) {
+                    } else {
                         appendWetInkPoints()
                     }
                     invalidate()
@@ -2081,7 +2137,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isDrawingStroke = false
             activePoints.clear()
             smartShapePoints = null
+            smartShapeBaseResult = null
+            smartShapeAdjustBaseDist = 0f
+            smartShapeAdjustBaseAngle = 0f
+            smartShapeLastLabel = null
             smartShapeSnapAnchors = emptyList()
+            liveSnapPreviewAnchors = emptyList()
             smartShapeApplied = false
             clearWetInkLayer()
             liveStrokeSession.reset()
@@ -2115,9 +2176,66 @@ class DrawingSurfaceView(context: Context) : View(context) {
         pinchCanExitBelowOne = true
     }
 
+    private fun smartShapeHoldTolerancePx(): Float {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        return SMART_SHAPE_HOLD_TOLERANCE_DP * density
+    }
+
+    private fun updateSmartShapeAdjustment(cur: StrokePoint) {
+        val base = smartShapeBaseResult ?: return
+        val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
+        when (base.shapeKind) {
+            SmartShapeRecognizer.ShapeKind.LINE, SmartShapeRecognizer.ShapeKind.ARROW -> {
+                val startPt = base.startPoint ?: base.points.firstOrNull() ?: return
+                val avgPressure = base.points.firstOrNull()?.pressure ?: cur.pressure
+                val t0 = base.points.firstOrNull()?.timestamp ?: cur.timestamp
+                val adjusted = SmartShapeRecognizer.adjustConnector(
+                    kind = base.shapeKind,
+                    start = startPt,
+                    end = cur,
+                    avgPressure = avgPressure,
+                    t0 = t0,
+                    canvasAspectRatio = aspect,
+                    existingStrokes = strokes,
+                    preserveStartSnap = base.snappedStart
+                ) ?: return
+                val hadEndSnap = smartShapeSnapAnchors.size > (if (base.snappedStart) 1 else 0)
+                smartShapePoints = adjusted.points
+                smartShapeSnapAnchors = adjusted.snappedAnchorPoints
+                if (adjusted.snappedEnd && !hadEndSnap) {
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+                if (adjusted.shapeLabel != smartShapeLastLabel) {
+                    smartShapeLastLabel = adjusted.shapeLabel
+                    onSmartShapeRecognized?.invoke(adjusted.shapeLabel)
+                }
+                rebuildWetInkLayer(adjusted.points, isSmartShape = true)
+            }
+            SmartShapeRecognizer.ShapeKind.CLOSED_SHAPE -> {
+                if (smartShapeAdjustBaseDist < 0.015f) return
+                val dx = (cur.x - base.centerX) * aspect
+                val dy = cur.y - base.centerY
+                val curDist = hypot(dx, dy)
+                val curAngle = atan2(dy.toDouble(), dx.toDouble()).toFloat()
+                val scale = (curDist / smartShapeAdjustBaseDist).coerceIn(0.25f, 3.5f)
+                val deltaAngle = curAngle - smartShapeAdjustBaseAngle
+                val transformed = SmartShapeRecognizer.transformClosedShapePoints(
+                    basePoints = base.points,
+                    centerX = base.centerX,
+                    centerY = base.centerY,
+                    scale = scale,
+                    rotationRad = deltaAngle,
+                    canvasAspectRatio = aspect
+                )
+                smartShapePoints = transformed
+                rebuildWetInkLayer(transformed, isSmartShape = true)
+            }
+        }
+    }
+
     private fun scheduleSmartShapeCheck() {
         handler.removeCallbacks(smartShapeRunnable)
-        if (smartShapeEnabled && activeDrawingTool in setOf(BrushTool.FOUNTAIN_PEN, BrushTool.PENCIL, BrushTool.MARKER)) {
+        if (smartShapeEnabled && activeDrawingTool in SMART_SHAPE_TOOLS) {
             handler.postDelayed(smartShapeRunnable, 400L)
         }
     }
@@ -2244,7 +2362,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val REWIND_MAX_ENTER_SPAN_RATIO = 0.15f
         internal const val REWIND_LOCK_OUT_SPAN_RATIO = 0.18f
         internal const val REWIND_STEP_THRESHOLD_RAD = 0.34f
+        internal const val SMART_SHAPE_HOLD_TOLERANCE_DP = 8f
         private const val REWIND_DIRECTION_EPSILON = 0.0005f
+        private val SMART_SHAPE_TOOLS = setOf(
+            BrushTool.FOUNTAIN_PEN,
+            BrushTool.PENCIL,
+            BrushTool.MARKER,
+            BrushTool.FILL
+        )
+        private val SMART_SHAPE_CONNECTOR_TOOLS = setOf(
+            BrushTool.FOUNTAIN_PEN,
+            BrushTool.PENCIL,
+            BrushTool.MARKER
+        )
 
         private val proceduralGrainWarmUpScheduled = AtomicBoolean(false)
 
