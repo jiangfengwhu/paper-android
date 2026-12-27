@@ -103,7 +103,71 @@ import com.example.ui.theme.InkWarmSilver
 import com.example.ui.theme.PaperPagesBackdropBot
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
-import kotlinx.coroutines.flow.collectLatest
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+internal fun formatSafStreamError(throwable: Throwable): String {
+    return when (throwable) {
+        is SecurityException -> "权限不足，无法访问所选文件"
+        is IOException -> throwable.message?.takeIf { it.isNotBlank() } ?: "文件读写异常"
+        else -> throwable.message?.takeIf { it.isNotBlank() } ?: "未知错误"
+    }
+}
+
+internal fun openBackupExportStreamOrNotify(
+    openStream: () -> OutputStream?,
+    onStreamReady: (OutputStream) -> Unit,
+    onError: (String) -> Unit
+) {
+    runCatching(openStream)
+        .onSuccess { out ->
+            if (out != null) {
+                onStreamReady(out)
+            } else {
+                onError("无法创建备份文件，请重新选择保存位置")
+            }
+        }
+        .onFailure { err ->
+            onError("无法打开备份目标文件：${formatSafStreamError(err)}")
+        }
+}
+
+internal fun openBackupImportStreamOrNotify(
+    openStream: () -> InputStream?,
+    onStreamReady: (InputStream) -> Unit,
+    onError: (String) -> Unit
+) {
+    runCatching(openStream)
+        .onSuccess { input ->
+            if (input != null) {
+                onStreamReady(input)
+            } else {
+                onError("无法读取所选备份文件，请重新选择")
+            }
+        }
+        .onFailure { err ->
+            onError("无法打开备份文件：${formatSafStreamError(err)}")
+        }
+}
+
+internal fun openExportSaveAsStreamOrNotify(
+    openStream: () -> OutputStream?,
+    onStreamReady: (OutputStream) -> Unit,
+    onError: (String) -> Unit
+) {
+    runCatching(openStream)
+        .onSuccess { out ->
+            if (out != null) {
+                onStreamReady(out)
+            } else {
+                onError("无法创建本地保存文件，请重新选择保存位置")
+            }
+        }
+        .onFailure { err ->
+            onError("无法打开目标保存文件：${formatSafStreamError(err)}")
+        }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -391,9 +455,11 @@ private fun InkPaperAppRoot(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null) {
-            context.contentResolver.openOutputStream(uri)?.let { out ->
-                viewModel.exportInkPaperBackup(out)
-            }
+            openBackupExportStreamOrNotify(
+                openStream = { context.contentResolver.openOutputStream(uri) },
+                onStreamReady = { out -> viewModel.exportInkPaperBackup(out) },
+                onError = { message -> viewModel.showUserMessage(message) }
+            )
         }
     }
 
@@ -401,9 +467,11 @@ private fun InkPaperAppRoot(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            context.contentResolver.openInputStream(uri)?.let { input ->
-                viewModel.importInkPaperBackup(input)
-            }
+            openBackupImportStreamOrNotify(
+                openStream = { context.contentResolver.openInputStream(uri) },
+                onStreamReady = { input -> viewModel.importInkPaperBackup(input) },
+                onError = { message -> viewModel.showUserMessage(message) }
+            )
         }
     }
 
@@ -413,15 +481,16 @@ private fun InkPaperAppRoot(
         val target = pendingSaveAsExport
         pendingSaveAsExport = null
         if (uri != null && target != null) {
-            val out = context.contentResolver.openOutputStream(uri)
-            if (out != null) {
-                viewModel.saveExportFileToStream(target, out)
-            }
+            openExportSaveAsStreamOrNotify(
+                openStream = { context.contentResolver.openOutputStream(uri) },
+                onStreamReady = { out -> viewModel.saveExportFileToStream(target, out) },
+                onError = { message -> viewModel.showUserMessage(message) }
+            )
         }
     }
 
     LaunchedEffect(Unit) {
-        viewModel.snackbarEvent.collectLatest { event ->
+        viewModel.snackbarEvent.collect { event ->
             val result = snackbarHostState.showSnackbar(
                 message = event.message,
                 actionLabel = event.actionLabel,

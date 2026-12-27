@@ -169,7 +169,9 @@ class PreferencesRepository(
 
     private suspend fun migrateLegacyWebDavPassword(legacyPass: String) {
         if (legacyPass.isNotEmpty() && !credentialStore.hasEncryptedPassword()) {
-            credentialStore.savePassword(legacyPass)
+            if (!credentialStore.savePassword(legacyPass)) {
+                return
+            }
         }
         dataStore.edit { prefs ->
             prefs.remove(Keys.LEGACY_WEBDAV_PASS)
@@ -326,13 +328,20 @@ class PreferencesRepository(
         }
     }
 
-    suspend fun saveWebDavConfig(url: String, user: String, pass: String) {
-        credentialStore.savePassword(pass)
+    suspend fun saveWebDavConfig(url: String, user: String, pass: String): Result<Unit> {
+        if (!credentialStore.savePassword(pass)) {
+            return Result.failure(IllegalStateException(KEYSTORE_PASSWORD_SAVE_ERROR))
+        }
         dataStore.edit { prefs ->
             prefs[Keys.WEBDAV_URL] = url.trim()
             prefs[Keys.WEBDAV_USER] = user.trim()
             prefs.remove(Keys.LEGACY_WEBDAV_PASS)
         }
+        return Result.success(Unit)
+    }
+
+    companion object {
+        const val KEYSTORE_PASSWORD_SAVE_ERROR = "设备安全密钥库异常，未能保存密码，请重试"
     }
 
     suspend fun saveWebDavSyncMetadata(targetUrl: String, syncToken: String?, syncedAt: Long) {

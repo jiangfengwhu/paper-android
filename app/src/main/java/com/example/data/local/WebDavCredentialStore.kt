@@ -3,12 +3,16 @@ package com.example.data.local
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -16,43 +20,66 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 interface CredentialCipher {
-    fun encrypt(plaintext: String): String
+    fun encrypt(plaintext: String): String?
     fun decrypt(ciphertext: String): String?
 }
 
 /**
  * Native Android Keystore AES-256-GCM cipher (API 23+, compatible with minSdk = 24).
  */
-class AndroidKeystoreAesGcmCipher(
-    private val keyAlias: String = DEFAULT_KEY_ALIAS
+class AndroidKeystoreAesGcmCipher internal constructor(
+    private val keyAlias: String = DEFAULT_KEY_ALIAS,
+    private val secretKeyProvider: (String) -> SecretKey,
+    private val keyDeleter: (String) -> Unit,
+    private val encryptor: (SecretKey, ByteArray) -> Pair<ByteArray, ByteArray>,
+    private val decryptor: (SecretKey, ByteArray, ByteArray) -> ByteArray
 ) : CredentialCipher {
 
-    private fun getOrCreateSecretKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(keyAlias, null) as? SecretKey
-        if (existing != null) return existing
+    constructor(keyAlias: String = DEFAULT_KEY_ALIAS) : this(
+        keyAlias = keyAlias,
+        secretKeyProvider = ::defaultGetOrCreateSecretKey,
+        keyDeleter = ::defaultDeleteKey,
+        encryptor = ::defaultEncrypt,
+        decryptor = ::defaultDecrypt
+    )
 
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            keyAlias,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
-    }
-
-    override fun encrypt(plaintext: String): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-        val iv = cipher.iv
-        val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+    private fun encryptOnce(plaintext: String): String {
+        val secretKey = secretKeyProvider(keyAlias)
+        val (iv, encrypted) = encryptor(secretKey, plaintext.toByteArray(Charsets.UTF_8))
         val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
         val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
         return "$PAYLOAD_PREFIX$ivB64:$ctB64"
+    }
+
+    override fun encrypt(plaintext: String): String? {
+        try {
+            return encryptOnce(plaintext)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            runCatching { Log.w(TAG, "Keystore key permanently invalidated; recreating alias=$keyAlias", e) }
+        } catch (e: GeneralSecurityException) {
+            runCatching { Log.w(TAG, "Keystore encrypt security error; recreating alias=$keyAlias", e) }
+        } catch (e: ProviderException) {
+            runCatching { Log.w(TAG, "Keystore provider error during encrypt; recreating alias=$keyAlias", e) }
+        }
+
+        // Self-heal once: delete stale alias and regenerate AES-GCM key, then retry
+        runCatching { keyDeleter(keyAlias) }
+            .onFailure { err ->
+                runCatching { Log.w(TAG, "Failed to delete stale Keystore alias=$keyAlias", err) }
+            }
+
+        return try {
+            encryptOnce(plaintext)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            runCatching { Log.e(TAG, "Keystore key still invalidated after regeneration; alias=$keyAlias", e) }
+            null
+        } catch (e: GeneralSecurityException) {
+            runCatching { Log.e(TAG, "Keystore encrypt failed after retry; alias=$keyAlias", e) }
+            null
+        } catch (e: ProviderException) {
+            runCatching { Log.e(TAG, "Keystore provider unavailable after retry; alias=$keyAlias", e) }
+            null
+        }
     }
 
     override fun decrypt(ciphertext: String): String? {
@@ -62,18 +89,55 @@ class AndroidKeystoreAesGcmCipher(
             if (parts.size != 2) return null
             val iv = Base64.decode(parts[0], Base64.NO_WRAP)
             val encrypted = Base64.decode(parts[1], Base64.NO_WRAP)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            String(cipher.doFinal(encrypted), Charsets.UTF_8)
+            val secretKey = secretKeyProvider(keyAlias)
+            String(decryptor(secretKey, iv, encrypted), Charsets.UTF_8)
         }.getOrNull()
     }
 
     companion object {
         const val DEFAULT_KEY_ALIAS = "inkpaper_webdav_aes_gcm_key_v1"
+        private const val TAG = "AndroidKeystoreCipher"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val PAYLOAD_PREFIX = "v1:"
+
+        private fun defaultGetOrCreateSecretKey(alias: String): SecretKey {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = keyStore.getKey(alias, null) as? SecretKey
+            if (existing != null) return existing
+
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            return keyGenerator.generateKey()
+        }
+
+        private fun defaultDeleteKey(alias: String) {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(alias)) {
+                keyStore.deleteEntry(alias)
+            }
+        }
+
+        private fun defaultEncrypt(secretKey: SecretKey, plaintextBytes: ByteArray): Pair<ByteArray, ByteArray> {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            return cipher.iv to cipher.doFinal(plaintextBytes)
+        }
+
+        private fun defaultDecrypt(secretKey: SecretKey, iv: ByteArray, encryptedBytes: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            return cipher.doFinal(encryptedBytes)
+        }
     }
 }
 
@@ -87,14 +151,16 @@ internal class SecretKeyAesGcmCipher(
 
     private val secureRandom = SecureRandom()
 
-    override fun encrypt(plaintext: String): String {
-        val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-        val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-        val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        return "$PAYLOAD_PREFIX$ivB64:$ctB64"
+    override fun encrypt(plaintext: String): String? {
+        return runCatching {
+            val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
+            "$PAYLOAD_PREFIX$ivB64:$ctB64"
+        }.getOrNull()
     }
 
     override fun decrypt(ciphertext: String): String? {
@@ -139,14 +205,18 @@ class WebDavCredentialStore(
     private val _passwordVersion = MutableStateFlow(0L)
     internal val passwordVersion: StateFlow<Long> = _passwordVersion.asStateFlow()
 
-    fun savePassword(password: String) {
+    fun savePassword(password: String): Boolean {
         if (password.isEmpty()) {
             clearPassword()
-            return
+            return true
         }
-        val encrypted = cipher.encrypt(password)
+        val encrypted = runCatching { cipher.encrypt(password) }.getOrNull()
+        if (encrypted.isNullOrBlank()) {
+            return false
+        }
         prefs.edit().putString(KEY_WEBDAV_PASS_ENC, encrypted).apply()
         _passwordVersion.value = _passwordVersion.value + 1
+        return true
     }
 
     fun readPassword(): String {
