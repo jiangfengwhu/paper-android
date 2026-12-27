@@ -180,6 +180,8 @@ fun CanvasScreen(
     var isLoupeActive by remember { mutableStateOf(false) }
     var loupeMagnification by remember { mutableFloatStateOf(CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION) }
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
+    var isRewindActive by remember { mutableStateOf(false) }
+    var isRewindingBack by remember { mutableStateOf(true) }
 
     BackHandler {
         if (toolState.showColorMixer) {
@@ -213,6 +215,8 @@ fun CanvasScreen(
         viewOffsetY = 0f
         isViewportTransforming = false
         rewindDialAngleDeg = 0f
+        isRewindActive = false
+        isRewindingBack = true
         isPhotoEditMode = false
         selectedPhotoId = null
         editingNote = null
@@ -298,6 +302,12 @@ fun CanvasScreen(
                     this.onSmartShapeRecognized = { label -> onSmartShapeBanner(label) }
                     this.onRewindDeltaChanged = { delta -> onRewindDelta(delta) }
                     this.onRewindAngleChanged = { deg -> rewindDialAngleDeg = deg }
+                    this.onRewindActiveChanged = { active, rewindingBack ->
+                        isRewindActive = active
+                        if (active) {
+                            isRewindingBack = rewindingBack
+                        }
+                    }
                     this.onEyedropperColorPicked = { argb ->
                         isEyedropperActive = false
                         onSelectColor(argb)
@@ -648,14 +658,21 @@ fun CanvasScreen(
 
         // 1:1 Paper Vintage Circular Rewind Clock Dial (rotates 1:1 with your two fingers!)
         AnimatedVisibility(
-            visible = toolState.rewindIndicatorDelta != 0,
+            visible = isRewindActive || toolState.rewindIndicatorDelta != 0,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.Center)
         ) {
+            val dialRewindingBack = when {
+                isRewindActive -> isRewindingBack
+                toolState.rewindIndicatorDelta < 0 -> true
+                toolState.rewindIndicatorDelta > 0 -> false
+                else -> isRewindingBack
+            }
             PaperRewindClockDial(
                 dialAngleDeg = rewindDialAngleDeg,
-                isRewindingBack = toolState.rewindIndicatorDelta < 0
+                isRewindingBack = dialRewindingBack,
+                hasStepped = toolState.rewindIndicatorDelta != 0
             )
         }
 
@@ -1129,15 +1146,22 @@ fun CanvasScreen(
 @Composable
 private fun PaperRewindClockDial(
     dialAngleDeg: Float,
-    isRewindingBack: Boolean
+    isRewindingBack: Boolean,
+    hasStepped: Boolean
 ) {
+    val label = when {
+        !hasStepped -> "时光倒流"
+        isRewindingBack -> "撤回"
+        else -> "重做"
+    }
     Box(
         modifier = Modifier
             .size(124.dp)
             .shadow(14.dp, CircleShape, ambientColor = Color(0x33000000))
             .clip(CircleShape)
             .background(Color(0xE8F8F6F1))
-            .border(1.dp, Color(0xFFDAD6CC), CircleShape),
+            .border(1.dp, Color(0xFFDAD6CC), CircleShape)
+            .testTag("paper_rewind_clock_dial"),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(116.dp)) {
@@ -1183,12 +1207,13 @@ private fun PaperRewindClockDial(
         }
 
         Text(
-            text = if (isRewindingBack) "REWIND" else "REDO",
+            text = label,
             style = MaterialTheme.typography.labelSmall,
             color = InkCharcoal.copy(alpha = 0.72f),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 22.dp)
+                .testTag("paper_rewind_clock_dial_label")
         )
     }
 }
