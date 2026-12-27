@@ -30,9 +30,13 @@ import com.example.data.model.StylusPreset
 import com.example.engine.ExportEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -241,8 +245,18 @@ class InkPaperViewModel internal constructor(
     private val _loadedPageId = MutableStateFlow<String?>(null)
     internal val loadedPageId: StateFlow<String?> = _loadedPageId.asStateFlow()
 
+    companion object {
+        internal const val DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS = 350L
+    }
+
     private var pageLoadJob: Job? = null
     private val pageWriteChannel = Channel<PageWriteCommand>(Channel.UNLIMITED)
+    private val pendingSaveLock = Any()
+    private val pendingPageSaves = LinkedHashMap<String, PageContent>()
+    private val pendingDebounceJobs = LinkedHashMap<String, Job>()
+
+    internal var pageSaveDebounceMillis: Long = DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS
+    internal var flushFallbackDispatcher: CoroutineDispatcher = Dispatchers.IO
 
     internal var pageLoader: suspend (String) -> PageEntity? = { pageId ->
         repository.getPageOnce(pageId)
@@ -405,6 +419,7 @@ class InkPaperViewModel internal constructor(
     }
 
     override fun onCleared() {
+        flushPendingPageSaveOnCleared()
         activeHttpCall.getAndSet(null)?.cancel()
         activeSyncJob?.cancel()
         activeExportJob?.cancel()
@@ -420,7 +435,9 @@ class InkPaperViewModel internal constructor(
                 when (command) {
                     is PageWriteCommand.Save -> {
                         try {
-                            pageContentSaver(command.pageId, command.content)
+                            withContext(NonCancellable) {
+                                pageContentSaver(command.pageId, command.content)
+                            }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Throwable) {
@@ -493,6 +510,115 @@ class InkPaperViewModel internal constructor(
         pageWriteChannel.trySend(PageWriteCommand.Save(pageId, content))
     }
 
+    private fun scheduleDebouncedPageSave(pageId: String, content: PageContent) {
+        val debounceMs = pageSaveDebounceMillis
+        if (debounceMs <= 0L) {
+            synchronized(pendingSaveLock) {
+                pendingDebounceJobs.remove(pageId)?.cancel()
+                pendingPageSaves.remove(pageId)
+            }
+            enqueuePageSave(pageId, content)
+            return
+        }
+
+        synchronized(pendingSaveLock) {
+            pendingPageSaves[pageId] = content
+            pendingDebounceJobs.remove(pageId)?.cancel()
+            val job = viewModelScope.launch {
+                delay(debounceMs)
+                dispatchDebouncedPageSave(pageId, expectedJob = coroutineContext[Job])
+            }
+            pendingDebounceJobs[pageId] = job
+        }
+    }
+
+    private fun dispatchDebouncedPageSave(pageId: String, expectedJob: Job?) {
+        val contentToSave = synchronized(pendingSaveLock) {
+            if (expectedJob != null && pendingDebounceJobs[pageId] !== expectedJob) {
+                return@synchronized null
+            }
+            pendingDebounceJobs.remove(pageId)
+            pendingPageSaves.remove(pageId)
+        } ?: return
+        enqueuePageSave(pageId, contentToSave)
+    }
+
+    private fun drainPendingDebouncedSaves(): List<Pair<String, PageContent>> {
+        return synchronized(pendingSaveLock) {
+            if (pendingPageSaves.isEmpty() && pendingDebounceJobs.isEmpty()) {
+                emptyList()
+            } else {
+                pendingDebounceJobs.values.forEach { it.cancel() }
+                pendingDebounceJobs.clear()
+                val snapshot = pendingPageSaves.entries.map { it.key to it.value }
+                pendingPageSaves.clear()
+                snapshot
+            }
+        }
+    }
+
+    private fun peekPendingOrLiveContent(pageId: String): PageContent? {
+        synchronized(pendingSaveLock) {
+            pendingPageSaves[pageId]?.let { return it }
+        }
+        if (_loadedPageId.value == pageId && _activePageId.value == pageId) {
+            return _livePageContent.value
+        }
+        return null
+    }
+
+    private fun persistDrainedSavesOnFallbackScope(saves: List<Pair<String, PageContent>>) {
+        if (saves.isEmpty()) return
+        CoroutineScope(SupervisorJob() + flushFallbackDispatcher).launch {
+            withContext(NonCancellable) {
+                saves.forEach { (pageId, content) ->
+                    runCatching { pageContentSaver(pageId, content) }
+                }
+            }
+        }
+    }
+
+    private fun flushPendingPageSaveOnCleared() {
+        val merged = LinkedHashMap<String, PageContent>()
+        while (true) {
+            val next = pageWriteChannel.tryReceive().getOrNull() ?: break
+            when (next) {
+                is PageWriteCommand.Save -> merged[next.pageId] = next.content
+                is PageWriteCommand.Flush -> next.ack.complete(Unit)
+            }
+        }
+        drainPendingDebouncedSaves().forEach { (pageId, content) ->
+            merged[pageId] = content
+        }
+        if (merged.isNotEmpty()) {
+            persistDrainedSavesOnFallbackScope(merged.entries.map { it.key to it.value })
+        }
+    }
+
+    /**
+     * Non-blocking flush trigger for lifecycle/navigation callbacks (e.g., ON_PAUSE, backToPages).
+     * Cancels active debounce timers and immediately dispatches all pending page saves.
+     */
+    fun flushPendingPageSave() {
+        val drained = drainPendingDebouncedSaves()
+        if (drained.isEmpty()) return
+        if (viewModelScope.isActive) {
+            drained.forEach { (pageId, content) ->
+                enqueuePageSave(pageId, content)
+            }
+        } else {
+            persistDrainedSavesOnFallbackScope(drained)
+        }
+    }
+
+    /**
+     * Suspends until all pending debounced saves and in-flight page writes have been persisted.
+     */
+    suspend fun flushPendingPageSaveAndAwait() {
+        flushPendingPageSave()
+        awaitPendingPageWrites()
+    }
+
     private suspend fun awaitPendingPageWrites() {
         val ack = CompletableDeferred<Unit>()
         pageWriteChannel.send(PageWriteCommand.Flush(ack))
@@ -502,6 +628,7 @@ class InkPaperViewModel internal constructor(
     // region Navigation across the 3 minimalist tiers
 
     fun openJournalPages(journalId: String) {
+        flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
         _loadedPageId.value = null
@@ -511,6 +638,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun openPageCanvas(journalId: String, pageId: String) {
+        flushPendingPageSave()
         pageLoadJob?.cancel()
         _loadedPageId.value = null
         _activeJournalId.value = journalId
@@ -522,7 +650,7 @@ class InkPaperViewModel internal constructor(
         updateUndoRedoFlags()
 
         pageLoadJob = viewModelScope.launch {
-            awaitPendingPageWrites()
+            flushPendingPageSaveAndAwait()
             val page = pageLoader(pageId)
             if (!isActive || _activePageId.value != pageId) return@launch
             val parsed = page?.let { repository.parsePageContent(it.contentJson) } ?: PageContent()
@@ -536,6 +664,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun backToPages() {
+        flushPendingPageSave()
         val current = _tier.value
         if (current is AppTier.Canvas) {
             pageLoadJob?.cancel()
@@ -548,6 +677,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun backToSpace() {
+        flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
         _loadedPageId.value = null
@@ -910,7 +1040,7 @@ class InkPaperViewModel internal constructor(
             commitContentMutation(current.copy(pageBackgroundArgb = tintArgb))
         } else {
             viewModelScope.launch {
-                awaitPendingPageWrites()
+                flushPendingPageSaveAndAwait()
                 val page = pageLoader(pageId) ?: return@launch
                 val content = repository.parsePageContent(page.contentJson)
                 enqueuePageSave(pageId, content.copy(pageBackgroundArgb = tintArgb))
@@ -933,7 +1063,7 @@ class InkPaperViewModel internal constructor(
         _livePageContent.value = newContent
         updateUndoRedoFlags()
 
-        enqueuePageSave(pageId, newContent)
+        scheduleDebouncedPageSave(pageId, newContent)
         return true
     }
 
@@ -1050,7 +1180,7 @@ class InkPaperViewModel internal constructor(
     private fun persistLiveContentAsync(content: PageContent) {
         val pageId = _loadedPageId.value
         if (pageId == null || pageId != _activePageId.value) return
-        enqueuePageSave(pageId, content)
+        scheduleDebouncedPageSave(pageId, content)
     }
 
     private fun updateUndoRedoFlags() {
@@ -1321,7 +1451,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun exportPageEntity(page: PageEntity, asPng: Boolean = true, transparentBackground: Boolean = false) {
-        val content = repository.parsePageContent(page.contentJson)
+        val content = peekPendingOrLiveContent(page.id) ?: repository.parsePageContent(page.contentJson)
         exportSpecificPage(page, content, asPng, transparentBackground)
     }
 
@@ -1344,6 +1474,7 @@ class InkPaperViewModel internal constructor(
                     stageMessage = "正在生成$label…",
                     cancellable = true
                 )
+                flushPendingPageSaveAndAwait()
                 val res = singlePageExporter(
                     "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
                     content,
@@ -1387,6 +1518,7 @@ class InkPaperViewModel internal constructor(
                     stageMessage = "正在准备导出 PDF…",
                     cancellable = true
                 )
+                flushPendingPageSaveAndAwait()
                 val rawPages = journalPagesLoader(journal.id)
                 if (rawPages.isEmpty()) {
                     showSnackbar("当前笔记本暂无可导出的画页")
@@ -1480,6 +1612,7 @@ class InkPaperViewModel internal constructor(
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_EXPORT, "正在打包备份")
+                flushPendingPageSaveAndAwait()
                 val res = repository.exportBackupToStream(outputStream)
                 res.onSuccess { count ->
                     showSnackbar("已导出 .inkpaper 整库备份（共 $count 本笔记本）")
@@ -1595,6 +1728,7 @@ class InkPaperViewModel internal constructor(
                     SyncOperationType.WEBDAV_UPLOAD,
                     if (forceOverwrite) "正在打包" else "正在检查远端状态"
                 )
+                flushPendingPageSaveAndAwait()
                 val res = repository.uploadBackupToWebDav(
                     url = url,
                     username = user,

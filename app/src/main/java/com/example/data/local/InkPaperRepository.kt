@@ -15,6 +15,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Credentials
@@ -30,7 +32,9 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -667,9 +671,40 @@ class InkPaperRepository(
         }
     }
 
-    suspend fun savePageContent(pageId: String, content: PageContent) = withContext(Dispatchers.IO) {
-        val json = serializePageContent(content)
-        dao.updatePageContent(pageId, json, System.currentTimeMillis())
+    private class PageWriteState {
+        val mutex = Mutex()
+        val latestSequence = AtomicLong(0L)
+    }
+
+    private val pageWriteStates = ConcurrentHashMap<String, PageWriteState>()
+
+    internal var pageSavePreLockHookForTest: (suspend (pageId: String, sequence: Long) -> Unit)? = null
+    internal var pageSavePostSerializeHookForTest: (suspend (pageId: String, sequence: Long) -> Unit)? = null
+
+    private fun pageWriteStateFor(pageId: String): PageWriteState {
+        return pageWriteStates.computeIfAbsent(pageId) { PageWriteState() }
+    }
+
+    suspend fun savePageContent(pageId: String, content: PageContent) {
+        val state = pageWriteStateFor(pageId)
+        val sequence = state.latestSequence.incrementAndGet()
+        withContext(Dispatchers.IO) {
+            pageSavePreLockHookForTest?.invoke(pageId, sequence)
+            if (sequence < state.latestSequence.get()) {
+                return@withContext
+            }
+            state.mutex.withLock {
+                if (sequence < state.latestSequence.get()) {
+                    return@withLock
+                }
+                val json = serializePageContent(content)
+                pageSavePostSerializeHookForTest?.invoke(pageId, sequence)
+                if (sequence < state.latestSequence.get()) {
+                    return@withLock
+                }
+                dao.updatePageContent(pageId, json, System.currentTimeMillis())
+            }
+        }
     }
 
     suspend fun setPageTemplate(pageId: String, template: PaperTemplate, applyToJournalId: String? = null) =

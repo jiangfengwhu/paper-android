@@ -224,7 +224,9 @@ class InkPaperViewModelPageCoordinationTest {
 
     @Test
     fun concurrentStrokesAndUndoRedo_persistStrictlyInFifoOrderWithoutOverlap() = runTest(testDispatcher) {
-        val vm = createViewModel()
+        val vm = createViewModel().apply {
+            pageSaveDebounceMillis = 0L
+        }
         vm.pageLoader = { pageId -> pageEntity(vm, pageId, emptyList()) }
 
         val inFlight = AtomicInteger(0)
