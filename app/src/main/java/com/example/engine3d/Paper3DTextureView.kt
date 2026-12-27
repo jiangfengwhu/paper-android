@@ -654,6 +654,7 @@ class Paper3DTextureView(
         val journals = controller.journals
         if (journals.isEmpty()) return
         val openingId = snap.activeJournalId ?: controller.focusedJournal()?.id
+        val (visW, _) = controller.visibleWorldSizeAtZ0()
         val firstPage = controller.pages.firstOrNull()
         val firstPageTex = if (firstPage != null) lodTextures.getPageTexture(firstPage, requestHighRes = true, matchViewportAspect = false) else lodTextures.endpaperTex
         val fanMetrics = if (directToFan) controller.computeFanSpreadMetrics() else null
@@ -678,6 +679,7 @@ class Paper3DTextureView(
                 (1f - Math3D.smoothStep(0.0f, 0.34f, openP)).coerceIn(0f, 1f)
             }
             if (bookAlpha <= 0.01f) continue
+            if (!isShelfBookHorizontallyVisible(slot, visW, isOpeningBook)) continue
 
             val coverTex = lodTextures.getCoverTexture(journal)
             // Stage 1 [0.00..0.36] (directToFan) or [0.00..0.32] (Grid): Book lifts & centers gracefully
@@ -2181,6 +2183,23 @@ class Paper3DTextureView(
             val safeH = fullVisH.coerceAtLeast(0.01f)
             val uv = computeAspectPreservingUvForPanel(safeW, safeH, textureAspect)
             return AspectZoomTarget(safeW, safeH, uv)
+        }
+
+        /**
+         * Horizontal frustum culling predicate for 3D shelf books:
+         * always keeps the currently opening book visible so Stage 1 / Stage 2 book-open transitions
+         * never skip the active volume, and culls off-screen non-opening books whose horizontal center
+         * exceeds `visibleWorldWidthAtZ0 * 0.5f + bookHalfW * 1.5f`.
+         */
+        internal fun isShelfBookHorizontallyVisible(
+            slot: Unified3DSceneController.ShelfBookSlot,
+            visibleWorldWidthAtZ0: Float,
+            isOpeningBook: Boolean
+        ): Boolean {
+            if (isOpeningBook) return true
+            val bookHalfW = (slot.width * slot.scale) * 0.5f
+            val cullLimitX = visibleWorldWidthAtZ0 * 0.5f + bookHalfW * 1.5f
+            return abs(slot.centerX) <= cullLimitX
         }
 
         /**

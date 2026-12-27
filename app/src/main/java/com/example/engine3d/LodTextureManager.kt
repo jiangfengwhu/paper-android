@@ -59,11 +59,12 @@ internal object AndroidGlTextureOps : GlTextureOps {
 
 /**
  * 3-Tier LOD GPU Texture Pool (Anti-OOM Streaming Manager):
- * - L0 (512x700 covers / 360x270 pages): Bounded LRU GPU texture pool (default max 64) for Shelf & Grid overview
- * - L1 (960x720 high-res spread): Dynamically sized LRU GPU texture pool (default 20, hard-capped at 24) for active
- *   Fan ±2 window & visible Grid working set; automatically queues glDeleteTextures on eviction and page invalidation
- *   so VRAM stays strictly bounded.
- * - L2 (Full-res 2D Drawing Canvas): Handled by DrawingSurfaceView; exiting Canvas invalidates the page key
+ * - L0 Covers (512x700): Bounded LRU GPU texture pool (default max 16) keyed by stable `cover_<journalId>`.
+ * - L0 Pages (360x270): Bounded LRU GPU texture pool (default max 64) keyed by stable `p0_<pageId>` for Shelf & Grid overview.
+ * - L1 (960x720 high-res spread): Dynamically sized LRU GPU texture pool (default 20, hard-capped at 24) keyed by
+ *   stable `p1_43_<pageId>` / `p1_vp_<pageId>` for active Fan ±2 window & visible Grid working set; automatically queues
+ *   `glDeleteTextures` on eviction, metadata replacement, and page invalidation so VRAM stays strictly bounded.
+ * - L2 (Full-res 2D Drawing Canvas): Handled by DrawingSurfaceView; exiting Canvas invalidates the page ID
  *   so old GPU handles are deleted on the GL thread and the latest strokes immediately re-rasterize.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -90,7 +91,8 @@ class LodTextureManager internal constructor(
                 height = height,
                 isSpreadGutter = false
             )
-        }
+        },
+    private val maxL0CoverCapacity: Int = maxL0Capacity.coerceAtMost(DEFAULT_MAX_L0_COVER_CAPACITY)
 ) {
     constructor(
         context: Context,
@@ -107,25 +109,41 @@ class LodTextureManager internal constructor(
     private var isAttached: Boolean = true
     private var scope: CoroutineScope = createScope()
 
+    private data class CachedTexture(
+        val texId: Int,
+        val signature: String,
+        val aspectBucket: Int = 0,
+        val invalidationGeneration: Long = 0L
+    )
+
     private data class PendingUpload(
         val key: String,
-        val tier: Int, // 0 = L0 / cover, 1 = L1 LRU
-        val evictPrefix: String?,
-        val bitmap: Bitmap
+        val signature: String,
+        val inFlightKey: String,
+        val tier: Int, // TIER_L0_COVER, TIER_L0_PAGE, TIER_L1_PAGE
+        val bitmap: Bitmap,
+        val pageId: String? = null,
+        val aspectBucket: Int = 0,
+        val invalidationGeneration: Long = 0L
     )
 
     private val pendingUploads = ConcurrentLinkedDeque<PendingUpload>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
-    private val cachedL1Keys = ConcurrentHashMap.newKeySet<String>()
+    private val latestRequestedSignatures = ConcurrentHashMap<String, String>()
+    private val cachedL1Signatures = ConcurrentHashMap<String, String>()
+    private val invalidationGenerations = ConcurrentHashMap<String, Long>()
     private val pendingInvalidatedPageIds = ConcurrentLinkedQueue<String>()
     private val pendingTextureDeletes = ConcurrentLinkedQueue<Int>()
 
+    private val effectiveMaxL0CoverCapacity: Int = maxL0CoverCapacity.coerceAtLeast(1)
+    private val effectiveMaxL0PageCapacity: Int = maxL0Capacity.coerceAtLeast(1)
     private val baseL1Capacity: Int = maxL1Capacity.coerceIn(1, MAX_L1_CAPACITY_CAP)
     @Volatile private var effectiveMaxL1Capacity: Int = baseL1Capacity
 
-    // GL-thread-only LRU maps (access-ordered)
-    private val l0Textures = object : LinkedHashMap<String, Int>(maxL0Capacity + 16, 0.75f, true) {}
-    private val l1Textures = object : LinkedHashMap<String, Int>(MAX_L1_CAPACITY_CAP + 4, 0.75f, true) {}
+    // GL-thread-only LRU maps (access-ordered, keyed by stable entity IDs)
+    private val l0CoverTextures = object : LinkedHashMap<String, CachedTexture>(effectiveMaxL0CoverCapacity + 4, 0.75f, true) {}
+    private val l0PageTextures = object : LinkedHashMap<String, CachedTexture>(effectiveMaxL0PageCapacity + 16, 0.75f, true) {}
+    private val l1Textures = object : LinkedHashMap<String, CachedTexture>(MAX_L1_CAPACITY_CAP + 4, 0.75f, true) {}
 
     @Volatile private var viewportAspectRatio: Float = DEFAULT_L1_ASPECT
 
@@ -146,11 +164,23 @@ class LodTextureManager internal constructor(
     val currentMaxL1Capacity: Int
         get() = effectiveMaxL1Capacity
 
+    internal val l0CoverCacheSize: Int
+        get() = l0CoverTextures.size
+
+    internal val l0PageCacheSize: Int
+        get() = l0PageTextures.size
+
     internal val l0CacheSize: Int
-        get() = l0Textures.size
+        get() = l0CoverTextures.size + l0PageTextures.size
 
     internal val l1CacheSize: Int
         get() = l1Textures.size
+
+    internal var l0CoverEvictionCount: Int = 0
+        private set
+
+    internal var l0PageEvictionCount: Int = 0
+        private set
 
     internal var l1EvictionCount: Int = 0
         private set
@@ -229,21 +259,39 @@ class LodTextureManager internal constructor(
         var uploaded = 0
         while (uploaded < maxPerFrame) {
             val item = pendingUploads.poll() ?: break
-            inFlightKeys.remove(item.key)
+            inFlightKeys.remove(item.inFlightKey)
             if (item.bitmap.isRecycled) continue
+
+            // Discard stale uploads superseded by a newer page invalidation or newer metadata signature
+            if (isStaleUpload(item)) {
+                item.bitmap.recycle()
+                continue
+            }
 
             val texId = uploadBitmapToGl(item.bitmap, recycle = true)
             if (texId == 0) continue
 
-            if (item.tier == 0) {
-                item.evictPrefix?.let { evictOlderPageVersions(l0Textures, it, keepKey = item.key) }
-                l0Textures.put(item.key, texId)?.let { old -> enqueueTextureDelete(old) }
-                evictExcessL0()
-            } else {
-                item.evictPrefix?.let { evictOlderPageVersions(l1Textures, it, keepKey = item.key, trackL1Keys = true) }
-                l1Textures.put(item.key, texId)?.let { old -> enqueueTextureDelete(old) }
-                cachedL1Keys.add(item.key)
-                evictExcessL1()
+            val entry = CachedTexture(
+                texId = texId,
+                signature = item.signature,
+                aspectBucket = item.aspectBucket,
+                invalidationGeneration = item.invalidationGeneration
+            )
+
+            when (item.tier) {
+                TIER_L0_COVER -> {
+                    l0CoverTextures.put(item.key, entry)?.let { old -> enqueueTextureDelete(old.texId) }
+                    evictExcessL0Covers()
+                }
+                TIER_L0_PAGE -> {
+                    l0PageTextures.put(item.key, entry)?.let { old -> enqueueTextureDelete(old.texId) }
+                    evictExcessL0Pages()
+                }
+                else -> {
+                    l1Textures.put(item.key, entry)?.let { old -> enqueueTextureDelete(old.texId) }
+                    cachedL1Signatures[item.key] = item.signature
+                    evictExcessL1()
+                }
             }
             uploaded++
         }
@@ -254,25 +302,73 @@ class LodTextureManager internal constructor(
         drainPendingTextureDeletesOnGlThread()
     }
 
+    private fun isStaleUpload(item: PendingUpload): Boolean {
+        val pageId = item.pageId
+        if (pageId != null) {
+            val currentGen = invalidationGenerations[pageId] ?: 0L
+            if (item.invalidationGeneration < currentGen) return true
+        }
+        val latestSig = latestRequestedSignatures[item.key]
+        if (latestSig != null && latestSig != item.signature) return true
+        return false
+    }
+
+    private fun buildCoverKey(journalId: String): String = "cover_$journalId"
+
+    private fun buildCoverSignature(journal: JournalEntity): String =
+        "${journal.coverType}|${journal.coverValue}|${journal.title}"
+
+    private fun buildL0PageKey(pageId: String): String = "p0_$pageId"
+
+    private fun buildPageSignature(page: PageEntity): String =
+        "${page.updatedAt}|${page.paperTemplate}|${page.paperGrainEnabled}"
+
+    private fun buildL1Key(pageId: String, matchViewportAspect: Boolean): String {
+        val ns = if (matchViewportAspect) "p1_vp" else "p1_43"
+        return "${ns}_$pageId"
+    }
+
+    private fun buildL1Signature(page: PageEntity, aspectBucket: Int): String =
+        "${page.updatedAt}|${page.paperTemplate}|${page.paperGrainEnabled}|ar$aspectBucket"
+
+    private fun buildInFlightKey(stableKey: String, signature: String, generation: Long = 0L): String =
+        "$stableKey#$signature#$generation"
+
     fun getCoverTexture(journal: JournalEntity): Int {
-        val key = "cover_${journal.id}_${journal.coverType}_${journal.coverValue}_${journal.title}"
-        l0Textures[key]?.let { return it }
-        val activeScope = activeScopeOrNull() ?: return whiteFallbackTex
-        if (inFlightKeys.add(key)) {
+        val stableKey = buildCoverKey(journal.id)
+        val signature = buildCoverSignature(journal)
+        latestRequestedSignatures[stableKey] = signature
+
+        val cached = l0CoverTextures[stableKey]
+        if (cached != null && cached.signature == signature) {
+            return cached.texId
+        }
+
+        val activeScope = activeScopeOrNull()
+        val flightKey = buildInFlightKey(stableKey, signature)
+        if (activeScope != null && inFlightKeys.add(flightKey)) {
             activeScope.launch {
                 try {
                     val bmp = coverRenderer(context, journal)
-                    pendingUploads.addLast(PendingUpload(key, tier = 0, evictPrefix = null, bitmap = bmp))
+                    pendingUploads.addLast(
+                        PendingUpload(
+                            key = stableKey,
+                            signature = signature,
+                            inFlightKey = flightKey,
+                            tier = TIER_L0_COVER,
+                            bitmap = bmp
+                        )
+                    )
                     onTextureReady()
                 } catch (ce: CancellationException) {
-                    inFlightKeys.remove(key)
+                    inFlightKeys.remove(flightKey)
                     throw ce
                 } catch (_: Throwable) {
-                    inFlightKeys.remove(key)
+                    inFlightKeys.remove(flightKey)
                 }
             }
         }
-        return whiteFallbackTex
+        return cached?.texId ?: whiteFallbackTex
     }
 
     fun setViewportAspectRatio(width: Int, height: Int) {
@@ -305,16 +401,6 @@ class LodTextureManager internal constructor(
         return ((w.toFloat() / h.toFloat()) * 100f).toInt().coerceAtLeast(1)
     }
 
-    private fun buildL1Key(page: PageEntity, matchViewportAspect: Boolean, aspectBucket: Int): String {
-        val ns = if (matchViewportAspect) "p1_vp" else "p1_43"
-        return "${ns}_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}_ar$aspectBucket"
-    }
-
-    private fun buildL1EvictPrefix(pageId: String, matchViewportAspect: Boolean): String {
-        val ns = if (matchViewportAspect) "p1_vp" else "p1_43"
-        return "${ns}_${pageId}_"
-    }
-
     /**
      * Asynchronously pre-warms the viewport-aspect L1 texture for a page about to enter/exit
      * the 2D Drawing Canvas so the transition frame is immediately pixel-aligned with CanvasScreen.
@@ -323,23 +409,38 @@ class LodTextureManager internal constructor(
     fun prewarmViewportPageTexture(page: PageEntity) {
         val (l1W, l1H) = computeL1Dimensions(matchViewportAspect = true)
         val aspectBucket = l1AspectBucket(matchViewportAspect = true)
-        val l1Key = buildL1Key(page, matchViewportAspect = true, aspectBucket = aspectBucket)
-        if (cachedL1Keys.contains(l1Key)) return
+        val l1Key = buildL1Key(page.id, matchViewportAspect = true)
+        val l1Sig = buildL1Signature(page, aspectBucket)
+        val gen = invalidationGenerations[page.id] ?: 0L
+        latestRequestedSignatures[l1Key] = l1Sig
+
+        if (cachedL1Signatures[l1Key] == l1Sig) return
         val activeScope = activeScopeOrNull() ?: return
-        if (inFlightKeys.add(l1Key)) {
-            val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect = true)
+        val flightKey = buildInFlightKey(l1Key, l1Sig, gen)
+        if (inFlightKeys.add(flightKey)) {
             activeScope.launch {
                 try {
                     val content = parsePageContent(page.contentJson)
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                     val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
-                    pendingUploads.addFirst(PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = bmp))
+                    pendingUploads.addFirst(
+                        PendingUpload(
+                            key = l1Key,
+                            signature = l1Sig,
+                            inFlightKey = flightKey,
+                            tier = TIER_L1_PAGE,
+                            bitmap = bmp,
+                            pageId = page.id,
+                            aspectBucket = aspectBucket,
+                            invalidationGeneration = gen
+                        )
+                    )
                     onTextureReady()
                 } catch (ce: CancellationException) {
-                    inFlightKeys.remove(l1Key)
+                    inFlightKeys.remove(flightKey)
                     throw ce
                 } catch (_: Throwable) {
-                    inFlightKeys.remove(l1Key)
+                    inFlightKeys.remove(flightKey)
                 }
             }
         }
@@ -369,17 +470,33 @@ class LodTextureManager internal constructor(
         val (l1W, l1H) = computeL1Dimensions(matchViewportAspect)
         val aspectBucket = l1AspectBucket(matchViewportAspect)
         val l1Aspect = l1W.toFloat() / l1H.toFloat()
-        val l1Key = buildL1Key(page, matchViewportAspect = matchViewportAspect, aspectBucket = aspectBucket)
-        val l0Key = "p0_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}"
+        val l1Key = buildL1Key(page.id, matchViewportAspect = matchViewportAspect)
+        val l1Sig = buildL1Signature(page, aspectBucket)
+        val l0Key = buildL0PageKey(page.id)
+        val l0Sig = buildPageSignature(page)
+        val gen = invalidationGenerations[page.id] ?: 0L
 
         if (requestHighRes) {
-            l1Textures[l1Key]?.let { return ResolvedPageTexture(it, l1Aspect) }
+            latestRequestedSignatures[l1Key] = l1Sig
+            val cachedL1 = l1Textures[l1Key]
+            val l1Fresh = cachedL1 != null &&
+                cachedL1.signature == l1Sig &&
+                cachedL1.invalidationGeneration == gen
+            if (l1Fresh) {
+                return ResolvedPageTexture(cachedL1.texId, l1Aspect)
+            }
+
             val activeScope = activeScopeOrNull()
             if (!matchViewportAspect) {
-                val cachedL0 = l0Textures[l0Key]
-                if (activeScope != null && inFlightKeys.add(l1Key)) {
-                    val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect = false)
-                    val deriveL0 = (cachedL0 == null) && inFlightKeys.add(l0Key)
+                latestRequestedSignatures[l0Key] = l0Sig
+                val cachedL0 = l0PageTextures[l0Key]
+                val l0Fresh = cachedL0 != null &&
+                    cachedL0.signature == l0Sig &&
+                    cachedL0.invalidationGeneration == gen
+                val l1FlightKey = buildInFlightKey(l1Key, l1Sig, gen)
+                val l0FlightKey = buildInFlightKey(l0Key, l0Sig, gen)
+                if (activeScope != null && inFlightKeys.add(l1FlightKey)) {
+                    val deriveL0 = !l0Fresh && inFlightKeys.add(l0FlightKey)
                     activeScope.launch {
                         var l1Bmp: Bitmap? = null
                         var l0Bmp: Bitmap? = null
@@ -401,11 +518,30 @@ class LodTextureManager internal constructor(
                                     scaled
                                 }
                             }
-                            pendingUploads.addLast(PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = renderedL1))
+                            pendingUploads.addLast(
+                                PendingUpload(
+                                    key = l1Key,
+                                    signature = l1Sig,
+                                    inFlightKey = l1FlightKey,
+                                    tier = TIER_L1_PAGE,
+                                    bitmap = renderedL1,
+                                    pageId = page.id,
+                                    aspectBucket = aspectBucket,
+                                    invalidationGeneration = gen
+                                )
+                            )
                             l1Bmp = null
                             l0Bmp?.let { derived ->
                                 pendingUploads.addLast(
-                                    PendingUpload(l0Key, tier = 0, evictPrefix = "p0_${page.id}_", bitmap = derived)
+                                    PendingUpload(
+                                        key = l0Key,
+                                        signature = l0Sig,
+                                        inFlightKey = l0FlightKey,
+                                        tier = TIER_L0_PAGE,
+                                        bitmap = derived,
+                                        pageId = page.id,
+                                        invalidationGeneration = gen
+                                    )
                                 )
                                 l0Bmp = null
                             }
@@ -413,26 +549,26 @@ class LodTextureManager internal constructor(
                         } catch (ce: CancellationException) {
                             l0Bmp?.let { if (!it.isRecycled) it.recycle() }
                             l1Bmp?.let { if (!it.isRecycled) it.recycle() }
-                            inFlightKeys.remove(l1Key)
-                            if (deriveL0) inFlightKeys.remove(l0Key)
+                            inFlightKeys.remove(l1FlightKey)
+                            if (deriveL0) inFlightKeys.remove(l0FlightKey)
                             throw ce
                         } catch (_: Throwable) {
                             l0Bmp?.let { if (!it.isRecycled) it.recycle() }
                             l1Bmp?.let { if (!it.isRecycled) it.recycle() }
-                            inFlightKeys.remove(l1Key)
-                            if (deriveL0) inFlightKeys.remove(l0Key)
+                            inFlightKeys.remove(l1FlightKey)
+                            if (deriveL0) inFlightKeys.remove(l0FlightKey)
                         }
                     }
                 }
-                return if (cachedL0 != null) {
-                    ResolvedPageTexture(cachedL0, DEFAULT_L0_ASPECT)
-                } else {
-                    ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
+                return when {
+                    cachedL1 != null -> ResolvedPageTexture(cachedL1.texId, l1Aspect)
+                    cachedL0 != null -> ResolvedPageTexture(cachedL0.texId, DEFAULT_L0_ASPECT)
+                    else -> ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
                 }
             }
 
-            if (activeScope != null && inFlightKeys.add(l1Key)) {
-                val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect = true)
+            val l1FlightKey = buildInFlightKey(l1Key, l1Sig, gen)
+            if (activeScope != null && inFlightKeys.add(l1FlightKey)) {
                 activeScope.launch {
                     var bmp: Bitmap? = null
                     try {
@@ -440,46 +576,77 @@ class LodTextureManager internal constructor(
                         val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                         val rendered = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
                         bmp = rendered
-                        pendingUploads.addFirst(PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = rendered))
+                        pendingUploads.addFirst(
+                            PendingUpload(
+                                key = l1Key,
+                                signature = l1Sig,
+                                inFlightKey = l1FlightKey,
+                                tier = TIER_L1_PAGE,
+                                bitmap = rendered,
+                                pageId = page.id,
+                                aspectBucket = aspectBucket,
+                                invalidationGeneration = gen
+                            )
+                        )
                         bmp = null
                         onTextureReady()
                     } catch (ce: CancellationException) {
                         bmp?.let { if (!it.isRecycled) it.recycle() }
-                        inFlightKeys.remove(l1Key)
+                        inFlightKeys.remove(l1FlightKey)
                         throw ce
                     } catch (_: Throwable) {
                         bmp?.let { if (!it.isRecycled) it.recycle() }
-                        inFlightKeys.remove(l1Key)
+                        inFlightKeys.remove(l1FlightKey)
                     }
                 }
             }
+            // Reuse stale viewport L1 only when its orientation aspect bucket still matches;
+            // never reuse a portrait L1 texture after rotating to landscape (or vice versa).
+            if (cachedL1 != null && cachedL1.aspectBucket == aspectBucket) {
+                return ResolvedPageTexture(cachedL1.texId, l1Aspect)
+            }
             // If viewport-aspect L1 is still decoding, fall back to crisp cached 4:3 L1 before blurry L0
             val (l1W43, l1H43) = computeL1Dimensions(matchViewportAspect = false)
-            val bucket43 = l1AspectBucket(matchViewportAspect = false)
-            val key43 = buildL1Key(page, matchViewportAspect = false, aspectBucket = bucket43)
-            l1Textures[key43]?.let { return ResolvedPageTexture(it, l1W43.toFloat() / l1H43.toFloat()) }
+            val key43 = buildL1Key(page.id, matchViewportAspect = false)
+            l1Textures[key43]?.let { return ResolvedPageTexture(it.texId, l1W43.toFloat() / l1H43.toFloat()) }
         }
 
-        l0Textures[l0Key]?.let { return ResolvedPageTexture(it, DEFAULT_L0_ASPECT) }
-        val activeScope = activeScopeOrNull() ?: return ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
-        if (inFlightKeys.add(l0Key)) {
+        latestRequestedSignatures[l0Key] = l0Sig
+        val cachedL0 = l0PageTextures[l0Key]
+        if (cachedL0 != null && cachedL0.signature == l0Sig && cachedL0.invalidationGeneration == gen) {
+            return ResolvedPageTexture(cachedL0.texId, DEFAULT_L0_ASPECT)
+        }
+
+        val activeScope = activeScopeOrNull()
+        val l0FlightKey = buildInFlightKey(l0Key, l0Sig, gen)
+        if (activeScope != null && inFlightKeys.add(l0FlightKey)) {
             activeScope.launch {
                 try {
                     val content = parsePageContent(page.contentJson)
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                     val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, DEFAULT_L0_WIDTH, DEFAULT_L0_HEIGHT)
-                    pendingUploads.addLast(PendingUpload(l0Key, tier = 0, evictPrefix = "p0_${page.id}_", bitmap = bmp))
+                    pendingUploads.addLast(
+                        PendingUpload(
+                            key = l0Key,
+                            signature = l0Sig,
+                            inFlightKey = l0FlightKey,
+                            tier = TIER_L0_PAGE,
+                            bitmap = bmp,
+                            pageId = page.id,
+                            invalidationGeneration = gen
+                        )
+                    )
                     onTextureReady()
                 } catch (ce: CancellationException) {
-                    inFlightKeys.remove(l0Key)
+                    inFlightKeys.remove(l0FlightKey)
                     throw ce
                 } catch (_: Throwable) {
-                    inFlightKeys.remove(l0Key)
+                    inFlightKeys.remove(l0FlightKey)
                 }
             }
         }
 
-        return ResolvedPageTexture(whiteFallbackTex, DEFAULT_L0_ASPECT)
+        return ResolvedPageTexture(cachedL0?.texId ?: whiteFallbackTex, DEFAULT_L0_ASPECT)
     }
 
     /**
@@ -487,46 +654,63 @@ class LodTextureManager internal constructor(
      * Safe to call from the UI thread: queues cached GPU textures for deletion on the GL thread.
      */
     fun invalidatePage(pageId: String) {
+        invalidationGenerations.compute(pageId) { _, prev -> (prev ?: 0L) + 1L }
+        val l0Prefix = "${buildL0PageKey(pageId)}#"
+        val l143Prefix = "${buildL1Key(pageId, matchViewportAspect = false)}#"
+        val l1VpPrefix = "${buildL1Key(pageId, matchViewportAspect = true)}#"
         inFlightKeys.removeAll {
-            it.startsWith("p0_${pageId}_") ||
-                it.startsWith("p1_43_${pageId}_") ||
-                it.startsWith("p1_vp_${pageId}_")
+            it.startsWith(l0Prefix) ||
+                it.startsWith(l143Prefix) ||
+                it.startsWith(l1VpPrefix)
         }
+        cachedL1Signatures.remove(buildL1Key(pageId, matchViewportAspect = false))
+        cachedL1Signatures.remove(buildL1Key(pageId, matchViewportAspect = true))
         pendingInvalidatedPageIds.offer(pageId)
     }
 
     private fun drainInvalidatedPagesOnGlThread() {
         while (true) {
             val pageId = pendingInvalidatedPageIds.poll() ?: break
-            evictOlderPageVersions(l0Textures, "p0_${pageId}_", keepKey = null)
-            evictOlderPageVersions(l1Textures, "p1_43_${pageId}_", keepKey = null, trackL1Keys = true)
-            evictOlderPageVersions(l1Textures, "p1_vp_${pageId}_", keepKey = null, trackL1Keys = true)
+            val currentGen = invalidationGenerations[pageId] ?: 0L
+            removeInvalidatedEntry(l0PageTextures, buildL0PageKey(pageId), currentGen)
+            removeInvalidatedEntry(l1Textures, buildL1Key(pageId, matchViewportAspect = false), currentGen, trackL1Signatures = true)
+            removeInvalidatedEntry(l1Textures, buildL1Key(pageId, matchViewportAspect = true), currentGen, trackL1Signatures = true)
         }
     }
 
-    private fun evictOlderPageVersions(
-        cache: LinkedHashMap<String, Int>,
-        keyPrefix: String,
-        keepKey: String?,
-        trackL1Keys: Boolean = false
+    private fun removeInvalidatedEntry(
+        cache: LinkedHashMap<String, CachedTexture>,
+        stableKey: String,
+        currentGeneration: Long,
+        trackL1Signatures: Boolean = false
     ) {
-        val it = cache.entries.iterator()
-        while (it.hasNext()) {
-            val entry = it.next()
-            if (entry.key.startsWith(keyPrefix) && entry.key != keepKey) {
-                enqueueTextureDelete(entry.value)
-                if (trackL1Keys) cachedL1Keys.remove(entry.key)
-                it.remove()
+        val existing = cache[stableKey] ?: return
+        if (existing.invalidationGeneration < currentGeneration) {
+            cache.remove(stableKey)
+            if (trackL1Signatures) {
+                cachedL1Signatures.remove(stableKey)
             }
+            enqueueTextureDelete(existing.texId)
         }
     }
 
-    private fun evictExcessL0() {
-        val it = l0Textures.entries.iterator()
-        while (l0Textures.size > maxL0Capacity && it.hasNext()) {
+    private fun evictExcessL0Covers() {
+        val it = l0CoverTextures.entries.iterator()
+        while (l0CoverTextures.size > effectiveMaxL0CoverCapacity && it.hasNext()) {
             val oldest = it.next()
-            enqueueTextureDelete(oldest.value)
+            enqueueTextureDelete(oldest.value.texId)
             it.remove()
+            l0CoverEvictionCount++
+        }
+    }
+
+    private fun evictExcessL0Pages() {
+        val it = l0PageTextures.entries.iterator()
+        while (l0PageTextures.size > effectiveMaxL0PageCapacity && it.hasNext()) {
+            val oldest = it.next()
+            enqueueTextureDelete(oldest.value.texId)
+            it.remove()
+            l0PageEvictionCount++
         }
     }
 
@@ -534,8 +718,8 @@ class LodTextureManager internal constructor(
         val it = l1Textures.entries.iterator()
         while (l1Textures.size > effectiveMaxL1Capacity && it.hasNext()) {
             val oldest = it.next()
-            enqueueTextureDelete(oldest.value)
-            cachedL1Keys.remove(oldest.key)
+            enqueueTextureDelete(oldest.value.texId)
+            cachedL1Signatures.remove(oldest.key)
             it.remove()
             l1EvictionCount++
         }
@@ -571,11 +755,14 @@ class LodTextureManager internal constructor(
             if (!item.bitmap.isRecycled) item.bitmap.recycle()
         }
         inFlightKeys.clear()
-        cachedL1Keys.clear()
+        latestRequestedSignatures.clear()
+        cachedL1Signatures.clear()
         pendingInvalidatedPageIds.clear()
-        l0Textures.values.forEach { enqueueTextureDelete(it) }
-        l0Textures.clear()
-        l1Textures.values.forEach { enqueueTextureDelete(it) }
+        l0CoverTextures.values.forEach { enqueueTextureDelete(it.texId) }
+        l0CoverTextures.clear()
+        l0PageTextures.values.forEach { enqueueTextureDelete(it.texId) }
+        l0PageTextures.clear()
+        l1Textures.values.forEach { enqueueTextureDelete(it.texId) }
         l1Textures.clear()
         drainPendingTextureDeletesOnGlThread()
         deleteTex(whiteFallbackTex); whiteFallbackTex = 0
@@ -592,6 +779,11 @@ class LodTextureManager internal constructor(
     }
 
     companion object {
+        private const val TIER_L0_COVER = 0
+        private const val TIER_L0_PAGE = 1
+        private const val TIER_L1_PAGE = 2
+
+        const val DEFAULT_MAX_L0_COVER_CAPACITY = 16
         const val DEFAULT_MAX_L0_CAPACITY = 64
         const val DEFAULT_MAX_L1_CAPACITY = 20
         const val MAX_L1_CAPACITY_CAP = 24
