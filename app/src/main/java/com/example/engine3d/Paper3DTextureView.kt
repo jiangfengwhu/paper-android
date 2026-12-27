@@ -18,11 +18,13 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.TextureView
 import android.view.VelocityTracker
+import android.view.ViewConfiguration
 import com.example.data.model.PageContent
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
@@ -82,16 +84,21 @@ class Paper3DTextureView(
     private val localMatrix = FloatArray(16)
 
     // Unified touch gesture detectors
+    internal val touchSlopPx: Float = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var velocityTracker: VelocityTracker? = null
     private var downTouchX = 0f
     private var downTouchY = 0f
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var isSingleFingerDragging = false
+    private var pinchActiveInGesture = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (isSingleFingerDragging || controller.isDraggingGridCard || scaleDetector.isInProgress || pinchActiveInGesture) {
+                return false
+            }
             controller.onSingleTap(e.x, e.y)
             return true
         }
@@ -99,11 +106,14 @@ class Paper3DTextureView(
         override fun onLongPress(e: MotionEvent) {
             controller.onLongPress(e.x, e.y)
         }
-    })
+    }).apply {
+        setOnDoubleTapListener(null)
+    }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             isSingleFingerDragging = false
+            pinchActiveInGesture = true
             controller.onPinchBegin(detector.focusX, detector.focusY)
             return true
         }
@@ -164,8 +174,12 @@ class Paper3DTextureView(
         gestureDetector.onTouchEvent(event)
 
         if (scaleDetector.isInProgress) {
+            pinchActiveInGesture = true
             if (controller.isDraggingGridCard) {
                 controller.onReorderDragEnd()
+            }
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+                handlePointerUp(event)
             }
             velocityTracker?.recycle()
             velocityTracker = null
@@ -182,6 +196,10 @@ class Paper3DTextureView(
                 lastTouchX = event.x
                 lastTouchY = event.y
                 isSingleFingerDragging = false
+                pinchActiveInGesture = false
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                handlePointerUp(event)
             }
             MotionEvent.ACTION_MOVE -> {
                 val pIdx = event.findPointerIndex(activePointerId)
@@ -194,10 +212,11 @@ class Paper3DTextureView(
                         lastTouchY = y
                         return true
                     }
-                    velocityTracker?.addMovement(event)
+                    val tracker = velocityTracker ?: VelocityTracker.obtain().also { velocityTracker = it }
+                    tracker.addMovement(event)
                     val dx = x - lastTouchX
                     val dy = y - lastTouchY
-                    if (!isSingleFingerDragging && (abs(x - downTouchX) > 6f || abs(y - downTouchY) > 6f)) {
+                    if (!isSingleFingerDragging && hypot(x - downTouchX, y - downTouchY) > touchSlopPx) {
                         isSingleFingerDragging = true
                         controller.onDragStart(downTouchX, downTouchY)
                     }
@@ -219,12 +238,45 @@ class Paper3DTextureView(
                     controller.onDragEnd(vx, vy)
                 }
                 isSingleFingerDragging = false
+                pinchActiveInGesture = false
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 velocityTracker?.recycle()
                 velocityTracker = null
             }
         }
         return true
+    }
+
+    private fun handlePointerUp(event: MotionEvent) {
+        val actionIndex = event.actionIndex
+        val liftedPointerId = event.getPointerId(actionIndex)
+        if (isSingleFingerDragging) {
+            controller.onDragEnd(0f, 0f)
+            isSingleFingerDragging = false
+        }
+        val remainingIndex = if (liftedPointerId == activePointerId) {
+            if (actionIndex == 0) 1 else 0
+        } else {
+            val currentActiveIndex = event.findPointerIndex(activePointerId)
+            when {
+                currentActiveIndex >= 0 && currentActiveIndex != actionIndex -> currentActiveIndex
+                actionIndex == 0 -> 1
+                else -> 0
+            }
+        }
+        if (remainingIndex in 0 until event.pointerCount && remainingIndex != actionIndex) {
+            activePointerId = event.getPointerId(remainingIndex)
+            val rx = event.getX(remainingIndex)
+            val ry = event.getY(remainingIndex)
+            downTouchX = rx
+            downTouchY = ry
+            lastTouchX = rx
+            lastTouchY = ry
+        } else {
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+        }
+        velocityTracker?.recycle()
+        velocityTracker = null
     }
 
     // region TextureView.SurfaceTextureListener & EGL14 Lifecycle
