@@ -5,8 +5,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Metadata for each bundled copyright-free (CC0 / Public Domain / Original Studio Art) image
- * used in the built-in Showcase Journal ("2025").
+ * 示范手账内置摄影素材元数据（Unsplash License 免费商用）。
  */
 data class ShowcaseAssetSpec(
     val key: String,
@@ -19,9 +18,8 @@ data class ShowcaseAssetSpec(
 )
 
 /**
- * Resolved runtime file path and aspect ratio after extracting a bundled showcase asset
- * into `context.filesDir/collage/` so that Canvas, 3D LOD textures, PNG/PDF export, and
- * `.inkpaper` ZIP backups all consume the exact same real local file seamlessly.
+ * 将 `assets/showcase/` 下的素材解压到 `context.filesDir/collage/` 后的本地路径与比例信息，
+ * 供 2D 画布、3D LOD 纹理、PNG/PDF 导出及 `.inkpaper` 备份无缝共用。
  */
 data class ResolvedShowcaseAsset(
     val spec: ShowcaseAssetSpec,
@@ -29,204 +27,179 @@ data class ResolvedShowcaseAsset(
 )
 
 /**
- * Manages the bundled CC0 / Public Domain & Original Studio Art showcase imagery under
- * `app/src/main/assets/showcase/` and extracts them idempotently into `filesDir/collage/`.
+ * 管理示范手账内页拼贴所需的 Unsplash 高清摄影素材，并幂等解压到 `filesDir/collage/`。
  */
 object ShowcaseAssetManager {
 
     const val ASSET_DIR = "showcase"
     const val COLLAGE_DIR = "collage"
 
-    // Verified CC0 / Public Domain photography & museum artwork
-    const val KEY_VENICE = "venice"
-    const val KEY_AMALFI = "amalfi"
-    const val KEY_MOUNTAINS = "mountains"
-    const val KEY_BOTANICAL_FERN = "botanical_fern"
-    const val KEY_SUNFLOWERS = "sunflowers"
-    const val KEY_WATER_LILIES = "water_lilies"
-    const val KEY_GOLDEN_GATE = "golden_gate"
-    const val KEY_SUNSET = "sunset"
-
-    // Original studio-illustrated 2025 daily journal stickers (512x512, 1:1)
-    const val KEY_STICKER_PUPPY = "sticker_puppy"
-    const val KEY_STICKER_COFFEE = "sticker_coffee"
-    const val KEY_STICKER_CAKE = "sticker_cake"
-    const val KEY_STICKER_RETRO_TV = "sticker_retro_tv"
-    const val KEY_STICKER_SUCCULENT = "sticker_succulent"
-    const val KEY_STICKER_MATCHA = "sticker_matcha"
-    const val KEY_STICKER_WATERMELON = "sticker_watermelon"
-    const val KEY_STICKER_PERSIMMON = "sticker_persimmon"
-    const val KEY_STICKER_CASSETTE = "sticker_cassette"
-    const val KEY_STICKER_HOTPOT = "sticker_hotpot"
+    const val KEY_SPRING_BLOSSOM = "spring_blossom"
+    const val KEY_CAFE_LATTE = "cafe_latte"
+    const val KEY_CAFE_CLINK = "cafe_clink"
+    const val KEY_CAFE_INTERIOR = "cafe_interior"
+    const val KEY_FRENCH_BOUQUET = "french_bouquet"
+    const val KEY_PINK_TULIP = "pink_tulip"
+    const val KEY_MINI_CACTUS = "mini_cactus"
+    const val KEY_CROISSANT = "croissant"
+    const val KEY_MATCHA_LATTE = "matcha_latte"
+    const val KEY_BERRY_CAKE = "berry_cake"
+    const val KEY_COZY_READING = "cozy_reading"
+    const val KEY_WATERCOLOR_STUDIO = "watercolor_studio"
+    const val KEY_SUNSET_PIER = "sunset_pier"
+    const val KEY_COASTAL_TOWN = "coastal_town"
+    const val KEY_FOREST_LEAVES = "forest_leaves"
+    const val KEY_FILM_POUROVER = "film_pourover"
 
     val allSpecs: List<ShowcaseAssetSpec> = listOf(
         ShowcaseAssetSpec(
-            key = KEY_VENICE,
-            fileName = "showcase_venice.jpg",
-            aspectRatio = 960f / 697f,
-            title = "Venetian Terracotta Facade",
-            attribution = "Unsplash via Wikimedia Commons",
-            license = "CC0 1.0",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Venice_(Unsplash).jpg"
+            key = KEY_SPRING_BLOSSOM,
+            fileName = "showcase_spring_blossom.jpg",
+            aspectRatio = 800f / 600f,
+            title = "春日樱花晴空",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1462275646964-a0e3386b89fa"
         ),
         ShowcaseAssetSpec(
-            key = KEY_AMALFI,
-            fileName = "showcase_amalfi.jpg",
-            aspectRatio = 960f / 639f,
-            title = "Amalfi Coast Dome & Rooftops",
-            attribution = "Unsplash via Wikimedia Commons",
-            license = "CC0 1.0",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Amalfi_Coast,_Italy_(Unsplash).jpg"
+            key = KEY_CAFE_LATTE,
+            fileName = "showcase_cafe_latte.jpg",
+            aspectRatio = 720f / 900f,
+            title = "绿植光影拉花拿铁",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1509042239860-f550ce710b93"
         ),
         ShowcaseAssetSpec(
-            key = KEY_MOUNTAINS,
-            fileName = "showcase_mountains.jpg",
-            aspectRatio = 960f / 636f,
-            title = "Alpine Valley & Sunlit Ridge",
-            attribution = "Unsplash via Wikimedia Commons",
-            license = "CC0 1.0",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Mountains_(Unsplash).jpg"
+            key = KEY_CAFE_CLINK,
+            fileName = "showcase_cafe_clink.jpg",
+            aspectRatio = 800f / 600f,
+            title = "三杯拿铁俯拍",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1495474472287-4d71bcdd2085"
         ),
         ShowcaseAssetSpec(
-            key = KEY_BOTANICAL_FERN,
-            fileName = "showcase_botanical_fern.jpg",
-            aspectRatio = 695f / 960f,
-            title = "Filicinae (Kunstformen der Natur, 1904)",
-            attribution = "Ernst Haeckel",
-            license = "Public Domain",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Haeckel_Filicinae.jpg"
+            key = KEY_CAFE_INTERIOR,
+            fileName = "showcase_cafe_interior.jpg",
+            aspectRatio = 800f / 600f,
+            title = "阳光绿植咖啡馆",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1554118811-1e0d58224f24"
         ),
         ShowcaseAssetSpec(
-            key = KEY_SUNFLOWERS,
-            fileName = "showcase_sunflowers.jpg",
-            aspectRatio = 732f / 960f,
-            title = "Sunflowers (1889)",
-            attribution = "Vincent van Gogh",
-            license = "Public Domain",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Vincent_van_Gogh_-_Sunflowers_-_VGM_F458.jpg"
+            key = KEY_FRENCH_BOUQUET,
+            fileName = "showcase_french_bouquet.jpg",
+            aspectRatio = 760f / 760f,
+            title = "法式油画玫瑰花束",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1487530811176-3780de880c2d"
         ),
         ShowcaseAssetSpec(
-            key = KEY_WATER_LILIES,
-            fileName = "showcase_water_lilies.jpg",
-            aspectRatio = 960f / 923f,
-            title = "Water Lilies (1906)",
-            attribution = "Claude Monet",
-            license = "Public Domain",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Claude_Monet_-_Water_Lilies_-_1906,_Ryerson.jpg"
+            key = KEY_PINK_TULIP,
+            fileName = "showcase_pink_tulip.jpg",
+            aspectRatio = 800f / 600f,
+            title = "粉雾郁金香",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1520763185298-1b434c919102"
         ),
         ShowcaseAssetSpec(
-            key = KEY_GOLDEN_GATE,
-            fileName = "showcase_golden_gate.jpg",
-            aspectRatio = 960f / 639f,
-            title = "Golden Gate Bridge at Twilight",
-            attribution = "Unsplash via Wikimedia Commons",
-            license = "CC0 1.0",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Golden_Gate_Bridge_(Unsplash).jpg"
+            key = KEY_MINI_CACTUS,
+            fileName = "showcase_mini_cactus.jpg",
+            aspectRatio = 640f / 800f,
+            title = "粉雾陶盆仙人掌",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1459411552884-841db9b3cc2a"
         ),
         ShowcaseAssetSpec(
-            key = KEY_SUNSET,
-            fileName = "showcase_sunset.jpg",
-            aspectRatio = 960f / 602f,
-            title = "Burnt-Orange Horizon Silhouette",
-            attribution = "Unsplash via Wikimedia Commons",
-            license = "CC0 1.0",
-            sourceUrl = "https://commons.wikimedia.org/wiki/File:Sunset_(Unsplash).jpg"
+            key = KEY_CROISSANT,
+            fileName = "showcase_croissant.jpg",
+            aspectRatio = 800f / 600f,
+            title = "糖霜法式可颂",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1555507036-ab1f4038808a"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_PUPPY,
-            fileName = "demo_sticker_puppy.jpg",
-            aspectRatio = 1.0f,
-            title = "Hello 2025 Apple & Scarf Puppy",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_puppy.jpg"
+            key = KEY_MATCHA_LATTE,
+            fileName = "showcase_matcha_latte.jpg",
+            aspectRatio = 800f / 600f,
+            title = "京都抹茶拿铁",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1515823064-d6e0c04616a7"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_COFFEE,
-            fileName = "demo_sticker_coffee.jpg",
-            aspectRatio = 1.0f,
-            title = "Morning Latte Art Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_coffee.jpg"
+            key = KEY_BERRY_CAKE,
+            fileName = "showcase_berry_cake.jpg",
+            aspectRatio = 680f / 850f,
+            title = "覆盆子奶油蛋糕",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1565958011703-44f9829ba187"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_CAKE,
-            fileName = "demo_sticker_cake.jpg",
-            aspectRatio = 1.0f,
-            title = "Strawberry Shortcake Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_cake.jpg"
+            key = KEY_COZY_READING,
+            fileName = "showcase_cozy_reading.jpg",
+            aspectRatio = 800f / 600f,
+            title = "书页与拿铁午后",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_RETRO_TV,
-            fileName = "demo_sticker_retro_tv.jpg",
-            aspectRatio = 1.0f,
-            title = "Retro Color-Bar TV Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_retro_tv.jpg"
+            key = KEY_WATERCOLOR_STUDIO,
+            fileName = "showcase_watercolor_studio.jpg",
+            aspectRatio = 800f / 600f,
+            title = "水彩画笔与颜料",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1513364776144-60967b0f800f"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_SUCCULENT,
-            fileName = "demo_sticker_succulent.jpg",
-            aspectRatio = 1.0f,
-            title = "Potted Succulent Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_succulent.jpg"
+            key = KEY_SUNSET_PIER,
+            fileName = "showcase_sunset_pier.jpg",
+            aspectRatio = 880f / 550f,
+            title = "橘子海落日湖畔",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1495616811223-4d98c6e9c869"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_MATCHA,
-            fileName = "demo_sticker_matcha.jpg",
-            aspectRatio = 1.0f,
-            title = "Iced Matcha Spring Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_matcha.jpg"
+            key = KEY_COASTAL_TOWN,
+            fileName = "showcase_coastal_town.jpg",
+            aspectRatio = 720f / 900f,
+            title = "南欧海岸漫游",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1516483638261-f4dbaf036963"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_WATERMELON,
-            fileName = "demo_sticker_watermelon.jpg",
-            aspectRatio = 1.0f,
-            title = "Summer Watermelon Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_watermelon.jpg"
+            key = KEY_FOREST_LEAVES,
+            fileName = "showcase_forest_leaves.jpg",
+            aspectRatio = 720f / 900f,
+            title = "森野冷杉绿植",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1518531933037-91b2f5f229cc"
         ),
         ShowcaseAssetSpec(
-            key = KEY_STICKER_PERSIMMON,
-            fileName = "demo_sticker_persimmon.jpg",
-            aspectRatio = 1.0f,
-            title = "Autumn Persimmon & Ginkgo Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_persimmon.jpg"
-        ),
-        ShowcaseAssetSpec(
-            key = KEY_STICKER_CASSETTE,
-            fileName = "demo_sticker_cassette.jpg",
-            aspectRatio = 1.0f,
-            title = "Retro Love Song Cassette Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_cassette.jpg"
-        ),
-        ShowcaseAssetSpec(
-            key = KEY_STICKER_HOTPOT,
-            fileName = "demo_sticker_hotpot.jpg",
-            aspectRatio = 1.0f,
-            title = "Cozy Winter Hotpot Sticker",
-            attribution = "InkPaper Studio Original Artwork",
-            license = "Original / Project License",
-            sourceUrl = "local://assets/showcase/demo_sticker_hotpot.jpg"
+            key = KEY_FILM_POUROVER,
+            fileName = "showcase_film_pourover.jpg",
+            aspectRatio = 800f / 600f,
+            title = "胶片手冲时光",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1442512595331-e89e73853f31"
         )
     )
 
     /**
-     * Copies all bundled showcase images from `assets/showcase/` into `context.filesDir/collage/`.
-     * Existing non-empty files are preserved without redundant I/O.
+     * 将 `assets/showcase/` 下的全部素材幂等解压至 `context.filesDir/collage/`。
      */
     fun ensureExtracted(context: Context): Map<String, ResolvedShowcaseAsset> {
         val destDir = File(context.filesDir, COLLAGE_DIR).apply { mkdirs() }

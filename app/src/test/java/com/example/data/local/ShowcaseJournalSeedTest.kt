@@ -54,19 +54,24 @@ class ShowcaseJournalSeedTest {
     }
 
     @Test
-    fun `all bundled showcase assets and cover drawable decode cleanly`() {
-        val cover = CoverCatalog.findById(ShowcaseJournalBuilder.SHOWCASE_COVER_ID)
-        assertEquals(ShowcaseJournalBuilder.SHOWCASE_COVER_ID, cover.id)
-        assertEquals(CoverArtType.DRAWABLE, cover.type)
-        assertNotNull("Showcase cover drawableRes should be non-null", cover.drawableRes)
+    fun `all built-in drawable covers and bundled showcase assets decode cleanly`() {
+        val drawableCovers = CoverCatalog.builtInCovers.filter { it.type == CoverArtType.DRAWABLE }
+        assertTrue("Should provide at least 9 built-in photo/art covers", drawableCovers.size >= 9)
+        for (cover in drawableCovers) {
+            assertNotNull("Drawable cover ${cover.id} should have non-null drawableRes", cover.drawableRes)
+            assertTrue("Cover title ${cover.id} should be non-blank", cover.title.isNotBlank())
+            val bmp = BitmapFactory.decodeResource(context.resources, cover.drawableRes!!)
+            assertNotNull("Cover drawable ${cover.id} should decode cleanly", bmp)
+            assertTrue("Cover ${cover.id} width should be >= 600px", bmp.width >= 600)
+            assertTrue("Cover ${cover.id} height should be >= 800px", bmp.height >= 800)
+            bmp.recycle()
+        }
 
-        val coverBmp = BitmapFactory.decodeResource(context.resources, cover.drawableRes!!)
-        assertNotNull("Cover drawable should decode into a valid Bitmap", coverBmp)
-        assertTrue("Cover bitmap width should be >= 500px", coverBmp.width >= 500)
-        assertTrue("Cover bitmap height should be >= 700px", coverBmp.height >= 700)
-        coverBmp.recycle()
+        val showcaseCover = CoverCatalog.findById(ShowcaseJournalBuilder.SHOWCASE_COVER_ID)
+        assertEquals(ShowcaseJournalBuilder.SHOWCASE_COVER_ID, showcaseCover.id)
+        assertEquals(CoverArtType.DRAWABLE, showcaseCover.type)
 
-        assertEquals(18, ShowcaseAssetManager.allSpecs.size)
+        assertEquals(16, ShowcaseAssetManager.allSpecs.size)
         for (spec in ShowcaseAssetManager.allSpecs) {
             val stream = context.assets.open("${ShowcaseAssetManager.ASSET_DIR}/${spec.fileName}")
             val bmp = stream.use { BitmapFactory.decodeStream(it) }
@@ -102,7 +107,7 @@ class ShowcaseJournalSeedTest {
     }
 
     @Test
-    fun `showcase journal builder creates 14 video-aligned pages with rainbow backgrounds and existing photos`() {
+    fun `showcase journal builder creates 8 rich feature showcase pages with photos strokes and Chinese notes`() {
         val assets = ShowcaseAssetManager.ensureExtracted(context)
         val (journal, pages) = ShowcaseJournalBuilder.build(moshi, assets, sortOrder = 0)
 
@@ -110,30 +115,22 @@ class ShowcaseJournalSeedTest {
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_TITLE, journal.title)
         assertEquals("BUILTIN", journal.coverType)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_COVER_ID, journal.coverValue)
-        assertEquals(ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT, pages.size)
-        assertEquals("hello 2025", pages.first().title)
-        assertEquals("bye 2025", pages.last().title)
+        assertEquals(8, ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT)
+        assertEquals(8, pages.size)
 
         val adapter = moshi.adapter(PageContent::class.java)
-        val backgroundsSeen = mutableSetOf<Long?>()
+        val templatesSeen = mutableSetOf<String>()
         pages.forEachIndexed { idx, page ->
             assertEquals(idx, page.pageIndex)
             assertEquals(journal.id, page.journalId)
             assertTrue("Page title should not be blank", page.title.isNotBlank())
+            templatesSeen += page.paperTemplate
 
             val parsed = adapter.fromJson(page.contentJson)
             assertNotNull("Page ${page.id} JSON must parse cleanly", parsed)
             assertTrue("Page ${page.id} should have editable strokes", parsed!!.strokes.isNotEmpty())
             assertTrue("Page ${page.id} should have editorial notes", parsed.notes.isNotEmpty())
-            backgroundsSeen += parsed.pageBackgroundArgb
-
-            // Monthly spreads (pages 2..13, indices 1..12) must feature rich photo & sticker collages
-            if (idx in 1..12) {
-                assertTrue(
-                    "Monthly spread ${page.title} should have at least 6 collage items",
-                    parsed.photos.size >= 6
-                )
-            }
+            assertTrue("Page ${page.id} should have at least 1 collage photo", parsed.photos.isNotEmpty())
 
             parsed.photos.forEach { photo ->
                 val f = File(photo.filePath)
@@ -142,29 +139,40 @@ class ShowcaseJournalSeedTest {
         }
 
         assertTrue(
-            "Rainbow accordion wings should have at least 10 distinct page background colors",
-            backgroundsSeen.filterNotNull().size >= 10
+            "8 showcase pages should demonstrate multiple paper templates",
+            templatesSeen.size >= 4
         )
     }
 
     @Test
-    fun `fresh repository seed places showcase journal first and focused`() = runTest {
+    fun `fresh repository seed creates exactly 5 showcase journals with flagship journal first`() = runTest {
         val prefs = PreferencesRepository(context)
         val repo = InkPaperRepository(context, db.dao(), prefs)
 
         repo.ensureSeededAndPurgeTrash()
 
         val journals = db.dao().getAllJournalsOnce()
-        assertTrue("Should seed multiple journals", journals.size >= 6)
+        assertEquals(SeedContentFactory.SEED_JOURNAL_COUNT, journals.size)
+        assertEquals(5, journals.size)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID, journals.first().id)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID, SeedContentFactory.FEATURED_2025_JOURNAL_ID)
+
+        // All 5 seeded journals must use distinct built-in drawable covers and non-blank Chinese titles
+        val coverIds = journals.map { it.coverValue }.toSet()
+        assertEquals("All 5 showcase journals should have distinct covers", 5, coverIds.size)
+        journals.forEach { j ->
+            assertTrue("Journal title must not be blank", j.title.isNotBlank())
+            val builtIn = CoverCatalog.findById(j.coverValue)
+            assertEquals(CoverArtType.DRAWABLE, builtIn.type)
+            assertNotNull(builtIn.drawableRes)
+        }
 
         val showcasePages = db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT, showcasePages.size)
 
         // Idempotency check
         repo.ensureSeededAndPurgeTrash()
-        assertEquals(journals.size, db.dao().getAllJournalsOnce().size)
+        assertEquals(5, db.dao().getAllJournalsOnce().size)
         assertEquals(
             ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT,
             db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID).size
@@ -219,25 +227,28 @@ class ShowcaseJournalSeedTest {
     }
 
     @Test
-    fun `all showcase pages and cover render cleanly in both landscape and portrait`() {
+    fun `all 5 showcase covers and 8 flagship pages render cleanly in landscape and portrait`() {
         val assets = ShowcaseAssetManager.ensureExtracted(context)
-        val (journal, pages) = ShowcaseJournalBuilder.build(moshi, assets, sortOrder = 0)
+        val (journals, _) = SeedContentFactory.createVideoShowcaseSeed(moshi, assets)
+        val (_, pages) = ShowcaseJournalBuilder.build(moshi, assets, sortOrder = 0)
         val adapter = moshi.adapter(PageContent::class.java)
         val dumpPreviews = System.getenv("SHOWCASE_DUMP_PREVIEWS") == "1"
         val outDir = if (dumpPreviews) File("/tmp/showcase_previews").apply { mkdirs() } else null
 
-        // Render 3D cover bitmap
-        val coverBmp = CoverBitmapFactory.renderJournalCover(context, journal, width = 512, height = 700)
-        assertEquals(512, coverBmp.width)
-        assertEquals(700, coverBmp.height)
-        if (outDir != null) {
-            FileOutputStream(File(outDir, "cover_showcase.png")).use {
-                coverBmp.compress(Bitmap.CompressFormat.PNG, 95, it)
+        // Render all 5 3D hardcover textures
+        journals.forEachIndexed { idx, journal ->
+            val coverBmp = CoverBitmapFactory.renderJournalCover(context, journal, width = 512, height = 700)
+            assertEquals(512, coverBmp.width)
+            assertEquals(700, coverBmp.height)
+            if (outDir != null) {
+                FileOutputStream(File(outDir, "cover_${idx + 1}_${journal.coverValue}.png")).use {
+                    coverBmp.compress(Bitmap.CompressFormat.PNG, 95, it)
+                }
             }
+            coverBmp.recycle()
         }
-        coverBmp.recycle()
 
-        // Render all 14 pages in landscape (3D Grid & Concertina 960x720) and portrait (Canvas/PDF 720x960)
+        // Render all 8 flagship pages in landscape (960x720) and portrait (720x960)
         pages.forEachIndexed { idx, page ->
             val content = adapter.fromJson(page.contentJson)!!
             val tmpl = PaperTemplate.entries.first { it.name == page.paperTemplate }
