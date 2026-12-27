@@ -68,6 +68,8 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ControlPointDuplicate
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FitScreen
@@ -388,6 +390,9 @@ fun CanvasScreen(
     onSendCollagePhotoToBack: ((String) -> Unit)? = null,
     onAddCameraPhoto: ((android.net.Uri, () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
+    lassoClipboardCount: Int = 0,
+    onCopyLassoToClipboard: (() -> Unit)? = null,
+    onPasteLassoFromClipboard: (() -> Unit)? = null,
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null
 ) {
@@ -413,6 +418,7 @@ fun CanvasScreen(
     var previewPhotoOverride by remember(page?.id) { mutableStateOf<CollagePhotoItem?>(null) }
     var knownPhotoIds by remember(page?.id) { mutableStateOf(content.photos.map { it.id }.toSet()) }
     var isEyedropperActive by remember { mutableStateOf(false) }
+    var isQuickEyedropperActive by remember { mutableStateOf(false) }
     var isLoupeActive by remember { mutableStateOf(false) }
     var loupeMagnification by remember { mutableFloatStateOf(CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION) }
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
@@ -667,7 +673,11 @@ fun CanvasScreen(
                     }
                     this.onEyedropperColorPicked = { argb ->
                         isEyedropperActive = false
+                        isQuickEyedropperActive = false
                         onSelectColor(argb)
+                    }
+                    this.onQuickEyedropperActiveChanged = { active ->
+                        isQuickEyedropperActive = active
                     }
                     this.onLassoSelectionChanged = { ids ->
                         if (ids.isNotEmpty()) {
@@ -903,6 +913,7 @@ fun CanvasScreen(
             isPhotoEditMode = isPhotoEditMode,
             isLoupeActive = isLoupeActive,
             loupeMagnification = loupeMagnification,
+            lassoClipboardCount = lassoClipboardCount,
             canUndo = canUndo,
             canRedo = canRedo,
             chromeTint = chromeTint,
@@ -912,6 +923,14 @@ fun CanvasScreen(
             onBackToPages = onBackToPages,
             onResetZoom = { drawingSurfaceViewRef[0]?.animateViewportBackToIdentity() },
             onEnterPhotoEditMode = { enterPhotoEditMode() },
+            onPasteLassoFromClipboard = onPasteLassoFromClipboard?.let { pasteHandler ->
+                {
+                    isEyedropperActive = false
+                    isQuickEyedropperActive = false
+                    exitPhotoEditMode()
+                    pasteHandler()
+                }
+            },
             onCycleLoupeMagnification = {
                 loupeMagnification = CanvasZoomMath.nextLoupeMagnification(loupeMagnification)
             },
@@ -928,7 +947,7 @@ fun CanvasScreen(
         )
 
         // Unified Top-Center Floating Mode Arbitration (strictly at most one banner at top = 56.dp)
-        val showEyedropperBanner = isEyedropperActive
+        val showEyedropperBanner = isEyedropperActive || isQuickEyedropperActive
         val showPhotoEditBanner = !showEyedropperBanner && isPhotoEditMode && content.photos.isNotEmpty()
         val showLassoBanner = !showEyedropperBanner && !showPhotoEditBanner && toolState.selectedLassoStrokeIds.isNotEmpty()
         val showSmartShapeBanner = !showEyedropperBanner && !showPhotoEditBanner && !showLassoBanner && toolState.smartShapeBanner != null
@@ -955,16 +974,22 @@ fun CanvasScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "吸管取色中 · 在画布任意位置滑动取色",
+                        text = if (isQuickEyedropperActive) {
+                            "快捷吸管取色中 · 拖动取色，松手应用"
+                        } else {
+                            "吸管取色中 · 在画布任意位置滑动取色"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White
                     )
-                    Text(
-                        text = "取消",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color(0xFFFFB49E),
-                        modifier = Modifier.clickable { isEyedropperActive = false }
-                    )
+                    if (isEyedropperActive) {
+                        Text(
+                            text = "取消",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color(0xFFFFB49E),
+                            modifier = Modifier.clickable { isEyedropperActive = false }
+                        )
+                    }
                 }
             }
         }
@@ -1013,7 +1038,7 @@ fun CanvasScreen(
             )
         }
 
-        // Lasso Selection Floating Action Pill
+        // Lasso Selection Floating Action Pill (48dp accessible targets: Stamp, Copy, Delete, Done)
         AnimatedVisibility(
             visible = showLassoBanner,
             enter = fadeIn(),
@@ -1024,30 +1049,77 @@ fun CanvasScreen(
                 .padding(top = 56.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 color = InkCharcoal.copy(alpha = 0.90f),
                 shadowElevation = 8.dp,
                 modifier = Modifier.testTag("lasso_action_banner")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
                         text = "已圈选 ${toolState.selectedLassoStrokeIds.size} 笔",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White,
-                        modifier = Modifier.padding(start = 6.dp, end = 4.dp)
+                        modifier = Modifier.padding(start = 8.dp, end = 4.dp)
                     )
-                    IconButton(onClick = onDuplicateLasso) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = Color.White, modifier = Modifier.size(18.dp))
+                    IconButton(
+                        onClick = onDuplicateLasso,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("lasso_stamp_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ControlPointDuplicate,
+                            contentDescription = "盖章复制",
+                            tint = Color(0xFFFFD6A5),
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
-                    IconButton(onClick = onDeleteLasso) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = Color(0xFFFFA599), modifier = Modifier.size(18.dp))
+                    IconButton(
+                        onClick = { onCopyLassoToClipboard?.invoke() ?: onDuplicateLasso() },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("lasso_copy_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制到剪贴板",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
-                    IconButton(onClick = { onLassoSelectionChanged(emptySet()) }) {
-                        Icon(Icons.Rounded.Check, contentDescription = "完成", tint = Color(0xFF9DE0AD), modifier = Modifier.size(18.dp))
+                    IconButton(
+                        onClick = onDeleteLasso,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("lasso_delete_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "删除所选笔迹",
+                            tint = Color(0xFFFFA599),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { onLassoSelectionChanged(emptySet()) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("lasso_done_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "完成选区",
+                            tint = Color(0xFF9DE0AD),
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
             }
@@ -1553,6 +1625,7 @@ private fun CanvasTopBar(
     isPhotoEditMode: Boolean,
     isLoupeActive: Boolean,
     loupeMagnification: Float,
+    lassoClipboardCount: Int = 0,
     canUndo: Boolean,
     canRedo: Boolean,
     chromeTint: Color,
@@ -1562,6 +1635,7 @@ private fun CanvasTopBar(
     onBackToPages: () -> Unit,
     onResetZoom: () -> Unit,
     onEnterPhotoEditMode: () -> Unit,
+    onPasteLassoFromClipboard: (() -> Unit)? = null,
     onCycleLoupeMagnification: () -> Unit,
     onCloseLoupe: () -> Unit,
     onToggleLoupe: () -> Unit,
@@ -1664,6 +1738,56 @@ private fun CanvasTopBar(
                                 fontWeight = FontWeight.Medium,
                                 color = chromeTint.copy(alpha = 0.90f)
                             )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = lassoClipboardCount > 0 && !isPhotoEditMode && onPasteLassoFromClipboard != null,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(150))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = "粘贴剪贴板中的 ${lassoClipboardCount} 笔迹"
+                            }
+                            .clickable(
+                                enabled = !shouldHideChrome,
+                                role = Role.Button,
+                                onClickLabel = "粘贴笔迹"
+                            ) {
+                                onPasteLassoFromClipboard?.invoke()
+                            }
+                            .testTag("canvas_paste_lasso_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = adaptiveBadgeBg,
+                            border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.35f)),
+                            shadowElevation = 2.dp
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentPaste,
+                                    contentDescription = null,
+                                    tint = TerracottaPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "粘贴",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = chromeTint.copy(alpha = 0.92f)
+                                )
+                            }
                         }
                     }
                 }

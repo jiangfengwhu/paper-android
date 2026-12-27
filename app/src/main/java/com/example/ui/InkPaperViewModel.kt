@@ -263,6 +263,12 @@ class InkPaperViewModel internal constructor(
     private val _isPageLoading = MutableStateFlow(false)
     val isPageLoading: StateFlow<Boolean> = _isPageLoading.asStateFlow()
 
+    // In-memory cross-page lasso clipboard (survives page switches, preserves relative stroke geometry)
+    private val _lassoClipboardStrokes = MutableStateFlow<List<CanvasStroke>>(emptyList())
+    val lassoClipboardStrokes: StateFlow<List<CanvasStroke>> = _lassoClipboardStrokes.asStateFlow()
+    private var lassoClipboardSourcePageId: String? = null
+    private var lassoClipboardPasteStepOnPage: Int = 0
+
     private var currentPageTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var currentPageGrainEnabled: Boolean = true
 
@@ -273,6 +279,12 @@ class InkPaperViewModel internal constructor(
         internal const val DEFAULT_PAGE_SAVE_ERROR_COOLDOWN_MILLIS = 10_000L
         internal const val PAGE_SAVE_FAILURE_MESSAGE = "画页自动保存失败，请检查设备存储空间并及时备份"
         internal const val BUSY_SYNC_OR_EXPORT_MESSAGE = "已有导出或同步任务正在进行，请稍候"
+        internal const val LASSO_STAMP_OFFSET_X = 0.04f
+        internal const val LASSO_STAMP_OFFSET_Y = 0.03f
+        internal const val LASSO_PASTE_STEP_OFFSET_X = 0.03f
+        internal const val LASSO_PASTE_STEP_OFFSET_Y = 0.025f
+        private const val LASSO_BOUNDS_MIN = 0.02f
+        private const val LASSO_BOUNDS_MAX = 0.98f
     }
 
     private var pageLoadJob: Job? = null
@@ -754,6 +766,7 @@ class InkPaperViewModel internal constructor(
         _activePageId.value = pageId
         _tier.value = AppTier.Canvas(journalId, pageId)
         _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
+        lassoClipboardPasteStepOnPage = 0
         _undoStack.value = emptyList()
         _redoStack.value = emptyList()
         updateUndoRedoFlags()
@@ -1295,22 +1308,154 @@ class InkPaperViewModel internal constructor(
         commitContentMutation(current.copy(strokes = updated))
     }
 
-    fun duplicateSelectedStrokes() {
-        val ids = _toolState.value.selectedLassoStrokeIds
-        if (ids.isEmpty()) return
-        val current = _livePageContent.value
-        val copies = current.strokes
-            .filter { it.id in ids }
-            .map { stroke ->
-                stroke.copy(
-                    id = "s_${UUID.randomUUID()}",
-                    points = stroke.points.map { it.copy(x = (it.x + 0.04f).coerceAtMost(0.98f), y = (it.y + 0.03f).coerceAtMost(0.98f)) }
-                )
+    private fun computeUniformStrokeGroupOffset(
+        strokes: List<CanvasStroke>,
+        desiredDx: Float,
+        desiredDy: Float
+    ): Pair<Float, Float> {
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (stroke in strokes) {
+            for (pt in stroke.points) {
+                if (pt.x < minX) minX = pt.x
+                if (pt.y < minY) minY = pt.y
+                if (pt.x > maxX) maxX = pt.x
+                if (pt.y > maxY) maxY = pt.y
             }
+        }
+        if (minX > maxX || minY > maxY) return 0f to 0f
+
+        val dx = when {
+            desiredDx == 0f -> 0f
+            maxX + desiredDx <= LASSO_BOUNDS_MAX && minX + desiredDx >= LASSO_BOUNDS_MIN -> desiredDx
+            desiredDx > 0f && minX - desiredDx >= LASSO_BOUNDS_MIN && maxX - desiredDx <= LASSO_BOUNDS_MAX -> -desiredDx
+            desiredDx < 0f && maxX - desiredDx <= LASSO_BOUNDS_MAX && minX - desiredDx >= LASSO_BOUNDS_MIN -> -desiredDx
+            else -> {
+                val maxAllowed = (LASSO_BOUNDS_MAX - maxX).coerceAtLeast(0f)
+                val minAllowed = (LASSO_BOUNDS_MIN - minX).coerceAtMost(0f)
+                desiredDx.coerceIn(minAllowed, maxAllowed)
+            }
+        }
+        val dy = when {
+            desiredDy == 0f -> 0f
+            maxY + desiredDy <= LASSO_BOUNDS_MAX && minY + desiredDy >= LASSO_BOUNDS_MIN -> desiredDy
+            desiredDy > 0f && minY - desiredDy >= LASSO_BOUNDS_MIN && maxY - desiredDy <= LASSO_BOUNDS_MAX -> -desiredDy
+            desiredDy < 0f && maxY - desiredDy <= LASSO_BOUNDS_MAX && minY - desiredDy >= LASSO_BOUNDS_MIN -> -desiredDy
+            else -> {
+                val maxAllowed = (LASSO_BOUNDS_MAX - maxY).coerceAtLeast(0f)
+                val minAllowed = (LASSO_BOUNDS_MIN - minY).coerceAtMost(0f)
+                desiredDy.coerceIn(minAllowed, maxAllowed)
+            }
+        }
+        return dx to dy
+    }
+
+    private fun cloneStrokesWithNewIds(
+        source: List<CanvasStroke>,
+        dx: Float,
+        dy: Float
+    ): List<CanvasStroke> {
+        return source.map { stroke ->
+            stroke.copy(
+                id = "s_${UUID.randomUUID()}",
+                points = stroke.points.map { pt ->
+                    pt.copy(x = pt.x + dx, y = pt.y + dy)
+                }
+            )
+        }
+    }
+
+    fun stampSelectedStrokes(): Boolean {
+        val ids = _toolState.value.selectedLassoStrokeIds
+        if (ids.isEmpty()) return false
+        val current = _livePageContent.value
+        val selected = current.strokes.filter { it.id in ids }
+        if (selected.isEmpty()) return false
+        val (dx, dy) = computeUniformStrokeGroupOffset(selected, LASSO_STAMP_OFFSET_X, LASSO_STAMP_OFFSET_Y)
+        val copies = cloneStrokesWithNewIds(selected, dx, dy)
         if (commitContentMutation(current.copy(strokes = current.strokes + copies))) {
             _toolState.update { it.copy(selectedLassoStrokeIds = copies.map { c -> c.id }.toSet()) }
-            showSnackbar("已复制所选笔迹")
+            showSnackbar("已盖章复制 ${copies.size} 笔")
+            return true
         }
+        return false
+    }
+
+    fun duplicateSelectedStrokes() {
+        stampSelectedStrokes()
+    }
+
+    fun copySelectedStrokesToClipboard(): Boolean {
+        val ids = _toolState.value.selectedLassoStrokeIds
+        if (ids.isEmpty()) return false
+        val current = _livePageContent.value
+        val selected = current.strokes
+            .filter { it.id in ids }
+            .map { stroke -> stroke.copy(points = stroke.points.map { it.copy() }) }
+        if (selected.isEmpty()) return false
+        _lassoClipboardStrokes.value = selected
+        lassoClipboardSourcePageId = _activePageId.value
+        lassoClipboardPasteStepOnPage = 0
+        showSnackbar("已复制 ${selected.size} 笔到剪贴板，可跨页粘贴")
+        return true
+    }
+
+    fun cutSelectedStrokesToClipboard(): Boolean {
+        val ids = _toolState.value.selectedLassoStrokeIds
+        if (ids.isEmpty()) return false
+        val current = _livePageContent.value
+        val selected = current.strokes
+            .filter { it.id in ids }
+            .map { stroke -> stroke.copy(points = stroke.points.map { it.copy() }) }
+        if (selected.isEmpty()) return false
+        if (commitContentMutation(current.copy(strokes = current.strokes.filterNot { it.id in ids }))) {
+            _lassoClipboardStrokes.value = selected
+            lassoClipboardSourcePageId = _activePageId.value
+            lassoClipboardPasteStepOnPage = 0
+            _toolState.update { it.copy(selectedLassoStrokeIds = emptySet()) }
+            showSnackbar("已剪切 ${selected.size} 笔到剪贴板")
+            return true
+        }
+        return false
+    }
+
+    fun pasteLassoClipboardStrokes(): Boolean {
+        val clipboard = _lassoClipboardStrokes.value
+        if (clipboard.isEmpty()) return false
+        val pageId = _loadedPageId.value
+        if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
+
+        val isSamePageAsSource = lassoClipboardSourcePageId != null && lassoClipboardSourcePageId == pageId
+        val effectiveStep = if (isSamePageAsSource) {
+            lassoClipboardPasteStepOnPage + 1
+        } else {
+            lassoClipboardPasteStepOnPage
+        }
+        val desiredDx = LASSO_PASTE_STEP_OFFSET_X * effectiveStep
+        val desiredDy = LASSO_PASTE_STEP_OFFSET_Y * effectiveStep
+        val (dx, dy) = computeUniformStrokeGroupOffset(clipboard, desiredDx, desiredDy)
+        val pasted = cloneStrokesWithNewIds(clipboard, dx, dy)
+        val current = _livePageContent.value
+        if (commitContentMutation(current.copy(strokes = current.strokes + pasted))) {
+            lassoClipboardPasteStepOnPage += 1
+            _toolState.update {
+                it.copy(
+                    activeTool = BrushTool.CUT_LASSO,
+                    selectedLassoStrokeIds = pasted.map { s -> s.id }.toSet()
+                )
+            }
+            showSnackbar("已粘贴 ${pasted.size} 笔，拖动可调整位置")
+            return true
+        }
+        return false
+    }
+
+    fun clearLassoClipboard() {
+        _lassoClipboardStrokes.value = emptyList()
+        lassoClipboardSourcePageId = null
+        lassoClipboardPasteStepOnPage = 0
     }
 
     fun deleteSelectedStrokes() {
@@ -1369,6 +1514,14 @@ class InkPaperViewModel internal constructor(
     ) {
         if (to.content != from.content) {
             _livePageContent.value = to.content
+            val existingIds = to.content.strokes.mapTo(HashSet()) { it.id }
+            val currentSelection = _toolState.value.selectedLassoStrokeIds
+            if (currentSelection.isNotEmpty()) {
+                val validSelection = currentSelection.filterTo(LinkedHashSet()) { it in existingIds }
+                if (validSelection.size != currentSelection.size) {
+                    _toolState.update { it.copy(selectedLassoStrokeIds = validSelection) }
+                }
+            }
             persistLiveContentAsync(to.content)
         }
         if (to.paperTemplate != from.paperTemplate) {
