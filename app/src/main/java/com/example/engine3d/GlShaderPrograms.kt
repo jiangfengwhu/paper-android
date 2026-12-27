@@ -10,7 +10,75 @@ import android.util.Log
  *    + procedural cloth micro-weave + dynamic Gutter AO + SDF rounded corners + multi-select border
  * 3. SoftShadowShader: smooth analytical Gaussian rounded-rect drop shadow plane
  */
-class GlShaderPrograms {
+internal interface GlShaderOps {
+    fun createShader(type: Int): Int
+    fun shaderSource(shader: Int, source: String)
+    fun compileShader(shader: Int)
+    fun getShaderCompileStatus(shader: Int): Int
+    fun getShaderInfoLog(shader: Int): String
+    fun deleteShader(shader: Int)
+    fun createProgram(): Int
+    fun attachShader(program: Int, shader: Int)
+    fun linkProgram(program: Int)
+    fun getProgramLinkStatus(program: Int): Int
+    fun getProgramInfoLog(program: Int): String
+    fun deleteProgram(program: Int)
+    fun getUniformLocation(program: Int, name: String): Int
+}
+
+internal object AndroidGlShaderOps : GlShaderOps {
+    override fun createShader(type: Int): Int = GLES30.glCreateShader(type)
+
+    override fun shaderSource(shader: Int, source: String) {
+        GLES30.glShaderSource(shader, source)
+    }
+
+    override fun compileShader(shader: Int) {
+        GLES30.glCompileShader(shader)
+    }
+
+    override fun getShaderCompileStatus(shader: Int): Int {
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+        return status[0]
+    }
+
+    override fun getShaderInfoLog(shader: Int): String = GLES30.glGetShaderInfoLog(shader)
+
+    override fun deleteShader(shader: Int) {
+        GLES30.glDeleteShader(shader)
+    }
+
+    override fun createProgram(): Int = GLES30.glCreateProgram()
+
+    override fun attachShader(program: Int, shader: Int) {
+        GLES30.glAttachShader(program, shader)
+    }
+
+    override fun linkProgram(program: Int) {
+        GLES30.glLinkProgram(program)
+    }
+
+    override fun getProgramLinkStatus(program: Int): Int {
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, status, 0)
+        return status[0]
+    }
+
+    override fun getProgramInfoLog(program: Int): String = GLES30.glGetProgramInfoLog(program)
+
+    override fun deleteProgram(program: Int) {
+        GLES30.glDeleteProgram(program)
+    }
+
+    override fun getUniformLocation(program: Int, name: String): Int =
+        GLES30.glGetUniformLocation(program, name)
+}
+
+class GlShaderPrograms internal constructor(
+    private val glOps: GlShaderOps
+) {
+    constructor() : this(AndroidGlShaderOps)
 
     var backdropProgram: Int = 0
         private set
@@ -47,55 +115,78 @@ class GlShaderPrograms {
     var uShadowSoftness = -1
     var uShadowCorner = -1
 
-    fun init() {
-        backdropProgram = linkProgram(BACKDROP_VERT, BACKDROP_FRAG)
-        uBgTopColor = GLES30.glGetUniformLocation(backdropProgram, "uTopColor")
-        uBgMidColor = GLES30.glGetUniformLocation(backdropProgram, "uMidColor")
-        uBgBotColor = GLES30.glGetUniformLocation(backdropProgram, "uBotColor")
+    fun init(): Boolean {
+        release()
 
-        studioProgram = linkProgram(STUDIO_VERT, STUDIO_FRAG)
-        uMvpMatrix = GLES30.glGetUniformLocation(studioProgram, "uMvpMatrix")
-        uModelMatrix = GLES30.glGetUniformLocation(studioProgram, "uModelMatrix")
-        uFrontTex = GLES30.glGetUniformLocation(studioProgram, "uFrontTex")
-        uBackTex = GLES30.glGetUniformLocation(studioProgram, "uBackTex")
-        uUseBackTex = GLES30.glGetUniformLocation(studioProgram, "uUseBackTex")
-        uAlpha = GLES30.glGetUniformLocation(studioProgram, "uAlpha")
-        uMaterialType = GLES30.glGetUniformLocation(studioProgram, "uMaterialType")
-        uGutterStrength = GLES30.glGetUniformLocation(studioProgram, "uGutterStrength")
-        uCornerRadius = GLES30.glGetUniformLocation(studioProgram, "uCornerRadius")
-        uLeftRoundFactor = GLES30.glGetUniformLocation(studioProgram, "uLeftRoundFactor")
-        uSelectedBorder = GLES30.glGetUniformLocation(studioProgram, "uSelectedBorder")
-        uTintColor = GLES30.glGetUniformLocation(studioProgram, "uTintColor")
-        uFrontUvRect = GLES30.glGetUniformLocation(studioProgram, "uFrontUvRect")
-        uBackUvRect = GLES30.glGetUniformLocation(studioProgram, "uBackUvRect")
-        uWingShadow = GLES30.glGetUniformLocation(studioProgram, "uWingShadow")
+        val linkedBackdrop = linkProgram(BACKDROP_VERT, BACKDROP_FRAG)
+        if (linkedBackdrop == 0) {
+            release()
+            return false
+        }
+        backdropProgram = linkedBackdrop
 
-        shadowProgram = linkProgram(SHADOW_VERT, SHADOW_FRAG)
-        uShadowMvp = GLES30.glGetUniformLocation(shadowProgram, "uMvpMatrix")
-        uShadowAlpha = GLES30.glGetUniformLocation(shadowProgram, "uShadowAlpha")
-        uShadowSoftness = GLES30.glGetUniformLocation(shadowProgram, "uSoftness")
-        uShadowCorner = GLES30.glGetUniformLocation(shadowProgram, "uCornerRadius")
+        val linkedStudio = linkProgram(STUDIO_VERT, STUDIO_FRAG)
+        if (linkedStudio == 0) {
+            release()
+            return false
+        }
+        studioProgram = linkedStudio
+
+        val linkedShadow = linkProgram(SHADOW_VERT, SHADOW_FRAG)
+        if (linkedShadow == 0) {
+            release()
+            return false
+        }
+        shadowProgram = linkedShadow
+
+        uBgTopColor = glOps.getUniformLocation(backdropProgram, "uTopColor")
+        uBgMidColor = glOps.getUniformLocation(backdropProgram, "uMidColor")
+        uBgBotColor = glOps.getUniformLocation(backdropProgram, "uBotColor")
+
+        uMvpMatrix = glOps.getUniformLocation(studioProgram, "uMvpMatrix")
+        uModelMatrix = glOps.getUniformLocation(studioProgram, "uModelMatrix")
+        uFrontTex = glOps.getUniformLocation(studioProgram, "uFrontTex")
+        uBackTex = glOps.getUniformLocation(studioProgram, "uBackTex")
+        uUseBackTex = glOps.getUniformLocation(studioProgram, "uUseBackTex")
+        uAlpha = glOps.getUniformLocation(studioProgram, "uAlpha")
+        uMaterialType = glOps.getUniformLocation(studioProgram, "uMaterialType")
+        uGutterStrength = glOps.getUniformLocation(studioProgram, "uGutterStrength")
+        uCornerRadius = glOps.getUniformLocation(studioProgram, "uCornerRadius")
+        uLeftRoundFactor = glOps.getUniformLocation(studioProgram, "uLeftRoundFactor")
+        uSelectedBorder = glOps.getUniformLocation(studioProgram, "uSelectedBorder")
+        uTintColor = glOps.getUniformLocation(studioProgram, "uTintColor")
+        uFrontUvRect = glOps.getUniformLocation(studioProgram, "uFrontUvRect")
+        uBackUvRect = glOps.getUniformLocation(studioProgram, "uBackUvRect")
+        uWingShadow = glOps.getUniformLocation(studioProgram, "uWingShadow")
+
+        uShadowMvp = glOps.getUniformLocation(shadowProgram, "uMvpMatrix")
+        uShadowAlpha = glOps.getUniformLocation(shadowProgram, "uShadowAlpha")
+        uShadowSoftness = glOps.getUniformLocation(shadowProgram, "uSoftness")
+        uShadowCorner = glOps.getUniformLocation(shadowProgram, "uCornerRadius")
+        return true
     }
 
     fun release() {
-        if (backdropProgram != 0) GLES30.glDeleteProgram(backdropProgram)
-        if (studioProgram != 0) GLES30.glDeleteProgram(studioProgram)
-        if (shadowProgram != 0) GLES30.glDeleteProgram(shadowProgram)
+        if (backdropProgram != 0) glOps.deleteProgram(backdropProgram)
+        if (studioProgram != 0) glOps.deleteProgram(studioProgram)
+        if (shadowProgram != 0) glOps.deleteProgram(shadowProgram)
         backdropProgram = 0
         studioProgram = 0
         shadowProgram = 0
     }
 
     private fun compileShader(type: Int, src: String): Int {
-        val shader = GLES30.glCreateShader(type)
-        GLES30.glShaderSource(shader, src)
-        GLES30.glCompileShader(shader)
-        val status = IntArray(1)
-        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
-        if (status[0] == 0) {
-            val log = GLES30.glGetShaderInfoLog(shader)
+        val shader = glOps.createShader(type)
+        if (shader == 0) {
+            Log.e(TAG, "Failed to create shader handle for type=$type")
+            return 0
+        }
+        glOps.shaderSource(shader, src)
+        glOps.compileShader(shader)
+        if (glOps.getShaderCompileStatus(shader) == 0) {
+            val log = glOps.getShaderInfoLog(shader)
             Log.e(TAG, "Shader compile error: $log")
-            GLES30.glDeleteShader(shader)
+            glOps.deleteShader(shader)
             return 0
         }
         return shader
@@ -103,18 +194,30 @@ class GlShaderPrograms {
 
     private fun linkProgram(vertSrc: String, fragSrc: String): Int {
         val v = compileShader(GLES30.GL_VERTEX_SHADER, vertSrc)
+        if (v == 0) return 0
         val f = compileShader(GLES30.GL_FRAGMENT_SHADER, fragSrc)
-        val prog = GLES30.glCreateProgram()
-        GLES30.glAttachShader(prog, v)
-        GLES30.glAttachShader(prog, f)
-        GLES30.glLinkProgram(prog)
-        val status = IntArray(1)
-        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
-        if (status[0] == 0) {
-            Log.e(TAG, "Program link error: ${GLES30.glGetProgramInfoLog(prog)}")
+        if (f == 0) {
+            glOps.deleteShader(v)
+            return 0
         }
-        GLES30.glDeleteShader(v)
-        GLES30.glDeleteShader(f)
+        val prog = glOps.createProgram()
+        if (prog == 0) {
+            glOps.deleteShader(v)
+            glOps.deleteShader(f)
+            Log.e(TAG, "Failed to create shader program handle")
+            return 0
+        }
+        glOps.attachShader(prog, v)
+        glOps.attachShader(prog, f)
+        glOps.linkProgram(prog)
+        val linkStatus = glOps.getProgramLinkStatus(prog)
+        glOps.deleteShader(v)
+        glOps.deleteShader(f)
+        if (linkStatus == 0) {
+            Log.e(TAG, "Program link error: ${glOps.getProgramInfoLog(prog)}")
+            glOps.deleteProgram(prog)
+            return 0
+        }
         return prog
     }
 

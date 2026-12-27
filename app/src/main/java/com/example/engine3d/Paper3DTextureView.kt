@@ -35,15 +35,16 @@ import kotlin.math.sin
 class Paper3DTextureView(
     context: Context,
     val controller: Unified3DSceneController,
-    parsePageContent: (String) -> PageContent
+    parsePageContent: (String) -> PageContent,
+    private val onRenderErrorChanged: ((String?) -> Unit)? = null
 ) : TextureView(context), TextureView.SurfaceTextureListener {
 
     private var renderThread: HandlerThread? = null
     private var renderHandler: Handler? = null
 
-    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var eglDisplay: EGLDisplay? = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext? = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface? = EGL14.EGL_NO_SURFACE
 
     private val shaders = GlShaderPrograms()
     private val backdropMesh = FullScreenQuadMesh()
@@ -64,7 +65,15 @@ class Paper3DTextureView(
     @Volatile private var isPaused = false
     @Volatile private var isSurfaceReady = false
     @Volatile private var frameScheduled = false
+    @Volatile private var activeSurfaceTexture: SurfaceTexture? = null
+    @Volatile private var surfaceWidth = 0
+    @Volatile private var surfaceHeight = 0
+    @Volatile var renderErrorMessage: String? = null
+        private set
     private var lastFrameNanos = 0L
+
+    internal val isSurfaceReadyForTest: Boolean
+        get() = isSurfaceReady
 
     // Reusable matrices on GL thread (zero per-frame allocations)
     private val modelMatrix = FloatArray(16)
@@ -220,34 +229,90 @@ class Paper3DTextureView(
 
     // region TextureView.SurfaceTextureListener & EGL14 Lifecycle
 
-    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-        controller.setViewport(width, height)
+    private fun ensureRenderThread(): Handler {
+        val existingHandler = renderHandler
+        val existingThread = renderThread
+        if (existingHandler != null && existingThread != null && existingThread.isAlive) {
+            return existingHandler
+        }
         val thread = HandlerThread("InkPaper3DRenderThread").apply { start() }
-        renderThread = thread
         val handler = Handler(thread.looper)
+        renderThread = thread
         renderHandler = handler
+        return handler
+    }
 
-        handler.post {
-            if (initEgl(surface)) {
-                GLES30.glViewport(0, 0, width, height)
-                shaders.init()
-                backdropMesh.init()
-                centeredQuad.init()
-                leftPivotQuad.init()
-                boxMesh.init()
-                leftThickCard.init()
-                rightThickCard.init()
-                bookBoardMesh.init()
-                paperBlockMesh.init()
-                lodTextures.initSystemTextures()
-                isSurfaceReady = true
-                lastFrameNanos = 0L
-                renderFrameOnGlThread(System.nanoTime())
-            }
+    private fun notifyRenderError(message: String?) {
+        renderErrorMessage = message
+        onRenderErrorChanged?.invoke(message)
+    }
+
+    private fun initializeSceneOnGlThread(surface: SurfaceTexture, width: Int, height: Int) {
+        if (isSurfaceReady) return
+        if (!initEgl(surface)) {
+            Log.e(TAG, "EGL initialization failed for 3D studio scene")
+            releaseEgl()
+            isSurfaceReady = false
+            notifyRenderError(EGL_INIT_ERROR_MESSAGE)
+            return
+        }
+        GLES30.glViewport(0, 0, width, height)
+        if (!shaders.init()) {
+            Log.e(TAG, "Shader compilation/linking failed for 3D studio scene")
+            shaders.release()
+            releaseEgl()
+            isSurfaceReady = false
+            notifyRenderError(SHADER_INIT_ERROR_MESSAGE)
+            return
+        }
+        backdropMesh.init()
+        centeredQuad.init()
+        leftPivotQuad.init()
+        boxMesh.init()
+        leftThickCard.init()
+        rightThickCard.init()
+        bookBoardMesh.init()
+        paperBlockMesh.init()
+        lodTextures.initSystemTextures()
+        isSurfaceReady = true
+        lastFrameNanos = 0L
+        notifyRenderError(null)
+        renderFrameOnGlThread(System.nanoTime())
+    }
+
+    fun retryInitialization() {
+        if (isSurfaceReady) {
+            notifyRenderError(null)
+            requestRender()
+            return
+        }
+        val surface = activeSurfaceTexture ?: surfaceTexture
+        val w = if (surfaceWidth > 0) surfaceWidth else width
+        val h = if (surfaceHeight > 0) surfaceHeight else height
+        if (surface == null || w <= 0 || h <= 0) {
+            notifyRenderError(SURFACE_UNAVAILABLE_ERROR_MESSAGE)
+            return
+        }
+        notifyRenderError(null)
+        controller.setViewport(w, h)
+        ensureRenderThread().post {
+            initializeSceneOnGlThread(surface, w, h)
+        }
+    }
+
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        activeSurfaceTexture = surface
+        surfaceWidth = width
+        surfaceHeight = height
+        controller.setViewport(width, height)
+        ensureRenderThread().post {
+            initializeSceneOnGlThread(surface, width, height)
         }
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        surfaceWidth = width
+        surfaceHeight = height
         controller.setViewport(width, height)
         renderHandler?.post {
             if (isSurfaceReady) {
@@ -260,55 +325,78 @@ class Paper3DTextureView(
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
         isSurfaceReady = false
         frameScheduled = false
+        if (activeSurfaceTexture === surface) {
+            activeSurfaceTexture = null
+        }
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         val handler = renderHandler
         val thread = renderThread
         renderHandler = null
         renderThread = null
 
-        handler?.post {
-            lodTextures.releaseOnGlThread()
-            shaders.release()
-            backdropMesh.release()
-            centeredQuad.release()
-            leftPivotQuad.release()
-            boxMesh.release()
-            leftThickCard.release()
-            rightThickCard.release()
-            bookBoardMesh.release()
-            paperBlockMesh.release()
-            releaseEgl()
+        val posted = handler?.post {
+            try {
+                lodTextures.releaseOnGlThread()
+                shaders.release()
+                backdropMesh.release()
+                centeredQuad.release()
+                leftPivotQuad.release()
+                boxMesh.release()
+                leftThickCard.release()
+                rightThickCard.release()
+                bookBoardMesh.release()
+                paperBlockMesh.release()
+                releaseEgl()
+            } finally {
+                runCatching { surface.release() }
+                thread?.quitSafely()
+            }
+        } ?: false
+
+        if (!posted) {
+            runCatching { surface.release() }
             thread?.quitSafely()
         }
-        return true
+        return false
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        lodTextures.attach()
+        if (isSurfaceReady && !isPaused) {
+            requestRender()
+        }
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        lodTextures.destroy()
+        lodTextures.detach()
     }
 
     private fun initEgl(surface: SurfaceTexture): Boolean {
-        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        eglDisplay = display
+        if (display == null || display == EGL14.EGL_NO_DISPLAY) return false
         val version = IntArray(2)
-        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
 
-        val config = chooseEglConfig(msaaSamples = 4) ?: chooseEglConfig(msaaSamples = 0) ?: return false
+        val config = chooseEglConfig(display, msaaSamples = 4) ?: chooseEglConfig(display, msaaSamples = 0) ?: return false
         val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
-        eglContext = EGL14.eglCreateContext(eglDisplay, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-        if (eglContext == EGL14.EGL_NO_CONTEXT) return false
+        val context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+        eglContext = context
+        if (context == null || context == EGL14.EGL_NO_CONTEXT) return false
 
         val surfAttribs = intArrayOf(EGL14.EGL_NONE)
-        eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, surface, surfAttribs, 0)
-        if (eglSurface == EGL14.EGL_NO_SURFACE) return false
+        val createdSurface = EGL14.eglCreateWindowSurface(display, config, surface, surfAttribs, 0)
+        eglSurface = createdSurface
+        if (createdSurface == null || createdSurface == EGL14.EGL_NO_SURFACE) return false
 
-        return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        return EGL14.eglMakeCurrent(display, createdSurface, createdSurface, context)
     }
 
-    private fun chooseEglConfig(msaaSamples: Int): EGLConfig? {
+    private fun chooseEglConfig(display: EGLDisplay, msaaSamples: Int): EGLConfig? {
         val attribs = if (msaaSamples > 0) {
             intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
@@ -334,18 +422,21 @@ class Paper3DTextureView(
         }
         val configs = arrayOfNulls<EGLConfig>(1)
         val num = IntArray(1)
-        if (!EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, num, 0) || num[0] <= 0) {
+        if (!EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, num, 0) || num[0] <= 0) {
             return null
         }
         return configs[0]
     }
 
     private fun releaseEgl() {
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-            if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
-            if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-            EGL14.eglTerminate(eglDisplay)
+        val display = eglDisplay
+        val surface = eglSurface
+        val context = eglContext
+        if (display != null && display != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (surface != null && surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+            if (context != null && context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+            EGL14.eglTerminate(display)
         }
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT
@@ -396,7 +487,9 @@ class Paper3DTextureView(
             drawUnifiedMorphingPages(openP, gridFan)
         }
 
-        if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+        val display = eglDisplay
+        val surface = eglSurface
+        if (display == null || surface == null || !EGL14.eglSwapBuffers(display, surface)) {
             Log.w(TAG, "eglSwapBuffers failed")
         }
 
@@ -1413,6 +1506,9 @@ class Paper3DTextureView(
 
     companion object {
         private const val TAG = "Paper3DTextureView"
+        internal const val EGL_INIT_ERROR_MESSAGE = "无法初始化 3D 图形环境，请点击重试或重启应用。"
+        internal const val SHADER_INIT_ERROR_MESSAGE = "3D 着色器加载失败，书架视图暂时不可用，请点击重试。"
+        internal const val SURFACE_UNAVAILABLE_ERROR_MESSAGE = "3D 画布尚未准备就绪，请稍后重试。"
         private val FULL_UV = floatArrayOf(0f, 0f, 1f, 1f)
         private val LEFT_HALF_UV = floatArrayOf(0f, 0f, 0.5f, 1f)
         private val RIGHT_HALF_UV = floatArrayOf(0.5f, 0f, 0.5f, 1f)
