@@ -95,6 +95,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -174,6 +175,29 @@ private val DrawerHairline = Color(0xFF3E3E46)
 private val TemplateActiveGreen = Color(0xFF34C759)
 private val TemplatePlusBlue = Color(0xFF2F80ED)
 
+internal val TRAY_EXPAND_DRAG_THRESHOLD_DP = 24.dp
+internal val TRAY_EXPAND_DRAG_MAX_OFFSET_DP = 48.dp
+internal val TRAY_COLLAPSE_DRAG_THRESHOLD_DP = 44.dp
+internal val TRAY_COLLAPSE_DRAG_MAX_OFFSET_DP = 96.dp
+
+internal fun clampCollapsedDragOffset(offsetY: Float, maxUpwardPx: Float): Float {
+    val safeMax = maxUpwardPx.coerceAtLeast(0f)
+    return offsetY.coerceIn(-safeMax, 0f)
+}
+
+internal fun shouldExpandTrayOnUpwardDrag(dragOffsetY: Float, thresholdPx: Float): Boolean {
+    return -dragOffsetY > thresholdPx
+}
+
+internal fun clampExpandedDragOffset(offsetY: Float, maxDownwardPx: Float): Float {
+    val safeMax = maxDownwardPx.coerceAtLeast(0f)
+    return offsetY.coerceIn(0f, safeMax)
+}
+
+internal fun shouldCollapseTrayOnDownwardDrag(dragOffsetY: Float, thresholdPx: Float): Boolean {
+    return dragOffsetY > thresholdPx
+}
+
 /**
  * 1:1 Matte Dark Charcoal Paper Physical Tool Tray + 3 Mutually-Exclusive Slide-Up Drawers (00:29–00:43):
  * - Flush-bottom charcoal bar (#28282C -> #1D1D20) with hairline top rim; swipe down to hide completely (00:43)
@@ -227,6 +251,11 @@ fun PhysicalToolTray(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val expandThresholdPx = with(density) { TRAY_EXPAND_DRAG_THRESHOLD_DP.toPx() }
+    val expandMaxOffsetPx = with(density) { TRAY_EXPAND_DRAG_MAX_OFFSET_DP.toPx() }
+    val collapseThresholdPx = with(density) { TRAY_COLLAPSE_DRAG_THRESHOLD_DP.toPx() }
+    val collapseMaxOffsetPx = with(density) { TRAY_COLLAPSE_DRAG_MAX_OFFSET_DP.toPx() }
     val activeColor = Color(toolState.activeColorArgb)
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }
     var showPaletteGroups by remember { mutableStateOf(false) }
@@ -234,6 +263,12 @@ fun PhysicalToolTray(
     var showClearCanvasConfirmDialog by remember { mutableStateOf(false) }
     var editingCustomSwatch by remember { mutableStateOf<EditingCustomSwatch?>(null) }
     var whisperLabel by remember { mutableStateOf<String?>(null) }
+    var collapsedDragOffsetY by remember { mutableFloatStateOf(0f) }
+    val animatedCollapsedDragOffsetY by animateFloatAsState(
+        targetValue = collapsedDragOffsetY,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "collapsedTrayDragOffset"
+    )
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val animatedDragOffsetY by animateFloatAsState(
         targetValue = dragOffsetY,
@@ -241,8 +276,20 @@ fun PhysicalToolTray(
         label = "trayDragOffset"
     )
 
+    val latestShowColorMixer by rememberUpdatedState(toolState.showColorMixer)
+    val latestOnCloseColorMixer by rememberUpdatedState(onCloseColorMixer)
+    val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
+
+    val collapseTray: () -> Unit = {
+        if (latestShowColorMixer) latestOnCloseColorMixer()
+        openDrawer = TrayDrawer.NONE
+        latestOnSetTrayExpanded(false)
+    }
+
     LaunchedEffect(toolState.trayExpanded) {
-        if (!toolState.trayExpanded) {
+        if (toolState.trayExpanded) {
+            collapsedDragOffsetY = 0f
+        } else {
             dragOffsetY = 0f
         }
     }
@@ -329,12 +376,31 @@ fun PhysicalToolTray(
             val showTrayDesc = stringResource(R.string.action_show_tray)
             Box(
                 modifier = Modifier
+                    .offset { IntOffset(0, animatedCollapsedDragOffsetY.roundToInt()) }
                     .padding(bottom = 8.dp)
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(20.dp))
                     .background(Color(0xE8242428))
                     .border(0.7.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp))
-                    .clickable { onSetTrayExpanded(true) }
+                    .clickable { latestOnSetTrayExpanded(true) }
+                    .pointerInput(expandThresholdPx, expandMaxOffsetPx) {
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                if (shouldExpandTrayOnUpwardDrag(collapsedDragOffsetY, expandThresholdPx)) {
+                                    latestOnSetTrayExpanded(true)
+                                }
+                                collapsedDragOffsetY = 0f
+                            },
+                            onDragCancel = { collapsedDragOffsetY = 0f },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                collapsedDragOffsetY = clampCollapsedDragOffset(
+                                    collapsedDragOffsetY + dragAmount,
+                                    expandMaxOffsetPx
+                                )
+                            }
+                        )
+                    }
                     .semantics { contentDescription = showTrayDesc }
                     .testTag("show_tray_button")
                     .padding(horizontal = 24.dp, vertical = 7.dp),
@@ -416,10 +482,17 @@ fun PhysicalToolTray(
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        DrawerTopDragHandle(
+                            collapseThresholdPx = collapseThresholdPx,
+                            collapseMaxOffsetPx = collapseMaxOffsetPx,
+                            getDragOffsetY = { dragOffsetY },
+                            onDragOffsetChange = { dragOffsetY = it },
+                            onCollapseTray = collapseTray
+                        )
                         AnimatedContent(
                             targetState = toolState.showColorMixer,
                             transitionSpec = {
@@ -874,17 +947,30 @@ fun PhysicalToolTray(
                         shrinkTowards = Alignment.Bottom
                     )
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                            .padding(top = 2.dp, bottom = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        DrawerTopDragHandle(
+                            collapseThresholdPx = collapseThresholdPx,
+                            collapseMaxOffsetPx = collapseMaxOffsetPx,
+                            getDragOffsetY = { dragOffsetY },
+                            onDragOffsetChange = { dragOffsetY = it },
+                            onCollapseTray = collapseTray
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.Image,
                             label = "导入照片",
@@ -970,6 +1056,7 @@ fun PhysicalToolTray(
                                 showClearCanvasConfirmDialog = true
                             }
                         )
+                        }
                     }
                 }
 
@@ -991,9 +1078,16 @@ fun PhysicalToolTray(
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
-                            .padding(vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(top = 2.dp, bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        DrawerTopDragHandle(
+                            collapseThresholdPx = collapseThresholdPx,
+                            collapseMaxOffsetPx = collapseMaxOffsetPx,
+                            getDragOffsetY = { dragOffsetY },
+                            onDragOffsetChange = { dragOffsetY = it },
+                            onCollapseTray = collapseTray
+                        )
                         // Optional Rainbow Page Tint & Cold-Press Grain Sub-Row toggled by Blue `+` Card
                         AnimatedVisibility(visible = showTintSubRow) {
                             Row(
@@ -1130,22 +1224,25 @@ fun PhysicalToolTray(
                                 colors = listOf(TrayDarkTop, TrayDarkBottom)
                             )
                         )
-                        .pointerInput(Unit) {
+                        .pointerInput(collapseThresholdPx, collapseMaxOffsetPx) {
                             detectVerticalDragGestures(
                                 onDragEnd = {
-                                    if (dragOffsetY > 42f) {
-                                        if (toolState.showColorMixer) onCloseColorMixer()
-                                        openDrawer = TrayDrawer.NONE
-                                        onSetTrayExpanded(false)
+                                    if (shouldCollapseTrayOnDownwardDrag(dragOffsetY, collapseThresholdPx)) {
+                                        collapseTray()
                                     }
                                     dragOffsetY = 0f
                                 },
                                 onDragCancel = { dragOffsetY = 0f },
-                                onVerticalDrag = { _, dragAmount ->
-                                    dragOffsetY = (dragOffsetY + dragAmount).coerceIn(0f, 110f)
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    dragOffsetY = clampExpandedDragOffset(
+                                        dragOffsetY + dragAmount,
+                                        collapseMaxOffsetPx
+                                    )
                                 }
                             )
                         }
+                        .testTag("physical_tool_tray_bar")
                         .navigationBarsPadding(),
                     contentAlignment = Alignment.BottomCenter
                 ) {
@@ -1595,6 +1692,56 @@ fun PhysicalToolTray(
                     modifier = Modifier.testTag("cancel_clear_canvas_button")
                 ) { Text("取消") }
             }
+        )
+    }
+}
+
+@Composable
+private fun DrawerTopDragHandle(
+    collapseThresholdPx: Float,
+    collapseMaxOffsetPx: Float,
+    getDragOffsetY: () -> Float,
+    onDragOffsetChange: (Float) -> Unit,
+    onCollapseTray: () -> Unit
+) {
+    val latestGetDragOffsetY by rememberUpdatedState(getDragOffsetY)
+    val latestOnDragOffsetChange by rememberUpdatedState(onDragOffsetChange)
+    val latestOnCollapseTray by rememberUpdatedState(onCollapseTray)
+    val hideTrayDesc = stringResource(R.string.action_hide_tray)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(18.dp)
+            .pointerInput(collapseThresholdPx, collapseMaxOffsetPx) {
+                detectVerticalDragGestures(
+                    onDragEnd = {
+                        if (shouldCollapseTrayOnDownwardDrag(latestGetDragOffsetY(), collapseThresholdPx)) {
+                            latestOnCollapseTray()
+                        }
+                        latestOnDragOffsetChange(0f)
+                    },
+                    onDragCancel = { latestOnDragOffsetChange(0f) },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        latestOnDragOffsetChange(
+                            clampExpandedDragOffset(
+                                latestGetDragOffsetY() + dragAmount,
+                                collapseMaxOffsetPx
+                            )
+                        )
+                    }
+                )
+            }
+            .semantics { contentDescription = hideTrayDesc }
+            .testTag("drawer_top_drag_handle"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .width(34.dp)
+                .height(3.5.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.28f))
         )
     }
 }
