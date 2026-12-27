@@ -49,11 +49,13 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoNotTouch
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -153,6 +155,7 @@ fun PhysicalToolTray(
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }
     var showPaletteGroups by remember { mutableStateOf(false) }
     var showTintSubRow by remember { mutableStateOf(false) }
+    var showClearCanvasConfirmDialog by remember { mutableStateOf(false) }
     var whisperLabel by remember { mutableStateOf<String?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val animatedDragOffsetY by animateFloatAsState(
@@ -525,6 +528,14 @@ fun PhysicalToolTray(
                             testTag = "drawer_next_page",
                             onClick = { onFlipPage(1) }
                         )
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .width(1.dp)
+                                .height(28.dp)
+                                .background(Color.White.copy(alpha = 0.22f))
+                                .testTag("drawer_clear_canvas_divider")
+                        )
                         DarkDrawerActionCard(
                             icon = Icons.Rounded.DeleteOutline,
                             label = "清空画页",
@@ -532,7 +543,7 @@ fun PhysicalToolTray(
                             testTag = "drawer_clear_canvas",
                             onClick = {
                                 openDrawer = TrayDrawer.NONE
-                                onClearCanvas()
+                                showClearCanvasConfirmDialog = true
                             }
                         )
                     }
@@ -1013,6 +1024,30 @@ fun PhysicalToolTray(
                 }
             }
         }
+    }
+
+    if (showClearCanvasConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearCanvasConfirmDialog = false },
+            modifier = Modifier.testTag("confirm_clear_canvas_dialog"),
+            title = { Text("清空当前画页") },
+            text = { Text("确定要清空当前画页的所有笔触、照片与文字便签吗？清空后可通过提示条或双指轻点撤销。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearCanvasConfirmDialog = false
+                        onClearCanvas()
+                    },
+                    modifier = Modifier.testTag("confirm_clear_canvas_button")
+                ) { Text("清空", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearCanvasConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_clear_canvas_button")
+                ) { Text("取消") }
+            }
+        )
     }
 }
 

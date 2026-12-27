@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.DeletedPagesSnapshot
 import com.example.data.local.InkPaperDatabase
 import com.example.data.local.InkPaperRepository
 import com.example.data.local.JournalEntity
@@ -68,6 +69,12 @@ data class ExportResultEvent(
     val file: File,
     val mimeType: String,
     val label: String
+)
+
+data class SnackbarEvent(
+    val message: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -148,8 +155,10 @@ class InkPaperViewModel internal constructor(
     private val _toolState = MutableStateFlow(CanvasToolState())
     val toolState: StateFlow<CanvasToolState> = _toolState.asStateFlow()
 
-    private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val snackbarMessage = _snackbarMessage.asSharedFlow()
+    private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
+    val snackbarEvent = _snackbarEvent.asSharedFlow()
+
+    private var lastDeletedPagesSnapshot: DeletedPagesSnapshot? = null
 
     private val _exportEvent = MutableSharedFlow<ExportResultEvent>(extraBufferCapacity = 4)
     val exportEvent = _exportEvent.asSharedFlow()
@@ -183,6 +192,20 @@ class InkPaperViewModel internal constructor(
                 repository.ensureSeededAndPurgeTrash()
             }
         }
+    }
+
+    private fun showSnackbar(
+        message: String,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null
+    ) {
+        _snackbarEvent.tryEmit(
+            SnackbarEvent(
+                message = message,
+                actionLabel = actionLabel,
+                onAction = onAction
+            )
+        )
     }
 
     private fun enqueuePageSave(pageId: String, content: PageContent) {
@@ -264,7 +287,7 @@ class InkPaperViewModel internal constructor(
             viewModelScope.launch {
                 val created = repository.createPage(current.journalId)
                 openPageCanvas(current.journalId, created.id)
-                _snackbarMessage.tryEmit("已新建第 ${created.pageIndex + 1} 页")
+                showSnackbar("已新建第 ${created.pageIndex + 1} 页")
             }
         }
     }
@@ -281,7 +304,7 @@ class InkPaperViewModel internal constructor(
     ) {
         viewModelScope.launch {
             val created = repository.createJournal(title, coverType, coverValue, template)
-            _snackbarMessage.tryEmit("已创建笔记本《${created.title}》")
+            showSnackbar("已创建笔记本《${created.title}》")
             openJournalPages(created.id)
         }
     }
@@ -294,7 +317,7 @@ class InkPaperViewModel internal constructor(
     ) {
         viewModelScope.launch {
             repository.updateJournalMeta(journal, newTitle, newCoverType, newCoverValue)
-            _snackbarMessage.tryEmit("已更新《$newTitle》")
+            showSnackbar("已更新《$newTitle》")
         }
     }
 
@@ -313,21 +336,21 @@ class InkPaperViewModel internal constructor(
     fun moveJournalToTrash(journal: JournalEntity) {
         viewModelScope.launch {
             repository.softDeleteJournal(journal.id)
-            _snackbarMessage.tryEmit("《${journal.title}》已移入回收站（保留 30 天）")
+            showSnackbar("《${journal.title}》已移入回收站（保留 30 天）")
         }
     }
 
     fun restoreJournalFromTrash(journal: JournalEntity) {
         viewModelScope.launch {
             repository.restoreJournal(journal.id)
-            _snackbarMessage.tryEmit("已恢复《${journal.title}》")
+            showSnackbar("已恢复《${journal.title}》")
         }
     }
 
     fun permanentlyDeleteJournal(journal: JournalEntity) {
         viewModelScope.launch {
             repository.permanentlyDeleteJournal(journal.id)
-            _snackbarMessage.tryEmit("已彻底删除《${journal.title}》")
+            showSnackbar("已彻底删除《${journal.title}》")
         }
     }
 
@@ -337,7 +360,7 @@ class InkPaperViewModel internal constructor(
             if (res != null) {
                 onImported(res.first)
             } else {
-                _snackbarMessage.tryEmit("封面图片导入失败")
+                showSnackbar("封面图片导入失败")
             }
         }
     }
@@ -345,7 +368,7 @@ class InkPaperViewModel internal constructor(
     fun duplicateJournal(journal: JournalEntity) {
         viewModelScope.launch {
             val copy = repository.duplicateJournal(journal)
-            _snackbarMessage.tryEmit("已复制笔记本《${copy.title}》")
+            showSnackbar("已复制笔记本《${copy.title}》")
         }
     }
 
@@ -368,7 +391,7 @@ class InkPaperViewModel internal constructor(
             if (openImmediately) {
                 openPageCanvas(journalId, created.id)
             } else {
-                _snackbarMessage.tryEmit("已新建画页")
+                showSnackbar("已新建画页")
             }
         }
     }
@@ -377,7 +400,7 @@ class InkPaperViewModel internal constructor(
         viewModelScope.launch {
             val imported = repository.importPickedImage(uri, "collage")
             if (imported == null) {
-                _snackbarMessage.tryEmit("照片导入失败")
+                showSnackbar("照片导入失败")
                 return@launch
             }
             val (path, aspect) = imported
@@ -396,7 +419,7 @@ class InkPaperViewModel internal constructor(
             if (openImmediately) {
                 openPageCanvas(journalId, created.id)
             } else {
-                _snackbarMessage.tryEmit("已新建照片拼贴画页")
+                showSnackbar("已新建照片拼贴画页")
             }
         }
     }
@@ -427,7 +450,7 @@ class InkPaperViewModel internal constructor(
             if (openImmediately) {
                 openPageCanvas(journalId, created.id)
             } else {
-                _snackbarMessage.tryEmit("已新建文字便签画页")
+                showSnackbar("已新建文字便签画页")
             }
         }
     }
@@ -435,7 +458,7 @@ class InkPaperViewModel internal constructor(
     fun duplicatePage(page: PageEntity) {
         viewModelScope.launch {
             repository.duplicatePage(page)
-            _snackbarMessage.tryEmit("已复制画页")
+            showSnackbar("已复制画页")
         }
     }
 
@@ -443,22 +466,48 @@ class InkPaperViewModel internal constructor(
         if (pages.isEmpty()) return
         viewModelScope.launch {
             pages.forEach { repository.duplicatePage(it) }
-            _snackbarMessage.tryEmit("已复制 ${pages.size} 张画页")
+            showSnackbar("已复制 ${pages.size} 张画页")
         }
     }
 
     fun deletePage(page: PageEntity) {
         viewModelScope.launch {
-            repository.deletePage(page)
-            _snackbarMessage.tryEmit("已删除画页")
+            val snapshot = repository.deletePagesWithSnapshot(listOf(page))
+            if (snapshot.deletedPages.isEmpty()) return@launch
+            lastDeletedPagesSnapshot = snapshot
+            showSnackbar(
+                message = "已删除画页",
+                actionLabel = "撤销",
+                onAction = { restoreLastDeletedPages(snapshot) }
+            )
         }
     }
 
     fun deletePages(pages: List<PageEntity>) {
         if (pages.isEmpty()) return
+        if (pages.size == 1) {
+            deletePage(pages.first())
+            return
+        }
         viewModelScope.launch {
-            pages.forEach { repository.deletePage(it) }
-            _snackbarMessage.tryEmit("已删除 ${pages.size} 张画页")
+            val snapshot = repository.deletePagesWithSnapshot(pages)
+            if (snapshot.deletedPages.isEmpty()) return@launch
+            lastDeletedPagesSnapshot = snapshot
+            showSnackbar(
+                message = "已删除 ${snapshot.deletedPages.size} 张画页",
+                actionLabel = "撤销",
+                onAction = { restoreLastDeletedPages(snapshot) }
+            )
+        }
+    }
+
+    private fun restoreLastDeletedPages(snapshot: DeletedPagesSnapshot) {
+        if (lastDeletedPagesSnapshot !== snapshot) return
+        lastDeletedPagesSnapshot = null
+        viewModelScope.launch {
+            repository.restoreDeletedPages(snapshot)
+            val count = snapshot.deletedPages.size
+            showSnackbar(if (count == 1) "已恢复画页" else "已恢复 $count 张画页")
         }
     }
 
@@ -493,7 +542,7 @@ class InkPaperViewModel internal constructor(
     fun movePageToJournal(page: PageEntity, targetJournal: JournalEntity) {
         viewModelScope.launch {
             repository.movePageToJournal(page, targetJournal.id)
-            _snackbarMessage.tryEmit("已移动至《${targetJournal.title}》")
+            showSnackbar("已移动至《${targetJournal.title}》")
         }
     }
 
@@ -501,7 +550,7 @@ class InkPaperViewModel internal constructor(
         if (pages.isEmpty()) return
         viewModelScope.launch {
             pages.forEach { repository.movePageToJournal(it, targetJournal.id) }
-            _snackbarMessage.tryEmit("已将 ${pages.size} 张画页移动至《${targetJournal.title}》")
+            showSnackbar("已将 ${pages.size} 张画页移动至《${targetJournal.title}》")
         }
     }
 
@@ -509,7 +558,7 @@ class InkPaperViewModel internal constructor(
         val journalId = if (applyToWholeJournal) _activeJournalId.value else null
         viewModelScope.launch {
             repository.setPageTemplate(pageId, template, journalId)
-            _snackbarMessage.tryEmit(
+            showSnackbar(
                 if (applyToWholeJournal) "已为整本应用「${template.label}」"
                 else "已切换为「${template.label}」"
             )
@@ -602,7 +651,7 @@ class InkPaperViewModel internal constructor(
             }
         if (commitContentMutation(current.copy(strokes = current.strokes + copies))) {
             _toolState.update { it.copy(selectedLassoStrokeIds = copies.map { c -> c.id }.toSet()) }
-            _snackbarMessage.tryEmit("已复制所选笔迹")
+            showSnackbar("已复制所选笔迹")
         }
     }
 
@@ -653,7 +702,11 @@ class InkPaperViewModel internal constructor(
         val current = _livePageContent.value
         if (current.strokes.isEmpty() && current.photos.isEmpty() && current.notes.isEmpty()) return
         if (commitContentMutation(PageContent())) {
-            _snackbarMessage.tryEmit("已清空画布（双指轻点可撤回）")
+            showSnackbar(
+                message = "已清空画布",
+                actionLabel = "撤销",
+                onAction = { undo() }
+            )
         }
     }
 
@@ -686,10 +739,10 @@ class InkPaperViewModel internal constructor(
                 )
                 val current = _livePageContent.value
                 if (commitContentMutation(current.copy(photos = current.photos + item))) {
-                    _snackbarMessage.tryEmit("已添加拼贴照片，可双指缩放或拖动")
+                    showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                 }
             } else {
-                _snackbarMessage.tryEmit("图片导入失败")
+                showSnackbar("图片导入失败")
             }
         }
     }
@@ -839,12 +892,12 @@ class InkPaperViewModel internal constructor(
 
     fun addFavoriteColor(argb: Long) = viewModelScope.launch {
         preferencesRepository.addFavoriteColor(argb)
-        _snackbarMessage.tryEmit("已收藏到「自定义色卡」")
+        showSnackbar("已收藏到「自定义色卡」")
     }
 
     fun saveWebDavConfig(url: String, user: String, pass: String) = viewModelScope.launch {
         preferencesRepository.saveWebDavConfig(url, user, pass)
-        _snackbarMessage.tryEmit("已保存 WebDAV 配置")
+        showSnackbar("已保存 WebDAV 配置")
     }
 
     // endregion
@@ -891,7 +944,7 @@ class InkPaperViewModel internal constructor(
                     )
                 )
             }.onFailure {
-                _snackbarMessage.tryEmit("导出失败：${it.message}")
+                showSnackbar("导出失败：${it.message}")
             }
         }
     }
@@ -918,7 +971,7 @@ class InkPaperViewModel internal constructor(
                     )
                 )
             }.onFailure {
-                _snackbarMessage.tryEmit("PDF 导出失败：${it.message}")
+                showSnackbar("PDF 导出失败：${it.message}")
             }
         }
     }
@@ -929,9 +982,9 @@ class InkPaperViewModel internal constructor(
             val res = repository.exportBackupToStream(outputStream)
             _isBusy.value = false
             res.onSuccess { count ->
-                _snackbarMessage.tryEmit("已导出 .inkpaper 整库备份（共 $count 本笔记本）")
+                showSnackbar("已导出 .inkpaper 整库备份（共 $count 本笔记本）")
             }.onFailure {
-                _snackbarMessage.tryEmit("备份导出失败：${it.message}")
+                showSnackbar("备份导出失败：${it.message}")
             }
         }
     }
@@ -942,9 +995,9 @@ class InkPaperViewModel internal constructor(
             val res = repository.importBackupFromStream(inputStream)
             _isBusy.value = false
             res.onSuccess { count ->
-                _snackbarMessage.tryEmit("已恢复 .inkpaper 备份（共 $count 本笔记本）")
+                showSnackbar("已恢复 .inkpaper 备份（共 $count 本笔记本）")
             }.onFailure {
-                _snackbarMessage.tryEmit("备份导入失败：${it.message}")
+                showSnackbar("备份导入失败：${it.message}")
             }
         }
     }
@@ -955,8 +1008,8 @@ class InkPaperViewModel internal constructor(
             preferencesRepository.saveWebDavConfig(url, user, pass)
             val res = repository.uploadBackupToWebDav(url, user, pass)
             _isBusy.value = false
-            res.onSuccess { msg -> _snackbarMessage.tryEmit(msg) }
-                .onFailure { err -> _snackbarMessage.tryEmit(err.message ?: "WebDAV 上传失败") }
+            res.onSuccess { msg -> showSnackbar(msg) }
+                .onFailure { err -> showSnackbar(err.message ?: "WebDAV 上传失败") }
         }
     }
 
@@ -966,8 +1019,8 @@ class InkPaperViewModel internal constructor(
             preferencesRepository.saveWebDavConfig(url, user, pass)
             val res = repository.downloadBackupFromWebDav(url, user, pass)
             _isBusy.value = false
-            res.onSuccess { count -> _snackbarMessage.tryEmit("已从 WebDAV 恢复 $count 本笔记本") }
-                .onFailure { err -> _snackbarMessage.tryEmit(err.message ?: "WebDAV 下载失败") }
+            res.onSuccess { count -> showSnackbar("已从 WebDAV 恢复 $count 本笔记本") }
+                .onFailure { err -> showSnackbar(err.message ?: "WebDAV 下载失败") }
         }
     }
 
