@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -106,6 +107,7 @@ private enum class TrayDrawer {
 
 private val TrayDarkTop = Color(0xFF26262B)
 private val TrayDarkBottom = Color(0xFF19191D)
+private val TrayEdgeFadeColor = Color(0xFF202024)
 private val DrawerDarkSurface = Color(0xF8242429)
 private val DrawerHairline = Color(0xFF3E3E46)
 private val TemplateActiveGreen = Color(0xFF34C759)
@@ -762,260 +764,312 @@ fun PhysicalToolTray(
                             )
                     )
 
+                    val toolScrollState = rememberScrollState()
                     Row(
                         modifier = Modifier
                             .widthIn(max = 840.dp)
                             .fillMaxWidth()
                             .height(86.dp)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 10.dp),
+                            .padding(start = 6.dp, end = 4.dp),
                         verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)
+                        horizontalArrangement = Arrangement.Center
                     ) {
-                        // 1. ERASER (far left, matching video 00:29–00:42)
-                        PaperInstrumentItem(
-                            tool = BrushTool.ERASER,
-                            isSelected = toolState.activeTool == BrushTool.ERASER,
-                            inkColor = if (toolState.eraserSoftness == EraserSoftness.SOFT) Color(0xFFE7B6AE) else Color(0xFFD68D84),
-                            testTag = "tool_eraser_smudge",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                if (toolState.activeTool == BrushTool.ERASER) {
-                                    onToggleEraserSoftness()
-                                } else {
-                                    onSelectTool(BrushTool.ERASER)
-                                }
-                            }
-                        )
-
-                        // 2. FOUNTAIN PEN
-                        PaperInstrumentItem(
-                            tool = BrushTool.FOUNTAIN_PEN,
-                            isSelected = toolState.activeTool == BrushTool.FOUNTAIN_PEN,
-                            inkColor = activeColor,
-                            testTag = "tool_fountain_pen",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.FOUNTAIN_PEN)
-                            }
-                        )
-
-                        // 3. PENCIL
-                        PaperInstrumentItem(
-                            tool = BrushTool.PENCIL,
-                            isSelected = toolState.activeTool == BrushTool.PENCIL,
-                            inkColor = activeColor,
-                            testTag = "tool_pencil",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.PENCIL)
-                            }
-                        )
-
-                        // 4. MARKER
-                        PaperInstrumentItem(
-                            tool = BrushTool.MARKER,
-                            isSelected = toolState.activeTool == BrushTool.MARKER,
-                            inkColor = activeColor,
-                            testTag = "tool_marker",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.MARKER)
-                            }
-                        )
-
-                        // 5. WATERCOLOR BRUSH
-                        PaperInstrumentItem(
-                            tool = BrushTool.WATERCOLOR,
-                            isSelected = toolState.activeTool == BrushTool.WATERCOLOR,
-                            inkColor = activeColor,
-                            testTag = "tool_watercolor",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.WATERCOLOR)
-                            }
-                        )
-
-                        // 6. FILL ROLLER
-                        PaperInstrumentItem(
-                            tool = BrushTool.FILL,
-                            isSelected = toolState.activeTool == BrushTool.FILL,
-                            inkColor = activeColor,
-                            testTag = "tool_fill_cut",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.FILL)
-                            }
-                        )
-
-                        // 7. ICONIC BRIGHT WHITE DOUBLE-LOOP SCISSORS (✂) — centerpiece landmark of video 00:29–00:42!
-                        PaperInstrumentItem(
-                            tool = BrushTool.CUT_LASSO,
-                            isSelected = toolState.activeTool == BrushTool.CUT_LASSO,
-                            inkColor = activeColor,
-                            testTag = "tool_cut_scissors",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.CUT_LASSO)
-                            }
-                        )
-
-                        // 8. SMUDGE BLENDING STUMP
-                        PaperInstrumentItem(
-                            tool = BrushTool.SMUDGE,
-                            isSelected = toolState.activeTool == BrushTool.SMUDGE,
-                            inkColor = activeColor,
-                            testTag = "tool_smudge",
-                            onClick = {
-                                openDrawer = TrayDrawer.NONE
-                                onSelectTool(BrushTool.SMUDGE)
-                            }
-                        )
-
-                        // Subtle vertical studio divider separating drawing instruments from Color/Photo/Template cluster
+                        // Left scrollable brush zone (fills remaining width on narrow phones, hugs content on wide tablets)
                         Box(
                             modifier = Modifier
-                                .padding(bottom = 17.dp, start = 4.dp, end = 4.dp)
-                                .width(1.dp)
-                                .height(36.dp)
-                                .background(Color.White.copy(alpha = 0.12f))
-                        )
-
-                        // 9. CIRCULAR BEVELED COLOR WELL (right group — toggles Color Swatch Drawer!)
-                        val colorWellScale by animateFloatAsState(
-                            targetValue = if (openDrawer == TrayDrawer.COLOR) 1.08f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
-                            label = "colorWellScale"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .padding(bottom = 15.dp)
-                                .minimumInteractiveComponentSize()
-                                .graphicsLayer {
-                                    scaleX = colorWellScale
-                                    scaleY = colorWellScale
-                                }
-                                .size(40.dp)
-                                .shadow(if (openDrawer == TrayDrawer.COLOR) 8.dp else 4.dp, CircleShape)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.linearGradient(
-                                        colors = listOf(Color(0xFF4B4B54), Color(0xFF1A1A1E))
-                                    )
-                                )
-                                .padding(2.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.linearGradient(
-                                        colors = listOf(Color(0xFFFFFFFF), Color(0xFFD5D7DE))
-                                    )
-                                )
-                                .padding(2.5.dp)
-                                .clip(CircleShape)
-                                .background(activeColor)
-                                .then(
-                                    if (openDrawer == TrayDrawer.COLOR) {
-                                        Modifier.border(2.dp, TemplatePlusBlue, CircleShape)
-                                    } else Modifier
-                                )
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    openDrawer = if (openDrawer == TrayDrawer.COLOR) TrayDrawer.NONE else TrayDrawer.COLOR
-                                }
-                                .testTag("color_mixer_button")
-                                .semantics { contentDescription = "展开调色卡与混色碗" }
+                                .weight(1f, fill = false)
+                                .fillMaxHeight()
                         ) {
-                            // Subtle ceramic gloss sheen inside the color well
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = listOf(Color.White.copy(alpha = 0.30f), Color.Transparent),
-                                        center = Offset(size.width * 0.32f, size.height * 0.28f),
-                                        radius = size.minDimension * 0.55f
-                                    )
-                                )
-                            }
-                        }
-
-                        // 10. PHOTO THUMBNAIL CARD BUTTON (toggles Photo & Canvas Studio Drawer!)
-                        val photoBtnScale by animateFloatAsState(
-                            targetValue = if (openDrawer == TrayDrawer.PHOTO) 1.07f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
-                            label = "photoBtnScale"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .padding(bottom = 18.dp)
-                                .minimumInteractiveComponentSize()
-                                .graphicsLayer {
-                                    scaleX = photoBtnScale
-                                    scaleY = photoBtnScale
-                                }
-                                .width(38.dp)
-                                .height(32.dp)
-                                .shadow(if (openDrawer == TrayDrawer.PHOTO) 6.dp else 2.dp, RoundedCornerShape(7.dp))
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(
-                                    if (isPhotoEditMode) {
-                                        Brush.verticalGradient(listOf(Color(0xFF34C759), Color(0xFF249A43)))
-                                    } else if (openDrawer == TrayDrawer.PHOTO) {
-                                        Brush.verticalGradient(listOf(Color(0xFF3A8CF5), Color(0xFF256FD6)))
-                                    } else {
-                                        Brush.verticalGradient(listOf(Color(0xFF45454F), Color(0xFF32323A)))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .horizontalScroll(toolScrollState)
+                                    .padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)
+                            ) {
+                                // 1. ERASER (far left, matching video 00:29–00:42)
+                                PaperInstrumentItem(
+                                    tool = BrushTool.ERASER,
+                                    isSelected = toolState.activeTool == BrushTool.ERASER,
+                                    inkColor = if (toolState.eraserSoftness == EraserSoftness.SOFT) Color(0xFFE7B6AE) else Color(0xFFD68D84),
+                                    testTag = "tool_eraser_smudge",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        if (toolState.activeTool == BrushTool.ERASER) {
+                                            onToggleEraserSoftness()
+                                        } else {
+                                            onSelectTool(BrushTool.ERASER)
+                                        }
                                     }
                                 )
-                                .border(
-                                    width = if (openDrawer == TrayDrawer.PHOTO || isPhotoEditMode) 1.5.dp else 1.dp,
-                                    color = if (openDrawer == TrayDrawer.PHOTO || isPhotoEditMode) Color.White else Color.White.copy(alpha = 0.24f),
-                                    shape = RoundedCornerShape(7.dp)
+
+                                // 2. FOUNTAIN PEN
+                                PaperInstrumentItem(
+                                    tool = BrushTool.FOUNTAIN_PEN,
+                                    isSelected = toolState.activeTool == BrushTool.FOUNTAIN_PEN,
+                                    inkColor = activeColor,
+                                    testTag = "tool_fountain_pen",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.FOUNTAIN_PEN)
+                                    }
                                 )
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    openDrawer = if (openDrawer == TrayDrawer.PHOTO) TrayDrawer.NONE else TrayDrawer.PHOTO
-                                }
-                                .testTag("canvas_add_photo_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Image,
-                                contentDescription = "导入照片与画布工具",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
+
+                                // 3. PENCIL
+                                PaperInstrumentItem(
+                                    tool = BrushTool.PENCIL,
+                                    isSelected = toolState.activeTool == BrushTool.PENCIL,
+                                    inkColor = activeColor,
+                                    testTag = "tool_pencil",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.PENCIL)
+                                    }
+                                )
+
+                                // 4. MARKER
+                                PaperInstrumentItem(
+                                    tool = BrushTool.MARKER,
+                                    isSelected = toolState.activeTool == BrushTool.MARKER,
+                                    inkColor = activeColor,
+                                    testTag = "tool_marker",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.MARKER)
+                                    }
+                                )
+
+                                // 5. WATERCOLOR BRUSH
+                                PaperInstrumentItem(
+                                    tool = BrushTool.WATERCOLOR,
+                                    isSelected = toolState.activeTool == BrushTool.WATERCOLOR,
+                                    inkColor = activeColor,
+                                    testTag = "tool_watercolor",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.WATERCOLOR)
+                                    }
+                                )
+
+                                // 6. FILL ROLLER
+                                PaperInstrumentItem(
+                                    tool = BrushTool.FILL,
+                                    isSelected = toolState.activeTool == BrushTool.FILL,
+                                    inkColor = activeColor,
+                                    testTag = "tool_fill_cut",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.FILL)
+                                    }
+                                )
+
+                                // 7. ICONIC BRIGHT WHITE DOUBLE-LOOP SCISSORS (✂) — centerpiece landmark of video 00:29–00:42!
+                                PaperInstrumentItem(
+                                    tool = BrushTool.CUT_LASSO,
+                                    isSelected = toolState.activeTool == BrushTool.CUT_LASSO,
+                                    inkColor = activeColor,
+                                    testTag = "tool_cut_scissors",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.CUT_LASSO)
+                                    }
+                                )
+
+                                // 8. SMUDGE BLENDING STUMP
+                                PaperInstrumentItem(
+                                    tool = BrushTool.SMUDGE,
+                                    isSelected = toolState.activeTool == BrushTool.SMUDGE,
+                                    inkColor = activeColor,
+                                    testTag = "tool_smudge",
+                                    onClick = {
+                                        openDrawer = TrayDrawer.NONE
+                                        onSelectTool(BrushTool.SMUDGE)
+                                    }
+                                )
+                            }
+
+                            // Dynamic edge fade hints — only rendered when the brush strip actually overflows
+                            if (toolScrollState.canScrollBackward) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .fillMaxHeight()
+                                        .width(16.dp)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(TrayEdgeFadeColor, Color.Transparent)
+                                            )
+                                        )
+                                        .testTag("tool_tray_scroll_fade_start")
+                                )
+                            }
+                            if (toolScrollState.canScrollForward) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .fillMaxHeight()
+                                        .width(16.dp)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(Color.Transparent, TrayEdgeFadeColor)
+                                            )
+                                        )
+                                        .testTag("tool_tray_scroll_fade_end")
+                                )
+                            }
                         }
 
-                        // 11. PAPER TEMPLATE CARD BUTTON (toggles Paper Template Visual Drawer!)
-                        val templateBtnScale by animateFloatAsState(
-                            targetValue = if (openDrawer == TrayDrawer.TEMPLATE) 1.07f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
-                            label = "templateBtnScale"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .padding(bottom = 18.dp)
-                                .minimumInteractiveComponentSize()
-                                .graphicsLayer {
-                                    scaleX = templateBtnScale
-                                    scaleY = templateBtnScale
-                                }
-                                .width(36.dp)
-                                .height(32.dp)
-                                .shadow(if (openDrawer == TrayDrawer.TEMPLATE) 6.dp else 2.dp, RoundedCornerShape(7.dp))
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(Color(PaperRenderer.getPaperBaseColor(currentTemplate, pageBackgroundArgb)))
-                                .border(
-                                    width = if (openDrawer == TrayDrawer.TEMPLATE) 2.dp else 1.dp,
-                                    color = if (openDrawer == TrayDrawer.TEMPLATE) TemplateActiveGreen else Color.White.copy(alpha = 0.48f),
-                                    shape = RoundedCornerShape(7.dp)
-                                )
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    openDrawer = if (openDrawer == TrayDrawer.TEMPLATE) TrayDrawer.NONE else TrayDrawer.TEMPLATE
-                                }
-                                .testTag("canvas_template_drawer_button")
-                                .semantics { contentDescription = "展开纸张底纹与彩页抽屉" }
+                        // Right pinned utility cluster (Divider + Color Well + Photo + Paper Template)
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(0.dp)
                         ) {
-                            MiniTemplatePatternCanvas(template = currentTemplate, modifier = Modifier.fillMaxSize())
+                            // Subtle vertical studio divider separating drawing instruments from Color/Photo/Template cluster
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 17.dp, start = 2.dp, end = 2.dp)
+                                    .width(1.dp)
+                                    .height(36.dp)
+                                    .background(Color.White.copy(alpha = 0.12f))
+                            )
+
+                            // 9. CIRCULAR BEVELED COLOR WELL (right group — toggles Color Swatch Drawer!)
+                            val colorWellScale by animateFloatAsState(
+                                targetValue = if (openDrawer == TrayDrawer.COLOR) 1.08f else 1.0f,
+                                animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                label = "colorWellScale"
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 15.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .graphicsLayer {
+                                        scaleX = colorWellScale
+                                        scaleY = colorWellScale
+                                    }
+                                    .size(40.dp)
+                                    .shadow(if (openDrawer == TrayDrawer.COLOR) 8.dp else 4.dp, CircleShape)
+                                    .clip(CircleShape)
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0xFF4B4B54), Color(0xFF1A1A1E))
+                                        )
+                                    )
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0xFFFFFFFF), Color(0xFFD5D7DE))
+                                        )
+                                    )
+                                    .padding(2.5.dp)
+                                    .clip(CircleShape)
+                                    .background(activeColor)
+                                    .then(
+                                        if (openDrawer == TrayDrawer.COLOR) {
+                                            Modifier.border(2.dp, TemplatePlusBlue, CircleShape)
+                                        } else Modifier
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        openDrawer = if (openDrawer == TrayDrawer.COLOR) TrayDrawer.NONE else TrayDrawer.COLOR
+                                    }
+                                    .testTag("color_mixer_button")
+                                    .semantics { contentDescription = "展开调色卡与混色碗" }
+                            ) {
+                                // Subtle ceramic gloss sheen inside the color well
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    drawCircle(
+                                        brush = Brush.radialGradient(
+                                            colors = listOf(Color.White.copy(alpha = 0.30f), Color.Transparent),
+                                            center = Offset(size.width * 0.32f, size.height * 0.28f),
+                                            radius = size.minDimension * 0.55f
+                                        )
+                                    )
+                                }
+                            }
+
+                            // 10. PHOTO THUMBNAIL CARD BUTTON (toggles Photo & Canvas Studio Drawer!)
+                            val photoBtnScale by animateFloatAsState(
+                                targetValue = if (openDrawer == TrayDrawer.PHOTO) 1.07f else 1.0f,
+                                animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                                label = "photoBtnScale"
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 18.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .graphicsLayer {
+                                        scaleX = photoBtnScale
+                                        scaleY = photoBtnScale
+                                    }
+                                    .width(38.dp)
+                                    .height(32.dp)
+                                    .shadow(if (openDrawer == TrayDrawer.PHOTO) 6.dp else 2.dp, RoundedCornerShape(7.dp))
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(
+                                        if (isPhotoEditMode) {
+                                            Brush.verticalGradient(listOf(Color(0xFF34C759), Color(0xFF249A43)))
+                                        } else if (openDrawer == TrayDrawer.PHOTO) {
+                                            Brush.verticalGradient(listOf(Color(0xFF3A8CF5), Color(0xFF256FD6)))
+                                        } else {
+                                            Brush.verticalGradient(listOf(Color(0xFF45454F), Color(0xFF32323A)))
+                                        }
+                                    )
+                                    .border(
+                                        width = if (openDrawer == TrayDrawer.PHOTO || isPhotoEditMode) 1.5.dp else 1.dp,
+                                        color = if (openDrawer == TrayDrawer.PHOTO || isPhotoEditMode) Color.White else Color.White.copy(alpha = 0.24f),
+                                        shape = RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        openDrawer = if (openDrawer == TrayDrawer.PHOTO) TrayDrawer.NONE else TrayDrawer.PHOTO
+                                    }
+                                    .testTag("canvas_add_photo_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Image,
+                                    contentDescription = "导入照片与画布工具",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+
+                            // 11. PAPER TEMPLATE CARD BUTTON (toggles Paper Template Visual Drawer!)
+                            val templateBtnScale by animateFloatAsState(
+                                targetValue = if (openDrawer == TrayDrawer.TEMPLATE) 1.07f else 1.0f,
+                                animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                                label = "templateBtnScale"
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 18.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .graphicsLayer {
+                                        scaleX = templateBtnScale
+                                        scaleY = templateBtnScale
+                                    }
+                                    .width(36.dp)
+                                    .height(32.dp)
+                                    .shadow(if (openDrawer == TrayDrawer.TEMPLATE) 6.dp else 2.dp, RoundedCornerShape(7.dp))
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(Color(PaperRenderer.getPaperBaseColor(currentTemplate, pageBackgroundArgb)))
+                                    .border(
+                                        width = if (openDrawer == TrayDrawer.TEMPLATE) 2.dp else 1.dp,
+                                        color = if (openDrawer == TrayDrawer.TEMPLATE) TemplateActiveGreen else Color.White.copy(alpha = 0.48f),
+                                        shape = RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        openDrawer = if (openDrawer == TrayDrawer.TEMPLATE) TrayDrawer.NONE else TrayDrawer.TEMPLATE
+                                    }
+                                    .testTag("canvas_template_drawer_button")
+                                    .semantics { contentDescription = "展开纸张底纹与彩页抽屉" }
+                            ) {
+                                MiniTemplatePatternCanvas(template = currentTemplate, modifier = Modifier.fillMaxSize())
+                            }
                         }
                     }
 

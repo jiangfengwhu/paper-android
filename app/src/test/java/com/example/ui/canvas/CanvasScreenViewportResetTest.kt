@@ -138,7 +138,7 @@ class CanvasScreenViewportResetTest {
         assertEquals(-95f, getPrivateFloat(surfaceView, "offsetY"), 0.001f)
 
         // Activate eyedropper transient state
-        composeRule.onNodeWithTag("color_mixer_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("canvas_eyedropper_button").performClick()
         composeRule.onNodeWithText("吸管取色中 · 在画布任意位置滑动取色").assertIsDisplayed()
 
