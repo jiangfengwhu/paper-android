@@ -9,9 +9,12 @@ import com.example.data.model.PaperTemplate
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -63,6 +66,49 @@ data class BackupPageDto(
     val updatedAt: Long
 )
 
+enum class RestoreConflictStrategy {
+    KEEP_NEWER,
+    OVERWRITE_ALL
+}
+
+data class BackupRestoreSummary(
+    val journalCount: Int,
+    val pageCount: Int,
+    val conflictJournalCount: Int,
+    val conflictPageCount: Int,
+    val localNewerJournalCount: Int = 0,
+    val localNewerPageCount: Int = 0,
+    val exportedAt: Long = 0L
+) {
+    val totalConflictCount: Int
+        get() = conflictJournalCount + conflictPageCount
+}
+
+data class StagedBackupRestore(
+    val stagingDir: File,
+    val payload: InkPaperBackupPayload,
+    val stagedAssetsByRelPath: Map<String, File>,
+    val summary: BackupRestoreSummary,
+    val sourceLabel: String = "本地备份",
+    val remoteTargetUrl: String? = null,
+    val remoteSyncToken: String? = null
+)
+
+sealed class WebDavUploadOutcome {
+    data class Success(
+        val message: String,
+        val targetUrl: String,
+        val remoteSyncToken: String?,
+        val syncedAt: Long
+    ) : WebDavUploadOutcome()
+
+    data class RemoteConflict(
+        val targetUrl: String,
+        val localSyncToken: String,
+        val remoteSyncToken: String
+    ) : WebDavUploadOutcome()
+}
+
 data class DeletedPagesSnapshot(
     val journalId: String,
     val deletedPages: List<PageEntity>,
@@ -73,10 +119,30 @@ class InkPaperRepository(
     private val context: Context,
     private val dao: InkPaperDao,
     val preferences: PreferencesRepository,
-    private val database: InkPaperDatabase? = null
+    private val database: InkPaperDatabase? = null,
+    private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
+        internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
+        private const val RESTORE_STAGE_PREFIX = "inkpaper_restore_stage_"
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+
+        internal fun sanitizeSensitiveText(raw: String?, secret: String = ""): String {
+            if (raw.isNullOrBlank()) return ""
+            var sanitized = raw
+            if (secret.isNotEmpty()) {
+                sanitized = sanitized.replace(secret, "***")
+            }
+            sanitized = sanitized.replace(Regex("(?i)Authorization\\s*:\\s*[^\\r\\n]+"), "Authorization: [REDACTED]")
+            sanitized = sanitized.replace(Regex("(?i)Basic\\s+[A-Za-z0-9+/=]+"), "Basic [REDACTED]")
+            return sanitized
+        }
     }
 
     private suspend fun <T> inTransaction(block: suspend () -> T): T {
@@ -107,12 +173,6 @@ class InkPaperRepository(
 
     private val pageContentAdapter = moshi.adapter(PageContent::class.java)
     private val backupAdapter = moshi.adapter(InkPaperBackupPayload::class.java)
-
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
 
     val activeJournals: Flow<List<JournalEntity>> = dao.observeActiveJournals()
     val trashedJournals: Flow<List<JournalEntity>> = dao.observeTrashedJournals()
@@ -649,29 +709,48 @@ class InkPaperRepository(
     }
 
     /**
-     * Restores a `.inkpaper` ZIP backup archive into local Room DB & app storage.
+     * Phase 1 of safe restore: extracts the `.inkpaper` ZIP archive into an isolated directory under
+     * `cacheDir` with strict canonical-path traversal validation, parses `library.json`, and
+     * computes a conflict summary against local journals and pages without modifying DB or filesDir.
      */
-    suspend fun importBackupFromStream(inputStream: InputStream): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
+    suspend fun stageBackupForRestore(
+        inputStream: InputStream,
+        sourceLabel: String = "本地备份",
+        remoteTargetUrl: String? = null,
+        remoteSyncToken: String? = null
+    ): Result<StagedBackupRestore> = withContext(Dispatchers.IO) {
+        val stagingDir = File(context.cacheDir, "$RESTORE_STAGE_PREFIX${UUID.randomUUID()}")
+        try {
+            if (!stagingDir.mkdirs() && !stagingDir.isDirectory) {
+                error("无法创建备份暂存目录")
+            }
+            val canonicalStageRoot = stagingDir.canonicalFile
+            val stageRootPrefix = canonicalStageRoot.path + File.separator
+
             var jsonString: String? = null
-            val restoredFiles = mutableMapOf<String, String>()
+            val stagedAssetsByRelPath = linkedMapOf<String, File>()
 
             ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    coroutineContext.ensureActive()
                     val name = entry.name
                     when {
                         name == "library.json" -> {
                             jsonString = zis.readBytes().toString(Charsets.UTF_8)
                         }
                         name.startsWith("assets/") && !entry.isDirectory -> {
-                            val rel = name.removePrefix("assets/")
-                            if (!rel.contains("..")) {
-                                val outFile = File(context.filesDir, rel)
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
-                                restoredFiles[outFile.name] = outFile.absolutePath
+                            val rel = name.removePrefix("assets/").replace('\\', '/')
+                            if (rel.isBlank() || rel.startsWith("/") || rel.startsWith("\\")) {
+                                throw SecurityException("备份文件包含非法资源路径")
                             }
+                            val targetFile = File(canonicalStageRoot, rel).canonicalFile
+                            if (!targetFile.path.startsWith(stageRootPrefix)) {
+                                throw SecurityException("检测到路径遍历风险，已阻止解压")
+                            }
+                            targetFile.parentFile?.mkdirs()
+                            FileOutputStream(targetFile).use { fos -> zis.copyTo(fos) }
+                            stagedAssetsByRelPath[rel] = targetFile
                         }
                     }
                     zis.closeEntry()
@@ -679,105 +758,442 @@ class InkPaperRepository(
                 }
             }
 
+            coroutineContext.ensureActive()
             val raw = jsonString ?: error("备份文件损坏：未找到 library.json")
             val payload = backupAdapter.fromJson(raw) ?: error("备份数据解析失败")
 
-            val journals = payload.journals.map { dto ->
-                val resolvedCover = if (dto.coverType == "CUSTOM_PHOTO") {
-                    val fileName = File(dto.coverValue).name
-                    restoredFiles[fileName] ?: dto.coverValue
-                } else dto.coverValue
-                JournalEntity(
-                    id = dto.id,
-                    title = dto.title,
-                    coverType = dto.coverType,
-                    coverValue = resolvedCover,
-                    defaultTemplate = dto.defaultTemplate,
-                    sortOrder = dto.sortOrder,
-                    createdAt = dto.createdAt,
-                    updatedAt = dto.updatedAt,
-                    deletedAt = dto.deletedAt
-                )
-            }
-            val pages = payload.pages.map { dto ->
-                val parsed = parsePageContent(dto.contentJson)
-                val updatedPhotos = parsed.photos.map { photo ->
-                    val fName = File(photo.filePath).name
-                    photo.copy(filePath = restoredFiles[fName] ?: photo.filePath)
+            val localJournalsById = dao.getAllJournalsOnce().associateBy { it.id }
+            val localPagesById = dao.getAllPagesOnce().associateBy { it.id }
+
+            var conflictJournals = 0
+            var localNewerJournals = 0
+            payload.journals.forEach { dto ->
+                val local = localJournalsById[dto.id]
+                if (local != null) {
+                    conflictJournals++
+                    if (local.updatedAt > dto.updatedAt) {
+                        localNewerJournals++
+                    }
                 }
-                PageEntity(
-                    id = dto.id,
-                    journalId = dto.journalId,
-                    pageIndex = dto.pageIndex,
-                    title = dto.title,
-                    paperTemplate = dto.paperTemplate,
-                    paperGrainEnabled = dto.paperGrainEnabled,
-                    contentJson = serializePageContent(parsed.copy(photos = updatedPhotos)),
-                    updatedAt = dto.updatedAt
-                )
             }
 
-            dao.upsertJournals(journals)
-            dao.upsertPages(pages)
-            journals.size
+            var conflictPages = 0
+            var localNewerPages = 0
+            payload.pages.forEach { dto ->
+                val local = localPagesById[dto.id]
+                if (local != null) {
+                    conflictPages++
+                    if (local.updatedAt > dto.updatedAt) {
+                        localNewerPages++
+                    }
+                }
+            }
+
+            Result.success(
+                StagedBackupRestore(
+                    stagingDir = stagingDir,
+                    payload = payload,
+                    stagedAssetsByRelPath = stagedAssetsByRelPath,
+                    summary = BackupRestoreSummary(
+                        journalCount = payload.journals.size,
+                        pageCount = payload.pages.size,
+                        conflictJournalCount = conflictJournals,
+                        conflictPageCount = conflictPages,
+                        localNewerJournalCount = localNewerJournals,
+                        localNewerPageCount = localNewerPages,
+                        exportedAt = payload.exportedAt
+                    ),
+                    sourceLabel = sourceLabel,
+                    remoteTargetUrl = remoteTargetUrl,
+                    remoteSyncToken = remoteSyncToken
+                )
+            )
+        } catch (ce: CancellationException) {
+            stagingDir.deleteRecursively()
+            throw ce
+        } catch (t: Throwable) {
+            stagingDir.deleteRecursively()
+            Result.failure(t)
         }
     }
 
     /**
-     * Real WebDAV upload of `.inkpaper` backup package via OkHttp PUT (for Jianguoyun / NAS).
+     * Discards a staged restore and deletes its temporary directory without writing to DB or filesDir.
+     */
+    fun discardStagedBackup(staged: StagedBackupRestore) {
+        staged.stagingDir.deleteRecursively()
+    }
+
+    /**
+     * Phase 2 of safe restore: applies a previously staged backup inside a Room transaction using
+     * the chosen conflict strategy, migrates referenced asset files atomically after DB validation,
+     * and always cleans up the staging directory in `finally`.
+     */
+    suspend fun applyStagedBackup(
+        staged: StagedBackupRestore,
+        strategy: RestoreConflictStrategy = RestoreConflictStrategy.KEEP_NEWER
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            if (!staged.stagingDir.exists()) {
+                error("恢复暂存文件已失效，请重新选择备份")
+            }
+            val canonicalFilesRoot = context.filesDir.canonicalFile
+            val filesRootPrefix = canonicalFilesRoot.path + File.separator
+
+            val destByRelPath = linkedMapOf<String, File>()
+            val destPathByFileName = linkedMapOf<String, String>()
+            val relPathByFileName = linkedMapOf<String, String>()
+
+            staged.stagedAssetsByRelPath.forEach { (rel, stagedFile) ->
+                val normalizedRel = rel.replace('\\', '/')
+                if (normalizedRel.isBlank() || normalizedRel.startsWith("/")) {
+                    throw SecurityException("非法资源路径")
+                }
+                val destFile = File(canonicalFilesRoot, normalizedRel).canonicalFile
+                if (!destFile.path.startsWith(filesRootPrefix)) {
+                    throw SecurityException("检测到目标目录路径遍历风险")
+                }
+                destByRelPath[normalizedRel] = destFile
+                destPathByFileName[stagedFile.name] = destFile.absolutePath
+                relPathByFileName[stagedFile.name] = normalizedRel
+            }
+
+            val appliedCount = inTransaction {
+                val localJournalsById = dao.getAllJournalsOnce().associateBy { it.id }
+                val localPagesById = dao.getAllPagesOnce().associateBy { it.id }
+
+                val selectedJournalDtos = staged.payload.journals.filter { dto ->
+                    when (strategy) {
+                        RestoreConflictStrategy.OVERWRITE_ALL -> true
+                        RestoreConflictStrategy.KEEP_NEWER -> {
+                            val local = localJournalsById[dto.id]
+                            local == null || dto.updatedAt > local.updatedAt
+                        }
+                    }
+                }
+                val selectedPageDtos = staged.payload.pages.filter { dto ->
+                    when (strategy) {
+                        RestoreConflictStrategy.OVERWRITE_ALL -> true
+                        RestoreConflictStrategy.KEEP_NEWER -> {
+                            val local = localPagesById[dto.id]
+                            local == null || dto.updatedAt > local.updatedAt
+                        }
+                    }
+                }
+
+                val referencedRelPaths = linkedSetOf<String>()
+
+                val journalsToUpsert = selectedJournalDtos.map { dto ->
+                    val resolvedCover = if (dto.coverType == "CUSTOM_PHOTO") {
+                        val fileName = File(dto.coverValue).name
+                        relPathByFileName[fileName]?.let { referencedRelPaths.add(it) }
+                        destPathByFileName[fileName] ?: dto.coverValue
+                    } else {
+                        dto.coverValue
+                    }
+                    JournalEntity(
+                        id = dto.id,
+                        title = dto.title,
+                        coverType = dto.coverType,
+                        coverValue = resolvedCover,
+                        defaultTemplate = dto.defaultTemplate,
+                        sortOrder = dto.sortOrder,
+                        createdAt = dto.createdAt,
+                        updatedAt = dto.updatedAt,
+                        deletedAt = dto.deletedAt
+                    )
+                }
+
+                val pagesToUpsert = selectedPageDtos.map { dto ->
+                    val parsed = parsePageContent(dto.contentJson)
+                    val updatedPhotos = parsed.photos.map { photo ->
+                        val fName = File(photo.filePath).name
+                        relPathByFileName[fName]?.let { referencedRelPaths.add(it) }
+                        photo.copy(filePath = destPathByFileName[fName] ?: photo.filePath)
+                    }
+                    PageEntity(
+                        id = dto.id,
+                        journalId = dto.journalId,
+                        pageIndex = dto.pageIndex,
+                        title = dto.title,
+                        paperTemplate = dto.paperTemplate,
+                        paperGrainEnabled = dto.paperGrainEnabled,
+                        contentJson = serializePageContent(parsed.copy(photos = updatedPhotos)),
+                        updatedAt = dto.updatedAt
+                    )
+                }
+
+                if (journalsToUpsert.isNotEmpty()) {
+                    dao.upsertJournals(journalsToUpsert)
+                }
+                if (pagesToUpsert.isNotEmpty()) {
+                    dao.upsertPages(pagesToUpsert)
+                }
+
+                val relPathsToCopy = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
+                    staged.stagedAssetsByRelPath.keys
+                } else {
+                    referencedRelPaths
+                }
+
+                relPathsToCopy.forEach { rel ->
+                    val stagedFile = staged.stagedAssetsByRelPath[rel] ?: return@forEach
+                    val destFile = destByRelPath[rel] ?: return@forEach
+                    if (stagedFile.exists()) {
+                        destFile.parentFile?.mkdirs()
+                        stagedFile.copyTo(destFile, overwrite = true)
+                    }
+                }
+
+                journalsToUpsert.size
+            }
+
+            Result.success(appliedCount)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            staged.stagingDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * Convenience wrapper that stages and applies a `.inkpaper` ZIP backup archive transactionally.
+     * Defaults to OVERWRITE_ALL for direct legacy callers; interactive restore flows use
+     * [stageBackupForRestore] + [applyStagedBackup] with [RestoreConflictStrategy.KEEP_NEWER] default.
+     */
+    suspend fun importBackupFromStream(
+        inputStream: InputStream,
+        strategy: RestoreConflictStrategy = RestoreConflictStrategy.OVERWRITE_ALL
+    ): Result<Int> {
+        val stagedResult = stageBackupForRestore(inputStream)
+        val staged = stagedResult.getOrElse { return Result.failure(it) }
+        return applyStagedBackup(staged, strategy)
+    }
+
+    private fun resolveWebDavTargetUrl(url: String): String {
+        val cleanUrl = url.trim().trimEnd('/')
+        require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
+            "请输入有效的 WebDAV 地址（需包含 https://）"
+        }
+        return if (cleanUrl.endsWith(".inkpaper")) cleanUrl else "$cleanUrl/InkPaper_Backup.inkpaper"
+    }
+
+    private fun buildWebDavRequestBuilder(
+        targetUrl: String,
+        username: String,
+        password: String
+    ): Request.Builder {
+        val builder = Request.Builder().url(targetUrl)
+        if (username.isNotBlank()) {
+            builder.header("Authorization", Credentials.basic(username, password))
+        }
+        return builder
+    }
+
+    private fun extractRemoteSyncToken(etag: String?, lastModified: String?): String? {
+        return etag?.trim()?.takeIf { it.isNotEmpty() }
+            ?: lastModified?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Verifies WebDAV reachability and authentication without writing or overwriting remote data.
+     */
+    suspend fun testWebDavConnection(
+        url: String,
+        username: String,
+        password: String,
+        onCallCreated: (Call) -> Unit = {}
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val targetUrl = resolveWebDavTargetUrl(url)
+            val request = buildWebDavRequestBuilder(targetUrl, username, password).head().build()
+            val call = httpClient.newCall(request)
+            onCallCreated(call)
+            call.execute().use { response ->
+                when {
+                    response.isSuccessful || response.code == 404 -> Result.success(Unit)
+                    response.code == 401 || response.code == 403 -> {
+                        error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${response.code})")
+                    }
+                    else -> error("WebDAV 连接失败 (HTTP ${response.code})")
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(
+                IllegalStateException(
+                    sanitizeSensitiveText(t.message, password).ifBlank { "WebDAV 连接测试失败" }
+                )
+            )
+        }
+    }
+
+    /**
+     * Real WebDAV upload of `.inkpaper` backup package via OkHttp PUT (for Jianguoyun / NAS),
+     * guarded by a pre-upload `HEAD` ETag / Last-Modified check and guaranteed `finally` temp cleanup.
      */
     suspend fun uploadBackupToWebDav(
         url: String,
         username: String,
-        password: String
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanUrl = url.trim().trimEnd('/')
-            require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-                "请输入有效的 WebDAV 地址（需包含 https://）"
+        password: String,
+        forceOverwrite: Boolean = false,
+        onStageChanged: (String) -> Unit = {},
+        onCallCreated: (Call) -> Unit = {}
+    ): Result<WebDavUploadOutcome> = withContext(Dispatchers.IO) {
+        val tempFile = File(context.cacheDir, WEBDAV_UPLOAD_TEMP_FILE_NAME)
+        try {
+            val targetUrl = resolveWebDavTargetUrl(url)
+
+            if (!forceOverwrite) {
+                onStageChanged("正在检查远端状态")
+                val headReq = buildWebDavRequestBuilder(targetUrl, username, password).head().build()
+                val headCall = httpClient.newCall(headReq)
+                onCallCreated(headCall)
+                headCall.execute().use { headResp ->
+                    when {
+                        headResp.isSuccessful -> {
+                            val remoteToken = extractRemoteSyncToken(
+                                headResp.header("ETag"),
+                                headResp.header("Last-Modified")
+                            )
+                            val localToken = preferences.getLastWebDavSyncToken(targetUrl)
+                            if (remoteToken != null && remoteToken != localToken) {
+                                return@withContext Result.success(
+                                    WebDavUploadOutcome.RemoteConflict(
+                                        targetUrl = targetUrl,
+                                        localSyncToken = localToken,
+                                        remoteSyncToken = remoteToken
+                                    )
+                                )
+                            }
+                        }
+                        headResp.code == 404 -> {
+                            // Remote backup does not exist yet; safe to upload directly.
+                        }
+                        headResp.code == 401 || headResp.code == 403 -> {
+                            error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${headResp.code})")
+                        }
+                        else -> {
+                            error("WebDAV 检查远端状态失败 (HTTP ${headResp.code})")
+                        }
+                    }
+                }
             }
-            val tempFile = File(context.cacheDir, "inkpaper_webdav_upload.inkpaper")
+
+            coroutineContext.ensureActive()
+            onStageChanged("正在打包")
             FileOutputStream(tempFile).use { exportBackupToStream(it).getOrThrow() }
 
-            val targetUrl = if (cleanUrl.endsWith(".inkpaper")) cleanUrl else "$cleanUrl/InkPaper_Backup.inkpaper"
-            val reqBuilder = Request.Builder()
-                .url(targetUrl)
+            coroutineContext.ensureActive()
+            onStageChanged("正在上传")
+            val putReq = buildWebDavRequestBuilder(targetUrl, username, password)
                 .put(tempFile.asRequestBody("application/octet-stream".toMediaType()))
-            if (username.isNotBlank()) {
-                reqBuilder.header("Authorization", Credentials.basic(username, password))
-            }
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                tempFile.delete()
+                .build()
+            val putCall = httpClient.newCall(putReq)
+            onCallCreated(putCall)
+            val newSyncToken = putCall.execute().use { response ->
                 if (!response.isSuccessful) {
                     error("WebDAV 上传失败 (HTTP ${response.code})")
                 }
-                "已同步至 WebDAV：$targetUrl"
+                extractRemoteSyncToken(
+                    response.header("ETag"),
+                    response.header("Last-Modified")
+                )
+            } ?: runCatching {
+                val followUpHead = httpClient.newCall(
+                    buildWebDavRequestBuilder(targetUrl, username, password).head().build()
+                )
+                onCallCreated(followUpHead)
+                followUpHead.execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        extractRemoteSyncToken(resp.header("ETag"), resp.header("Last-Modified"))
+                    } else null
+                }
+            }.getOrNull()
+
+            Result.success(
+                WebDavUploadOutcome.Success(
+                    message = "已同步至 WebDAV：$targetUrl",
+                    targetUrl = targetUrl,
+                    remoteSyncToken = newSyncToken,
+                    syncedAt = System.currentTimeMillis()
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(
+                IllegalStateException(
+                    sanitizeSensitiveText(t.message, password).ifBlank { "WebDAV 上传失败" }
+                )
+            )
+        } finally {
+            if (tempFile.exists()) {
+                tempFile.delete()
             }
+        }
+    }
+
+    /**
+     * Downloads `.inkpaper` backup from WebDAV into an isolated staging directory for preview &
+     * user confirmation before applying any local DB/filesDir changes.
+     */
+    suspend fun downloadBackupFromWebDavForStaging(
+        url: String,
+        username: String,
+        password: String,
+        onStageChanged: (String) -> Unit = {},
+        onCallCreated: (Call) -> Unit = {}
+    ): Result<StagedBackupRestore> = withContext(Dispatchers.IO) {
+        try {
+            val targetUrl = resolveWebDavTargetUrl(url)
+            onStageChanged("正在下载")
+            val req = buildWebDavRequestBuilder(targetUrl, username, password).get().build()
+            val call = httpClient.newCall(req)
+            onCallCreated(call)
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 401 || response.code == 403) {
+                        error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${response.code})")
+                    }
+                    error("WebDAV 下载失败 (HTTP ${response.code})")
+                }
+                val remoteToken = extractRemoteSyncToken(
+                    response.header("ETag"),
+                    response.header("Last-Modified")
+                )
+                val stream = response.body?.byteStream() ?: error("空响应内容")
+                coroutineContext.ensureActive()
+                onStageChanged("正在预检")
+                stageBackupForRestore(
+                    inputStream = stream,
+                    sourceLabel = "WebDAV 云端备份",
+                    remoteTargetUrl = targetUrl,
+                    remoteSyncToken = remoteToken
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(
+                IllegalStateException(
+                    sanitizeSensitiveText(t.message, password).ifBlank { "WebDAV 下载失败" }
+                )
+            )
         }
     }
 
     suspend fun downloadBackupFromWebDav(
         url: String,
         username: String,
-        password: String
-    ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanUrl = url.trim().trimEnd('/')
-            require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-                "请输入有效的 WebDAV 地址"
-            }
-            val targetUrl = if (cleanUrl.endsWith(".inkpaper")) cleanUrl else "$cleanUrl/InkPaper_Backup.inkpaper"
-            val reqBuilder = Request.Builder().url(targetUrl).get()
-            if (username.isNotBlank()) {
-                reqBuilder.header("Authorization", Credentials.basic(username, password))
-            }
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful) {
-                    error("WebDAV 下载失败 (HTTP ${response.code})")
-                }
-                val stream = response.body?.byteStream() ?: error("空响应内容")
-                importBackupFromStream(stream).getOrThrow()
-            }
-        }
+        password: String,
+        strategy: RestoreConflictStrategy = RestoreConflictStrategy.KEEP_NEWER
+    ): Result<Int> {
+        val staged = downloadBackupFromWebDavForStaging(url, username, password)
+            .getOrElse { return Result.failure(it) }
+        return applyStagedBackup(staged, strategy)
     }
 }

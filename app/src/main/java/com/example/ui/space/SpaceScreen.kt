@@ -43,6 +43,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
@@ -58,6 +59,8 @@ import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Menu
@@ -171,7 +174,8 @@ fun SpaceScreen(
     onTriggerBackupExport: () -> Unit,
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
-    onDownloadWebDav: (String, String, String) -> Unit
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     var showCreateSheet by remember { mutableStateOf(false) }
     var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
@@ -753,7 +757,8 @@ fun SpaceScreen(
             onTriggerBackupExport = onTriggerBackupExport,
             onTriggerBackupImport = onTriggerBackupImport,
             onUploadWebDav = onUploadWebDav,
-            onDownloadWebDav = onDownloadWebDav
+            onDownloadWebDav = onDownloadWebDav,
+            onTestWebDav = onTestWebDav
         )
     }
 }
@@ -1108,11 +1113,22 @@ internal fun StudioSettingsSheet(
     onTriggerBackupExport: () -> Unit,
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
-    onDownloadWebDav: (String, String, String) -> Unit
+    onDownloadWebDav: (String, String, String) -> Unit,
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
-    var webDavUrl by remember { mutableStateOf(settings.webDavUrl) }
-    var webDavUser by remember { mutableStateOf(settings.webDavUser) }
-    var webDavPass by remember { mutableStateOf(settings.webDavPass) }
+    var webDavUrl by remember(settings.webDavUrl) { mutableStateOf(settings.webDavUrl) }
+    var webDavUser by remember(settings.webDavUser) { mutableStateOf(settings.webDavUser) }
+    var webDavPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
+    var webDavPassVisible by remember { mutableStateOf(false) }
+
+    val lastSyncLabel = remember(settings.lastWebDavSyncAt) {
+        if (settings.lastWebDavSyncAt > 0L) {
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+            "上次同步：${fmt.format(java.util.Date(settings.lastWebDavSyncAt))}"
+        } else {
+            "上次同步：尚未同步"
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1204,7 +1220,14 @@ internal fun StudioSettingsSheet(
             }
 
             Spacer(modifier = Modifier.height(4.dp))
-            Text("WebDAV 私有云同步（坚果云 / NAS）", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("WebDAV 私有云同步（坚果云 / NAS）", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Text(lastSyncLabel, style = MaterialTheme.typography.labelSmall, color = InkMuted)
+            }
             OutlinedTextField(
                 value = webDavUrl,
                 onValueChange = { webDavUrl = it },
@@ -1226,8 +1249,31 @@ internal fun StudioSettingsSheet(
                     onValueChange = { webDavPass = it },
                     label = { Text("应用密码") },
                     singleLine = true,
+                    visualTransformation = if (webDavPassVisible) {
+                        androidx.compose.ui.text.input.VisualTransformation.None
+                    } else {
+                        androidx.compose.ui.text.input.PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Password
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { webDavPassVisible = !webDavPassVisible }) {
+                            Icon(
+                                imageVector = if (webDavPassVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = if (webDavPassVisible) "隐藏密码" else "显示密码"
+                            )
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 )
+            }
+            OutlinedButton(
+                onClick = { onTestWebDav(webDavUrl, webDavUser, webDavPass) },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("测试连接并加密保存凭据")
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),

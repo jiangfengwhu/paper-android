@@ -6,12 +6,13 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.data.model.StylusPreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import java.util.WeakHashMap
 
 private val studioDataStores = WeakHashMap<Context, DataStore<Preferences>>()
@@ -44,16 +45,20 @@ data class StudioSettings(
     val webDavUrl: String = "",
     val webDavUser: String = "",
     val webDavPass: String = "",
+    val lastWebDavSyncAt: Long = 0L,
     val lastOpenedJournalId: String = "",
     val lastOpenedPageId: String = ""
 )
 
-class PreferencesRepository(private val context: Context) {
+class PreferencesRepository(
+    private val context: Context,
+    internal val credentialStore: WebDavCredentialStore = WebDavCredentialStore(context)
+) {
 
     private val dataStore: DataStore<Preferences>
         get() = getStudioDataStore(context)
 
-    private object Keys {
+    internal object Keys {
         val PALM_REJECTION = booleanPreferencesKey("palm_rejection")
         val REWIND_GESTURE = booleanPreferencesKey("rewind_gesture")
         val SMART_SHAPE = booleanPreferencesKey("smart_shape")
@@ -63,14 +68,25 @@ class PreferencesRepository(private val context: Context) {
         val FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
         val WEBDAV_URL = stringPreferencesKey("webdav_url")
         val WEBDAV_USER = stringPreferencesKey("webdav_user")
-        val WEBDAV_PASS = stringPreferencesKey("webdav_pass")
+        val LEGACY_WEBDAV_PASS = stringPreferencesKey("webdav_pass")
+        val LAST_WEBDAV_SYNC_AT = longPreferencesKey("last_webdav_sync_at")
+        val LAST_WEBDAV_SYNC_TOKEN = stringPreferencesKey("last_webdav_sync_token")
+        val LAST_WEBDAV_SYNC_URL = stringPreferencesKey("last_webdav_sync_url")
         val LAST_JOURNAL_ID = stringPreferencesKey("last_journal_id")
         val LAST_PAGE_ID = stringPreferencesKey("last_page_id")
         val INITIAL_SEED_COMPLETED = booleanPreferencesKey("initial_seed_completed_v1")
         val SHOWCASE_SEEDED = booleanPreferencesKey("showcase_journal_seeded_v1")
     }
 
-    val settingsFlow: Flow<StudioSettings> = dataStore.data.map { prefs ->
+    val settingsFlow: Flow<StudioSettings> = combine(
+        dataStore.data,
+        credentialStore.passwordVersion
+    ) { prefs, _ ->
+        val legacyPass = prefs[Keys.LEGACY_WEBDAV_PASS]
+        if (legacyPass != null) {
+            migrateLegacyWebDavPassword(legacyPass)
+        }
+
         val favRaw = prefs[Keys.FAVORITE_COLORS]
         val favs = favRaw
             ?.split(",")
@@ -92,10 +108,38 @@ class PreferencesRepository(private val context: Context) {
             favoriteColors = favs,
             webDavUrl = prefs[Keys.WEBDAV_URL] ?: "",
             webDavUser = prefs[Keys.WEBDAV_USER] ?: "",
-            webDavPass = prefs[Keys.WEBDAV_PASS] ?: "",
+            webDavPass = credentialStore.readPassword(),
+            lastWebDavSyncAt = prefs[Keys.LAST_WEBDAV_SYNC_AT] ?: 0L,
             lastOpenedJournalId = prefs[Keys.LAST_JOURNAL_ID] ?: "",
             lastOpenedPageId = prefs[Keys.LAST_PAGE_ID] ?: ""
         )
+    }
+
+    private suspend fun migrateLegacyWebDavPassword(legacyPass: String) {
+        if (legacyPass.isNotEmpty() && !credentialStore.hasEncryptedPassword()) {
+            credentialStore.savePassword(legacyPass)
+        }
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.LEGACY_WEBDAV_PASS)
+        }
+    }
+
+    suspend fun migrateLegacyWebDavPasswordIfNeeded() {
+        val prefs = dataStore.data.first()
+        val legacyPass = prefs[Keys.LEGACY_WEBDAV_PASS]
+        if (legacyPass != null) {
+            migrateLegacyWebDavPassword(legacyPass)
+        }
+    }
+
+    internal suspend fun hasLegacyPlaintextWebDavPassword(): Boolean {
+        return dataStore.data.first().contains(Keys.LEGACY_WEBDAV_PASS)
+    }
+
+    internal suspend fun writeLegacyPlaintextPasswordForTest(password: String) {
+        dataStore.edit { prefs ->
+            prefs[Keys.LEGACY_WEBDAV_PASS] = password
+        }
     }
 
     suspend fun setPalmRejection(enabled: Boolean) {
@@ -145,10 +189,46 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveWebDavConfig(url: String, user: String, pass: String) {
+        credentialStore.savePassword(pass)
         dataStore.edit { prefs ->
             prefs[Keys.WEBDAV_URL] = url.trim()
             prefs[Keys.WEBDAV_USER] = user.trim()
-            prefs[Keys.WEBDAV_PASS] = pass
+            prefs.remove(Keys.LEGACY_WEBDAV_PASS)
+        }
+    }
+
+    suspend fun saveWebDavSyncMetadata(targetUrl: String, syncToken: String?, syncedAt: Long) {
+        dataStore.edit { prefs ->
+            prefs[Keys.LAST_WEBDAV_SYNC_AT] = syncedAt
+            prefs[Keys.LAST_WEBDAV_SYNC_URL] = targetUrl
+            if (!syncToken.isNullOrBlank()) {
+                prefs[Keys.LAST_WEBDAV_SYNC_TOKEN] = syncToken
+            } else {
+                prefs.remove(Keys.LAST_WEBDAV_SYNC_TOKEN)
+            }
+        }
+    }
+
+    suspend fun getLastWebDavSyncToken(targetUrl: String): String {
+        val prefs = dataStore.data.first()
+        val savedUrl = prefs[Keys.LAST_WEBDAV_SYNC_URL].orEmpty()
+        if (savedUrl.isNotBlank() && savedUrl != targetUrl) return ""
+        return prefs[Keys.LAST_WEBDAV_SYNC_TOKEN].orEmpty()
+    }
+
+    suspend fun getLastWebDavSyncAt(): Long {
+        return dataStore.data.first()[Keys.LAST_WEBDAV_SYNC_AT] ?: 0L
+    }
+
+    internal suspend fun clearWebDavConfigForTest() {
+        credentialStore.clearPassword()
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.WEBDAV_URL)
+            prefs.remove(Keys.WEBDAV_USER)
+            prefs.remove(Keys.LEGACY_WEBDAV_PASS)
+            prefs.remove(Keys.LAST_WEBDAV_SYNC_AT)
+            prefs.remove(Keys.LAST_WEBDAV_SYNC_TOKEN)
+            prefs.remove(Keys.LAST_WEBDAV_SYNC_URL)
         }
     }
 

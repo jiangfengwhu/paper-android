@@ -15,31 +15,42 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -64,6 +75,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.local.BackupRestoreSummary
+import com.example.data.local.RestoreConflictStrategy
 import com.example.engine3d.Paper3DTextureView
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
@@ -72,12 +85,15 @@ import com.example.ui.AppTier
 import com.example.ui.InkPaperViewModel
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
+import com.example.ui.SyncOperationState
 import com.example.ui.canvas.CanvasScreen
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkIvory
+import com.example.ui.theme.InkMuted
 import com.example.ui.theme.InkPaperTheme
 import com.example.ui.theme.InkWarmSilver
 import com.example.ui.theme.PaperPagesBackdropBot
+import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 import kotlinx.coroutines.flow.collectLatest
 
@@ -124,7 +140,9 @@ private fun InkPaperAppRoot(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
     val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
-    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val syncOperationState by viewModel.syncOperationState.collectAsStateWithLifecycle()
+    val pendingRestore by viewModel.pendingRestore.collectAsStateWithLifecycle()
+    val pendingWebDavOverwrite by viewModel.pendingWebDavOverwrite.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var hudSnap by remember { mutableStateOf(SceneHudSnapshot()) }
@@ -389,7 +407,8 @@ private fun InkPaperAppRoot(
                         backupImportLauncher.launch(arrayOf("*/*"))
                     },
                     onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
-                    onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) }
+                    onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
+                    onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
                 )
             }
 
@@ -469,7 +488,8 @@ private fun InkPaperAppRoot(
                         backupImportLauncher.launch(arrayOf("*/*"))
                     },
                     onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
-                    onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) }
+                    onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
+                    onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
                 )
             }
         }
@@ -569,25 +589,35 @@ private fun InkPaperAppRoot(
             )
         }
 
-        // Non-blocking export/sync spinner overlay
-        if (isBusy) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.25f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = InkCharcoal.copy(alpha = 0.90f),
-                    shadowElevation = 10.dp
-                ) {
-                    CircularProgressIndicator(
-                        color = TerracottaPrimary,
-                        modifier = Modifier.padding(24.dp)
-                    )
-                }
-            }
+        // Touch-blocking staged export/sync progress overlay with cancel action
+        val activeSync = syncOperationState
+        if (activeSync != null) {
+            SyncProgressOverlay(
+                state = activeSync,
+                onCancel = { viewModel.cancelActiveSyncOperation() },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Pre-restore confirmation dialog with conflict summary and merge strategy
+        val restorePending = pendingRestore
+        if (restorePending != null) {
+            RestoreConfirmationDialog(
+                sourceLabel = restorePending.staged.sourceLabel,
+                summary = restorePending.staged.summary,
+                onConfirm = { strategy -> viewModel.confirmPendingRestore(strategy) },
+                onDismiss = { viewModel.cancelPendingRestore() }
+            )
+        }
+
+        // WebDAV remote overwrite protection dialog
+        val overwritePending = pendingWebDavOverwrite
+        if (overwritePending != null) {
+            WebDavOverwriteDialog(
+                targetUrl = overwritePending.targetUrl,
+                onConfirm = { viewModel.confirmWebDavOverwrite() },
+                onDismiss = { viewModel.cancelWebDavOverwrite() }
+            )
         }
 
         SnackbarHost(
@@ -659,3 +689,219 @@ internal fun RenderErrorRecoveryOverlay(
         }
     }
 }
+
+@Composable
+internal fun SyncProgressOverlay(
+    state: SyncOperationState,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.42f))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = {}
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = InkCharcoal.copy(alpha = 0.94f),
+            shadowElevation = 12.dp,
+            modifier = Modifier.widthIn(min = 220.dp, max = 320.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = TerracottaPrimary,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = state.stageMessage,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = InkIvory,
+                    textAlign = TextAlign.Center
+                )
+                if (state.cancellable) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, InkWarmSilver.copy(alpha = 0.45f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = InkIvory)
+                    ) {
+                        Text("取消")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RestoreConfirmationDialog(
+    sourceLabel: String,
+    summary: BackupRestoreSummary,
+    onConfirm: (RestoreConflictStrategy) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedStrategy by remember { mutableStateOf(RestoreConflictStrategy.KEEP_NEWER) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "确认恢复$sourceLabel",
+                style = MaterialTheme.typography.titleLarge,
+                color = InkCharcoal
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "待导入手帐：${summary.journalCount} 本，画页：${summary.pageCount} 页，检测到冲突：${summary.totalConflictCount} 项（手帐 ${summary.conflictJournalCount} 本 / 画页 ${summary.conflictPageCount} 页）。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkCharcoal
+                )
+                if (summary.localNewerJournalCount + summary.localNewerPageCount > 0) {
+                    Text(
+                        text = "其中本地有 ${summary.localNewerJournalCount} 本手帐与 ${summary.localNewerPageCount} 页画页的修改时间更新于备份。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkMuted
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "冲突处理策略",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = InkCharcoal
+                )
+                RestoreStrategyOption(
+                    title = "按更新时间保留较新版本（默认）",
+                    subtitle = "仅导入新增或比本地更新的内容，避免覆盖近期修改",
+                    selected = selectedStrategy == RestoreConflictStrategy.KEEP_NEWER,
+                    onClick = { selectedStrategy = RestoreConflictStrategy.KEEP_NEWER }
+                )
+                RestoreStrategyOption(
+                    title = "全部覆盖恢复",
+                    subtitle = "使用备份包完整覆盖同 ID 的本地手帐与画页",
+                    selected = selectedStrategy == RestoreConflictStrategy.OVERWRITE_ALL,
+                    onClick = { selectedStrategy = RestoreConflictStrategy.OVERWRITE_ALL }
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(selectedStrategy) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TerracottaPrimary,
+                    contentColor = Color.White
+                )
+            ) {
+                Text("确认恢复")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = InkCharcoal)
+            }
+        }
+    )
+}
+
+@Composable
+private fun RestoreStrategyOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) TerracottaPrimary.copy(alpha = 0.10f) else Color.Transparent,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) TerracottaPrimary else StudioTrayBorder
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(
+                selected = selected,
+                onClick = onClick,
+                colors = RadioButtonDefaults.colors(selectedColor = TerracottaPrimary)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = InkCharcoal
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = InkMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WebDavOverwriteDialog(
+    targetUrl: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = TerracottaPrimary
+            )
+        },
+        title = {
+            Text(
+                text = "检测到云端备份已更新",
+                style = MaterialTheme.typography.titleLarge,
+                color = InkCharcoal
+            )
+        },
+        text = {
+            Text(
+                text = "远端备份文件（$targetUrl）与本机上次同步状态不一致，可能已被其他设备更新。直接上传将覆盖云端备份，是否继续覆盖上传？",
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkCharcoal
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TerracottaPrimary,
+                    contentColor = Color.White
+                )
+            ) {
+                Text("覆盖上传")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = InkCharcoal)
+            }
+        }
+    )
+}
+

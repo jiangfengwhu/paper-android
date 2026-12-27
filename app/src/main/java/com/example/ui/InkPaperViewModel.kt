@@ -10,7 +10,10 @@ import com.example.data.local.InkPaperRepository
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.PreferencesRepository
+import com.example.data.local.RestoreConflictStrategy
+import com.example.data.local.StagedBackupRestore
 import com.example.data.local.StudioSettings
+import com.example.data.local.WebDavUploadOutcome
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
@@ -40,10 +43,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Call
+import okhttp3.OkHttpClient
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 sealed class AppTier {
     data object Space : AppTier()
@@ -77,10 +83,41 @@ data class SnackbarEvent(
     val onAction: (() -> Unit)? = null
 )
 
+enum class SyncOperationType {
+    BACKUP_EXPORT,
+    BACKUP_IMPORT,
+    WEBDAV_TEST,
+    WEBDAV_UPLOAD,
+    WEBDAV_DOWNLOAD,
+    EXPORT_MEDIA
+}
+
+data class SyncOperationState(
+    val type: SyncOperationType,
+    val stageMessage: String,
+    val cancellable: Boolean = true,
+    val onCancel: (() -> Unit)? = null
+)
+
+data class PendingRestoreConfirmation(
+    val staged: StagedBackupRestore,
+    val webDavUrl: String? = null,
+    val webDavUser: String? = null,
+    val webDavPass: String? = null
+)
+
+data class PendingWebDavOverwrite(
+    val url: String,
+    val user: String,
+    val pass: String,
+    val targetUrl: String
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class InkPaperViewModel internal constructor(
     application: Application,
-    autoSeed: Boolean
+    autoSeed: Boolean,
+    httpClient: OkHttpClient = InkPaperRepository.defaultHttpClient()
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(application, autoSeed = true)
@@ -92,7 +129,7 @@ class InkPaperViewModel internal constructor(
 
     private val database = InkPaperDatabase.getInstance(application)
     private val preferencesRepository = PreferencesRepository(application)
-    val repository = InkPaperRepository(application, database.dao(), preferencesRepository, database)
+    val repository = InkPaperRepository(application, database.dao(), preferencesRepository, database, httpClient)
 
     private val _tier = MutableStateFlow<AppTier>(AppTier.Space)
     val tier: StateFlow<AppTier> = _tier.asStateFlow()
@@ -165,6 +202,57 @@ class InkPaperViewModel internal constructor(
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _syncOperationState = MutableStateFlow<SyncOperationState?>(null)
+    val syncOperationState: StateFlow<SyncOperationState?> = _syncOperationState.asStateFlow()
+
+    private val _pendingRestore = MutableStateFlow<PendingRestoreConfirmation?>(null)
+    val pendingRestore: StateFlow<PendingRestoreConfirmation?> = _pendingRestore.asStateFlow()
+
+    private val _pendingWebDavOverwrite = MutableStateFlow<PendingWebDavOverwrite?>(null)
+    val pendingWebDavOverwrite: StateFlow<PendingWebDavOverwrite?> = _pendingWebDavOverwrite.asStateFlow()
+
+    private var activeSyncJob: Job? = null
+    private val activeHttpCall = AtomicReference<Call?>(null)
+
+    private fun updateSyncOperation(
+        type: SyncOperationType,
+        stageMessage: String,
+        cancellable: Boolean = true
+    ) {
+        _syncOperationState.value = SyncOperationState(
+            type = type,
+            stageMessage = stageMessage,
+            cancellable = cancellable,
+            onCancel = if (cancellable) ({ cancelActiveSyncOperation() }) else null
+        )
+        _isBusy.value = true
+    }
+
+    private fun clearSyncOperation() {
+        activeHttpCall.set(null)
+        _syncOperationState.value = null
+        _isBusy.value = false
+    }
+
+    fun cancelActiveSyncOperation() {
+        val hadActive = activeSyncJob?.isActive == true || _syncOperationState.value != null
+        activeHttpCall.getAndSet(null)?.cancel()
+        activeSyncJob?.cancel(CancellationException("用户已取消操作"))
+        activeSyncJob = null
+        _syncOperationState.value = null
+        _isBusy.value = false
+        if (hadActive) {
+            showSnackbar("已取消当前操作")
+        }
+    }
+
+    override fun onCleared() {
+        activeHttpCall.getAndSet(null)?.cancel()
+        activeSyncJob?.cancel()
+        _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
+        super.onCleared()
+    }
 
     private val maxHistorySteps = 60
 
@@ -924,7 +1012,7 @@ class InkPaperViewModel internal constructor(
         val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
         viewModelScope.launch {
-            _isBusy.value = true
+            updateSyncOperation(SyncOperationType.EXPORT_MEDIA, "正在导出图片", cancellable = false)
             val res = ExportEngine.exportSinglePageImage(
                 context = getApplication(),
                 fileName = "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
@@ -934,7 +1022,7 @@ class InkPaperViewModel internal constructor(
                 asPng = asPng,
                 transparentBackground = transparentBackground
             )
-            _isBusy.value = false
+            clearSyncOperation()
             res.onSuccess { file ->
                 _exportEvent.tryEmit(
                     ExportResultEvent(
@@ -951,7 +1039,7 @@ class InkPaperViewModel internal constructor(
 
     fun exportJournalPdf(journal: JournalEntity, twoPageSpread: Boolean) {
         viewModelScope.launch {
-            _isBusy.value = true
+            updateSyncOperation(SyncOperationType.EXPORT_MEDIA, "正在导出 PDF", cancellable = false)
             val pages = repository.getPagesOnce(journal.id).map { entity ->
                 entity to repository.parsePageContent(entity.contentJson)
             }
@@ -961,7 +1049,7 @@ class InkPaperViewModel internal constructor(
                 pages = pages,
                 twoPageSpread = twoPageSpread
             )
-            _isBusy.value = false
+            clearSyncOperation()
             res.onSuccess { file ->
                 _exportEvent.tryEmit(
                     ExportResultEvent(
@@ -977,50 +1065,214 @@ class InkPaperViewModel internal constructor(
     }
 
     fun exportInkPaperBackup(outputStream: OutputStream) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            val res = repository.exportBackupToStream(outputStream)
-            _isBusy.value = false
-            res.onSuccess { count ->
-                showSnackbar("已导出 .inkpaper 整库备份（共 $count 本笔记本）")
-            }.onFailure {
-                showSnackbar("备份导出失败：${it.message}")
+        if (activeSyncJob?.isActive == true) return
+        activeSyncJob = viewModelScope.launch {
+            try {
+                updateSyncOperation(SyncOperationType.BACKUP_EXPORT, "正在打包备份")
+                val res = repository.exportBackupToStream(outputStream)
+                res.onSuccess { count ->
+                    showSnackbar("已导出 .inkpaper 整库备份（共 $count 本笔记本）")
+                }.onFailure {
+                    showSnackbar("备份导出失败：${InkPaperRepository.sanitizeSensitiveText(it.message)}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearSyncOperation()
+                activeSyncJob = null
             }
         }
     }
 
     fun importInkPaperBackup(inputStream: InputStream) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            val res = repository.importBackupFromStream(inputStream)
-            _isBusy.value = false
-            res.onSuccess { count ->
-                showSnackbar("已恢复 .inkpaper 备份（共 $count 本笔记本）")
-            }.onFailure {
-                showSnackbar("备份导入失败：${it.message}")
+        if (activeSyncJob?.isActive == true) return
+        activeSyncJob = viewModelScope.launch {
+            try {
+                updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在预检备份")
+                val res = repository.stageBackupForRestore(inputStream, sourceLabel = "本地备份")
+                res.onSuccess { staged ->
+                    _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
+                    _pendingRestore.value = PendingRestoreConfirmation(staged = staged)
+                }.onFailure {
+                    showSnackbar("备份预检失败：${InkPaperRepository.sanitizeSensitiveText(it.message)}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearSyncOperation()
+                activeSyncJob = null
             }
         }
     }
 
-    fun syncUploadWebDav(url: String, user: String, pass: String) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            preferencesRepository.saveWebDavConfig(url, user, pass)
-            val res = repository.uploadBackupToWebDav(url, user, pass)
-            _isBusy.value = false
-            res.onSuccess { msg -> showSnackbar(msg) }
-                .onFailure { err -> showSnackbar(err.message ?: "WebDAV 上传失败") }
+    fun confirmPendingRestore(strategy: RestoreConflictStrategy) {
+        val pending = _pendingRestore.value ?: return
+        _pendingRestore.value = null
+        if (activeSyncJob?.isActive == true) {
+            repository.discardStagedBackup(pending.staged)
+            return
+        }
+        activeSyncJob = viewModelScope.launch {
+            try {
+                updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在恢复数据", cancellable = false)
+                val res = repository.applyStagedBackup(pending.staged, strategy)
+                res.onSuccess { count ->
+                    if (!pending.staged.remoteTargetUrl.isNullOrBlank()) {
+                        preferencesRepository.saveWebDavSyncMetadata(
+                            targetUrl = pending.staged.remoteTargetUrl,
+                            syncToken = pending.staged.remoteSyncToken,
+                            syncedAt = System.currentTimeMillis()
+                        )
+                    }
+                    showSnackbar("已恢复备份（更新/导入 $count 本笔记本）")
+                }.onFailure {
+                    showSnackbar("备份恢复失败：${InkPaperRepository.sanitizeSensitiveText(it.message)}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearSyncOperation()
+                activeSyncJob = null
+            }
+        }
+    }
+
+    fun cancelPendingRestore() {
+        val pending = _pendingRestore.value ?: return
+        _pendingRestore.value = null
+        repository.discardStagedBackup(pending.staged)
+        showSnackbar("已取消恢复")
+    }
+
+    fun testWebDavConnection(url: String, user: String, pass: String) {
+        if (activeSyncJob?.isActive == true) return
+        activeSyncJob = viewModelScope.launch {
+            try {
+                updateSyncOperation(SyncOperationType.WEBDAV_TEST, "正在测试连接")
+                val res = repository.testWebDavConnection(
+                    url = url,
+                    username = user,
+                    password = pass,
+                    onCallCreated = { call -> activeHttpCall.set(call) }
+                )
+                res.onSuccess {
+                    preferencesRepository.saveWebDavConfig(url, user, pass)
+                    showSnackbar("WebDAV 连接成功，凭据已加密保存")
+                }.onFailure { err ->
+                    val safeMsg = InkPaperRepository.sanitizeSensitiveText(err.message, pass)
+                    showSnackbar(safeMsg.ifBlank { "WebDAV 连接失败" })
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearSyncOperation()
+                activeSyncJob = null
+            }
+        }
+    }
+
+    fun syncUploadWebDav(
+        url: String,
+        user: String,
+        pass: String,
+        forceOverwrite: Boolean = false
+    ) {
+        if (activeSyncJob?.isActive == true) return
+        activeSyncJob = viewModelScope.launch {
+            try {
+                updateSyncOperation(
+                    SyncOperationType.WEBDAV_UPLOAD,
+                    if (forceOverwrite) "正在打包" else "正在检查远端状态"
+                )
+                val res = repository.uploadBackupToWebDav(
+                    url = url,
+                    username = user,
+                    password = pass,
+                    forceOverwrite = forceOverwrite,
+                    onStageChanged = { stage ->
+                        updateSyncOperation(SyncOperationType.WEBDAV_UPLOAD, stage)
+                    },
+                    onCallCreated = { call -> activeHttpCall.set(call) }
+                )
+                res.onSuccess { outcome ->
+                    when (outcome) {
+                        is WebDavUploadOutcome.Success -> {
+                            preferencesRepository.saveWebDavConfig(url, user, pass)
+                            preferencesRepository.saveWebDavSyncMetadata(
+                                targetUrl = outcome.targetUrl,
+                                syncToken = outcome.remoteSyncToken,
+                                syncedAt = outcome.syncedAt
+                            )
+                            showSnackbar(outcome.message)
+                        }
+                        is WebDavUploadOutcome.RemoteConflict -> {
+                            _pendingWebDavOverwrite.value = PendingWebDavOverwrite(
+                                url = url,
+                                user = user,
+                                pass = pass,
+                                targetUrl = outcome.targetUrl
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    val safeMsg = InkPaperRepository.sanitizeSensitiveText(err.message, pass)
+                    showSnackbar(safeMsg.ifBlank { "WebDAV 上传失败" })
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearSyncOperation()
+                activeSyncJob = null
+            }
+        }
+    }
+
+    fun confirmWebDavOverwrite() {
+        val pending = _pendingWebDavOverwrite.value ?: return
+        _pendingWebDavOverwrite.value = null
+        syncUploadWebDav(pending.url, pending.user, pending.pass, forceOverwrite = true)
+    }
+
+    fun cancelWebDavOverwrite() {
+        if (_pendingWebDavOverwrite.value != null) {
+            _pendingWebDavOverwrite.value = null
+            showSnackbar("已取消覆盖上传")
         }
     }
 
     fun syncDownloadWebDav(url: String, user: String, pass: String) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            preferencesRepository.saveWebDavConfig(url, user, pass)
-            val res = repository.downloadBackupFromWebDav(url, user, pass)
-            _isBusy.value = false
-            res.onSuccess { count -> showSnackbar("已从 WebDAV 恢复 $count 本笔记本") }
-                .onFailure { err -> showSnackbar(err.message ?: "WebDAV 下载失败") }
+        if (activeSyncJob?.isActive == true) return
+        activeSyncJob = viewModelScope.launch {
+            try {
+                updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, "正在下载")
+                val res = repository.downloadBackupFromWebDavForStaging(
+                    url = url,
+                    username = user,
+                    password = pass,
+                    onStageChanged = { stage ->
+                        updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, stage)
+                    },
+                    onCallCreated = { call -> activeHttpCall.set(call) }
+                )
+                res.onSuccess { staged ->
+                    preferencesRepository.saveWebDavConfig(url, user, pass)
+                    _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
+                    _pendingRestore.value = PendingRestoreConfirmation(
+                        staged = staged,
+                        webDavUrl = url,
+                        webDavUser = user,
+                        webDavPass = pass
+                    )
+                }.onFailure { err ->
+                    val safeMsg = InkPaperRepository.sanitizeSensitiveText(err.message, pass)
+                    showSnackbar(safeMsg.ifBlank { "WebDAV 下载失败" })
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                clearSyncOperation()
+                activeSyncJob = null
+            }
         }
     }
 
