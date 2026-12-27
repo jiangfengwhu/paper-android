@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.room.withTransaction
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.squareup.moshi.JsonClass
@@ -71,8 +72,35 @@ data class DeletedPagesSnapshot(
 class InkPaperRepository(
     private val context: Context,
     private val dao: InkPaperDao,
-    val preferences: PreferencesRepository
+    val preferences: PreferencesRepository,
+    private val database: InkPaperDatabase? = null
 ) {
+    companion object {
+        internal const val SQLITE_DELETE_CHUNK_SIZE = 500
+    }
+
+    private suspend fun <T> inTransaction(block: suspend () -> T): T {
+        return if (database != null) {
+            database.withTransaction { block() }
+        } else {
+            block()
+        }
+    }
+
+    private suspend fun reindexChangedPages(orderedPages: List<PageEntity>) {
+        orderedPages.forEachIndexed { idx, page ->
+            if (page.pageIndex != idx) {
+                dao.updatePageIndex(page.id, idx)
+            }
+        }
+    }
+
+    private suspend fun deletePageIdsChunked(pageIds: List<String>) {
+        if (pageIds.isEmpty()) return
+        pageIds.chunked(SQLITE_DELETE_CHUNK_SIZE).forEach { chunk ->
+            dao.deletePagesByIds(chunk)
+        }
+    }
     val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
         .build()
@@ -260,6 +288,16 @@ class InkPaperRepository(
         template: PaperTemplate? = null,
         insertAfterIndex: Int? = null
     ): PageEntity = withContext(Dispatchers.IO) {
+        inTransaction {
+            createPageInTx(journalId, template, insertAfterIndex)
+        }
+    }
+
+    private suspend fun createPageInTx(
+        journalId: String,
+        template: PaperTemplate? = null,
+        insertAfterIndex: Int? = null
+    ): PageEntity {
         val now = System.currentTimeMillis()
         val journal = dao.getJournalById(journalId)
         val existingPages = dao.getPagesForJournalOnce(journalId)
@@ -279,125 +317,230 @@ class InkPaperRepository(
             contentJson = serializePageContent(PageContent()),
             updatedAt = now
         )
-        val reindexed = existingPages.toMutableList().apply { add(insertIndex, newPage) }
-            .mapIndexed { idx, p -> p.copy(pageIndex = idx) }
-        dao.upsertPages(reindexed)
+        dao.insertPage(newPage)
+        val ordered = existingPages.toMutableList().apply { add(insertIndex, newPage) }
+        reindexChangedPages(ordered)
         journal?.let { dao.updateJournal(it.copy(updatedAt = now)) }
-        newPage
+        return newPage
     }
 
-    suspend fun duplicatePage(page: PageEntity): PageEntity = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val existing = dao.getPagesForJournalOnce(page.journalId)
-        val copy = page.copy(
-            id = "p_${UUID.randomUUID()}",
-            title = "${page.title} 副本",
-            updatedAt = now
-        )
-        val insertAt = (page.pageIndex + 1).coerceIn(0, existing.size)
-        val reindexed = existing.toMutableList().apply { add(insertAt, copy) }
-            .mapIndexed { idx, p -> p.copy(pageIndex = idx) }
-        dao.upsertPages(reindexed)
-        copy
+    suspend fun duplicatePage(page: PageEntity): PageEntity = duplicatePages(listOf(page)).first()
+
+    suspend fun duplicatePages(pages: List<PageEntity>): List<PageEntity> = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) return@withContext emptyList()
+        inTransaction {
+            val now = System.currentTimeMillis()
+            val allCreated = mutableListOf<PageEntity>()
+            val grouped = pages.groupBy { it.journalId }
+
+            grouped.forEach { (journalId, groupPages) ->
+                val existing = dao.getPagesForJournalOnce(journalId)
+                val existingIds = existing.map { it.id }.toSet()
+                val selectedIds = groupPages.map { it.id }.toSet()
+
+                val createdInJournal = mutableListOf<PageEntity>()
+                val finalOrder = mutableListOf<PageEntity>()
+                val newPageIds = mutableSetOf<String>()
+
+                existing.forEach { current ->
+                    finalOrder.add(current)
+                    if (current.id in selectedIds) {
+                        val copy = current.copy(
+                            id = "p_${UUID.randomUUID()}",
+                            title = "${current.title} 副本",
+                            updatedAt = now
+                        )
+                        newPageIds.add(copy.id)
+                        finalOrder.add(copy)
+                    }
+                }
+
+                // Fallback for any caller-supplied page not currently found in existing
+                groupPages
+                    .filter { it.id !in existingIds }
+                    .sortedBy { it.pageIndex }
+                    .forEach { fallbackPage ->
+                        val copy = fallbackPage.copy(
+                            id = "p_${UUID.randomUUID()}",
+                            title = "${fallbackPage.title} 副本",
+                            updatedAt = now
+                        )
+                        newPageIds.add(copy.id)
+                        val insertAt = (fallbackPage.pageIndex + 1).coerceIn(0, finalOrder.size)
+                        finalOrder.add(insertAt, copy)
+                    }
+
+                val indexUpdates = mutableListOf<Pair<String, Int>>()
+                finalOrder.forEachIndexed { idx, item ->
+                    if (item.id in newPageIds) {
+                        createdInJournal.add(item.copy(pageIndex = idx))
+                    } else if (item.pageIndex != idx) {
+                        indexUpdates.add(item.id to idx)
+                    }
+                }
+
+                if (createdInJournal.isNotEmpty()) {
+                    dao.insertPages(createdInJournal)
+                }
+                indexUpdates.forEach { (id, newIndex) ->
+                    dao.updatePageIndex(id, newIndex)
+                }
+                allCreated.addAll(createdInJournal)
+            }
+
+            allCreated
+        }
     }
 
     suspend fun deletePage(page: PageEntity) {
         deletePagesWithSnapshot(listOf(page))
     }
 
+    suspend fun deletePages(pages: List<PageEntity>) {
+        deletePagesWithSnapshot(pages)
+    }
+
     suspend fun deletePagesWithSnapshot(pages: List<PageEntity>): DeletedPagesSnapshot = withContext(Dispatchers.IO) {
         if (pages.isEmpty()) {
             return@withContext DeletedPagesSnapshot(journalId = "", deletedPages = emptyList())
         }
-        val journalId = pages.first().journalId
-        val targetPages = pages.filter { it.journalId == journalId }
-        val targetIds = targetPages.map { it.id }.toSet()
-        val existingPages = dao.getPagesForJournalOnce(journalId)
-        val existingById = existingPages.associateBy { it.id }
-        val snapshots = targetIds
-            .mapNotNull { id -> existingById[id] }
-            .ifEmpty { targetPages }
-            .sortedBy { it.pageIndex }
+        inTransaction {
+            val journalId = pages.first().journalId
+            val targetPages = pages.filter { it.journalId == journalId }
+            val targetIds = targetPages.map { it.id }.toSet()
+            val existingPages = dao.getPagesForJournalOnce(journalId)
+            val existingById = existingPages.associateBy { it.id }
+            val snapshots = targetIds
+                .mapNotNull { id -> existingById[id] }
+                .ifEmpty { targetPages }
+                .sortedBy { it.pageIndex }
 
-        if (snapshots.isEmpty()) {
-            return@withContext DeletedPagesSnapshot(journalId = journalId, deletedPages = emptyList())
-        }
+            if (snapshots.isEmpty()) {
+                return@inTransaction DeletedPagesSnapshot(journalId = journalId, deletedPages = emptyList())
+            }
 
-        snapshots.forEach { dao.deletePageById(it.id) }
-        val remaining = dao.getPagesForJournalOnce(journalId)
-        val replacementPageId = if (remaining.isEmpty()) {
-            createPage(journalId).id
-        } else {
-            dao.upsertPages(remaining.mapIndexed { idx, p -> p.copy(pageIndex = idx) })
-            null
+            val deletedIds = snapshots.map { it.id }
+            val deletedIdSet = deletedIds.toSet()
+            deletePageIdsChunked(deletedIds)
+
+            val remaining = existingPages.filterNot { it.id in deletedIdSet }
+            val replacementPageId = if (remaining.isEmpty()) {
+                createPageInTx(journalId).id
+            } else {
+                reindexChangedPages(remaining)
+                null
+            }
+            DeletedPagesSnapshot(
+                journalId = journalId,
+                deletedPages = snapshots,
+                autoCreatedReplacementPageId = replacementPageId
+            )
         }
-        DeletedPagesSnapshot(
-            journalId = journalId,
-            deletedPages = snapshots,
-            autoCreatedReplacementPageId = replacementPageId
-        )
     }
 
     suspend fun restoreDeletedPages(snapshot: DeletedPagesSnapshot) = withContext(Dispatchers.IO) {
         if (snapshot.deletedPages.isEmpty() || snapshot.journalId.isBlank()) return@withContext
-        val journal = dao.getJournalById(snapshot.journalId) ?: return@withContext
-        val currentPages = dao.getPagesForJournalOnce(snapshot.journalId).toMutableList()
+        inTransaction {
+            val journal = dao.getJournalById(snapshot.journalId) ?: return@inTransaction
+            val currentPages = dao.getPagesForJournalOnce(snapshot.journalId).toMutableList()
 
-        snapshot.autoCreatedReplacementPageId?.let { replacementId ->
-            val replacement = currentPages.firstOrNull { it.id == replacementId }
-            if (replacement != null) {
-                val content = parsePageContent(replacement.contentJson)
-                val isUntouchedBlank = content.strokes.isEmpty() && content.photos.isEmpty() && content.notes.isEmpty()
-                if (isUntouchedBlank) {
-                    dao.deletePageById(replacementId)
-                    currentPages.removeAll { it.id == replacementId }
+            snapshot.autoCreatedReplacementPageId?.let { replacementId ->
+                val replacement = currentPages.firstOrNull { it.id == replacementId }
+                if (replacement != null) {
+                    val content = parsePageContent(replacement.contentJson)
+                    val isUntouchedBlank = content.strokes.isEmpty() && content.photos.isEmpty() && content.notes.isEmpty()
+                    if (isUntouchedBlank) {
+                        dao.deletePageById(replacementId)
+                        currentPages.removeAll { it.id == replacementId }
+                    }
                 }
             }
+
+            val existingIds = currentPages.map { it.id }.toSet()
+            val pagesToRestore = snapshot.deletedPages
+                .filterNot { it.id in existingIds }
+                .sortedBy { it.pageIndex }
+
+            if (pagesToRestore.isEmpty()) return@inTransaction
+
+            val restoreIds = pagesToRestore.map { it.id }.toSet()
+            pagesToRestore.forEach { restored ->
+                val insertAt = restored.pageIndex.coerceIn(0, currentPages.size)
+                currentPages.add(insertAt, restored)
+            }
+
+            val toInsert = mutableListOf<PageEntity>()
+            val indexUpdates = mutableListOf<Pair<String, Int>>()
+            currentPages.forEachIndexed { idx, page ->
+                if (page.id in restoreIds) {
+                    toInsert.add(page.copy(pageIndex = idx))
+                } else if (page.pageIndex != idx) {
+                    indexUpdates.add(page.id to idx)
+                }
+            }
+
+            if (toInsert.isNotEmpty()) {
+                dao.insertPages(toInsert)
+            }
+            indexUpdates.forEach { (id, newIndex) ->
+                dao.updatePageIndex(id, newIndex)
+            }
+            dao.updateJournal(journal.copy(updatedAt = System.currentTimeMillis()))
         }
-
-        val existingIds = currentPages.map { it.id }.toSet()
-        val pagesToRestore = snapshot.deletedPages
-            .filterNot { it.id in existingIds }
-            .sortedBy { it.pageIndex }
-
-        if (pagesToRestore.isEmpty()) return@withContext
-
-        pagesToRestore.forEach { restored ->
-            val insertAt = restored.pageIndex.coerceIn(0, currentPages.size)
-            currentPages.add(insertAt, restored)
-        }
-
-        val now = System.currentTimeMillis()
-        val reindexed = currentPages.mapIndexed { idx, page ->
-            page.copy(pageIndex = idx)
-        }
-        dao.upsertPages(reindexed)
-        dao.updateJournal(journal.copy(updatedAt = now))
     }
 
     suspend fun reorderPages(journalId: String, orderedPageIds: List<String>) = withContext(Dispatchers.IO) {
-        val existing = dao.getPagesForJournalOnce(journalId).associateBy { it.id }
-        val updated = orderedPageIds.mapIndexedNotNull { idx, id ->
-            existing[id]?.copy(pageIndex = idx)
+        inTransaction {
+            val existing = dao.getPagesForJournalOnce(journalId).associateBy { it.id }
+            val orderedPages = orderedPageIds.mapNotNull { existing[it] }
+            reindexChangedPages(orderedPages)
         }
-        dao.upsertPages(updated)
     }
 
-    suspend fun movePageToJournal(page: PageEntity, targetJournalId: String) = withContext(Dispatchers.IO) {
-        if (page.journalId == targetJournalId) return@withContext
-        val now = System.currentTimeMillis()
-        val targetPages = dao.getPagesForJournalOnce(targetJournalId)
-        val moved = page.copy(
-            journalId = targetJournalId,
-            pageIndex = targetPages.size,
-            updatedAt = now
-        )
-        dao.upsertPage(moved)
-        val sourceRemaining = dao.getPagesForJournalOnce(page.journalId)
-        if (sourceRemaining.isEmpty()) {
-            createPage(page.journalId)
-        } else {
-            dao.upsertPages(sourceRemaining.mapIndexed { idx, p -> p.copy(pageIndex = idx) })
+    suspend fun movePageToJournal(page: PageEntity, targetJournalId: String) {
+        movePagesToJournal(listOf(page), targetJournalId)
+    }
+
+    suspend fun movePagesToJournal(pages: List<PageEntity>, targetJournalId: String) = withContext(Dispatchers.IO) {
+        val candidates = pages.filter { it.journalId != targetJournalId }
+        if (candidates.isEmpty()) return@withContext
+        inTransaction {
+            val groupedBySource = candidates.groupBy { it.journalId }
+            val orderedToMove = mutableListOf<PageEntity>()
+            val remainingBySource = linkedMapOf<String, List<PageEntity>>()
+
+            groupedBySource.forEach { (sourceJournalId, sourceCandidates) ->
+                val sourcePages = dao.getPagesForJournalOnce(sourceJournalId)
+                val moveIds = sourceCandidates.map { it.id }.toSet()
+                val movingFromSource = sourcePages.filter { it.id in moveIds }
+                if (movingFromSource.isNotEmpty()) {
+                    orderedToMove.addAll(movingFromSource)
+                    remainingBySource[sourceJournalId] = sourcePages.filterNot { it.id in moveIds }
+                }
+            }
+
+            if (orderedToMove.isEmpty()) return@inTransaction
+
+            val targetPages = dao.getPagesForJournalOnce(targetJournalId)
+            var nextTargetIndex = targetPages.size
+            val now = System.currentTimeMillis()
+
+            orderedToMove.forEach { page ->
+                dao.movePageColumns(
+                    pageId = page.id,
+                    targetJournalId = targetJournalId,
+                    pageIndex = nextTargetIndex++,
+                    updatedAt = now
+                )
+            }
+
+            remainingBySource.forEach { (sourceJournalId, remaining) ->
+                if (remaining.isEmpty()) {
+                    createPageInTx(sourceJournalId)
+                } else {
+                    reindexChangedPages(remaining)
+                }
+            }
         }
     }
 

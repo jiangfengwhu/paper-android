@@ -1,0 +1,634 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
+import com.example.data.model.PageContent
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class BatchPageTransactionAndMigrationTest {
+
+    private lateinit var context: Context
+    private lateinit var db: InkPaperDatabase
+    private lateinit var dao: InkPaperDao
+    private lateinit var prefs: PreferencesRepository
+    private lateinit var repo: InkPaperRepository
+    private val executedSql = CopyOnWriteArrayList<String>()
+    private val queryExecutor = Executors.newSingleThreadExecutor()
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        executedSql.clear()
+        db = buildTrackedInMemoryDb(executedSql)
+        dao = db.dao()
+        prefs = PreferencesRepository(context)
+        repo = InkPaperRepository(context, dao, prefs, db)
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+        queryExecutor.shutdownNow()
+    }
+
+    private fun buildTrackedInMemoryDb(sqlLog: CopyOnWriteArrayList<String>): InkPaperDatabase {
+        return Room.inMemoryDatabaseBuilder(context, InkPaperDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryCallback(
+                RoomDatabase.QueryCallback { sqlQuery, _ ->
+                    sqlLog.add(sqlQuery)
+                },
+                queryExecutor
+            )
+            .build()
+    }
+
+    private fun installForbidContentJsonUpdateTrigger(database: InkPaperDatabase) {
+        database.openHelper.writableDatabase.execSQL(
+            """
+            CREATE TRIGGER IF NOT EXISTS forbid_content_json_update
+            BEFORE UPDATE OF contentJson ON pages
+            BEGIN
+                SELECT RAISE(ABORT, 'contentJson must not be rewritten during reindexing or moving');
+            END
+            """.trimIndent()
+        )
+    }
+
+    private fun buildRealisticContentJson(seedIndex: Int, strokeCount: Int = 8, pointsPerStroke: Int = 24): String {
+        val strokes = (0 until strokeCount).map { s ->
+            CanvasStroke(
+                id = "stroke_${seedIndex}_$s",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFF1F1C19L,
+                baseSize = 4.5f,
+                opacity = 1f,
+                points = (0 until pointsPerStroke).map { p ->
+                    StrokePoint(
+                        x = (p % 10) * 0.08f + 0.05f,
+                        y = (s % 10) * 0.08f + 0.05f,
+                        pressure = 0.65f,
+                        timestamp = 1_700_000_000_000L + seedIndex * 1000L + s * 50L + p
+                    )
+                }
+            )
+        }
+        val notes = listOf(
+            CanvasTextNote(
+                id = "note_$seedIndex",
+                text = "第 ${seedIndex + 1} 页真实笔迹与便签负载",
+                x = 0.15f,
+                y = 0.2f,
+                colorArgb = 0xFF2B2825L
+            )
+        )
+        return repo.serializePageContent(PageContent(strokes = strokes, notes = notes))
+    }
+
+    private suspend fun seedJournalWithPages(
+        targetDb: InkPaperDatabase,
+        journalId: String,
+        title: String,
+        pageCount: Int,
+        realisticPayload: Boolean = true
+    ): List<PageEntity> {
+        val now = System.currentTimeMillis()
+        val journal = JournalEntity(
+            id = journalId,
+            title = title,
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE.name,
+            sortOrder = 0,
+            createdAt = now,
+            updatedAt = now
+        )
+        val templateJson = if (realisticPayload) buildRealisticContentJson(0) else repo.serializePageContent(PageContent())
+        val pages = (0 until pageCount).map { idx ->
+            PageEntity(
+                id = "${journalId}_p_$idx",
+                journalId = journalId,
+                pageIndex = idx,
+                title = "第 ${idx + 1} 页",
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                paperGrainEnabled = true,
+                contentJson = if (realisticPayload) templateJson.replace("第 1 页", "第 ${idx + 1} 页") else templateJson,
+                updatedAt = now + idx
+            )
+        }
+        targetDb.dao().upsertJournal(journal)
+        targetDb.dao().insertPages(pages)
+        return pages
+    }
+
+    private fun readExplainQueryPlan(database: SupportSQLiteDatabase, sql: String, args: Array<Any>): List<String> {
+        val lines = mutableListOf<String>()
+        database.query("EXPLAIN QUERY PLAN $sql", args).use { cursor ->
+            while (cursor.moveToNext()) {
+                val detailIdx = cursor.getColumnIndex("detail")
+                val detail = if (detailIdx >= 0) cursor.getString(detailIdx) else cursor.getString(cursor.columnCount - 1)
+                lines.add(detail)
+            }
+        }
+        return lines
+    }
+
+    private suspend fun awaitEmissionCount(
+        emissions: CopyOnWriteArrayList<List<PageEntity>>,
+        expectedAtLeast: Int,
+        timeoutMs: Long = 5_000L
+    ) {
+        withTimeout(timeoutMs) {
+            while (emissions.size < expectedAtLeast) {
+                delay(15)
+            }
+        }
+        // Wait briefly to confirm no extra spurious invalidation emissions arrive
+        delay(120)
+    }
+
+    @Test
+    fun explainQueryPlan_usesCompositeIndexWithoutTempBTree() = runBlocking {
+        seedJournalWithPages(db, "j_plan", "索引测试手账", 20, realisticPayload = false)
+
+        val planLines = readExplainQueryPlan(
+            db.openHelper.readableDatabase,
+            "SELECT * FROM pages WHERE journalId = ? ORDER BY pageIndex ASC",
+            arrayOf("j_plan")
+        )
+        val joined = planLines.joinToString(" | ")
+        assertTrue(
+            "Expected EXPLAIN QUERY PLAN to use composite index index_pages_journalId_pageIndex, got: $joined",
+            joined.contains("index_pages_journalId_pageIndex")
+        )
+        assertFalse(
+            "EXPLAIN QUERY PLAN must not use TEMP B-TREE FOR ORDER BY, got: $joined",
+            joined.uppercase().contains("USE TEMP B-TREE FOR ORDER BY")
+        )
+    }
+
+    @Test
+    fun batchDuplicatePages_in100PageJournal_singleEmission_zeroContentJsonRewrites() = runBlocking {
+        val initialPages = seedJournalWithPages(db, "j_dup", "复制性能手账", 100)
+        installForbidContentJsonUpdateTrigger(db)
+
+        val emissions = CopyOnWriteArrayList<List<PageEntity>>()
+        val collectJob = launch(Dispatchers.IO) {
+            repo.observePages("j_dup").collect { emissions.add(it) }
+        }
+        awaitEmissionCount(emissions, 1)
+
+        // Select 20 pages in unsorted order to verify relative ordering is preserved
+        val selectedIndices = (5 until 85 step 4).toList()
+        assertEquals(20, selectedIndices.size)
+        val selectedUnsorted = selectedIndices.reversed().map { initialPages[it] }
+
+        executedSql.clear()
+        val created = repo.duplicatePages(selectedUnsorted)
+        awaitEmissionCount(emissions, 2)
+        collectJob.cancel()
+
+        assertEquals(20, created.size)
+        assertEquals(
+            "Batch duplicatePages should emit exactly 1 Room Flow update after initial emission",
+            2,
+            emissions.size
+        )
+
+        val afterPages = emissions.last()
+        assertEquals(120, afterPages.size)
+        assertEquals((0 until 120).toList(), afterPages.map { it.pageIndex })
+
+        // Verify each duplicated page immediately follows its source page with identical contentJson
+        selectedIndices.forEach { originalIdx ->
+            val origId = initialPages[originalIdx].id
+            val pos = afterPages.indexOfFirst { it.id == origId }
+            assertTrue(pos >= 0 && pos + 1 < afterPages.size)
+            val copy = afterPages[pos + 1]
+            assertEquals("${initialPages[originalIdx].title} 副本", copy.title)
+            assertEquals(initialPages[originalIdx].contentJson, copy.contentJson)
+        }
+
+        // Verify zero INSERT OR REPLACE and zero contentJson UPDATE statements
+        val sqlSnapshot = executedSql.toList()
+        assertTrue(
+            "Must not use INSERT OR REPLACE during duplicatePages",
+            sqlSnapshot.none { it.contains("INSERT OR REPLACE", ignoreCase = true) }
+        )
+        assertTrue(
+            "Must not UPDATE contentJson during duplicatePages",
+            sqlSnapshot.none { it.contains("UPDATE pages", ignoreCase = true) && it.contains("contentJson", ignoreCase = true) }
+        )
+    }
+
+    @Test
+    fun batchDeleteAndRestore_in100PageJournal_singleEmission_zeroContentJsonRewrites() = runBlocking {
+        val initialPages = seedJournalWithPages(db, "j_del", "删除恢复手账", 100)
+        installForbidContentJsonUpdateTrigger(db)
+
+        val emissions = CopyOnWriteArrayList<List<PageEntity>>()
+        val collectJob = launch(Dispatchers.IO) {
+            repo.observePages("j_del").collect { emissions.add(it) }
+        }
+        awaitEmissionCount(emissions, 1)
+
+        val selectedIndices = (10 until 90 step 4).toList()
+        assertEquals(20, selectedIndices.size)
+        val selectedPages = selectedIndices.reversed().map { initialPages[it] }
+        val selectedIds = selectedPages.map { it.id }.toSet()
+
+        executedSql.clear()
+        val snapshot = repo.deletePagesWithSnapshot(selectedPages)
+        awaitEmissionCount(emissions, 2)
+
+        assertEquals(20, snapshot.deletedPages.size)
+        assertEquals(
+            "Batch deletePagesWithSnapshot should emit exactly 1 Room Flow update",
+            2,
+            emissions.size
+        )
+
+        val afterDelete = emissions.last()
+        assertEquals(80, afterDelete.size)
+        assertEquals((0 until 80).toList(), afterDelete.map { it.pageIndex })
+        assertTrue(afterDelete.none { it.id in selectedIds })
+
+        val deleteSql = executedSql.toList()
+        val batchDeleteCalls = deleteSql.count {
+            it.startsWith("DELETE FROM pages WHERE id IN", ignoreCase = true)
+        }
+        assertEquals("Expected single chunked DELETE IN statement for 20 pages", 1, batchDeleteCalls)
+        assertTrue(deleteSql.none { it.contains("INSERT OR REPLACE", ignoreCase = true) })
+        assertTrue(deleteSql.none { it.contains("UPDATE pages", ignoreCase = true) && it.contains("contentJson", ignoreCase = true) })
+
+        // Now restore deleted pages via PR #16 snapshot in a single transaction
+        executedSql.clear()
+        repo.restoreDeletedPages(snapshot)
+        awaitEmissionCount(emissions, 3)
+        collectJob.cancel()
+
+        assertEquals(
+            "restoreDeletedPages should emit exactly 1 Room Flow update",
+            3,
+            emissions.size
+        )
+        val afterRestore = emissions.last()
+        assertEquals(initialPages.map { it.id }, afterRestore.map { it.id })
+        assertEquals((0 until 100).toList(), afterRestore.map { it.pageIndex })
+        selectedIndices.forEach { idx ->
+            assertEquals(initialPages[idx].contentJson, afterRestore[idx].contentJson)
+        }
+
+        val restoreSql = executedSql.toList()
+        assertTrue(restoreSql.none { it.contains("INSERT OR REPLACE", ignoreCase = true) })
+        assertTrue(restoreSql.none { it.contains("UPDATE pages", ignoreCase = true) && it.contains("contentJson", ignoreCase = true) })
+    }
+
+    @Test
+    fun batchMovePagesToJournal_in100PageJournal_singleEmissionPerJournal_zeroContentJsonRewrites() = runBlocking {
+        val sourcePages = seedJournalWithPages(db, "j_src", "源手账", 100)
+        val targetPages = seedJournalWithPages(db, "j_dst", "目标手账", 5)
+        installForbidContentJsonUpdateTrigger(db)
+
+        val srcEmissions = CopyOnWriteArrayList<List<PageEntity>>()
+        val dstEmissions = CopyOnWriteArrayList<List<PageEntity>>()
+        val srcJob = launch(Dispatchers.IO) { repo.observePages("j_src").collect { srcEmissions.add(it) } }
+        val dstJob = launch(Dispatchers.IO) { repo.observePages("j_dst").collect { dstEmissions.add(it) } }
+        awaitEmissionCount(srcEmissions, 1)
+        awaitEmissionCount(dstEmissions, 1)
+
+        val selectedIndices = (2 until 82 step 4).toList()
+        assertEquals(20, selectedIndices.size)
+        // Mix in an already-in-target page and unsorted selection order
+        val moveInput = selectedIndices.reversed().map { sourcePages[it] } + targetPages[0]
+
+        executedSql.clear()
+        repo.movePagesToJournal(moveInput, "j_dst")
+        awaitEmissionCount(srcEmissions, 2)
+        awaitEmissionCount(dstEmissions, 2)
+        srcJob.cancel()
+        dstJob.cancel()
+
+        assertEquals("Source journal should emit exactly 1 update", 2, srcEmissions.size)
+        assertEquals("Target journal should emit exactly 1 update", 2, dstEmissions.size)
+
+        val srcAfter = srcEmissions.last()
+        val dstAfter = dstEmissions.last()
+        assertEquals(80, srcAfter.size)
+        assertEquals((0 until 80).toList(), srcAfter.map { it.pageIndex })
+        assertEquals(25, dstAfter.size)
+        assertEquals((0 until 25).toList(), dstAfter.map { it.pageIndex })
+
+        // Verify moved pages were appended in exact relative order with intact contentJson
+        val expectedMovedIds = selectedIndices.map { sourcePages[it].id }
+        assertEquals(expectedMovedIds, dstAfter.drop(5).map { it.id })
+        selectedIndices.forEachIndexed { offset, origIdx ->
+            assertEquals(sourcePages[origIdx].contentJson, dstAfter[5 + offset].contentJson)
+        }
+
+        val moveSql = executedSql.toList()
+        assertTrue(moveSql.none { it.contains("INSERT OR REPLACE", ignoreCase = true) })
+        assertTrue(moveSql.none { it.contains("UPDATE pages", ignoreCase = true) && it.contains("contentJson", ignoreCase = true) })
+    }
+
+    @Test
+    fun createPageAndReorderPages_neverRewriteContentJson() = runBlocking {
+        val pages = seedJournalWithPages(db, "j_ops", "新建与重排测试", 10)
+        installForbidContentJsonUpdateTrigger(db)
+
+        executedSql.clear()
+        val inserted = repo.createPage("j_ops", insertAfterIndex = 2)
+        val afterCreate = dao.getPagesForJournalOnce("j_ops")
+        assertEquals(11, afterCreate.size)
+        assertEquals(inserted.id, afterCreate[3].id)
+        assertEquals((0 until 11).toList(), afterCreate.map { it.pageIndex })
+
+        val reorderedIds = afterCreate.reversed().map { it.id }
+        repo.reorderPages("j_ops", reorderedIds)
+        val afterReorder = dao.getPagesForJournalOnce("j_ops")
+        assertEquals(reorderedIds, afterReorder.map { it.id })
+        assertEquals((0 until 11).toList(), afterReorder.map { it.pageIndex })
+
+        val sqlSnapshot = executedSql.toList()
+        assertTrue(sqlSnapshot.none { it.contains("INSERT OR REPLACE", ignoreCase = true) })
+        assertTrue(sqlSnapshot.none { it.contains("UPDATE pages", ignoreCase = true) && it.contains("contentJson", ignoreCase = true) })
+    }
+
+    @Test
+    fun batchDelete_over500Pages_chunksSafelyBelowSqliteBindLimit() = runBlocking {
+        val pages = seedJournalWithPages(db, "j_big", "超大选区手账", 555, realisticPayload = false)
+        installForbidContentJsonUpdateTrigger(db)
+
+        executedSql.clear()
+        val toDelete = pages.take(550)
+        val snapshot = repo.deletePagesWithSnapshot(toDelete)
+
+        assertEquals(550, snapshot.deletedPages.size)
+        val remaining = dao.getPagesForJournalOnce("j_big")
+        assertEquals(5, remaining.size)
+        assertEquals((0 until 5).toList(), remaining.map { it.pageIndex })
+        assertEquals(pages.takeLast(5).map { it.id }, remaining.map { it.id })
+
+        val deleteInCount = executedSql.count {
+            it.startsWith("DELETE FROM pages WHERE id IN", ignoreCase = true)
+        }
+        assertEquals("550 IDs with chunk size 500 should execute 2 DELETE IN batches", 2, deleteInCount)
+    }
+
+    @Test
+    fun deleteAllAndMoveAllPages_atomicallyCreateBlankReplacementWithoutExposingEmptyList() = runBlocking {
+        val srcDeletePages = seedJournalWithPages(db, "j_empty_del", "全删源手账", 5, realisticPayload = false)
+        val delEmissions = CopyOnWriteArrayList<List<PageEntity>>()
+        val delJob = launch(Dispatchers.IO) { repo.observePages("j_empty_del").collect { delEmissions.add(it) } }
+        awaitEmissionCount(delEmissions, 1)
+
+        val snapshot = repo.deletePagesWithSnapshot(srcDeletePages)
+        awaitEmissionCount(delEmissions, 2)
+        delJob.cancel()
+
+        assertTrue("Observer must never observe an empty journal on full delete", delEmissions.none { it.isEmpty() })
+        assertEquals(1, delEmissions.last().size)
+        assertEquals(snapshot.autoCreatedReplacementPageId, delEmissions.last().single().id)
+        assertEquals(0, delEmissions.last().single().pageIndex)
+
+        val srcMovePages = seedJournalWithPages(db, "j_empty_move", "全移源手账", 4, realisticPayload = false)
+        seedJournalWithPages(db, "j_move_dst", "全移目标手账", 2, realisticPayload = false)
+        val moveEmissions = CopyOnWriteArrayList<List<PageEntity>>()
+        val moveJob = launch(Dispatchers.IO) { repo.observePages("j_empty_move").collect { moveEmissions.add(it) } }
+        awaitEmissionCount(moveEmissions, 1)
+
+        repo.movePagesToJournal(srcMovePages, "j_move_dst")
+        awaitEmissionCount(moveEmissions, 2)
+        moveJob.cancel()
+
+        assertTrue("Observer must never observe an empty journal on full move", moveEmissions.none { it.isEmpty() })
+        assertEquals(1, moveEmissions.last().size)
+        assertTrue(moveEmissions.last().single().id !in srcMovePages.map { it.id })
+        assertEquals(0, moveEmissions.last().single().pageIndex)
+        assertEquals(6, dao.getPagesForJournalOnce("j_move_dst").size)
+    }
+
+    @Test
+    fun migration1To2_preservesAllDataAndCreatesCompositeIndex() = runBlocking {
+        val dbName = "migration_test_${UUID.randomUUID()}.db"
+        context.deleteDatabase(dbName)
+
+        val richJson = buildRealisticContentJson(42)
+
+        // 1. Create a real version-1 database matching the pre-migration Room schema
+        val v1Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `journals` (
+                                `id` TEXT NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `coverType` TEXT NOT NULL,
+                                `coverValue` TEXT NOT NULL,
+                                `defaultTemplate` TEXT NOT NULL,
+                                `sortOrder` INTEGER NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                `deletedAt` INTEGER,
+                                PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `pages` (
+                                `id` TEXT NOT NULL,
+                                `journalId` TEXT NOT NULL,
+                                `pageIndex` INTEGER NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `paperTemplate` TEXT NOT NULL,
+                                `paperGrainEnabled` INTEGER NOT NULL,
+                                `contentJson` TEXT NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`id`),
+                                FOREIGN KEY(`journalId`) REFERENCES `journals`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_pages_journalId` ON `pages` (`journalId`)"
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+
+        v1Helper.writableDatabase.apply {
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v1_a', '旧版手账 A', 'BUILTIN', 'cloth_espresso', 'PURE_WHITE', 0, 1000, 2000, NULL)"
+            )
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v1_b', '旧版手账 B', 'BUILTIN', 'cloth_sage', 'DOT_GRID', 1, 1500, 2500, NULL)"
+            )
+            for (i in 0 until 4) {
+                execSQL(
+                    "INSERT INTO pages VALUES (?, 'j_v1_a', ?, ?, 'PURE_WHITE', 1, ?, ?)",
+                    arrayOf<Any>("p_v1_a_$i", i, "旧版第 ${i + 1} 页", richJson, 2000L + i)
+                )
+            }
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v1_b_0', 'j_v1_b', 0, 'B 第一页', 'DOT_GRID', 1, ?, 2500)",
+                arrayOf(richJson)
+            )
+        }
+        v1Helper.close()
+
+        // 2. Open with Room at version 2 using MIGRATION_1_2 (without destructive fallback)
+        val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
+            .addMigrations(InkPaperDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val journals = migratedDb.dao().getAllJournalsOnce()
+            assertEquals(listOf("j_v1_a", "j_v1_b"), journals.map { it.id })
+
+            val pagesA = migratedDb.dao().getPagesForJournalOnce("j_v1_a")
+            assertEquals(4, pagesA.size)
+            assertEquals(listOf(0, 1, 2, 3), pagesA.map { it.pageIndex })
+            pagesA.forEach { assertEquals(richJson, it.contentJson) }
+
+            val pagesB = migratedDb.dao().getPagesForJournalOnce("j_v1_b")
+            assertEquals(1, pagesB.size)
+            assertEquals(richJson, pagesB.single().contentJson)
+
+            // Verify composite index exists and old single-column index is dropped
+            val indexNames = mutableSetOf<String>()
+            migratedDb.openHelper.readableDatabase.query("PRAGMA index_list(`pages`)").use { c ->
+                val nameCol = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    indexNames.add(c.getString(nameCol))
+                }
+            }
+            assertTrue("Composite index must exist after migration", "index_pages_journalId_pageIndex" in indexNames)
+            assertFalse("Legacy single-column index must be dropped", "index_pages_journalId" in indexNames)
+
+            val plan = readExplainQueryPlan(
+                migratedDb.openHelper.readableDatabase,
+                "SELECT * FROM pages WHERE journalId = ? ORDER BY pageIndex ASC",
+                arrayOf("j_v1_a")
+            ).joinToString(" | ")
+            assertTrue("Migrated DB must use composite index: $plan", plan.contains("index_pages_journalId_pageIndex"))
+            assertFalse("Migrated DB must not use temp B-tree: $plan", plan.uppercase().contains("USE TEMP B-TREE FOR ORDER BY"))
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun benchmark_100Pages_20Selected_beforeVsAfter() = runBlocking {
+        // Simulates legacy per-page loop outside transaction using upsertPages (REPLACE)
+        suspend fun runLegacyDuplicate(targetDao: InkPaperDao, selected: List<PageEntity>) {
+            val now = System.currentTimeMillis()
+            selected.forEach { page ->
+                val existing = targetDao.getPagesForJournalOnce(page.journalId)
+                val copy = page.copy(id = "p_${UUID.randomUUID()}", title = "${page.title} 副本", updatedAt = now)
+                val insertAt = (page.pageIndex + 1).coerceIn(0, existing.size)
+                val reindexed = existing.toMutableList().apply { add(insertAt, copy) }
+                    .mapIndexed { idx, p -> p.copy(pageIndex = idx) }
+                targetDao.upsertPages(reindexed)
+            }
+        }
+
+        suspend fun runLegacyDelete(targetDao: InkPaperDao, selected: List<PageEntity>) {
+            selected.forEach { page ->
+                targetDao.deletePageById(page.id)
+                val remaining = targetDao.getPagesForJournalOnce(page.journalId)
+                targetDao.upsertPages(remaining.mapIndexed { idx, p -> p.copy(pageIndex = idx) })
+            }
+        }
+
+        suspend fun runLegacyMove(targetDao: InkPaperDao, selected: List<PageEntity>, targetJournalId: String) {
+            val now = System.currentTimeMillis()
+            selected.forEach { page ->
+                val targetPages = targetDao.getPagesForJournalOnce(targetJournalId)
+                targetDao.upsertPage(page.copy(journalId = targetJournalId, pageIndex = targetPages.size, updatedAt = now))
+                val sourceRemaining = targetDao.getPagesForJournalOnce(page.journalId)
+                targetDao.upsertPages(sourceRemaining.mapIndexed { idx, p -> p.copy(pageIndex = idx) })
+            }
+        }
+
+        data class BenchResult(val label: String, val elapsedMs: Double, val sqlCount: Int)
+
+        suspend fun measure(
+            label: String,
+            block: suspend (InkPaperDatabase, InkPaperRepository, List<PageEntity>) -> Unit
+        ): BenchResult {
+            val log = CopyOnWriteArrayList<String>()
+            val benchDb = buildTrackedInMemoryDb(log)
+            val benchRepo = InkPaperRepository(context, benchDb.dao(), prefs, benchDb)
+            try {
+                val pages = seedJournalWithPages(benchDb, "j_bench_src", "基准源手账", 100)
+                seedJournalWithPages(benchDb, "j_bench_dst", "基准目标手账", 10)
+                val selected = (5 until 85 step 4).map { pages[it] }
+                log.clear()
+                val startNs = System.nanoTime()
+                block(benchDb, benchRepo, selected)
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+                // Drain query callback executor so SQL count is exact
+                queryExecutor.submit {}.get()
+                return BenchResult(label, elapsedMs, log.size)
+            } finally {
+                benchDb.close()
+            }
+        }
+
+        val dupBefore = measure("duplicate_before") { d, _, sel -> runLegacyDuplicate(d.dao(), sel) }
+        val dupAfter = measure("duplicate_after") { _, r, sel -> r.duplicatePages(sel) }
+
+        val delBefore = measure("delete_before") { d, _, sel -> runLegacyDelete(d.dao(), sel) }
+        val delAfter = measure("delete_after") { _, r, sel -> r.deletePagesWithSnapshot(sel) }
+
+        val moveBefore = measure("move_before") { d, _, sel -> runLegacyMove(d.dao(), sel, "j_bench_dst") }
+        val moveAfter = measure("move_after") { _, r, sel -> r.movePagesToJournal(sel, "j_bench_dst") }
+
+        println("=== BENCHMARK (N=100 pages, K=20 selected) ===")
+        println("Duplicate: before=${"%.2f".format(dupBefore.elapsedMs)}ms (${dupBefore.sqlCount} SQL) -> after=${"%.2f".format(dupAfter.elapsedMs)}ms (${dupAfter.sqlCount} SQL)")
+        println("Delete:    before=${"%.2f".format(delBefore.elapsedMs)}ms (${delBefore.sqlCount} SQL) -> after=${"%.2f".format(delAfter.elapsedMs)}ms (${delAfter.sqlCount} SQL)")
+        println("Move:      before=${"%.2f".format(moveBefore.elapsedMs)}ms (${moveBefore.sqlCount} SQL) -> after=${"%.2f".format(moveAfter.elapsedMs)}ms (${moveAfter.sqlCount} SQL)")
+
+        assertTrue("Duplicate SQL statements should decrease significantly", dupAfter.sqlCount < dupBefore.sqlCount / 5)
+        assertTrue("Delete SQL statements should decrease significantly", delAfter.sqlCount < delBefore.sqlCount / 5)
+        assertTrue("Move SQL statements should decrease significantly", moveAfter.sqlCount < moveBefore.sqlCount / 5)
+    }
+}

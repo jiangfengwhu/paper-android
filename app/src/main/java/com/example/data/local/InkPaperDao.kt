@@ -65,11 +65,23 @@ interface InkPaperDao {
     @Query("SELECT * FROM pages WHERE id = :pageId")
     suspend fun getPageById(pageId: String): PageEntity?
 
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertPage(page: PageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertPages(pages: List<PageEntity>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPage(page: PageEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPages(pages: List<PageEntity>)
+
+    @Query("UPDATE pages SET pageIndex = :pageIndex WHERE id = :pageId")
+    suspend fun updatePageIndex(pageId: String, pageIndex: Int)
+
+    @Query("UPDATE pages SET journalId = :targetJournalId, pageIndex = :pageIndex, updatedAt = :updatedAt WHERE id = :pageId")
+    suspend fun movePageColumns(pageId: String, targetJournalId: String, pageIndex: Int, updatedAt: Long)
 
     @Query("UPDATE pages SET contentJson = :contentJson, updatedAt = :updatedAt WHERE id = :pageId")
     suspend fun updatePageContent(pageId: String, contentJson: String, updatedAt: Long)
@@ -85,6 +97,9 @@ interface InkPaperDao {
 
     @Query("DELETE FROM pages WHERE id = :pageId")
     suspend fun deletePageById(pageId: String)
+
+    @Query("DELETE FROM pages WHERE id IN (:pageIds)")
+    suspend fun deletePagesByIds(pageIds: List<String>)
 
     @Query("SELECT COUNT(*) FROM pages WHERE journalId = :journalId")
     suspend fun countPagesInJournal(journalId: String): Int
