@@ -85,6 +85,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var dryInkDirty: Boolean = true
     private var lastRenderedStrokeSignature: Int = 0
 
+    // Offscreen Wet-Ink incremental cache bitmap & stateful live session
+    private var wetInkBitmap: Bitmap? = null
+    private var wetInkCanvas: Canvas? = null
+    private var wetInkHasContent: Boolean = false
+    private val liveStrokeSession = StrokeRenderer.LiveStrokeSession()
+    private val wetInkCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val bitmapDestRect = RectF()
+
     // Viewport pan & zoom transform
     private var viewScale: Float = 1.0f
     private var offsetX: Float = 0f
@@ -151,6 +159,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (recognized != null) {
             smartShapeApplied = true
             smartShapePoints = recognized.points
+            rebuildWetInkLayer(recognized.points, isSmartShape = true)
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             onSmartShapeRecognized?.invoke(recognized.shapeLabel)
             invalidate()
@@ -282,6 +291,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
         dryInkBitmap?.recycle()
+        wetInkBitmap?.recycle()
         val maxDim = 2048
         val ratio = minOf(1f, maxDim.toFloat() / maxOf(w, h).toFloat())
         val bw = (w * ratio).toInt().coerceAtLeast(1)
@@ -289,6 +299,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         dryInkCanvas = Canvas(dryInkBitmap!!)
         dryInkDirty = true
+        wetInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        wetInkCanvas = Canvas(wetInkBitmap!!)
+        wetInkHasContent = false
+        if (isDrawingStroke && activePoints.isNotEmpty() && usesWetInkBitmap(activeDrawingTool)) {
+            val pts = smartShapePoints ?: activePoints
+            rebuildWetInkLayer(pts, isSmartShape = smartShapeApplied)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -298,7 +315,92 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
+        wetInkBitmap?.recycle()
+        wetInkBitmap = null
+        wetInkCanvas = null
+        wetInkHasContent = false
+        liveStrokeSession.reset()
         super.onDetachedFromWindow()
+    }
+
+    internal fun getWetInkBitmapForTest(): Bitmap? = wetInkBitmap
+
+    internal fun getLiveStrokeSessionForTest(): StrokeRenderer.LiveStrokeSession = liveStrokeSession
+
+    private fun usesWetInkBitmap(tool: BrushTool): Boolean {
+        return tool == BrushTool.FOUNTAIN_PEN ||
+            tool == BrushTool.PENCIL ||
+            tool == BrushTool.MARKER ||
+            tool == BrushTool.WATERCOLOR ||
+            tool == BrushTool.SMUDGE
+    }
+
+    private fun clearWetInkLayer() {
+        wetInkCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        wetInkHasContent = false
+    }
+
+    private fun beginWetInkStroke() {
+        if (!usesWetInkBitmap(activeDrawingTool)) return
+        if (activeDrawingTool == BrushTool.SMUDGE) {
+            rebuildDryInkIfNeeded()
+        }
+        val bmp = wetInkBitmap ?: return
+        val c = wetInkCanvas ?: return
+        if (bmp.isRecycled) return
+        clearWetInkLayer()
+        liveStrokeSession.begin(
+            tool = activeDrawingTool,
+            colorArgb = activeColorArgb,
+            baseSize = activeDrawingTool.defaultSize,
+            opacity = 1f,
+            isSmartShape = smartShapeApplied,
+            width = bmp.width.toFloat(),
+            height = bmp.height.toFloat()
+        )
+        liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
+        wetInkHasContent = true
+    }
+
+    private fun appendWetInkPoints() {
+        if (!usesWetInkBitmap(activeDrawingTool)) return
+        val bmp = wetInkBitmap ?: return
+        val c = wetInkCanvas ?: return
+        if (bmp.isRecycled) return
+        if (!liveStrokeSession.isActive) {
+            beginWetInkStroke()
+            return
+        }
+        liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
+        wetInkHasContent = true
+    }
+
+    private fun rebuildWetInkLayer(points: List<StrokePoint>, isSmartShape: Boolean) {
+        if (!usesWetInkBitmap(activeDrawingTool)) return
+        if (activeDrawingTool == BrushTool.SMUDGE) {
+            rebuildDryInkIfNeeded()
+        }
+        val bmp = wetInkBitmap ?: return
+        val c = wetInkCanvas ?: return
+        if (bmp.isRecycled) return
+        clearWetInkLayer()
+        if (points.isEmpty()) {
+            liveStrokeSession.reset()
+            return
+        }
+        liveStrokeSession.rebuildFull(
+            wetCanvas = c,
+            tool = activeDrawingTool,
+            colorArgb = activeColorArgb,
+            baseSize = activeDrawingTool.defaultSize,
+            opacity = 1f,
+            isSmartShape = isSmartShape,
+            width = bmp.width.toFloat(),
+            height = bmp.height.toFloat(),
+            points = points,
+            sourceInkBitmap = dryInkBitmap
+        )
+        wetInkHasContent = true
     }
 
     private fun rebuildDryInkIfNeeded() {
@@ -380,7 +482,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // Layer 2: Cached Dry-Ink offscreen bitmap
         dryInkBitmap?.let { bmp ->
-            canvas.drawBitmap(bmp, null, RectF(0f, 0f, wF, hF), null)
+            if (!bmp.isRecycled) {
+                bitmapDestRect.set(0f, 0f, wF, hF)
+                canvas.drawBitmap(bmp, null, bitmapDestRect, null)
+            }
         }
 
         // Layer 3: Selected Lasso strokes highlight (or live dragged/scaled/rotated transform)
@@ -456,17 +561,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
                 }
                 else -> {
-                    val liveStroke = CanvasStroke(
-                        id = "wet_live",
-                        tool = activeDrawingTool.name,
-                        colorArgb = activeColorArgb,
-                        baseSize = activeDrawingTool.defaultSize,
-                        opacity = 1f,
-                        isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
-                        isSmartShape = smartShapeApplied,
-                        points = renderPts
-                    )
-                    StrokeRenderer.renderStroke(canvas, liveStroke, wF, hF, dryInkBitmap)
+                    wetInkBitmap?.let { wetBmp ->
+                        if (!wetBmp.isRecycled && wetInkHasContent) {
+                            wetInkCompositePaint.alpha = liveStrokeSession.compositeAlpha
+                            bitmapDestRect.set(0f, 0f, wF, hF)
+                            canvas.drawBitmap(wetBmp, null, bitmapDestRect, wetInkCompositePaint)
+                        }
+                    }
+                    if (!smartShapeApplied) {
+                        liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
+                    }
                 }
             }
         }
@@ -594,6 +698,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 activePoints.add(normPt)
                 lastMovementX = event.x
                 lastMovementY = event.y
+                beginWetInkStroke()
                 onDrawingActiveChanged?.invoke(true)
                 scheduleSmartShapeCheck()
                 invalidate()
@@ -791,8 +896,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             smartShapeApplied = false
                             smartShapePoints = null
                             onSmartShapeRecognized?.invoke(null)
+                            rebuildWetInkLayer(activePoints, isSmartShape = false)
+                        } else {
+                            appendWetInkPoints()
                         }
                         scheduleSmartShapeCheck()
+                    } else if (!smartShapeApplied) {
+                        appendWetInkPoints()
                     }
                     invalidate()
                     return true
@@ -930,6 +1040,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             activePoints.clear()
             smartShapePoints = null
             smartShapeApplied = false
+            clearWetInkLayer()
+            liveStrokeSession.reset()
             onDrawingActiveChanged?.invoke(false)
             invalidate()
         }
