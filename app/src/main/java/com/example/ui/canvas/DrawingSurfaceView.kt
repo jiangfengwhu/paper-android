@@ -38,8 +38,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.pow
+import kotlin.math.sin
 
 /**
  * Hardware-accelerated two-stage Wet-Ink / Dry-Ink Android View providing 1:1 Paper interaction:
@@ -336,7 +338,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private val quickEyedropperRunnable = Runnable {
         if (!quickEyedropperPending || !isDrawingStroke || smartShapeApplied) return@Runnable
         if (isEyedropperActive || CanvasRulerSelection.currentPhotoEditMode || loupeState.active) return@Runnable
-        if (activeDrawingTool == BrushTool.CUT_LASSO || selectedLassoIds.isNotEmpty()) return@Runnable
+        if (activeDrawingTool == BrushTool.CUT_LASSO ||
+            activeDrawingTool == BrushTool.ERASER ||
+            activeDrawingTool == BrushTool.SPOTLIGHT ||
+            activeDrawingTool == BrushTool.SMUDGE ||
+            selectedLassoIds.isNotEmpty()
+        ) return@Runnable
         if (maxPointersInGesture != 1 || isMultiTouchTransforming || isTwoFingerRulerTransforming ||
             isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe
         ) {
@@ -1118,7 +1125,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val canvasX = (screenX - offsetX) / viewScale
         val canvasY = (screenY - offsetY) / viewScale
-        val underInkColor = if (photos.isNotEmpty()) {
+        val underInkColor = if (photos.isNotEmpty() || spotlightStrokes.isNotEmpty()) {
             samplePaperAndPhotosColorAt(canvasX, canvasY, basePaper)
         } else {
             basePaper
@@ -1153,17 +1160,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
         sampleCanvas.drawColor(basePaper)
         sampleCanvas.save()
         sampleCanvas.translate(-canvasX + 0.5f, -canvasY + 0.5f)
-        CollagePhotoRenderer.drawCollagePhotos(
-            canvas = sampleCanvas,
-            photos = photos,
-            width = width.toFloat(),
-            height = height.toFloat(),
-            drawShadow = false,
-            recycleAfterDraw = false,
-            scratch = photoRenderScratch
-        ) { item ->
-            val entry = photoBitmapCache[item.filePath]
-            if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
+        if (photos.isNotEmpty()) {
+            CollagePhotoRenderer.drawCollagePhotos(
+                canvas = sampleCanvas,
+                photos = photos,
+                width = width.toFloat(),
+                height = height.toFloat(),
+                drawShadow = false,
+                recycleAfterDraw = false,
+                scratch = photoRenderScratch
+            ) { item ->
+                val entry = photoBitmapCache[item.filePath]
+                if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
+            }
+        }
+        if (spotlightStrokes.isNotEmpty()) {
+            StrokeRenderer.renderSpotlightOverlay(
+                canvas = sampleCanvas,
+                spotlightStrokes = spotlightStrokes,
+                livePoints = null,
+                liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
+                width = width.toFloat(),
+                height = height.toFloat()
+            )
         }
         sampleCanvas.restore()
         return sampleBmp.getPixel(0, 0)
@@ -1299,9 +1318,40 @@ class DrawingSurfaceView(context: Context) : View(context) {
             null
         }
         if (spotlightStrokes.isNotEmpty() || liveSpotlightPoints != null) {
+            val effectiveSpotlightStrokes = if (
+                isDraggingLasso &&
+                selectedLassoIds.isNotEmpty() &&
+                spotlightStrokes.any { it.id in selectedLassoIds }
+            ) {
+                val pivotPxX = lassoPivotX * wF
+                val pivotPxY = lassoPivotY * hF
+                val cosR = cos(lassoRotationRad)
+                val sinR = sin(lassoRotationRad)
+                val dxPx = lassoDragDx * wF
+                val dyPx = lassoDragDy * hF
+                val safeScale = lassoScale.coerceAtLeast(0.1f)
+                spotlightStrokes.map { stroke ->
+                    if (stroke.id !in selectedLassoIds) {
+                        stroke
+                    } else {
+                        stroke.copy(
+                            baseSize = stroke.baseSize * safeScale,
+                            points = stroke.points.map { pt ->
+                                val relX = pt.x * wF - pivotPxX
+                                val relY = pt.y * hF - pivotPxY
+                                val newPx = pivotPxX + dxPx + (relX * cosR - relY * sinR) * safeScale
+                                val newPy = pivotPxY + dyPx + (relX * sinR + relY * cosR) * safeScale
+                                pt.copy(x = newPx / wF, y = newPy / hF)
+                            }
+                        )
+                    }
+                }
+            } else {
+                spotlightStrokes
+            }
             StrokeRenderer.renderSpotlightOverlay(
                 canvas = canvas,
-                spotlightStrokes = spotlightStrokes,
+                spotlightStrokes = effectiveSpotlightStrokes,
                 livePoints = liveSpotlightPoints,
                 liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
                 width = wF,
@@ -1554,7 +1604,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
             changed = true
         }
-        if (CanvasRulerSelection.currentPhotoEditMode && (isTwoFingerRulerTransforming || activeStrokeRulerEdge != null)) {
+        if ((CanvasRulerSelection.currentPhotoEditMode || loupeState.active || isQuickEyedropperActive) &&
+            (isTwoFingerRulerTransforming || activeStrokeRulerEdge != null)
+        ) {
             isTwoFingerRulerTransforming = false
             activeStrokeRulerEdge = null
             changed = true
@@ -1569,11 +1621,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return changed
     }
 
-    private fun isRulerEffective(): Boolean {
+    internal fun isRulerEffective(): Boolean {
         syncRulerSelectionState(triggerInvalidate = false)
         return rulerState.active &&
             !CanvasRulerSelection.currentPhotoEditMode &&
             !isEyedropperActive &&
+            !isQuickEyedropperActive &&
+            !loupeState.active &&
             width > 0 &&
             height > 0 &&
             rulerState.halfLengthPx > 0f &&
@@ -2626,7 +2680,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             null
         }
-        val lockedRulerEdge = if (isRulerEffective() && activeDrawingTool != BrushTool.CUT_LASSO) {
+        val lockedRulerEdge = if (
+            isRulerEffective() &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            activeDrawingTool != BrushTool.FILL
+        ) {
             val lockThresholdPx = CanvasRulerMath.EDGE_LOCK_THRESHOLD_DP *
                 resources.displayMetrics.density.coerceAtLeast(1f)
             CanvasRulerMath.findNearestLockEdge(px, py, rulerState, lockThresholdPx)
@@ -2674,6 +2732,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             (!palmRejectionEnabled || isStylus) &&
             !isEyedropperActive &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
+            activeDrawingTool != BrushTool.ERASER &&
+            activeDrawingTool != BrushTool.SPOTLIGHT &&
+            activeDrawingTool != BrushTool.SMUDGE &&
             selectedLassoIds.isEmpty() &&
             !CanvasRulerSelection.currentPhotoEditMode &&
             !loupeState.active &&
@@ -2713,7 +2774,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (activeDrawingTool == BrushTool.CUT_LASSO) {
             val selected = strokes.filter { s ->
                 s.tool != BrushTool.ERASER.name &&
-                    s.tool != BrushTool.SPOTLIGHT.name &&
                     s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
             }.map { it.id }.toSet()
             onLassoSelectionChanged?.invoke(selected)

@@ -833,7 +833,12 @@ object SmartShapeRecognizer {
         aspect: Float
     ): List<ClosedShapeTarget> {
         if (existingStrokes.isEmpty()) return emptyList()
-        val nonShapeTools = setOf(BrushTool.ERASER.name, BrushTool.CUT_LASSO.name, BrushTool.SMUDGE.name)
+        val nonShapeTools = setOf(
+            BrushTool.ERASER.name,
+            BrushTool.CUT_LASSO.name,
+            BrushTool.SMUDGE.name,
+            BrushTool.SPOTLIGHT.name
+        )
         val targets = mutableListOf<ClosedShapeTarget>()
         for (stroke in existingStrokes) {
             if (stroke.tool in nonShapeTools) continue
