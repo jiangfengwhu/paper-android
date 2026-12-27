@@ -101,8 +101,9 @@ class GlShaderPrograms internal constructor(
     var uAlpha = -1
     var uMaterialType = -1   // 0 = matte paper, 1 = cloth cover, 2 = paper block edge
     var uGutterStrength = -1 // 0..1 dynamic crease/gutter ambient occlusion
-    var uCornerRadius = -1   // normalized UV corner radius (0 = sharp)
-    var uLeftRoundFactor = -1 // 0 = sharp left spine (hardbound book), 1 = rounded all 4 corners (page card)
+    var uCornerRadius = -1   // normalized height corner radius (0 = sharp)
+    var uCornerAspect = -1   // card width / height aspect ratio so SDF corners stay strictly circular
+    var uLeftRoundFactor = -1 // 0 = sharp left spine, 1 = rounded all 4 corners, 2 = sharp right spine (continuous in [0,2])
     var uSelectedBorder = -1 // 0..1 bright green border highlight for grid multi-select
     var uTintColor = -1      // multiplicative / fallback tint
     var uFrontUvRect = -1    // vec4(offsetX, offsetY, scaleX, scaleY)
@@ -152,6 +153,7 @@ class GlShaderPrograms internal constructor(
         uMaterialType = glOps.getUniformLocation(studioProgram, "uMaterialType")
         uGutterStrength = glOps.getUniformLocation(studioProgram, "uGutterStrength")
         uCornerRadius = glOps.getUniformLocation(studioProgram, "uCornerRadius")
+        uCornerAspect = glOps.getUniformLocation(studioProgram, "uCornerAspect")
         uLeftRoundFactor = glOps.getUniformLocation(studioProgram, "uLeftRoundFactor")
         uSelectedBorder = glOps.getUniformLocation(studioProgram, "uSelectedBorder")
         uTintColor = glOps.getUniformLocation(studioProgram, "uTintColor")
@@ -291,6 +293,7 @@ class GlShaderPrograms internal constructor(
             uniform int uMaterialType;
             uniform float uGutterStrength;
             uniform float uCornerRadius;
+            uniform float uCornerAspect;
             uniform float uLeftRoundFactor;
             uniform float uSelectedBorder;
             uniform vec3 uTintColor;
@@ -310,35 +313,39 @@ class GlShaderPrograms internal constructor(
             void main() {
                 float cornerAlpha = 1.0;
                 float borderMask = 0.0;
-                // uLeftRoundFactor encodes edge mode:
+                // uLeftRoundFactor encodes continuous edge mode in [0, 2]:
                 //  1.0 -> All 4 corners rounded (standalone grid card / full spread)
-                //  0.0 -> Left edge (vUv.x == 0) is straight airtight spine (right leaf / curling leaf / book cover)
-                //  2.0 -> Right edge (vUv.x == 1) is straight airtight spine (left leaf of open spread)
+                //  0.0 -> Left edge (vUv.x == 0) is straight airtight spine (right leaf / right wing)
+                //  2.0 -> Right edge (vUv.x == 1) is straight airtight spine (left leaf / left wing)
                 if (uCornerRadius > 0.0005) {
-                    vec2 p = vUv - vec2(0.5);
-                    float fwX = max(fwidth(vUv.x), 0.0020);
+                    float aspect = max(uCornerAspect, 0.25);
+                    vec2 p = vec2((vUv.x - 0.5) * aspect, vUv.y - 0.5);
+                    float fwX = max(fwidth(vUv.x) * aspect, 0.0020);
                     float fwY = max(fwidth(vUv.y), 0.0020);
                     float aa = max(max(fwX, fwY) * 1.15, 0.0028);
 
+                    float leftScale = clamp(uLeftRoundFactor, 0.0, 1.0);
+                    float rightScale = clamp(2.0 - uLeftRoundFactor, 0.0, 1.0);
+
                     // Inset outer non-spine edges by 1.35*aa so alpha fades cleanly to 0 strictly INSIDE
                     // the triangle boundary (eliminates 100% of jagged silhouette stairs even at 0x MSAA!),
-                    // while keeping the spine seam completely un-inset so left & right halves meet airtight!
-                    float insetLeft = (uLeftRoundFactor < 0.5) ? 0.0 : aa * 1.35;
-                    float insetRight = (uLeftRoundFactor > 1.5) ? 0.0 : aa * 1.35;
+                    // while keeping straight spine seams completely un-inset so left & right halves weld airtight!
+                    float insetLeft = smoothstep(0.0, 0.20, leftScale) * aa * 1.35;
+                    float insetRight = smoothstep(0.0, 0.20, rightScale) * aa * 1.35;
                     float insetY = aa * 1.35;
 
-                    float halfW = 0.5 - 0.5 * (insetLeft + insetRight);
+                    float halfW = 0.5 * aspect - 0.5 * (insetLeft + insetRight);
                     float shiftX = 0.5 * (insetLeft - insetRight);
                     vec2 qCenter = vec2(p.x - shiftX, p.y);
-                    vec2 boxHalf = vec2(halfW, 0.5 - insetY);
+                    vec2 boxHalf = vec2(max(halfW, 0.01), 0.5 - insetY);
 
-                    float rRight = (uLeftRoundFactor > 1.5) ? 0.0001 : uCornerRadius;
-                    float rLeft = (uLeftRoundFactor < 0.5) ? 0.0001 : uCornerRadius;
+                    float rRight = max(uCornerRadius * rightScale, 0.0001);
+                    float rLeft = max(uCornerRadius * leftScale, 0.0001);
                     float dist = sdRoundedBox(qCenter, boxHalf, vec4(rRight, rRight, rLeft, rLeft));
 
-                    // Do not fade alpha across the straight spine seam so left+right leaves weld invisibly!
-                    bool onSpineEdge = (uLeftRoundFactor < 0.5 && vUv.x < aa * 2.5) ||
-                                       (uLeftRoundFactor > 1.5 && vUv.x > 1.0 - aa * 2.5);
+                    // Do not fade alpha across a straight spine seam so left+right leaves weld invisibly!
+                    bool onSpineEdge = (leftScale < 0.05 && vUv.x < (aa / aspect) * 2.5) ||
+                                       (rightScale < 0.05 && vUv.x > 1.0 - (aa / aspect) * 2.5);
                     if (!onSpineEdge) {
                         cornerAlpha = 1.0 - smoothstep(-aa * 0.85, aa * 0.85, dist);
                         if (cornerAlpha < 0.01) discard;
