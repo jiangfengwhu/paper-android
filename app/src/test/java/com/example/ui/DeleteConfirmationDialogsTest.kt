@@ -174,7 +174,7 @@ class DeleteConfirmationDialogsTest {
         }
 
         // Open Photo & Studio drawer and verify divider between Next Page and Clear Canvas
-        composeRule.onNodeWithTag("canvas_add_photo_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("drawer_next_page").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("drawer_clear_canvas_divider").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("drawer_clear_canvas").performScrollTo().assertIsDisplayed().performClick()
@@ -192,7 +192,7 @@ class DeleteConfirmationDialogsTest {
         assertEquals(0, clearCount)
 
         // Re-open drawer, tap Clear Canvas, and confirm
-        composeRule.onNodeWithTag("canvas_add_photo_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("drawer_clear_canvas").performScrollTo().performClick()
         composeRule.onNodeWithTag("confirm_clear_canvas_button").performClick()
         assertEquals(1, clearCount)

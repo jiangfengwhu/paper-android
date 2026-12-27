@@ -104,7 +104,7 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_edit_frame_ph_existing").assertDoesNotExist()
 
         // Open Photo drawer and manually enter Photo Edit Mode
-        composeRule.onNodeWithTag("canvas_add_photo_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("drawer_toggle_photo_edit").performScrollTo().assertIsDisplayed().performClick()
 
         composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
@@ -122,7 +122,7 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_edit_frame_ph_existing").assertDoesNotExist()
 
         // Re-enter edit mode and switch to Pencil tool -> auto-exits Photo Edit Mode
-        composeRule.onNodeWithTag("canvas_add_photo_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("drawer_toggle_photo_edit").performScrollTo().performClick()
         composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
 
@@ -132,7 +132,7 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_edit_frame_ph_existing").assertDoesNotExist()
 
         // Re-enter edit mode and delete the photo -> auto-exits Photo Edit Mode
-        composeRule.onNodeWithTag("canvas_add_photo_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("drawer_toggle_photo_edit").performScrollTo().performClick()
         composeRule.onNodeWithTag("photo_edit_delete_ph_existing").performClick()
         assertEquals("ph_existing", deletedId)

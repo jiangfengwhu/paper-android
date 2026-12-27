@@ -79,18 +79,18 @@ class CanvasUiPolishTest {
         composeRule.onNodeWithTag("tool_cut_scissors").performScrollTo().performClick()
         assertEquals(BrushTool.CUT_LASSO, toolState.activeTool)
 
-        // Tap circular Color Well -> reveals Color Swatch drawer -> tap '+' to open Color Mixer
-        composeRule.onNodeWithTag("color_mixer_button").performScrollTo().performClick()
+        // Tap circular Color Well directly (pinned right) -> reveals Color Swatch drawer -> tap '+' to open Color Mixer
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("open_physical_mixer_button").assertIsDisplayed().performClick()
         assertTrue("Expected Color Mixer callback to fire", mixerOpened)
 
-        // Tap Photo button -> reveals Photo & Studio drawer -> tap Import Photo
-        composeRule.onNodeWithTag("canvas_add_photo_button").performScrollTo().performClick()
+        // Tap Photo button directly (pinned right) -> reveals Photo & Studio drawer -> tap Import Photo
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("drawer_pick_photo").performScrollTo().assertIsDisplayed().performClick()
         assertTrue("Expected Pick Photo callback to fire", photoPicked)
 
-        // Tap Template button -> reveals Paper Template drawer -> select DOT_GRID
-        composeRule.onNodeWithTag("canvas_template_drawer_button").performScrollTo().performClick()
+        // Tap Template button directly (pinned right) -> reveals Paper Template drawer -> select DOT_GRID
+        composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("template_card_DOT_GRID").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(PaperTemplate.DOT_GRID, appliedTemplate)
 
@@ -181,12 +181,12 @@ class CanvasUiPolishTest {
         composeRule.onNodeWithTag("canvas_undo_button").assertIsDisplayed().assertIsEnabled()
         composeRule.onNodeWithTag("canvas_redo_button").assertIsDisplayed().assertIsNotEnabled()
 
-        // Open Color Palette drawer and verify '+' button is visible
-        composeRule.onNodeWithTag("color_mixer_button").performScrollTo().performClick()
+        // Open Color Palette drawer directly without scrolling and verify '+' button is visible
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("open_physical_mixer_button").assertIsDisplayed()
 
-        // Open Paper Template drawer and verify template tile is visible
-        composeRule.onNodeWithTag("canvas_template_drawer_button").performScrollTo().performClick()
+        // Open Paper Template drawer directly without scrolling and verify template tile is visible
+        composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("template_card_PURE_WHITE").performScrollTo().assertIsDisplayed()
 
         // While drawing, top corner chrome disables cleanly while fading out
@@ -194,5 +194,123 @@ class CanvasUiPolishTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("canvas_back_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("canvas_undo_button").assertIsNotEnabled()
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h800dp-xxhdpi")
+    fun physicalToolTray_narrow360dp_rightControlsImmediatelyDisplayedAndClickableWithoutScroll() {
+        var toolState by mutableStateOf(CanvasToolState())
+        var mixerOpened = false
+        var photoPicked = false
+        var appliedTemplate: PaperTemplate? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    currentTemplate = appliedTemplate ?: PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { mixerOpened = true },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = { photoPicked = true },
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { tmpl, _ -> appliedTemplate = tmpl },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // Right-side utility buttons must be immediately displayed on 360dp screen without performScrollTo()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed()
+
+        // Initially at scroll offset 0 on narrow screen: right edge fade is shown, left edge fade is hidden
+        composeRule.onNodeWithTag("tool_tray_scroll_fade_end").assertIsDisplayed()
+        composeRule.onNodeWithTag("tool_tray_scroll_fade_start").assertDoesNotExist()
+
+        // Directly tap all three right-side pinned controls without performScrollTo()
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.onNodeWithTag("open_physical_mixer_button").assertIsDisplayed().performClick()
+        assertTrue("Expected Color Mixer callback to fire on 360dp screen", mixerOpened)
+
+        composeRule.onNodeWithTag("canvas_add_photo_button").performClick()
+        composeRule.onNodeWithTag("drawer_pick_photo").performScrollTo().assertIsDisplayed().performClick()
+        assertTrue("Expected Pick Photo callback to fire on 360dp screen", photoPicked)
+
+        composeRule.onNodeWithTag("canvas_template_drawer_button").performClick()
+        composeRule.onNodeWithTag("template_card_DOT_GRID").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(PaperTemplate.DOT_GRID, appliedTemplate)
+
+        // Scrolling brush strip to the rightmost tool (SMUDGE) works and keeps pinned right controls visible
+        composeRule.onNodeWithTag("tool_smudge").performScrollTo().performClick()
+        assertEquals(BrushTool.SMUDGE, toolState.activeTool)
+        composeRule.onNodeWithTag("tool_tray_scroll_fade_start").assertIsDisplayed()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w840dp-h600dp-xxhdpi")
+    fun physicalToolTray_wideScreen_noScrollFadesAndAllControlsVisible() {
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = {},
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // On wide tablet screen (>= 640dp), all brushes and right controls fit without overflow or fade masks
+        composeRule.onNodeWithTag("tool_eraser_smudge").assertIsDisplayed()
+        composeRule.onNodeWithTag("tool_smudge").assertIsDisplayed()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("tool_tray_scroll_fade_start").assertDoesNotExist()
+        composeRule.onNodeWithTag("tool_tray_scroll_fade_end").assertDoesNotExist()
     }
 }
