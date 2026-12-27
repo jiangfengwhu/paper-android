@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
@@ -70,22 +71,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import coil.compose.AsyncImage
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
@@ -95,6 +95,7 @@ import com.example.data.model.PageContent
 import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
+import com.example.engine.CollagePhotoRenderer
 import com.example.engine.PaperRenderer
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.CaveatFont
@@ -107,7 +108,6 @@ import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 import kotlinx.coroutines.delay
-import java.io.File
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -156,8 +156,6 @@ fun CanvasScreen(
     onDeleteTextNote: (String) -> Unit,
     onExportImage: (asPng: Boolean, transparentBg: Boolean) -> Unit
 ) {
-    BackHandler { onBackToPages() }
-
     val template = remember(page?.paperTemplate) {
         PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
@@ -167,9 +165,20 @@ fun CanvasScreen(
     var showExportSheet by remember { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
     var showNewNoteDialog by remember { mutableStateOf(false) }
+    var isPhotoEditMode by remember { mutableStateOf(false) }
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
+    var knownPhotoIds by remember(page?.id) { mutableStateOf(content.photos.map { it.id }.toSet()) }
     var isEyedropperActive by remember { mutableStateOf(false) }
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
+
+    BackHandler {
+        if (isPhotoEditMode) {
+            isPhotoEditMode = false
+            selectedPhotoId = null
+        } else {
+            onBackToPages()
+        }
+    }
 
     var viewScale by remember { mutableFloatStateOf(1f) }
     var viewOffsetX by remember { mutableFloatStateOf(0f) }
@@ -190,10 +199,29 @@ fun CanvasScreen(
         viewOffsetY = 0f
         isViewportTransforming = false
         rewindDialAngleDeg = 0f
+        isPhotoEditMode = false
         selectedPhotoId = null
         editingNote = null
         showNewNoteDialog = false
         isEyedropperActive = false
+    }
+
+    LaunchedEffect(page?.id, content.photos) {
+        val currentIds = content.photos.map { it.id }.toSet()
+        val newlyAdded = content.photos.filter { it.id !in knownPhotoIds }
+        if (newlyAdded.isNotEmpty()) {
+            isPhotoEditMode = true
+            selectedPhotoId = newlyAdded.last().id
+            isEyedropperActive = false
+        } else if (content.photos.isEmpty()) {
+            isPhotoEditMode = false
+            selectedPhotoId = null
+        } else if (selectedPhotoId != null && selectedPhotoId !in currentIds) {
+            selectedPhotoId = content.photos.lastOrNull()?.id
+        }
+        if (currentIds.isNotEmpty()) {
+            knownPhotoIds = knownPhotoIds + currentIds
+        }
     }
 
     LaunchedEffect(toolState.smartShapeBanner) {
@@ -274,6 +302,7 @@ fun CanvasScreen(
             update = { view ->
                 view.updateState(
                     strokes = content.strokes,
+                    photos = content.photos,
                     template = template,
                     grainEnabled = grainEnabled,
                     spreadGutter = showSpreadGutter,
@@ -292,23 +321,25 @@ fun CanvasScreen(
             }
         )
 
-        // Collage Photos Layer
-        content.photos.forEach { photo ->
-            CollagePhotoOverlay(
-                item = photo,
-                isSelected = selectedPhotoId == photo.id,
-                containerWidthPx = containerWidthPx,
-                containerHeightPx = containerHeightPx,
-                viewScale = viewScale,
-                viewOffsetX = viewOffsetX,
-                viewOffsetY = viewOffsetY,
-                onSelect = { selectedPhotoId = if (selectedPhotoId == photo.id) null else photo.id },
-                onUpdate = onUpdateCollagePhoto,
-                onDelete = {
-                    selectedPhotoId = null
-                    onDeleteCollagePhoto(photo.id)
-                }
-            )
+        // Explicit Photo Edit Mode Overlay (only active when editing photos; normal mode lets DrawingSurfaceView handle all touches)
+        if (isPhotoEditMode && content.photos.isNotEmpty()) {
+            content.photos.forEach { photo ->
+                PhotoEditSelectionOverlay(
+                    item = photo,
+                    isSelected = selectedPhotoId == photo.id,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    viewScale = viewScale,
+                    viewOffsetX = viewOffsetX,
+                    viewOffsetY = viewOffsetY,
+                    onSelect = { selectedPhotoId = photo.id },
+                    onUpdate = onUpdateCollagePhoto,
+                    onDelete = {
+                        if (selectedPhotoId == photo.id) selectedPhotoId = null
+                        onDeleteCollagePhoto(photo.id)
+                    }
+                )
+            }
         }
 
         // Floating Editorial Note Text Layer
@@ -515,6 +546,61 @@ fun CanvasScreen(
             }
         }
 
+        // Photo Edit Mode Floating Banner
+        AnimatedVisibility(
+            visible = isPhotoEditMode && content.photos.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = InkCharcoal.copy(alpha = 0.90f),
+                shadowElevation = 8.dp,
+                modifier = Modifier.testTag("photo_edit_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "照片编辑模式 · 拖动/双指缩放旋转",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF34C759).copy(alpha = 0.24f))
+                            .clickable {
+                                isPhotoEditMode = false
+                                selectedPhotoId = null
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("photo_edit_done_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "完成照片编辑",
+                            tint = Color(0xFF9DE0AD),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "完成",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color(0xFF9DE0AD)
+                        )
+                    }
+                }
+            }
+        }
+
         // 1:1 Flush-Bottom Matte Dark Charcoal Paper Physical Tool Tray + 3 Slide-Up Drawers
         PhysicalToolTray(
             toolState = toolState,
@@ -525,12 +611,25 @@ fun CanvasScreen(
             pageIndexLabel = pageIndexLabel,
             palmRejectionEnabled = settings.palmRejectionEnabled,
             isEyedropperActive = isEyedropperActive,
-            onToggleEyedropper = { isEyedropperActive = !isEyedropperActive },
+            onToggleEyedropper = {
+                isPhotoEditMode = false
+                selectedPhotoId = null
+                isEyedropperActive = !isEyedropperActive
+            },
             onSelectTool = {
                 isEyedropperActive = false
+                isPhotoEditMode = false
+                selectedPhotoId = null
                 onSelectTool(it)
             },
-            onToggleEraserSoftness = onToggleEraserSoftness,
+            onToggleEraserSoftness = {
+                if (isPhotoEditMode) {
+                    isPhotoEditMode = false
+                    selectedPhotoId = null
+                } else {
+                    onToggleEraserSoftness()
+                }
+            },
             onSelectColor = onSelectColor,
             onSelectPaletteIndex = onSelectPaletteIndex,
             onOpenColorMixer = { onSetColorMixerVisible(true) },
@@ -539,6 +638,18 @@ fun CanvasScreen(
                 photoPickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
+            },
+            hasPhotos = content.photos.isNotEmpty(),
+            isPhotoEditMode = isPhotoEditMode,
+            onTogglePhotoEditMode = {
+                if (isPhotoEditMode) {
+                    isPhotoEditMode = false
+                    selectedPhotoId = null
+                } else if (content.photos.isNotEmpty()) {
+                    isEyedropperActive = false
+                    isPhotoEditMode = true
+                    selectedPhotoId = selectedPhotoId ?: content.photos.lastOrNull()?.id
+                }
             },
             onAddTextNote = { showNewNoteDialog = true },
             onOpenExport = { showExportSheet = true },
@@ -841,7 +952,7 @@ private fun PaperRewindClockDial(
 }
 
 @Composable
-private fun CollagePhotoOverlay(
+private fun PhotoEditSelectionOverlay(
     item: CollagePhotoItem,
     isSelected: Boolean,
     containerWidthPx: Float,
@@ -859,70 +970,82 @@ private fun CollagePhotoOverlay(
     var localRot by remember(item.id, item.rotationDeg) { mutableFloatStateOf(item.rotationDeg) }
 
     val density = LocalDensity.current
-    val photoWpx = localWidth * containerWidthPx * viewScale
-    val photoHpx = photoWpx / item.aspectRatio.coerceIn(0.35f, 3.0f)
-    val leftPx = (localCx * containerWidthPx * viewScale + viewOffsetX - photoWpx * 0.5f).roundToInt()
-    val topPx = (localCy * containerHeightPx * viewScale + viewOffsetY - photoHpx * 0.5f).roundToInt()
+    val previewItem = item.copy(
+        centerX = localCx,
+        centerY = localCy,
+        widthNorm = localWidth,
+        rotationDeg = localRot
+    )
+    val transform = CollagePhotoRenderer.computeScreenTransform(
+        item = previewItem,
+        containerWidth = containerWidthPx,
+        containerHeight = containerHeightPx,
+        viewScale = viewScale,
+        viewOffsetX = viewOffsetX,
+        viewOffsetY = viewOffsetY
+    )
 
     val shape = when (item.cropShape) {
-        "FREEHAND_OVAL" -> CircleShape
-        "ROUNDED" -> RoundedCornerShape(22.dp)
-        else -> RoundedCornerShape(4.dp)
+        "FREEHAND_OVAL" -> GenericShape { size, _ ->
+            addOval(Rect(0f, 0f, size.width, size.height))
+        }
+        "ROUNDED" -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
+        else -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
     }
 
     Box(
         modifier = Modifier
-            .offset { IntOffset(leftPx, topPx) }
-            .rotate(localRot)
+            .graphicsLayer {
+                translationX = transform.leftPx
+                translationY = transform.topPx
+                rotationZ = transform.rotationDeg
+                transformOrigin = TransformOrigin(transform.pivotFractionX, transform.pivotFractionY)
+            }
             .size(
-                width = with(density) { photoWpx.toDp() },
-                height = with(density) { photoHpx.toDp() }
+                width = with(density) { transform.widthPx.toDp() },
+                height = with(density) { transform.heightPx.toDp() }
             )
-            .shadow(10.dp, shape, ambientColor = Color(0x441E1B18), spotColor = Color(0x551E1B18))
             .clip(shape)
-            .background(Color.White)
+            .background(if (isSelected) TerracottaPrimary.copy(alpha = 0.06f) else Color.Transparent)
             .border(
-                width = if (isSelected) 2.5.dp else 4.dp,
-                color = if (isSelected) TerracottaPrimary else Color.White,
+                width = if (isSelected) 2.5.dp else 1.5.dp,
+                color = if (isSelected) TerracottaPrimary else InkCharcoal.copy(alpha = 0.42f),
                 shape = shape
             )
             .clickable { onSelect() }
-            .pointerInput(item.id, isSelected) {
-                if (isSelected) {
-                    detectTransformGestures { _, pan, zoom, rotation ->
-                        localCx = (localCx + pan.x / (containerWidthPx * viewScale)).coerceIn(0.05f, 0.95f)
-                        localCy = (localCy + pan.y / (containerHeightPx * viewScale)).coerceIn(0.05f, 0.95f)
-                        localWidth = (localWidth * zoom).coerceIn(0.16f, 0.88f)
-                        localRot += rotation
-                        onUpdate(
-                            item.copy(
-                                centerX = localCx,
-                                centerY = localCy,
-                                widthNorm = localWidth,
-                                rotationDeg = localRot
-                            )
+            .pointerInput(item.id, isSelected, containerWidthPx, containerHeightPx, viewScale) {
+                detectTransformGestures { _, pan, zoom, rotation ->
+                    if (!isSelected) onSelect()
+                    val rad = Math.toRadians(localRot.toDouble())
+                    val cosR = cos(rad).toFloat()
+                    val sinR = sin(rad).toFloat()
+                    val screenDx = pan.x * cosR - pan.y * sinR
+                    val screenDy = pan.x * sinR + pan.y * cosR
+                    val denomW = (containerWidthPx * viewScale).coerceAtLeast(1f)
+                    val denomH = (containerHeightPx * viewScale).coerceAtLeast(1f)
+                    localCx = (localCx + screenDx / denomW).coerceIn(0.05f, 0.95f)
+                    localCy = (localCy + screenDy / denomH).coerceIn(0.05f, 0.95f)
+                    localWidth = (localWidth * zoom).coerceIn(0.16f, 0.88f)
+                    localRot += rotation
+                    onUpdate(
+                        item.copy(
+                            centerX = localCx,
+                            centerY = localCy,
+                            widthNorm = localWidth,
+                            rotationDeg = localRot
                         )
-                    }
+                    )
                 }
             }
+            .testTag("photo_edit_frame_${item.id}")
     ) {
-        AsyncImage(
-            model = File(item.filePath),
-            contentDescription = "拼贴照片",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(5.dp)
-                .clip(shape)
-        )
-
         if (isSelected) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(InkCharcoal.copy(alpha = 0.82f)),
+                    .background(InkCharcoal.copy(alpha = 0.84f)),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -932,13 +1055,35 @@ private fun CollagePhotoOverlay(
                             "ROUNDED" -> "FREEHAND_OVAL"
                             else -> "RECT"
                         }
-                        onUpdate(item.copy(cropShape = nextShape))
-                    }
+                        onUpdate(
+                            item.copy(
+                                centerX = localCx,
+                                centerY = localCy,
+                                widthNorm = localWidth,
+                                rotationDeg = localRot,
+                                cropShape = nextShape
+                            )
+                        )
+                    },
+                    modifier = Modifier.testTag("photo_edit_crop_${item.id}")
                 ) {
-                    Icon(Icons.Rounded.Crop, contentDescription = "切换裁剪轮廓", tint = Color.White, modifier = Modifier.size(18.dp))
+                    Icon(
+                        Icons.Rounded.Crop,
+                        contentDescription = "切换裁剪轮廓",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除照片", tint = Color(0xFFFFA599), modifier = Modifier.size(18.dp))
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("photo_edit_delete_${item.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "删除照片",
+                        tint = Color(0xFFFFA599),
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }

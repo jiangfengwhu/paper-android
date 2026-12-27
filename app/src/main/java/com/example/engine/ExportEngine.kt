@@ -86,54 +86,15 @@ object ExportEngine {
         width: Float,
         height: Float
     ) {
-        val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-            setShadowLayer(width * 0.012f, 0f, width * 0.006f, Color.argb(52, 30, 24, 18))
-        }
-        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-        for (item in photos) {
-            val bmp = runCatching { BitmapFactory.decodeFile(item.filePath) }.getOrNull() ?: continue
-            val photoW = item.widthNorm * width
-            val photoH = photoW / item.aspectRatio.coerceIn(0.3f, 3.0f)
-            val cx = item.centerX * width
-            val cy = item.centerY * height
-            val border = photoW * 0.032f
-
-            canvas.save()
-            canvas.translate(cx, cy)
-            canvas.rotate(item.rotationDeg)
-
-            val outerRect = RectF(
-                -photoW * 0.5f - border,
-                -photoH * 0.5f - border,
-                photoW * 0.5f + border,
-                photoH * 0.5f + border * 2.0f
-            )
-            val innerRect = RectF(-photoW * 0.5f, -photoH * 0.5f, photoW * 0.5f, photoH * 0.5f)
-
-            when (item.cropShape) {
-                "FREEHAND_OVAL" -> {
-                    canvas.drawOval(outerRect, framePaint)
-                    val clipPath = Path().apply { addOval(innerRect, Path.Direction.CW) }
-                    canvas.clipPath(clipPath)
-                    canvas.drawBitmap(bmp, null, innerRect, bitmapPaint)
-                }
-                "ROUNDED" -> {
-                    val r = photoW * 0.08f
-                    canvas.drawRoundRect(outerRect, r, r, framePaint)
-                    val clipPath = Path().apply { addRoundRect(innerRect, r * 0.8f, r * 0.8f, Path.Direction.CW) }
-                    canvas.clipPath(clipPath)
-                    canvas.drawBitmap(bmp, null, innerRect, bitmapPaint)
-                }
-                else -> {
-                    canvas.drawRoundRect(outerRect, width * 0.006f, width * 0.006f, framePaint)
-                    canvas.drawBitmap(bmp, null, innerRect, bitmapPaint)
-                }
-            }
-            canvas.restore()
-            bmp.recycle()
+        CollagePhotoRenderer.drawCollagePhotos(
+            canvas = canvas,
+            photos = photos,
+            width = width,
+            height = height,
+            drawShadow = true,
+            recycleAfterDraw = true
+        ) { item ->
+            runCatching { BitmapFactory.decodeFile(item.filePath) }.getOrNull()
         }
     }
 

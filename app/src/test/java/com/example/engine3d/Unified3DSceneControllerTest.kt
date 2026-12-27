@@ -1089,4 +1089,162 @@ class Unified3DSceneControllerTest {
         assertEquals(shelfBefore.height, shelfAfterPagesChange.height, 1e-5f)
         assertEquals(shelfBefore.bottomY, shelfAfterPagesChange.bottomY, 1e-5f)
     }
+
+    @Test
+    fun `cancelling pinch during mid-flip in fan spread settles fanPageSpring smoothly to nearest integer page`() {
+        val controller = createController()
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        // Case 1: User drags halfway from page 0 toward page 1 (past 0.5 -> nearest is 1),
+        // then starts a 2-finger pinch that does not exceed threshold and cancels.
+        controller.onDragStart(700f, 960f)
+        controller.onDragMove(curScreenX = 360f, curScreenY = 960f, dxPx = -340f, dyPx = 0f)
+        repeat(6) { controller.stepPhysics(1f / 60f) }
+        val midPos = controller.fanPageSpring.value
+        assertTrue("Should be mid-flip between pages (actual=$midPos)", midPos > 0.15f && midPos < 2.85f)
+        val expectedNearest = kotlin.math.round(midPos).coerceIn(0f, 3f)
+
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(0.95f) // Below 0.38 grid threshold
+        controller.onPinchEnd()
+
+        assertEquals("Mode should remain FAN_SPREAD after cancelled pinch", SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(
+            "fanPageSpring target should settle to nearest integer page",
+            expectedNearest,
+            controller.fanPageSpring.target,
+            1e-4f
+        )
+
+        settlePhysics(controller)
+        assertEquals(
+            "fanPageSpring value should converge cleanly to nearest integer page",
+            expectedNearest,
+            controller.fanPageSpring.value,
+            1e-3f
+        )
+
+        // Case 2: Interrupting an in-progress ballistic accordion flip with a cancelled pinch also settles to integer page
+        controller.scrollToFanPage(3)
+        repeat(8) { controller.stepPhysics(1f / 60f) }
+        val midBallistic = controller.fanPageSpring.value
+        val expectedBallisticNearest = kotlin.math.round(midBallistic).coerceIn(0f, 3f)
+
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(1.05f) // Below 0.34 canvas zoom threshold
+        controller.onPinchEnd()
+        settlePhysics(controller)
+
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(
+            "fanPageSpring must settle to nearest integer after interrupting ballistic flip",
+            expectedBallisticNearest,
+            controller.fanPageSpring.value,
+            1e-3f
+        )
+    }
+
+    @Test
+    fun `grid drag applies bounded overscroll damping at top and bottom edges and rebounds on release`() {
+        val controller = createController()
+        val manyPages = samplePages("j-0", 14)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = manyPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 14)
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        val (_, visH) = controller.visibleWorldSizeAtZ0()
+        val maxScroll = controller.computeMaxGridScroll()
+        val maxOverscroll = (visH * Unified3DSceneController.GRID_OVERSCROLL_LIMIT_RATIO).coerceAtLeast(0.25f)
+        assertTrue("14-page grid must have positive maxScroll", maxScroll > 0f)
+
+        // Drag aggressively past top edge (dyPx > 0 pulls scroll negative)
+        controller.onDragStart(540f, 400f)
+        repeat(20) {
+            controller.onDragMove(540f, 1600f, dxPx = 0f, dyPx = 400f)
+        }
+        val topOverscrolled = controller.gridScrollSpring.value
+        assertTrue("Top drag should allow subtle negative overscroll (actual=$topOverscrolled)", topOverscrolled < 0f)
+        assertTrue(
+            "Top overscroll ($topOverscrolled) must stay bounded within -maxOverscroll (${-maxOverscroll})",
+            topOverscrolled >= -maxOverscroll - 1e-4f
+        )
+
+        // Release -> elastically rebounds back to 0f
+        controller.onDragEnd(0f, 0f)
+        settlePhysics(controller)
+        assertEquals("Top overscroll must rebound to 0f", 0f, controller.gridScrollSpring.value, 1e-3f)
+
+        // Drag aggressively past bottom edge (dyPx < 0 pushes scroll past maxScroll)
+        controller.gridScrollSpring.snapTo(maxScroll)
+        controller.onDragStart(540f, 1600f)
+        repeat(20) {
+            controller.onDragMove(540f, 200f, dxPx = 0f, dyPx = -400f)
+        }
+        val bottomOverscrolled = controller.gridScrollSpring.value
+        assertTrue(
+            "Bottom drag should allow subtle positive overscroll past maxScroll=$maxScroll (actual=$bottomOverscrolled)",
+            bottomOverscrolled > maxScroll
+        )
+        assertTrue(
+            "Bottom overscroll ($bottomOverscrolled) must stay bounded within maxScroll+maxOverscroll (${maxScroll + maxOverscroll})",
+            bottomOverscrolled <= maxScroll + maxOverscroll + 1e-4f
+        )
+
+        // Release -> elastically rebounds back to maxScroll
+        controller.onDragEnd(0f, 0f)
+        settlePhysics(controller)
+        assertEquals("Bottom overscroll must rebound to maxScroll", maxScroll, controller.gridScrollSpring.value, 1e-3f)
+    }
+
+    @Test
+    fun `grid max scroll adapts dynamically to safe area ratios in portrait and landscape without clipping last row`() {
+        val controller = createController()
+        val manyPages = samplePages("j-0", 16)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = manyPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 16)
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        val configs = listOf(
+            Triple(1080, 1920, 0.14f to 0.14f),
+            Triple(1080, 1920, 0.20f to 0.24f),
+            Triple(2400, 1080, 0.12f to 0.18f),
+            Triple(2400, 1080, 0.16f to 0.26f)
+        )
+        for ((vw, vh, ratios) in configs) {
+            controller.setViewport(vw, vh)
+            controller.setSafeAreaRatios(topRatio = ratios.first, bottomRatio = ratios.second)
+            val maxScroll = controller.computeMaxGridScroll()
+            assertTrue("16-page grid (${vw}x${vh}) must be scrollable", maxScroll > 0f)
+
+            controller.gridScrollSpring.snapTo(maxScroll)
+            val lastCard = controller.computeGridCardSlot(manyPages.lastIndex)
+            val (_, visH) = controller.visibleWorldSizeAtZ0()
+            val dockTopY = visH * (-0.5f + controller.safeBottomRatio)
+            val lastCardBottomY = lastCard.cy - lastCard.h * 0.5f
+            assertTrue(
+                "Last row bottom ($lastCardBottomY) must sit above dock ($dockTopY) for ${vw}x${vh} ratios=$ratios",
+                lastCardBottomY > dockTopY
+            )
+        }
+
+        // Empty journal pages should yield 0 max scroll
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = emptyList(),
+            currentJournalId = "j-0"
+        )
+        assertEquals(0f, controller.computeMaxGridScroll(), 1e-4f)
+    }
 }

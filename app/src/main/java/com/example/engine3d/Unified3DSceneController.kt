@@ -441,6 +441,7 @@ class Unified3DSceneController(
             canvasAlignedNotified = false
             val pIdx = pages.indexOfFirst { it.id == pageId }
             if (pIdx >= 0 && mode == SceneMode.FAN_SPREAD) {
+                accordionFlipActive = false
                 fanPageSpring.target = pIdx.toFloat()
             }
             mode = SceneMode.CANVAS_HANDOFF
@@ -1529,18 +1530,64 @@ class Unified3DSceneController(
     }
 
     internal fun computeMaxGridScroll(): Float {
+        if (pages.isEmpty()) return 0f
         val cols = computeGridColumns()
         val totalRows = ceil(pages.size / cols.toFloat()).toInt().coerceAtLeast(1)
-        val (visW, visH) = visibleWorldSizeAtZ0()
-        val sample = computeGridCardSlot(0)
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
+        val visW = visH * aspect
+        val marginX = visW * 0.045f
         val gap = visW * 0.028f
+        val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
+        val cardH = cardW / 1.33f
         val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
         // Reserve generous bottom clearance above the floating white Dock buttons + bottom gradient scrim
         val bottomSafeY = visH * (-0.5f + (pagesSafeBottomRatio + 0.055f))
-        val visibleBandH = (topSafeY - bottomSafeY).coerceAtLeast(sample.h)
-        val contentH = totalRows * sample.h + (totalRows - 1).coerceAtLeast(0) * gap
-        val extraBottomClearance = sample.h * 0.24f + gap
+        val visibleBandH = (topSafeY - bottomSafeY).coerceAtLeast(0.01f)
+        val contentH = totalRows * cardH + (totalRows - 1).coerceAtLeast(0) * gap
+        val extraBottomClearance = cardH * 0.24f + gap
         return max(0f, contentH + extraBottomClearance - visibleBandH)
+    }
+
+    private fun applyGridOverscrollDamping(
+        cur: Float,
+        delta: Float,
+        maxScroll: Float,
+        maxOverscroll: Float
+    ): Float {
+        val rawNext = cur + delta
+        val minBound = -maxOverscroll
+        val maxBound = maxScroll + maxOverscroll
+        return when {
+            cur < 0f && delta < 0f -> {
+                val ratio = (-cur / maxOverscroll).coerceIn(0f, 1f)
+                val resistance = GRID_OVERSCROLL_BASE_RESISTANCE * (1f - ratio * 0.75f)
+                (cur + delta * resistance).coerceIn(minBound, maxBound)
+            }
+            cur > maxScroll && delta > 0f -> {
+                val ratio = ((cur - maxScroll) / maxOverscroll).coerceIn(0f, 1f)
+                val resistance = GRID_OVERSCROLL_BASE_RESISTANCE * (1f - ratio * 0.75f)
+                (cur + delta * resistance).coerceIn(minBound, maxBound)
+            }
+            cur >= 0f && rawNext < 0f -> {
+                (rawNext * GRID_OVERSCROLL_BASE_RESISTANCE).coerceAtLeast(minBound)
+            }
+            cur <= maxScroll && rawNext > maxScroll -> {
+                val excess = rawNext - maxScroll
+                (maxScroll + excess * GRID_OVERSCROLL_BASE_RESISTANCE).coerceAtMost(maxBound)
+            }
+            else -> rawNext.coerceIn(minBound, maxBound)
+        }
+    }
+
+    private fun settleFanPageToNearestLocked() {
+        if (pages.isEmpty()) {
+            accordionFlipActive = false
+            fanPageSpring.snapTo(0f)
+            return
+        }
+        val nearest = fanPageSpring.value.roundToInt().coerceIn(0, pages.lastIndex).toFloat()
+        launchAccordionFlipTo(nearest, initialSpeed = 0f)
     }
 
     private fun clampGridScroll(snap: Boolean) {
@@ -1837,7 +1884,9 @@ class Unified3DSceneController(
     fun onDragMove(curScreenX: Float, curScreenY: Float, dxPx: Float, dyPx: Float) {
         synchronized(lock) {
             if (isPinching || mode == SceneMode.CANVAS_HANDOFF) return
-            val (visW, visH) = visibleWorldSizeAtZ0()
+            val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+            val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
+            val visW = visH * aspect
             val worldDx = (dxPx / viewportW.coerceAtLeast(1)) * visW
             val worldDy = (dyPx / viewportH.coerceAtLeast(1)) * visH
 
@@ -1850,7 +1899,14 @@ class Unified3DSceneController(
                     shelfScroll.snapTo(next)
                 }
                 SceneMode.GRID -> {
-                    val next = gridScrollSpring.value - worldDy
+                    val maxScroll = computeMaxGridScroll()
+                    val maxOverscroll = (visH * GRID_OVERSCROLL_LIMIT_RATIO).coerceAtLeast(0.25f)
+                    val next = applyGridOverscrollDamping(
+                        cur = gridScrollSpring.value,
+                        delta = -worldDy,
+                        maxScroll = maxScroll,
+                        maxOverscroll = maxOverscroll
+                    )
                     gridScrollSpring.snapTo(next)
                 }
                 SceneMode.FAN_SPREAD -> {
@@ -1897,9 +1953,16 @@ class Unified3DSceneController(
                     shelfScroll.target = snapped.toFloat()
                 }
                 SceneMode.GRID -> {
+                    val maxScroll = computeMaxGridScroll()
                     val worldVelY = (velYPxPerSec / viewportH.coerceAtLeast(1)) * visH
-                    gridScrollSpring.velocity = -worldVelY
-                    gridScrollSpring.target = gridScrollSpring.value - worldVelY * 0.22f
+                    var scrollVel = -worldVelY
+                    if ((gridScrollSpring.value < 0f && scrollVel < 0f) ||
+                        (gridScrollSpring.value > maxScroll && scrollVel > 0f)
+                    ) {
+                        scrollVel *= 0.25f
+                    }
+                    gridScrollSpring.velocity = scrollVel
+                    gridScrollSpring.target = gridScrollSpring.value + scrollVel * 0.22f
                     clampGridScroll(snap = false)
                 }
                 SceneMode.FAN_SPREAD -> {
@@ -1925,7 +1988,14 @@ class Unified3DSceneController(
         synchronized(lock) {
             isPinching = true
             isDragging = false
+            isDraggingFan = false
             bookOpenAnimActive = false
+            if (mode == SceneMode.FAN_SPREAD) {
+                accordionFlipActive = false
+                if (pages.isNotEmpty()) {
+                    fanPageSpring.target = fanPageSpring.value.roundToInt().coerceIn(0, pages.lastIndex).toFloat()
+                }
+            }
             pinchStartMode = mode
             pinchStartOpen = bookOpenSpring.value
             pinchStartGridFan = gridFanSpring.value
@@ -2018,12 +2088,14 @@ class Unified3DSceneController(
                         gridFanSpring.value > 0.38f -> {
                             mode = SceneMode.GRID
                             gridFanSpring.target = 1f
+                            settleFanPageToNearestLocked()
                             clampGridScroll(snap = false)
                         }
                         canvasZoomSpring.value > 0.34f && zoomingPageId != null -> zoomIntoPage(zoomingPageId!!)
                         else -> {
                             gridFanSpring.target = 0f
                             canvasZoomSpring.target = 0f
+                            settleFanPageToNearestLocked()
                         }
                     }
                 }
@@ -2122,5 +2194,7 @@ class Unified3DSceneController(
         const val FAN_CENTER_BALANCE_WEIGHT: Float = 0.16f
         const val FAN_SPINE_MID_EASE_K: Float = 0.68f
         const val FAN_SPINE_MID_RECESS_Z_RATIO: Float = 0.14f
+        const val GRID_OVERSCROLL_LIMIT_RATIO: Float = 0.14f
+        const val GRID_OVERSCROLL_BASE_RESISTANCE: Float = 0.35f
     }
 }

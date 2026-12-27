@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Colorize
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoNotTouch
 import androidx.compose.material.icons.rounded.Draw
@@ -139,6 +140,9 @@ fun PhysicalToolTray(
     onOpenColorMixer: () -> Unit,
     onSetTrayExpanded: (Boolean) -> Unit,
     onPickPhoto: () -> Unit,
+    hasPhotos: Boolean = false,
+    isPhotoEditMode: Boolean = false,
+    onTogglePhotoEditMode: () -> Unit = {},
     onAddTextNote: () -> Unit,
     onOpenExport: () -> Unit,
     onTogglePalmRejection: () -> Unit,
@@ -484,6 +488,19 @@ fun PhysicalToolTray(
                                 onPickPhoto()
                             }
                         )
+                        if (hasPhotos || isPhotoEditMode) {
+                            DarkDrawerActionCard(
+                                icon = Icons.Rounded.Crop,
+                                label = if (isPhotoEditMode) "完成编辑" else "编辑照片",
+                                highlighted = isPhotoEditMode,
+                                accent = if (isPhotoEditMode) TemplateActiveGreen else Color(0xFF3A3A42),
+                                testTag = "drawer_toggle_photo_edit",
+                                onClick = {
+                                    openDrawer = TrayDrawer.NONE
+                                    onTogglePhotoEditMode()
+                                }
+                            )
+                        }
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.TextFields,
                             label = "便签文字",
@@ -939,15 +956,17 @@ fun PhysicalToolTray(
                                 .shadow(if (openDrawer == TrayDrawer.PHOTO) 6.dp else 2.dp, RoundedCornerShape(7.dp))
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(
-                                    if (openDrawer == TrayDrawer.PHOTO) {
+                                    if (isPhotoEditMode) {
+                                        Brush.verticalGradient(listOf(Color(0xFF34C759), Color(0xFF249A43)))
+                                    } else if (openDrawer == TrayDrawer.PHOTO) {
                                         Brush.verticalGradient(listOf(Color(0xFF3A8CF5), Color(0xFF256FD6)))
                                     } else {
                                         Brush.verticalGradient(listOf(Color(0xFF45454F), Color(0xFF32323A)))
                                     }
                                 )
                                 .border(
-                                    width = if (openDrawer == TrayDrawer.PHOTO) 1.5.dp else 1.dp,
-                                    color = if (openDrawer == TrayDrawer.PHOTO) Color.White else Color.White.copy(alpha = 0.24f),
+                                    width = if (openDrawer == TrayDrawer.PHOTO || isPhotoEditMode) 1.5.dp else 1.dp,
+                                    color = if (openDrawer == TrayDrawer.PHOTO || isPhotoEditMode) Color.White else Color.White.copy(alpha = 0.24f),
                                     shape = RoundedCornerShape(7.dp)
                                 )
                                 .clickable {
