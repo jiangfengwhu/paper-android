@@ -128,11 +128,19 @@ class InkPaperRepository(
     val preferences: PreferencesRepository,
     private val database: InkPaperDatabase? = null,
     private val httpClient: OkHttpClient = defaultHttpClient(),
-    private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val orphanMediaGraceWindowMs: Long = DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS
 ) {
+    internal data class ReferencedMediaFiles(
+        val coverFileNames: Set<String>,
+        val collageFileNames: Set<String>
+    )
+
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
         internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
+        internal const val DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS = 10L * 60L * 1000L
         private const val RESTORE_STAGE_PREFIX = "inkpaper_restore_stage_"
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
@@ -255,7 +263,7 @@ class InkPaperRepository(
     }
 
     suspend fun ensureSeededAndPurgeTrash() = withContext(Dispatchers.IO) {
-        val thirtyDaysAgo = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+        val thirtyDaysAgo = clock() - 30L * 24L * 60L * 60L * 1000L
         dao.purgeExpiredTrash(thirtyDaysAgo)
 
         val totalJournals = dao.countAllJournals()
@@ -291,6 +299,8 @@ class InkPaperRepository(
                 preferences.markShowcaseJournalSeeded()
             }
         }
+
+        pruneOrphanedMediaFiles()
     }
 
     suspend fun duplicateJournal(source: JournalEntity): JournalEntity = withContext(Dispatchers.IO) {
@@ -391,7 +401,9 @@ class InkPaperRepository(
         newCoverValue: String,
         newTemplate: PaperTemplate? = null
     ) = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
+        val now = clock()
+        val replacedCustomCover = journal.coverType == "CUSTOM_PHOTO" &&
+            (newCoverType != "CUSTOM_PHOTO" || newCoverValue != journal.coverValue)
         val updated = journal.copy(
             title = newTitle.ifBlank { journal.title },
             coverType = newCoverType,
@@ -400,6 +412,9 @@ class InkPaperRepository(
             updatedAt = now
         )
         dao.updateJournal(updated)
+        if (replacedCustomCover) {
+            pruneOrphanedMediaFiles()
+        }
     }
 
     suspend fun reorderJournals(orderedIds: List<String>) = withContext(Dispatchers.IO) {
@@ -422,6 +437,7 @@ class InkPaperRepository(
 
     suspend fun permanentlyDeleteJournal(journalId: String) = withContext(Dispatchers.IO) {
         dao.permanentlyDeleteJournal(journalId)
+        pruneOrphanedMediaFiles()
     }
 
     suspend fun createPage(
@@ -813,16 +829,119 @@ class InkPaperRepository(
             file.absolutePath
         }
 
+    private val mediaCleanupMutex = Mutex()
+
+    private fun extractCanonicalMediaFileName(rawPath: String, expectedDirName: String): String? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return null
+        val normalized = trimmed.replace('\\', '/').removePrefix("./")
+        val file = File(normalized)
+        val candidateName = if (file.isAbsolute) {
+            val canonical = runCatching { file.canonicalFile }.getOrElse { return null }
+            val expectedDir = runCatching { File(context.filesDir, expectedDirName).canonicalFile }
+                .getOrElse { return null }
+            if (canonical.parentFile == expectedDir || canonical.parentFile?.name == expectedDirName) {
+                canonical.name
+            } else {
+                null
+            }
+        } else {
+            val prefix = "$expectedDirName/"
+            when {
+                normalized.startsWith(prefix) -> {
+                    val remainder = normalized.removePrefix(prefix)
+                    if ('/' !in remainder) remainder else null
+                }
+                '/' !in normalized -> normalized
+                else -> null
+            }
+        }
+        return candidateName?.takeIf { it.isNotBlank() && it != "." && it != ".." }
+    }
+
+    /**
+     * Collects canonical filenames under `covers/` and `collage/` that are still referenced by
+     * any journal (including soft-deleted journals in Recycle Bin) or any existing page.
+     */
+    internal fun collectReferencedMediaFiles(
+        journals: List<JournalEntity>,
+        pages: List<PageEntity>
+    ): ReferencedMediaFiles {
+        val referencedCovers = linkedSetOf<String>()
+        journals.forEach { journal ->
+            if (journal.coverType == "CUSTOM_PHOTO") {
+                extractCanonicalMediaFileName(journal.coverValue, "covers")
+                    ?.let { referencedCovers.add(it) }
+            }
+        }
+
+        val referencedCollages = linkedSetOf<String>()
+        pages.forEach { page ->
+            val content = parsePageContent(page.contentJson)
+            content.photos.forEach { photo ->
+                extractCanonicalMediaFileName(photo.filePath, "collage")
+                    ?.let { referencedCollages.add(it) }
+            }
+        }
+
+        return ReferencedMediaFiles(
+            coverFileNames = referencedCovers,
+            collageFileNames = referencedCollages
+        )
+    }
+
+    /**
+     * Safely deletes orphaned files under `filesDir/covers` and `filesDir/collage` that are no
+     * longer referenced by any DB journal (including Recycle Bin) or page, and whose `lastModified`
+     * is older than [graceWindowMs] so freshly imported in-flight files are never removed.
+     */
+    suspend fun pruneOrphanedMediaFiles(
+        graceWindowMs: Long = orphanMediaGraceWindowMs
+    ): Int = withContext(Dispatchers.IO) {
+        mediaCleanupMutex.withLock {
+            runCatching {
+                val journals = dao.getAllJournalsOnce()
+                val pages = dao.getAllPagesOnce()
+                val referenced = collectReferencedMediaFiles(journals, pages)
+                val cutoffMillis = clock() - graceWindowMs.coerceAtLeast(0L)
+
+                var deletedCount = 0
+                listOf(
+                    "covers" to referenced.coverFileNames,
+                    "collage" to referenced.collageFileNames
+                ).forEach { (dirName, referencedNames) ->
+                    val dir = File(context.filesDir, dirName)
+                    if (!dir.isDirectory) return@forEach
+                    val canonicalDir = dir.canonicalFile
+                    dir.listFiles()?.forEach { file ->
+                        if (!file.isFile) return@forEach
+                        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
+                        if (canonicalFile.parentFile != canonicalDir) return@forEach
+                        if (canonicalFile.name in referencedNames) return@forEach
+                        val lastModified = canonicalFile.lastModified()
+                        if (lastModified in 1L until cutoffMillis) {
+                            if (runCatching { canonicalFile.delete() }.getOrDefault(false)) {
+                                deletedCount++
+                            }
+                        }
+                    }
+                }
+                deletedCount
+            }.getOrDefault(0)
+        }
+    }
+
     /**
      * Builds a self-contained `.inkpaper` ZIP backup archive containing all journals, pages,
-     * custom covers, and collage photos.
+     * and only the custom covers and collage photos still referenced in the database.
      */
     suspend fun exportBackupToStream(outputStream: OutputStream): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val journals = dao.getAllJournalsOnce()
             val pages = dao.getAllPagesOnce()
+            val referencedMedia = collectReferencedMediaFiles(journals, pages)
             val payload = InkPaperBackupPayload(
-                exportedAt = System.currentTimeMillis(),
+                exportedAt = clock(),
                 journals = journals.map {
                     BackupJournalDto(
                         id = it.id,
@@ -856,10 +975,16 @@ class InkPaperRepository(
                 zos.write(jsonBytes)
                 zos.closeEntry()
 
-                listOf("covers", "collage").forEach { dirName ->
+                listOf(
+                    "covers" to referencedMedia.coverFileNames,
+                    "collage" to referencedMedia.collageFileNames
+                ).forEach { (dirName, referencedNames) ->
                     val dir = File(context.filesDir, dirName)
-                    dir.listFiles()?.forEach { file ->
-                        if (file.isFile) {
+                    if (!dir.isDirectory || referencedNames.isEmpty()) return@forEach
+                    val canonicalDir = dir.canonicalFile
+                    referencedNames.sorted().forEach { fileName ->
+                        val file = File(canonicalDir, fileName).canonicalFile
+                        if (file.parentFile == canonicalDir && file.isFile) {
                             zos.putNextEntry(ZipEntry("assets/$dirName/${file.name}"))
                             FileInputStream(file).use { fis -> fis.copyTo(zos) }
                             zos.closeEntry()
@@ -1111,6 +1236,7 @@ class InkPaperRepository(
                 journalsToUpsert.size
             }
 
+            pruneOrphanedMediaFiles()
             Result.success(appliedCount)
         } catch (ce: CancellationException) {
             throw ce
