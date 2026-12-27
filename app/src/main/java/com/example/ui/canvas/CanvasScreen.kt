@@ -99,9 +99,12 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -511,48 +514,83 @@ fun CanvasScreen(
             }
         }
 
-        // Floating Editorial Note Text Layer
-        content.notes.forEach { note ->
-            if (editingNote?.id != note.id) {
-                FloatingTextNoteItem(
-                    note = note,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    viewportState = viewportState,
-                    onEdit = {
-                        showNewNoteDialog = false
-                        editingNote = note
-                    },
-                    onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
-                    onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
-                    onCycleBlockStyle = { forward ->
-                        val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                        val nextStyle = PaperNoteFormatter.cycleBlockStyle(currentStyle, forward)
-                        val converted = PaperNoteFormatter.convertTextForBlockStyle(note.text, nextStyle)
-                        val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
-                            ?: NoteFontStyle.HANDWRITING
-                        if (onSaveTextNoteWithStyle != null) {
-                            onSaveTextNoteWithStyle(
-                                note.id,
-                                converted,
-                                noteFontStyle,
-                                note.colorArgb,
-                                note.fontSizeSp,
-                                note.backgroundTintArgb,
-                                nextStyle
-                            )
+        // Floating Editorial Note Text Layer (clips cleanly to the shrinking rounded paper sheet during pinch-out)
+        if (content.notes.isNotEmpty()) {
+            val noteLayerDensity = LocalDensity.current
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val scale = viewportState.scale
+                        if (scale < 0.995f && size.width > 0f && size.height > 0f) {
+                            val pinchProgress = ((1f - scale) / 0.38f).coerceIn(0f, 1f)
+                            val cornerRadiusPx = 18f * noteLayerDensity.density * pinchProgress * scale
+                            val left = viewportState.offsetX
+                            val top = viewportState.offsetY
+                            val right = left + size.width * scale
+                            val bottom = top + size.height * scale
+                            clip = true
+                            shape = GenericShape { _, _ ->
+                                addRoundRect(
+                                    RoundRect(
+                                        left = left,
+                                        top = top,
+                                        right = right,
+                                        bottom = bottom,
+                                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                                    )
+                                )
+                            }
                         } else {
-                            onSaveTextNote(
-                                note.id,
-                                converted,
-                                noteFontStyle,
-                                note.colorArgb,
-                                note.fontSizeSp,
-                                note.backgroundTintArgb
-                            )
+                            clip = true
+                            shape = RectangleShape
                         }
                     }
-                )
+                    .testTag("floating_text_notes_layer")
+            ) {
+                content.notes.forEach { note ->
+                    if (editingNote?.id != note.id) {
+                        FloatingTextNoteItem(
+                            note = note,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            viewportState = viewportState,
+                            onEdit = {
+                                showNewNoteDialog = false
+                                editingNote = note
+                            },
+                            onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
+                            onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
+                            onCycleBlockStyle = { forward ->
+                                val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(currentStyle, forward)
+                                val converted = PaperNoteFormatter.convertTextForBlockStyle(note.text, nextStyle)
+                                val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                                    ?: NoteFontStyle.HANDWRITING
+                                if (onSaveTextNoteWithStyle != null) {
+                                    onSaveTextNoteWithStyle(
+                                        note.id,
+                                        converted,
+                                        noteFontStyle,
+                                        note.colorArgb,
+                                        note.fontSizeSp,
+                                        note.backgroundTintArgb,
+                                        nextStyle
+                                    )
+                                } else {
+                                    onSaveTextNote(
+                                        note.id,
+                                        converted,
+                                        noteFontStyle,
+                                        note.colorArgb,
+                                        note.fontSizeSp,
+                                        note.backgroundTintArgb
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
             }
         }
 
@@ -1998,6 +2036,27 @@ private enum class InlineNoteTraySection {
     BACKGROUND
 }
 
+internal fun computeDraggedNoteNormalizedPosition(
+    startNx: Float,
+    startNy: Float,
+    dragDxPx: Float,
+    dragDyPx: Float,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    viewScale: Float
+): Pair<Float, Float> {
+    val safeScale = viewScale.coerceAtLeast(0.1f)
+    val safeWidth = containerWidthPx.coerceAtLeast(1f)
+    val safeHeight = containerHeightPx.coerceAtLeast(1f)
+    val nextNx = (startNx + dragDxPx / (safeWidth * safeScale)).coerceIn(0.02f, 0.85f)
+    val nextNy = (startNy + dragDyPx / (safeHeight * safeScale)).coerceIn(0.02f, 0.90f)
+    return nextNx to nextNy
+}
+
+internal fun computeFloatingNoteClampedScale(viewScale: Float): Float {
+    return viewScale.coerceIn(CanvasZoomMath.MIN_PINCH_EXIT_SCALE, CanvasZoomMath.MAX_ZOOM_SCALE)
+}
+
 @Composable
 private fun FloatingTextNoteItem(
     note: CanvasTextNote,
@@ -2012,14 +2071,21 @@ private fun FloatingTextNoteItem(
     val viewScale = viewportState.scale
     val viewOffsetX = viewportState.offsetX
     val viewOffsetY = viewportState.offsetY
-    var nx by remember(note.id, note.x) { mutableFloatStateOf(note.x) }
-    var ny by remember(note.id, note.y) { mutableFloatStateOf(note.y) }
+    var nx by remember(note.id) { mutableFloatStateOf(note.x) }
+    var ny by remember(note.id) { mutableFloatStateOf(note.y) }
+    LaunchedEffect(note.id, note.x, note.y) {
+        nx = note.x
+        ny = note.y
+    }
     var dragPreviewDx by remember(note.id) { mutableFloatStateOf(0f) }
     var dragPreviewDy by remember(note.id) { mutableFloatStateOf(0f) }
 
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 32.dp.toPx() }
+    val currentViewScale by rememberUpdatedState(viewScale)
+    val currentContainerWidthPx by rememberUpdatedState(containerWidthPx)
+    val currentContainerHeightPx by rememberUpdatedState(containerHeightPx)
     val currentOnEdit by rememberUpdatedState(onEdit)
     val currentOnMove by rememberUpdatedState(onMove)
     val currentOnCycleBlockStyle by rememberUpdatedState(onCycleBlockStyle)
@@ -2029,7 +2095,7 @@ private fun FloatingTextNoteItem(
     val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
     val fontFamily = resolveNoteFontFamily(fontStyle)
 
-    val clampedScale = viewScale.coerceIn(0.75f, 1.8f)
+    val clampedScale = computeFloatingNoteClampedScale(viewScale)
     val referenceWidthPx = if (containerWidthPx > 0f) {
         containerWidthPx
     } else {
@@ -2105,9 +2171,17 @@ private fun FloatingTextNoteItem(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             currentOnCycleBlockStyle(totalDx > 0f)
                         } else {
-                            val currentScale = viewportState.scale.coerceAtLeast(0.1f)
-                            nx = (nx + totalDx / (containerWidthPx * currentScale)).coerceIn(0.02f, 0.85f)
-                            ny = (ny + totalDy / (containerHeightPx * currentScale)).coerceIn(0.02f, 0.90f)
+                            val (nextNx, nextNy) = computeDraggedNoteNormalizedPosition(
+                                startNx = nx,
+                                startNy = ny,
+                                dragDxPx = totalDx,
+                                dragDyPx = totalDy,
+                                containerWidthPx = currentContainerWidthPx,
+                                containerHeightPx = currentContainerHeightPx,
+                                viewScale = currentViewScale
+                            )
+                            nx = nextNx
+                            ny = nextNy
                             currentOnMove(nx, ny)
                         }
                     }
@@ -2290,7 +2364,7 @@ internal fun InlineCanvasTextNoteEditor(
     val viewScale = viewportState.scale
     val viewOffsetX = viewportState.offsetX
     val viewOffsetY = viewportState.offsetY
-    val clampedScale = viewScale.coerceIn(0.75f, 1.8f)
+    val clampedScale = computeFloatingNoteClampedScale(viewScale)
     val referenceWidthPx = if (containerWidthPx > 0f) {
         containerWidthPx
     } else {
