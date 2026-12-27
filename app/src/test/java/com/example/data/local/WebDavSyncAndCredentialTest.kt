@@ -216,4 +216,72 @@ class WebDavSyncAndCredentialTest {
         assertTrue(extractionXml.contains("inkpaper_secure_credentials.xml"))
         assertTrue(extractionXml.contains("datastore/inkpaper_studio_prefs.preferences_pb"))
     }
+
+    @Test
+    fun androidKeystoreCipher_selfHealsAfterKeyPermanentlyInvalidatedException() = runBlocking {
+        val deletedAliases = mutableListOf<String>()
+        var keyGeneration = 0
+        var activeKey = SecretKeyAesGcmCipher.generateAesKey()
+        var encryptAttempts = 0
+
+        val cipher = AndroidKeystoreAesGcmCipher(
+            keyAlias = "test_self_heal_alias",
+            secretKeyProvider = { activeKey },
+            keyDeleter = { alias ->
+                deletedAliases += alias
+                keyGeneration += 1
+                activeKey = SecretKeyAesGcmCipher.generateAesKey()
+            },
+            encryptor = { key, plaintext ->
+                encryptAttempts += 1
+                if (encryptAttempts == 1) {
+                    throw android.security.keystore.KeyPermanentlyInvalidatedException("Key invalidated")
+                }
+                val iv = ByteArray(12) { (it + 1).toByte() }
+                val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(javax.crypto.Cipher.ENCRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, iv))
+                iv to c.doFinal(plaintext)
+            },
+            decryptor = { key, iv, encrypted ->
+                val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, iv))
+                c.doFinal(encrypted)
+            }
+        )
+
+        val encrypted = cipher.encrypt("top-secret-password")
+        assertNotNull("Cipher should self-heal and return ciphertext", encrypted)
+        assertTrue(encrypted!!.startsWith("v1:"))
+        assertEquals(listOf("test_self_heal_alias"), deletedAliases)
+        assertEquals(1, keyGeneration)
+        assertEquals(2, encryptAttempts)
+        assertEquals("top-secret-password", cipher.decrypt(encrypted))
+    }
+
+    @Test
+    fun androidKeystoreCipher_returnsNullAndControlledFailureWhenKeystoreUnavailable() = runBlocking {
+        val deletedAliases = mutableListOf<String>()
+        val failingCipher = AndroidKeystoreAesGcmCipher(
+            keyAlias = "test_broken_alias",
+            secretKeyProvider = { throw java.security.ProviderException("OEM Keystore unavailable") },
+            keyDeleter = { alias -> deletedAliases += alias },
+            encryptor = { _, _ -> error("Should not reach encryptor") },
+            decryptor = { _, _, _ -> error("Should not reach decryptor") }
+        )
+
+        val encrypted = failingCipher.encrypt("secret-pass")
+        assertEquals(null, encrypted)
+        assertEquals(listOf("test_broken_alias"), deletedAliases)
+
+        val store = WebDavCredentialStore(context, failingCipher)
+        assertFalse(store.savePassword("secret-pass"))
+
+        val customPrefs = PreferencesRepository(context, store)
+        val saveResult = customPrefs.saveWebDavConfig("https://dav.example.com/dav", "alice", "secret-pass")
+        assertTrue("saveWebDavConfig must return controlled failure", saveResult.isFailure)
+        assertEquals(
+            PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR,
+            saveResult.exceptionOrNull()?.message
+        )
+    }
 }

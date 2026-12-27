@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.DeletedPagesSnapshot
@@ -139,7 +140,8 @@ class InkPaperViewModel internal constructor(
     application: Application,
     autoSeed: Boolean,
     httpClient: OkHttpClient = InkPaperRepository.defaultHttpClient(),
-    parseDispatcher: CoroutineDispatcher = Dispatchers.Default
+    parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(application, autoSeed = true)
@@ -150,7 +152,6 @@ class InkPaperViewModel internal constructor(
     }
 
     private val database = InkPaperDatabase.getInstance(application)
-    private val preferencesRepository = PreferencesRepository(application)
     val repository = InkPaperRepository(
         application,
         database.dao(),
@@ -254,7 +255,12 @@ class InkPaperViewModel internal constructor(
     internal val loadedPageId: StateFlow<String?> = _loadedPageId.asStateFlow()
 
     companion object {
+        private const val TAG = "InkPaperViewModel"
         internal const val DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS = 350L
+        internal const val DEFAULT_PAGE_SAVE_RETRY_DELAY_MILLIS = 250L
+        internal const val DEFAULT_PAGE_SAVE_ERROR_COOLDOWN_MILLIS = 10_000L
+        internal const val PAGE_SAVE_FAILURE_MESSAGE = "画页自动保存失败，请检查设备存储空间并及时备份"
+        internal const val BUSY_SYNC_OR_EXPORT_MESSAGE = "已有导出或同步任务正在进行，请稍候"
     }
 
     private var pageLoadJob: Job? = null
@@ -264,6 +270,10 @@ class InkPaperViewModel internal constructor(
     private val pendingDebounceJobs = LinkedHashMap<String, Job>()
 
     internal var pageSaveDebounceMillis: Long = DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS
+    internal var pageSaveRetryDelayMillis: Long = DEFAULT_PAGE_SAVE_RETRY_DELAY_MILLIS
+    internal var pageSaveErrorAlertCooldownMillis: Long = DEFAULT_PAGE_SAVE_ERROR_COOLDOWN_MILLIS
+    internal var currentTimeMillisProvider: () -> Long = { System.currentTimeMillis() }
+    private var lastPageSaveErrorAlertAtMs: Long = Long.MIN_VALUE
     internal var flushFallbackDispatcher: CoroutineDispatcher = Dispatchers.IO
 
     internal var pageLoader: suspend (String) -> PageEntity? = { pageId ->
@@ -444,15 +454,7 @@ class InkPaperViewModel internal constructor(
             for (command in pageWriteChannel) {
                 when (command) {
                     is PageWriteCommand.Save -> {
-                        try {
-                            withContext(NonCancellable) {
-                                pageContentSaver(command.pageId, command.content)
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Throwable) {
-                            // Keep the write consumer alive on transient persistence errors
-                        }
+                        persistPageWithRetry(command.pageId, command.content)
                     }
                     is PageWriteCommand.Flush -> {
                         command.ack.complete(Unit)
@@ -499,6 +501,57 @@ class InkPaperViewModel internal constructor(
         val safeIdx = pageIndex.coerceAtLeast(0)
         viewModelScope.launch {
             runCatching { journalLastPageSaver(journalId, safeIdx) }
+        }
+    }
+
+    private suspend fun persistPageWithRetry(pageId: String, content: PageContent) {
+        try {
+            withContext(NonCancellable) {
+                pageContentSaver(pageId, content)
+            }
+            return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (firstErr: Throwable) {
+            runCatching {
+                Log.w(TAG, "Page save failed for $pageId; retrying once", firstErr)
+            }
+        }
+
+        if (pageSaveRetryDelayMillis > 0L) {
+            delay(pageSaveRetryDelayMillis)
+        }
+
+        try {
+            withContext(NonCancellable) {
+                pageContentSaver(pageId, content)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (retryErr: Throwable) {
+            runCatching {
+                Log.e(TAG, "Page save retry failed for $pageId", retryErr)
+            }
+            notifyPageSaveFailureDebounced()
+        }
+    }
+
+    private fun notifyPageSaveFailureDebounced() {
+        val now = currentTimeMillisProvider()
+        val elapsed = if (lastPageSaveErrorAlertAtMs == Long.MIN_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            now - lastPageSaveErrorAlertAtMs
+        }
+        if (elapsed >= pageSaveErrorAlertCooldownMillis) {
+            lastPageSaveErrorAlertAtMs = now
+            showSnackbar(PAGE_SAVE_FAILURE_MESSAGE)
+        }
+    }
+
+    fun showUserMessage(message: String) {
+        if (message.isNotBlank()) {
+            showSnackbar(message)
         }
     }
 
@@ -1444,7 +1497,12 @@ class InkPaperViewModel internal constructor(
 
     fun saveWebDavConfig(url: String, user: String, pass: String) = viewModelScope.launch {
         preferencesRepository.saveWebDavConfig(url, user, pass)
-        showSnackbar("已保存 WebDAV 配置")
+            .onSuccess {
+                showSnackbar("已保存 WebDAV 配置")
+            }
+            .onFailure { err ->
+                showSnackbar(err.message ?: PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR)
+            }
     }
 
     // endregion
@@ -1618,7 +1676,11 @@ class InkPaperViewModel internal constructor(
     }
 
     fun exportInkPaperBackup(outputStream: OutputStream) {
-        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
+            runCatching { outputStream.close() }
+            showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
+            return
+        }
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_EXPORT, "正在打包备份")
@@ -1639,7 +1701,11 @@ class InkPaperViewModel internal constructor(
     }
 
     fun importInkPaperBackup(inputStream: InputStream) {
-        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
+            runCatching { inputStream.close() }
+            showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
+            return
+        }
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在预检备份")
@@ -1664,6 +1730,7 @@ class InkPaperViewModel internal constructor(
         _pendingRestore.value = null
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             repository.discardStagedBackup(pending.staged)
+            showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
         activeSyncJob = viewModelScope.launch {
@@ -1699,7 +1766,10 @@ class InkPaperViewModel internal constructor(
     }
 
     fun testWebDavConnection(url: String, user: String, pass: String) {
-        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
+            showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
+            return
+        }
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.WEBDAV_TEST, "正在测试连接")
@@ -1710,8 +1780,14 @@ class InkPaperViewModel internal constructor(
                     onCallCreated = { call -> activeHttpCall.set(call) }
                 )
                 res.onSuccess {
-                    preferencesRepository.saveWebDavConfig(url, user, pass)
-                    showSnackbar("WebDAV 连接成功，凭据已加密保存")
+                    val saveRes = preferencesRepository.saveWebDavConfig(url, user, pass)
+                    if (saveRes.isSuccess) {
+                        showSnackbar("WebDAV 连接成功，凭据已加密保存")
+                    } else {
+                        showSnackbar(
+                            "WebDAV 连接成功，但${saveRes.exceptionOrNull()?.message ?: PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR}"
+                        )
+                    }
                 }.onFailure { err ->
                     val safeMsg = InkPaperRepository.sanitizeSensitiveText(err.message, pass)
                     showSnackbar(safeMsg.ifBlank { "WebDAV 连接失败" })
@@ -1731,7 +1807,10 @@ class InkPaperViewModel internal constructor(
         pass: String,
         forceOverwrite: Boolean = false
     ) {
-        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
+            showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
+            return
+        }
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(
@@ -1752,13 +1831,18 @@ class InkPaperViewModel internal constructor(
                 res.onSuccess { outcome ->
                     when (outcome) {
                         is WebDavUploadOutcome.Success -> {
-                            preferencesRepository.saveWebDavConfig(url, user, pass)
+                            val saveRes = preferencesRepository.saveWebDavConfig(url, user, pass)
                             preferencesRepository.saveWebDavSyncMetadata(
                                 targetUrl = outcome.targetUrl,
                                 syncToken = outcome.remoteSyncToken,
                                 syncedAt = outcome.syncedAt
                             )
                             showSnackbar(outcome.message)
+                            if (saveRes.isFailure) {
+                                showSnackbar(
+                                    saveRes.exceptionOrNull()?.message ?: PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR
+                                )
+                            }
                         }
                         is WebDavUploadOutcome.RemoteConflict -> {
                             _pendingWebDavOverwrite.value = PendingWebDavOverwrite(
@@ -1796,7 +1880,10 @@ class InkPaperViewModel internal constructor(
     }
 
     fun syncDownloadWebDav(url: String, user: String, pass: String) {
-        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
+            showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
+            return
+        }
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, "正在下载")
@@ -1810,7 +1897,12 @@ class InkPaperViewModel internal constructor(
                     onCallCreated = { call -> activeHttpCall.set(call) }
                 )
                 res.onSuccess { staged ->
-                    preferencesRepository.saveWebDavConfig(url, user, pass)
+                    val saveRes = preferencesRepository.saveWebDavConfig(url, user, pass)
+                    if (saveRes.isFailure) {
+                        showSnackbar(
+                            saveRes.exceptionOrNull()?.message ?: PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR
+                        )
+                    }
                     _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
                     _pendingRestore.value = PendingRestoreConfirmation(
                         staged = staged,
