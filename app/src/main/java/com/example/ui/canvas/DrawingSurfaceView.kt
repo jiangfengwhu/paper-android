@@ -66,6 +66,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onRewindAngleChanged: ((Float) -> Unit)? = null
     var onRewindActiveChanged: ((active: Boolean, isRewindingBack: Boolean) -> Unit)? = null
     var onEyedropperColorPicked: ((Long) -> Unit)? = null
+    var onQuickEyedropperActiveChanged: ((Boolean) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
@@ -284,9 +285,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var lastMovementX = 0f
     private var lastMovementY = 0f
 
-    // Eyedropper loupe state
+    // Eyedropper loupe state (explicit tool mode + single-finger stationary long-press quick mode)
     private var eyedropperPoint: PointF? = null
     private var eyedropperSampledColor: Int = Color.BLACK
+    private var isQuickEyedropperActive: Boolean = false
+    private var quickEyedropperPending: Boolean = false
+    private var quickEyedropperDownX: Float = 0f
+    private var quickEyedropperDownY: Float = 0f
+    private var quickEyedropperLastX: Float = 0f
+    private var quickEyedropperLastY: Float = 0f
+    private var quickEyedropperPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     // Hover stylus cursor
     private var hoverPoint: PointF? = null
@@ -325,6 +333,37 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var lassoPivotY = 0.5f
 
     private val handler = Handler(Looper.getMainLooper())
+    private val quickEyedropperRunnable = Runnable {
+        if (!quickEyedropperPending || !isDrawingStroke || smartShapeApplied) return@Runnable
+        if (isEyedropperActive || CanvasRulerSelection.currentPhotoEditMode || loupeState.active) return@Runnable
+        if (activeDrawingTool == BrushTool.CUT_LASSO || selectedLassoIds.isNotEmpty()) return@Runnable
+        if (maxPointersInGesture != 1 || isMultiTouchTransforming || isTwoFingerRulerTransforming ||
+            isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe
+        ) {
+            return@Runnable
+        }
+        val movedDist = hypot(
+            quickEyedropperLastX - quickEyedropperDownX,
+            quickEyedropperLastY - quickEyedropperDownY
+        )
+        if (movedDist >= quickEyedropperMoveSlopPx()) {
+            quickEyedropperPending = false
+            return@Runnable
+        }
+        val targetX = quickEyedropperLastX
+        val targetY = quickEyedropperLastY
+        val pointerId = quickEyedropperPointerId
+        quickEyedropperPending = false
+        cancelActiveStroke()
+        isQuickEyedropperActive = true
+        quickEyedropperPointerId = pointerId
+        eyedropperPoint = PointF(targetX, targetY)
+        eyedropperSampledColor = sampleCompositedColorAt(targetX, targetY)
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        onQuickEyedropperActiveChanged?.invoke(true)
+        invalidate()
+    }
+
     private val smartShapeRunnable = Runnable {
         if (!isDrawingStroke || !smartShapeEnabled || smartShapeApplied) return@Runnable
         if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
@@ -468,7 +507,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.stylusBarrelEraser = barrelEraser
         this.stylusPreset = preset
         this.isEyedropperActive = eyedropperActive
-        if (!eyedropperActive) eyedropperPoint = null
+        if (eyedropperActive || tool == BrushTool.CUT_LASSO || loupeActive) {
+            cancelQuickEyedropper(notify = true)
+        }
+        if (!eyedropperActive && !isQuickEyedropperActive) eyedropperPoint = null
 
         val loupeChanged = this.loupeState.active != loupeActive ||
             abs(this.loupeState.magnification - loupeMagnification) > 0.01f
@@ -581,6 +623,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isViewDetached = true
         CanvasRulerSelection.removeListener(rulerSelectionListener)
         handler.removeCallbacks(smartShapeRunnable)
+        handler.removeCallbacks(quickEyedropperRunnable)
+        isQuickEyedropperActive = false
+        quickEyedropperPending = false
         springBackAnimator?.cancel()
         springBackAnimator = null
         clearPhotoBitmapCache()
@@ -670,6 +715,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getSmartShapePointsForTest(): List<StrokePoint>? = smartShapePoints
 
     internal fun getSmartShapeHoldTolerancePxForTest(): Float = smartShapeHoldTolerancePx()
+
+    internal fun isQuickEyedropperActiveForTest(): Boolean = isQuickEyedropperActive
+
+    internal fun isQuickEyedropperPendingForTest(): Boolean = quickEyedropperPending
+
+    internal fun triggerQuickEyedropperHoldForTest() {
+        quickEyedropperRunnable.run()
+    }
+
+    internal fun getEyedropperSampledColorForTest(): Int = eyedropperSampledColor
+
+    internal fun getEyedropperPointForTest(): PointF? = eyedropperPoint?.let { PointF(it.x, it.y) }
+
+    internal fun getQuickEyedropperMoveSlopPxForTest(): Float = quickEyedropperMoveSlopPx()
 
     internal fun isDrawingStrokeForTest(): Boolean = isDrawingStroke
 
@@ -1186,7 +1245,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         // Layer 5.5: Circular Zoom Loupe precision window (screen-space, reuses wet/dry ink pipeline)
-        if (loupeState.active && !isPinchingOut && !isEyedropperActive) {
+        if (loupeState.active && !isPinchingOut && !isEyedropperActive && !isQuickEyedropperActive) {
             drawCircularZoomLoupe(canvas, wF, hF)
         }
 
@@ -1694,6 +1753,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 cumulativeRewindAngle = 0f
                 activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
                 isActiveStrokeStylus = false
+                cancelQuickEyedropper(notify = true)
                 smartShapeApplied = false
                 smartShapePoints = null
                 smartShapeBaseResult = null
@@ -1745,6 +1805,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                cancelPendingQuickEyedropper()
+                if (isQuickEyedropperActive) {
+                    cancelQuickEyedropper(notify = true)
+                    suppressRemainingPointersUntilUp = true
+                    invalidate()
+                    return true
+                }
                 val downIndex = event.actionIndex
                 val downIsStylus = isStylusAtIndex(event, downIndex)
                 val anyStylus = downIsStylus || hasAnyStylusPointer(event)
@@ -2093,12 +2160,24 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
+                if (isQuickEyedropperActive) {
+                    val idx = event.findPointerIndex(quickEyedropperPointerId)
+                        .takeIf { it in 0 until pointerCount } ?: 0
+                    val ex = event.getX(idx)
+                    val ey = event.getY(idx)
+                    eyedropperPoint = PointF(ex, ey)
+                    eyedropperSampledColor = sampleCompositedColorAt(ex, ey)
+                    invalidate()
+                    return true
+                }
+
                 if (isDrawingStroke) {
                     val strokeIndex = findActiveStrokePointerIndex(event)
                     if (strokeIndex < 0) return true
                     val strokeIsStylus = isActiveStrokeStylus || isStylusAtIndex(event, strokeIndex)
 
                     if (smartShapeApplied) {
+                        cancelPendingQuickEyedropper()
                         val cur = toNormalizedPoint(event, strokeIndex, strokeIsStylus, strokeStartedInLoupe)
                         lastMovementX = event.getX(strokeIndex)
                         lastMovementY = event.getY(strokeIndex)
@@ -2108,10 +2187,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
 
                     val lockedRulerEdge = activeStrokeRulerEdge
+                    val quickSlopPx = if (quickEyedropperPending) quickEyedropperMoveSlopPx() else 0f
                     val histSize = event.historySize
                     for (h in 0 until histSize) {
                         val rawHxScreen = event.getHistoricalX(strokeIndex, h)
                         val rawHyScreen = event.getHistoricalY(strokeIndex, h)
+                        if (quickEyedropperPending &&
+                            hypot(rawHxScreen - quickEyedropperDownX, rawHyScreen - quickEyedropperDownY) >= quickSlopPx
+                        ) {
+                            cancelPendingQuickEyedropper()
+                        }
                         val (hxScreen, hyScreen) = if (lockedRulerEdge != null) {
                             CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
                         } else {
@@ -2137,6 +2222,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                     val rawCurScreenX = event.getX(strokeIndex)
                     val rawCurScreenY = event.getY(strokeIndex)
+                    if (quickEyedropperPending) {
+                        if (hypot(rawCurScreenX - quickEyedropperDownX, rawCurScreenY - quickEyedropperDownY) >= quickSlopPx) {
+                            cancelPendingQuickEyedropper()
+                        } else {
+                            quickEyedropperLastX = rawCurScreenX
+                            quickEyedropperLastY = rawCurScreenY
+                        }
+                    }
                     val (curScreenX, curScreenY) = if (lockedRulerEdge != null) {
                         CanvasRulerMath.projectPointToEdge(rawCurScreenX, rawCurScreenY, rulerState, lockedRulerEdge)
                     } else {
@@ -2263,6 +2356,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(smartShapeRunnable)
+                cancelPendingQuickEyedropper()
+                if (isQuickEyedropperActive) {
+                    val idx = event.findPointerIndex(quickEyedropperPointerId)
+                        .takeIf { it in 0 until pointerCount } ?: 0
+                    val finalX = event.getX(idx)
+                    val finalY = event.getY(idx)
+                    val wasUp = action == MotionEvent.ACTION_UP
+                    cancelQuickEyedropper(notify = true)
+                    if (wasUp) {
+                        val finalColor = sampleCompositedColorAt(finalX, finalY)
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onEyedropperColorPicked?.invoke(finalColor.toLong() and 0xFFFFFFFFL)
+                    }
+                    resetGestureFlags()
+                    invalidate()
+                    return true
+                }
                 onRewindDeltaChanged?.invoke(0)
                 notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
 
@@ -2553,6 +2663,34 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (lockedRulerEdge == null) {
             scheduleSmartShapeCheck()
         }
+        val rulerHitPaddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
+            resources.displayMetrics.density.coerceAtLeast(1f)
+        val hitsPhysicalRuler = isRulerEffective() && (
+            lockedRulerEdge != null ||
+                CanvasRulerMath.isPointOnRuler(px, py, rulerState, rulerHitPaddingPx)
+            )
+        val canArmQuickEyedropper = event.pointerCount == 1 &&
+            maxPointersInGesture == 1 &&
+            (!palmRejectionEnabled || isStylus) &&
+            !isEyedropperActive &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            selectedLassoIds.isEmpty() &&
+            !CanvasRulerSelection.currentPhotoEditMode &&
+            !loupeState.active &&
+            !barrelPressed &&
+            !hitsPhysicalRuler
+        if (canArmQuickEyedropper) {
+            quickEyedropperDownX = px
+            quickEyedropperDownY = py
+            quickEyedropperLastX = px
+            quickEyedropperLastY = py
+            quickEyedropperPointerId = activeStrokePointerId
+            quickEyedropperPending = true
+            handler.removeCallbacks(quickEyedropperRunnable)
+            handler.postDelayed(quickEyedropperRunnable, QUICK_EYEDROPPER_LONG_PRESS_MS)
+        } else {
+            cancelPendingQuickEyedropper()
+        }
         invalidate()
     }
 
@@ -2601,6 +2739,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun cancelActiveStroke() {
         handler.removeCallbacks(smartShapeRunnable)
+        cancelPendingQuickEyedropper()
         strokeStartedInLoupe = false
         activeStrokeRulerEdge = null
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
@@ -2649,6 +2788,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hasTriggeredPinchExitHaptic = false
         hasTriggeredSnapToOneHaptic = false
         pinchCanExitBelowOne = true
+    }
+
+    private fun cancelPendingQuickEyedropper() {
+        handler.removeCallbacks(quickEyedropperRunnable)
+        quickEyedropperPending = false
+    }
+
+    private fun cancelQuickEyedropper(notify: Boolean) {
+        cancelPendingQuickEyedropper()
+        val wasActive = isQuickEyedropperActive
+        isQuickEyedropperActive = false
+        quickEyedropperPointerId = MotionEvent.INVALID_POINTER_ID
+        if (wasActive && !isEyedropperActive) {
+            eyedropperPoint = null
+        }
+        if (wasActive && notify) {
+            onQuickEyedropperActiveChanged?.invoke(false)
+        }
+    }
+
+    private fun quickEyedropperMoveSlopPx(): Float {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        return QUICK_EYEDROPPER_MOVE_SLOP_DP * density
     }
 
     private fun smartShapeHoldTolerancePx(): Float {
@@ -2957,6 +3119,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 viewHeight = viewHeight
             )
         }
+        private const val QUICK_EYEDROPPER_LONG_PRESS_MS = 480L
+        private const val QUICK_EYEDROPPER_MOVE_SLOP_DP = 8f
         private val SMART_SHAPE_TOOLS = setOf(
             BrushTool.FOUNTAIN_PEN,
             BrushTool.PENCIL,
