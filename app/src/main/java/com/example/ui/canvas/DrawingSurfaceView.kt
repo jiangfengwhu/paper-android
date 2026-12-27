@@ -130,10 +130,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var isRewinding = false
     private var isMultiTouchTransforming = false
 
-    // Lasso dragging state
+    // Lasso dragging & transform state
     private var isDraggingLasso = false
+    private var isTwoFingerLassoTransforming = false
     private var lassoDragDx = 0f
     private var lassoDragDy = 0f
+    private var lassoScale = 1f
+    private var lassoRotationRad = 0f
     private var lassoStartNormX = 0f
     private var lassoStartNormY = 0f
     private var lassoPivotX = 0.5f
@@ -232,6 +235,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val lassoChanged = this.selectedLassoIds != selectedLassoIds
         this.selectedLassoIds = selectedLassoIds
+        if (selectedLassoIds.isEmpty()) {
+            if (isDraggingLasso || isTwoFingerLassoTransforming) {
+                dryInkDirty = true
+            }
+            resetLassoTransformState()
+        }
 
         if (dryInkDirty || paperChanged || lassoChanged) {
             invalidate()
@@ -374,11 +383,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.drawBitmap(bmp, null, RectF(0f, 0f, wF, hF), null)
         }
 
-        // Layer 3: Selected Lasso strokes highlight (or live dragged offset)
+        // Layer 3: Selected Lasso strokes highlight (or live dragged/scaled/rotated transform)
         if (selectedLassoIds.isNotEmpty()) {
             canvas.save()
             if (isDraggingLasso) {
-                canvas.translate(lassoDragDx * wF, lassoDragDy * hF)
+                val pivotPxX = lassoPivotX * wF
+                val pivotPxY = lassoPivotY * hF
+                canvas.translate(pivotPxX + lassoDragDx * wF, pivotPxY + lassoDragDy * hF)
+                canvas.scale(wF, hF)
+                canvas.rotate(Math.toDegrees(lassoRotationRad.toDouble()).toFloat())
+                canvas.scale(lassoScale, lassoScale)
+                canvas.scale(1f / wF, 1f / hF)
+                canvas.translate(-pivotPxX, -pivotPxY)
             }
             var minX = Float.MAX_VALUE
             var minY = Float.MAX_VALUE
@@ -542,6 +558,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 gestureMoved = false
                 isRewinding = false
                 isMultiTouchTransforming = false
+                isTwoFingerLassoTransforming = false
                 hasTriggeredPinchExitHaptic = false
                 cumulativeRewindAngle = 0f
                 smartShapeApplied = false
@@ -559,10 +576,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty() && isNearSelectedLasso(normPt.x, normPt.y)) {
                     isDraggingLasso = true
+                    isTwoFingerLassoTransforming = false
                     lassoStartNormX = normPt.x
                     lassoStartNormY = normPt.y
                     lassoDragDx = 0f
                     lassoDragDy = 0f
+                    lassoScale = 1f
+                    lassoRotationRad = 0f
                     dryInkDirty = true
                     invalidate()
                     return true
@@ -586,6 +606,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     cancelActiveStroke()
                 }
                 if (pointerCount == 2) {
+                    if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty()) {
+                        isMultiTouchTransforming = false
+                        isTwoFingerLassoTransforming = true
+                        if (!isDraggingLasso) {
+                            computeSelectedLassoBounds()?.let { bounds ->
+                                lassoPivotX = (bounds.left + bounds.right) * 0.5f
+                                lassoPivotY = (bounds.top + bounds.bottom) * 0.5f
+                            }
+                            lassoDragDx = 0f
+                            lassoDragDy = 0f
+                            lassoScale = 1f
+                            lassoRotationRad = 0f
+                            isDraggingLasso = true
+                            dryInkDirty = true
+                        }
+                        prevSpan = getTwoFingerSpan(event)
+                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
+                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
+                        prevAngle = getTwoFingerAngle(event)
+                        cumulativeRewindAngle = 0f
+                        invalidate()
+                        return true
+                    }
                     isMultiTouchTransforming = true
                     onViewportTransformingChanged?.invoke(true)
                     prevSpan = getTwoFingerSpan(event)
@@ -598,10 +641,51 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (isTwoFingerLassoTransforming && pointerCount >= 2) {
+                    val focusX = (event.getX(0) + event.getX(1)) * 0.5f
+                    val focusY = (event.getY(0) + event.getY(1)) * 0.5f
+                    val span = getTwoFingerSpan(event)
+                    val angle = getTwoFingerAngle(event)
+
+                    val focusDx = focusX - prevFocusX
+                    val focusDy = focusY - prevFocusY
+                    val focusDelta = hypot(focusDx, focusDy)
+                    val spanDelta = abs(span - prevSpan)
+                    var angleDelta = angle - prevAngle
+                    while (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
+                    while (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
+
+                    if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f) {
+                        gestureMoved = true
+                    }
+
+                    if (prevSpan > 10f && span > 10f) {
+                        val scaleFactor = span / prevSpan
+                        lassoScale = (lassoScale * scaleFactor).coerceIn(0.2f, 5.0f)
+                    }
+                    lassoRotationRad += angleDelta
+                    val wF = width.toFloat().coerceAtLeast(1f)
+                    val hF = height.toFloat().coerceAtLeast(1f)
+                    lassoDragDx += (focusDx / viewScale) / wF
+                    lassoDragDy += (focusDy / viewScale) / hF
+
+                    prevSpan = span
+                    prevFocusX = focusX
+                    prevFocusY = focusY
+                    prevAngle = angle
+                    invalidate()
+                    return true
+                }
+
                 if (isDraggingLasso) {
                     val normPt = toNormalizedPoint(event, 0, isStylus)
-                    lassoDragDx = normPt.x - lassoStartNormX
-                    lassoDragDy = normPt.y - lassoStartNormY
+                    val nextDx = normPt.x - lassoStartNormX
+                    val nextDy = normPt.y - lassoStartNormY
+                    if (abs(nextDx - lassoDragDx) > 0.002f || abs(nextDy - lassoDragDy) > 0.002f) {
+                        gestureMoved = true
+                    }
+                    lassoDragDx = nextDx
+                    lassoDragDy = nextDy
                     invalidate()
                     return true
                 }
@@ -716,6 +800,27 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
+                if (isTwoFingerLassoTransforming) {
+                    if (pointerCount == 2) {
+                        val remainingIndex = if (event.actionIndex == 0) 1 else 0
+                        val remainingNorm = toNormalizedPoint(event, remainingIndex, isStylus)
+                        lassoStartNormX = remainingNorm.x - lassoDragDx
+                        lassoStartNormY = remainingNorm.y - lassoDragDy
+                        isTwoFingerLassoTransforming = false
+                    } else if (pointerCount > 2) {
+                        val upIdx = event.actionIndex
+                        val p0 = if (upIdx == 0) 1 else 0
+                        val p1 = if (upIdx <= 1) 2 else 1
+                        prevSpan = hypot(event.getX(p0) - event.getX(p1), event.getY(p0) - event.getY(p1))
+                        prevFocusX = (event.getX(p0) + event.getX(p1)) * 0.5f
+                        prevFocusY = (event.getY(p0) + event.getY(p1)) * 0.5f
+                        prevAngle = atan2(
+                            (event.getY(p1) - event.getY(p0)).toDouble(),
+                            (event.getX(p1) - event.getX(p0)).toDouble()
+                        ).toFloat()
+                    }
+                    return true
+                }
                 if (isRewinding) {
                     onRewindDeltaChanged?.invoke(0)
                 }
@@ -726,27 +831,44 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 handler.removeCallbacks(smartShapeRunnable)
                 onRewindDeltaChanged?.invoke(0)
 
-                if (isDraggingLasso) {
-                    isDraggingLasso = false
-                    if (abs(lassoDragDx) > 0.002f || abs(lassoDragDy) > 0.002f) {
-                        onLassoTransformCommitted?.invoke(
-                            selectedLassoIds,
-                            lassoDragDx,
-                            lassoDragDy,
-                            1f,
-                            0f,
-                            lassoPivotX,
-                            lassoPivotY
-                        )
-                    }
-                    lassoDragDx = 0f
-                    lassoDragDy = 0f
+                val gestureDuration = event.eventTime - gestureStartTime
+                val isQuickMultiFingerTap = action == MotionEvent.ACTION_UP &&
+                    !gestureMoved &&
+                    gestureDuration < 320L &&
+                    maxPointersInGesture >= 2
+
+                if (isDraggingLasso || isTwoFingerLassoTransforming) {
+                    val dx = lassoDragDx
+                    val dy = lassoDragDy
+                    val scale = lassoScale
+                    val rot = lassoRotationRad
+                    resetLassoTransformState()
                     dryInkDirty = true
                     invalidate()
-                    return true
+
+                    if (!isQuickMultiFingerTap) {
+                        if (action == MotionEvent.ACTION_UP) {
+                            val hasTransform = abs(dx) > 0.002f ||
+                                abs(dy) > 0.002f ||
+                                abs(scale - 1f) > 0.005f ||
+                                abs(rot) > 0.005f
+                            if (hasTransform) {
+                                onLassoTransformCommitted?.invoke(
+                                    selectedLassoIds,
+                                    dx,
+                                    dy,
+                                    scale,
+                                    rot,
+                                    lassoPivotX,
+                                    lassoPivotY
+                                )
+                            }
+                        }
+                        resetGestureFlags()
+                        return true
+                    }
                 }
 
-                val gestureDuration = event.eventTime - gestureStartTime
                 if (action == MotionEvent.ACTION_UP && !gestureMoved && gestureDuration < 320L) {
                     if (maxPointersInGesture == 2) {
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -847,7 +969,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return curved.coerceIn(stylusPreset.minPressure, 1.0f)
     }
 
-    private fun isNearSelectedLasso(nx: Float, ny: Float): Boolean {
+    private fun resetLassoTransformState() {
+        isDraggingLasso = false
+        isTwoFingerLassoTransforming = false
+        lassoDragDx = 0f
+        lassoDragDy = 0f
+        lassoScale = 1f
+        lassoRotationRad = 0f
+    }
+
+    private fun computeSelectedLassoBounds(): RectF? {
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE
@@ -862,11 +993,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
             }
         }
-        if (minX > maxX) return false
-        lassoPivotX = (minX + maxX) * 0.5f
-        lassoPivotY = (minY + maxY) * 0.5f
+        if (minX > maxX) return null
+        return RectF(minX, minY, maxX, maxY)
+    }
+
+    private fun isNearSelectedLasso(nx: Float, ny: Float): Boolean {
+        val bounds = computeSelectedLassoBounds() ?: return false
+        lassoPivotX = (bounds.left + bounds.right) * 0.5f
+        lassoPivotY = (bounds.top + bounds.bottom) * 0.5f
         val pad = 0.05f
-        return nx in (minX - pad)..(maxX + pad) && ny in (minY - pad)..(maxY + pad)
+        return nx in (bounds.left - pad)..(bounds.right + pad) && ny in (bounds.top - pad)..(bounds.bottom + pad)
     }
 
     private fun clampOffsets() {
