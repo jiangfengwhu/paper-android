@@ -241,10 +241,25 @@ object Math3D {
     fun accordionFlipCurve(t: Float): Float = cubicBezierEase(t, 0.22f, 0.05f, 0.14f, 1.0f)
 
     /**
-     * Weighted 3D Hardbound Book Open / Close Curve:
-     * Unhurried, tactile start -> poised mid-arc cover swing -> silky damped settle (no abrupt flash).
+     * Strictly monotone C1 cubic Hermite progress `h(t) in [0, 1]` with `h(0) = 0`, `h(1) = 1`,
+     * `h'(0) = initSlope`, and `h'(1) = 0`. For `initSlope in [0, 3]`, `h'(t) >= 0` everywhere on `[0, 1]`
+     * guaranteeing zero velocity hitch on finger release and zero overshoot on settle.
      */
-    fun bookOpenCurve(t: Float): Float = cubicBezierEase(t, 0.28f, 0.04f, 0.20f, 1.0f)
+    fun monotoneHermiteProgress(t: Float, initSlope: Float): Float {
+        val c = t.coerceIn(0f, 1f)
+        if (c <= 0f) return 0f
+        if (c >= 1f) return 1f
+        val m0 = initSlope.coerceIn(0f, 2.85f)
+        val c2 = c * c
+        val c3 = c2 * c
+        return ((m0 - 2f) * c3 + (3f - 2f * m0) * c2 + m0 * c).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Weighted 3D Hardbound Book Open / Close Curve:
+     * Unhurried, tactile start -> clear mid-arc cover swing -> silky damped fan settle (no abrupt flash).
+     */
+    fun bookOpenCurve(t: Float): Float = cubicBezierEase(t, 0.34f, 0.00f, 0.22f, 1.0f)
 
     /**
      * Unprojects screen pixel (screenX, screenY) through inverse View-Projection matrix into a world-space Ray3D.

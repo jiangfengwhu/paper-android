@@ -276,37 +276,87 @@ class LodTextureManagerTest {
         manager.initSystemTextures()
         val page = samplePage("p-aspect", updatedAt = 42L)
 
-        // Portrait phone (9:16 = 1080x1920): L1 should rasterize at 540x960 while L0 stays lightweight 360x270
+        // Portrait phone (9:16 = 1080x1920): explicit matchViewportAspect=true L1 rasterizes at 540x960 while L0 stays 360x270
         manager.setViewportAspectRatio(1080, 1920)
-        val portraitBucket = manager.l1AspectBucket()
-        val (pW, pH) = manager.computeL1Dimensions()
+        val portraitBucket = manager.l1AspectBucket(matchViewportAspect = true)
+        val (pW, pH) = manager.computeL1Dimensions(matchViewportAspect = true)
         assertEquals(540, pW)
         assertEquals(960, pH)
 
-        manager.getPageTexture(page, requestHighRes = true)
+        manager.getPageTexture(page, requestHighRes = true, matchViewportAspect = true)
         dispatcher.scheduler.advanceUntilIdle()
         manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
 
-        val portraitResolved = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        val portraitResolved = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
         assertTrue("Portrait L1 size (540x960) should be rasterized", renderedSizes.contains(540 to 960))
         assertTrue("L0 thumbnail should remain lightweight 360x270", renderedSizes.contains(360 to 270))
         assertEquals(540f / 960f, portraitResolved.aspectRatio, 0.01f)
 
         // Rotate to landscape (16:9 = 1920x1080): L1 aspect bucket changes, new 960x540 L1 is rasterized, old portrait L1 is evicted
         manager.setViewportAspectRatio(1920, 1080)
-        val landscapeBucket = manager.l1AspectBucket()
+        val landscapeBucket = manager.l1AspectBucket(matchViewportAspect = true)
         assertNotEquals("Orientation change must change L1 aspect cache key bucket", portraitBucket, landscapeBucket)
 
-        val beforeUpload = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        val beforeUpload = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
         assertNotEquals("Stale portrait L1 texture must not be reused in landscape", portraitResolved.texId, beforeUpload.texId)
 
         dispatcher.scheduler.advanceUntilIdle()
         manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
 
-        val landscapeResolved = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        val landscapeResolved = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
         assertTrue("Landscape L1 size (960x540) should be rasterized", renderedSizes.contains(960 to 540))
         assertEquals(960f / 540f, landscapeResolved.aspectRatio, 0.01f)
         assertTrue("Old portrait L1 texture should be deleted after landscape replacement", fakeGl.deletedIds.contains(portraitResolved.texId))
+    }
+
+    @Test
+    fun `default 3D book page textures stay strictly 4 to 3 in portrait and landscape and coexist with viewport zoom textures`() {
+        val fakeGl = FakeGlTextureOps()
+        val dispatcher = StandardTestDispatcher()
+        val renderedSizes = mutableListOf<Pair<Int, Int>>()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, w, h ->
+                renderedSizes.add(w to h)
+                Bitmap.createBitmap(w.coerceAtMost(32), h.coerceAtMost(32), Bitmap.Config.ARGB_8888)
+            }
+        )
+        manager.initSystemTextures()
+        val page = samplePage("p-43-zero-stretch", updatedAt = 99L)
+
+        // 1. Portrait 9:20 viewport -> default 3D page texture MUST be 4:3 (960x720), ZERO stretch
+        manager.setViewportAspectRatio(1080, 2400)
+        val (dW, dH) = manager.computeL1Dimensions()
+        assertEquals(960, dW)
+        assertEquals(720, dH)
+        manager.getPageTexture(page, requestHighRes = true)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val fanTexPortrait = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        assertEquals(4f / 3f, fanTexPortrait.aspectRatio, 0.005f)
+        assertTrue("Default L1 must rasterize 960x720", renderedSizes.contains(960 to 720))
+
+        // 2. Pre-warm viewport-aspect L1 for Canvas zoom (432x960) -> MUST NOT evict the 4:3 3D book texture!
+        manager.prewarmViewportPageTexture(page)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+
+        val zoomTex = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
+        assertEquals(432f / 960f, zoomTex.aspectRatio, 0.01f)
+        assertNotEquals("4:3 3D book texture and viewport Canvas zoom texture must have distinct GL ids", fanTexPortrait.texId, zoomTex.texId)
+        assertFalse("Pre-warming Canvas zoom texture must NOT delete cached 4:3 book texture", fakeGl.deletedIds.contains(fanTexPortrait.texId))
+
+        // 3. Landscape 20:9 viewport -> default 3D book texture STILL reuses cached 4:3 texture without re-rasterizing stretched 960x432
+        manager.setViewportAspectRatio(2400, 1080)
+        val fanTexLandscape = manager.getPageTextureWithAspect(page, requestHighRes = true)
+        assertEquals(fanTexPortrait.texId, fanTexLandscape.texId)
+        assertEquals(4f / 3f, fanTexLandscape.aspectRatio, 0.005f)
     }
 
     @Test

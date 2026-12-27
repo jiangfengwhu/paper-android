@@ -11,6 +11,7 @@ import android.opengl.GLES30
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
 import android.view.GestureDetector
@@ -18,6 +19,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.TextureView
 import android.view.VelocityTracker
+import java.util.concurrent.atomic.AtomicBoolean
 import com.example.data.model.PageContent
 import kotlin.math.PI
 import kotlin.math.abs
@@ -64,7 +66,8 @@ class Paper3DTextureView(
 
     @Volatile private var isPaused = false
     @Volatile private var isSurfaceReady = false
-    @Volatile private var frameScheduled = false
+    private val frameScheduled = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var activeSurfaceTexture: SurfaceTexture? = null
     @Volatile private var surfaceWidth = 0
     @Volatile private var surfaceHeight = 0
@@ -119,7 +122,7 @@ class Paper3DTextureView(
     })
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
-        frameScheduled = false
+        frameScheduled.set(false)
         if (isPaused || !isSurfaceReady) return@FrameCallback
         renderHandler?.post {
             renderFrameOnGlThread(frameTimeNanos)
@@ -133,13 +136,20 @@ class Paper3DTextureView(
 
     fun requestRender() {
         if (isPaused || !isSurfaceReady) return
-        if (!frameScheduled) {
-            frameScheduled = true
-            post {
+        if (frameScheduled.compareAndSet(false, true)) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
                 if (!isPaused && isSurfaceReady) {
                     Choreographer.getInstance().postFrameCallback(frameCallback)
                 } else {
-                    frameScheduled = false
+                    frameScheduled.set(false)
+                }
+            } else {
+                mainHandler.post {
+                    if (!isPaused && isSurfaceReady) {
+                        Choreographer.getInstance().postFrameCallback(frameCallback)
+                    } else {
+                        frameScheduled.set(false)
+                    }
                 }
             }
         }
@@ -147,8 +157,8 @@ class Paper3DTextureView(
 
     fun pauseRendering() {
         isPaused = true
-        frameScheduled = false
-        post { Choreographer.getInstance().removeFrameCallback(frameCallback) }
+        frameScheduled.set(false)
+        mainHandler.post { Choreographer.getInstance().removeFrameCallback(frameCallback) }
     }
 
     fun resumeRendering() {
@@ -199,13 +209,29 @@ class Paper3DTextureView(
                     val dy = y - lastTouchY
                     if (!isSingleFingerDragging && (abs(x - downTouchX) > 6f || abs(y - downTouchY) > 6f)) {
                         isSingleFingerDragging = true
-                        controller.onDragStart(downTouchX, downTouchY)
+                        controller.onDragStart(x, y)
                     }
                     if (isSingleFingerDragging) {
                         controller.onDragMove(x, y, dx, dy)
                     }
                     lastTouchX = x
                     lastTouchY = y
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val pointerIndex = event.actionIndex
+                val pointerId = event.getPointerId(pointerIndex)
+                if (pointerId == activePointerId) {
+                    val newIndex = if (pointerIndex == 0) 1 else 0
+                    if (newIndex < event.pointerCount) {
+                        activePointerId = event.getPointerId(newIndex)
+                        val nx = event.getX(newIndex)
+                        val ny = event.getY(newIndex)
+                        downTouchX = nx
+                        downTouchY = ny
+                        lastTouchX = nx
+                        lastTouchY = ny
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -327,7 +353,7 @@ class Paper3DTextureView(
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
         isSurfaceReady = false
-        frameScheduled = false
+        frameScheduled.set(false)
         if (activeSurfaceTexture === surface) {
             activeSurfaceTexture = null
         }
@@ -456,14 +482,26 @@ class Paper3DTextureView(
         val dtSec = if (lastFrameNanos == 0L) 0.016f else ((nowNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.032f)
         lastFrameNanos = nowNanos
 
-        val needsMoreFrames = controller.stepPhysics(dtSec)
+        val (needsMoreFrames, snap) = controller.stepPhysicsAndCaptureSnapshot(dtSec)
         lodTextures.processPendingUploadsOnGlThread(maxPerFrame = 2)
+
+        // Pre-warm viewport-aspect L1 texture for the zooming page OR resting focused Fan page
+        // so entering/exiting 2D Canvas is instantaneously pixel-aligned without L0->L1 mid-zoom pop!
+        val zoomTargetId = snap.zoomingPageId
+        if (zoomTargetId != null) {
+            controller.pages.firstOrNull { it.id == zoomTargetId }?.let {
+                lodTextures.prewarmViewportPageTexture(it)
+            }
+        } else if (snap.openP > 0.95f && snap.gridFan < 0.05f && !snap.isDraggingFan && controller.pages.isNotEmpty()) {
+            val focusIdx = snap.fanPage.toInt().coerceIn(0, controller.pages.lastIndex)
+            lodTextures.prewarmViewportPageTexture(controller.pages[focusIdx])
+        }
 
         GLES30.glClearColor(0.23f, 0.26f, 0.36f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-        val openP = controller.bookOpenSpring.value.coerceIn(0f, 1f)
-        val gridFan = controller.gridFanSpring.value.coerceIn(0f, 1f)
+        val openP = snap.openP
+        val gridFan = snap.gridFan
 
         // 1. Studio Backdrop Gradient (interpolates smoothly Slate-Lavender <-> Twilight Navy)
         drawBackdrop(openP)
@@ -475,26 +513,32 @@ class Paper3DTextureView(
 
         // 2 & 3. Unified Seamless Transitions across Shelf <-> Fan Spread <-> Grid <-> Canvas:
         //    - Path 1 (SHELF <-> FAN_SPREAD, gridFan <= 0.008f):
-        //        * Stage 1 [0.00..0.28]: Book lifts & rotates cleanly to 86° edge-on while neighbors slide out.
-        //        * Stage 2 [0.28..1.00]: Direct continuous 3D accordion unfold inside drawSteppedFanBook —
-        //          zero flat-card middleman, zero 0.985 branch-switch pop, zero end-of-animation stall!
+        //        * Stage 1 [0.00..0.54]: Focused book lifts cleanly, centers, and swings its front hardcover
+        //          around the left spine (0° -> 164°) revealing Page 0's left/right spread cleanly!
+        //        * Stage 2 [0.50..1.00]: Smooth cross-dissolve into drawSteppedFanBook at matching spine & V-angle,
+        //          fanning side wings from behind into steady-state FAN_SPREAD with zero dual-mesh clipping!
         //    - Path 2 (SHELF <-> GRID / GRID <-> FAN_SPREAD, gridFan > 0.008f):
         //        * Unified morphing cards with synchronized convergence and V-fold blend at gridFan -> 0.
         val isDirectFanPath = gridFan <= 0.008f
         if (isDirectFanPath) {
-            if (openP < 0.46f) {
-                drawShelfBooks(openP, directToFan = true)
+            if (openP < 0.59f) {
+                drawShelfBooks(snap, directToFan = true)
             }
             if (openP >= Unified3DSceneController.BOOK_OPEN_UNFOLD_START) {
                 val unfoldT = controller.computeBookOpenUnfoldProgress(openP)
-                drawSteppedFanBook(alpha = 1f, unfoldProgress = unfoldT)
+                val fanAlpha = Math3D.smoothStep(
+                    Unified3DSceneController.BOOK_OPEN_UNFOLD_START,
+                    Unified3DSceneController.BOOK_OPEN_UNFOLD_START + 0.06f,
+                    openP
+                )
+                drawSteppedFanBook(snap = snap, alpha = fanAlpha, unfoldProgress = unfoldT)
             }
         } else {
             if (openP < 0.70f) {
-                drawShelfBooks(openP, directToFan = false)
+                drawShelfBooks(snap, directToFan = false)
             }
             if (openP >= 0.44f) {
-                drawUnifiedMorphingPages(openP, gridFan)
+                drawUnifiedMorphingPages(snap)
             }
         }
 
@@ -546,12 +590,13 @@ class Paper3DTextureView(
      *   * Stage 1 [0.00..0.28]: Book lifts & stands upright with a crisp 3/4 showcase rotation revealing its thick white page stack.
      *   * Stage 2 [0.28..0.56]: Front hardcover swings open 0° -> -179.5° revealing live Page 0 (handed off cleanly at 0.56!).
      */
-    private fun drawShelfBooks(openP: Float, directToFan: Boolean = false) {
+    private fun drawShelfBooks(snap: Unified3DSceneController.RenderSnapshot, directToFan: Boolean = false) {
+        val openP = snap.openP
         val journals = controller.journals
         if (journals.isEmpty()) return
-        val openingId = controller.activeJournalId ?: controller.focusedJournal()?.id
+        val openingId = snap.activeJournalId ?: controller.focusedJournal()?.id
         val firstPage = controller.pages.firstOrNull()
-        val firstPageTex = if (firstPage != null) lodTextures.getPageTexture(firstPage, requestHighRes = true) else lodTextures.endpaperTex
+        val firstPageTex = if (firstPage != null) lodTextures.getPageTexture(firstPage, requestHighRes = true, matchViewportAspect = false) else lodTextures.endpaperTex
         val fanMetrics = if (directToFan) controller.computeFanSpreadMetrics() else null
 
         GLES30.glEnable(GLES30.GL_CULL_FACE)
@@ -564,25 +609,29 @@ class Paper3DTextureView(
 
             val bookAlpha = if (isOpeningBook) {
                 if (directToFan) {
-                    (1f - Math3D.smoothStep(Unified3DSceneController.BOOK_OPEN_UNFOLD_START, 0.44f, openP)).coerceIn(0f, 1f)
+                    (1f - Math3D.smoothStep(
+                        Unified3DSceneController.BOOK_OPEN_UNFOLD_START,
+                        Unified3DSceneController.BOOK_OPEN_UNFOLD_START + 0.08f,
+                        openP
+                    )).coerceIn(0f, 1f)
                 } else {
                     (1f - Math3D.smoothStep(0.50f, 0.68f, openP)).coerceIn(0f, 1f)
                 }
             } else {
-                (1f - Math3D.smoothStep(0.0f, 0.26f, openP)).coerceIn(0f, 1f)
+                (1f - Math3D.smoothStep(0.0f, 0.34f, openP)).coerceIn(0f, 1f)
             }
             if (bookAlpha <= 0.01f) continue
 
             val coverTex = lodTextures.getCoverTexture(journal)
-            // Stage 1 [0.00..0.28] (directToFan) or [0.00..0.32] (Grid): Book lifts & stands upright
-            val stage1End = if (directToFan) Unified3DSceneController.BOOK_OPEN_UNFOLD_START else 0.32f
+            // Stage 1 [0.00..0.36] (directToFan) or [0.00..0.32] (Grid): Book lifts & centers gracefully
+            val stage1End = if (directToFan) 0.36f else 0.32f
             val standUpT = if (isOpeningBook) Math3D.easeInOutCubic((openP / stage1End).coerceIn(0f, 1f)) else 0f
             val baseW = slot.width * slot.scale
             val baseH = slot.height * slot.scale
             val w: Float
             val h: Float
             if (isOpeningBook && directToFan && fanMetrics != null) {
-                // Smoothly match the standing book's size to the unfolding concertina leaf size at openP = 0.28
+                // Smoothly match the opening book leaf size to the unfolding concertina leaf size
                 w = Math3D.lerp(baseW, fanMetrics.leafW, standUpT)
                 h = Math3D.lerp(baseH, fanMetrics.spreadH, standUpT)
             } else {
@@ -595,34 +644,30 @@ class Paper3DTextureView(
             val paperDepth = (thickness - boardDepth * 2f).coerceAtLeast(0.06f)
 
             val standArc = sin(standUpT * PI.toFloat())
-            // Original iOS Paper Cover -> Fan: focused book pivots cleanly to ~86° edge-on showing thick spine/pages,
-            // then swings past edge-on as the concertina unfolds directly from the spine!
+            // Gentle tactile 3/4 lift tilt (never spinning -86° edge-on!) while hardcover swings cleanly open
             val standYawDeg = if (isOpeningBook) {
-                if (directToFan) {
-                    val pastEdgeT = ((openP - stage1End) / 0.18f).coerceIn(0f, 1f)
-                    Math3D.lerp(0f, -86f, standUpT) - 42f * Math3D.easeOutCubic(pastEdgeT)
-                } else {
-                    -20f * standArc
-                }
+                if (directToFan) -14f * standArc else -20f * standArc
             } else 0f
-            val standPitchDeg = if (isOpeningBook) (if (directToFan) -2.2f * standArc else -5.5f * standArc) else 0f
+            val standPitchDeg = if (isOpeningBook) (if (directToFan) -2.4f * standArc else -5.5f * standArc) else 0f
 
-            // Stage 2: Front cover swings open around spine
+            // Stage 2: Front hardcover swings gracefully open around the left spine (0° -> 164° for Fan, 0° -> 174° for Grid)
             val coverOpenT = if (isOpeningBook) {
                 if (directToFan) {
-                    Math3D.easeOutCubic(((openP - stage1End * 0.72f) / 0.24f).coerceIn(0f, 1f))
+                    Math3D.easeInOutCubic(((openP - 0.18f) / 0.36f).coerceIn(0f, 1f))
                 } else {
                     Math3D.easeInOutCubic(((openP - 0.22f) / 0.40f).coerceIn(0f, 1f))
                 }
             } else 0f
-            val openThetaRad = coverOpenT * (PI.toFloat() * 0.967f)
+            val maxOpenAngleRad = if (directToFan) (PI.toFloat() * 0.905f) else (PI.toFloat() * 0.967f)
+            val openThetaRad = coverOpenT * maxOpenAngleRad
             val sideExitX = if (!isOpeningBook && openP > 0.001f) {
-                (if (slot.centerX >= 0f) 1f else -1f) * Math3D.easeInOutCubic((openP / 0.30f).coerceIn(0f, 1f)) * 5.2f
+                (if (slot.centerX >= 0f) 1f else -1f) * Math3D.easeInOutCubic((openP / 0.36f).coerceIn(0f, 1f)) * 5.2f
             } else 0f
 
             val shellRecedeZ = if (isOpeningBook && !directToFan) -0.14f * Math3D.smoothStep(0.50f, 0.68f, openP) else 0f
             val rootX = if (isOpeningBook && directToFan) {
-                Math3D.lerp(slot.centerX, 0f, standUpT)
+                // Keep left spine aligned cleanly to x = 0 as the front hardcover opens into the 2-page spread!
+                Math3D.lerp(slot.centerX, 0f, standUpT) + (w * 0.5f) * coverOpenT
             } else {
                 slot.centerX + sideExitX + (w * 0.5f) * sin(openThetaRad * 0.5f)
             }
@@ -632,7 +677,7 @@ class Paper3DTextureView(
                 slot.bottomY + h * 0.5f + 0.06f * standUpT
             }
             val rootZ = if (isOpeningBook && directToFan) {
-                Math3D.lerp(slot.z, 0.06f, standUpT)
+                Math3D.lerp(slot.z, 0.02f, standUpT)
             } else {
                 slot.z + 0.32f * standUpT + shellRecedeZ
             }
@@ -892,7 +937,9 @@ class Paper3DTextureView(
      *    - Tapped card smoothly expands directly to visibleWorldSizeAtZ(0.48f) matching CanvasScreen 1:1
      *      with zero overshoot and zero snap-back!
      */
-    private fun drawUnifiedMorphingPages(openP: Float, gridFan: Float) {
+    private fun drawUnifiedMorphingPages(snap: Unified3DSceneController.RenderSnapshot) {
+        val openP = snap.openP
+        val gridFan = snap.gridFan
         val pages = controller.pages
         if (pages.isEmpty()) return
 
@@ -900,18 +947,18 @@ class Paper3DTextureView(
         val selectedIds = controller.selectedPageIds
         val (_, visH) = controller.visibleWorldSizeAtZ0()
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)
-        val zoomId = controller.zoomingPageId
-        val dragId = controller.draggingPageId
-        val dragLift = controller.dragLiftSpring.value.coerceIn(0f, 1f)
-        val zoomP = controller.canvasZoomSpring.value.coerceIn(0f, 1f)
+        val zoomId = snap.zoomingPageId
+        val dragId = snap.draggingPageId
+        val dragLift = snap.dragLift
+        val zoomP = snap.canvasZoom
         val zoomEase = Math3D.easeOutCubic(zoomP)
-        val focusIdx = controller.fanPageSpring.value.toInt().coerceIn(0, pages.lastIndex)
+        val focusIdx = snap.fanPage.toInt().coerceIn(0, pages.lastIndex)
 
         val isLandscape = controller.isLandscapeViewport()
         // Smooth opened-book anchor aligned with Stage 2 cover opening — when opening directly into Grid,
         // cards emerge cleanly at single-book width (never flashing a 1-frame 2x-wide static spread!).
-        val openingBookIdx = controller.journals.indexOfFirst { it.id == controller.activeJournalId }
-            .takeIf { it >= 0 } ?: controller.shelfScroll.value.toInt().coerceIn(0, (controller.journals.size - 1).coerceAtLeast(0))
+        val openingBookIdx = controller.journals.indexOfFirst { it.id == snap.activeJournalId }
+            .takeIf { it >= 0 } ?: snap.shelfScroll.toInt().coerceIn(0, (controller.journals.size - 1).coerceAtLeast(0))
         val bookSlot = controller.computeShelfSlot(openingBookIdx)
         val bookW = bookSlot.width * bookSlot.scale * 1.055f
         val bookH = bookSlot.height * bookSlot.scale * 1.055f
@@ -922,7 +969,7 @@ class Paper3DTextureView(
         val bookOriginH = bookH * 0.96f
 
         val dealMaster = ((openP - 0.44f) / 0.56f).coerceIn(0f, 1f)
-        val fanLayout = controller.computeSteppedFanLayout(controller.fanPageSpring.value)
+        val fanLayout = controller.computeSteppedFanLayout(snap.fanPage)
         val fanCenterX = fanLayout.fanCenterX
 
         class MorphCardItem(
@@ -944,6 +991,7 @@ class Paper3DTextureView(
             val uvRect: FloatArray,
             val cardLeftRound: Float,
             val requestHighRes: Boolean,
+            val resolvedTexId: Int?,
             val sortKey: Float
         )
 
@@ -1079,14 +1127,14 @@ class Paper3DTextureView(
 
             // --- C2. Active 3D Lifted Drag-and-Drop Card in Grid ---
             if (isDragCard) {
-                cx = Math3D.lerp(cx, controller.dragCardWorldX, dragLift)
-                cy = Math3D.lerp(cy, controller.dragCardWorldY, dragLift)
+                cx = Math3D.lerp(cx, snap.dragCardWorldX, dragLift)
+                cy = Math3D.lerp(cy, snap.dragCardWorldY, dragLift)
                 cz = Math3D.lerp(cz, 0.36f, dragLift)
                 val liftScale = 1f + 0.075f * dragLift
                 cw *= liftScale
                 ch *= liftScale
-                rotYDeg += (controller.dragCardVelX * 2.1f).coerceIn(-14f, 14f) * dragLift
-                rotXDeg += (-controller.dragCardVelY * 2.1f).coerceIn(-14f, 14f) * dragLift
+                rotYDeg += (snap.dragCardVelX * 2.1f).coerceIn(-14f, 14f) * dragLift
+                rotXDeg += (-snap.dragCardVelY * 2.1f).coerceIn(-14f, 14f) * dragLift
             }
 
             val isZoomTarget = zoomId == page.id && zoomP > 0.001f
@@ -1100,8 +1148,10 @@ class Paper3DTextureView(
 
             // --- D. Exact 1:1 Edge-to-Edge Canvas Entry Zoom (ZERO overshoot / ZERO portrait stretch!) ---
             var zoomUvRect: FloatArray? = null
+            var zoomResolvedTexId: Int? = null
             if (isZoomTarget) {
                 val resolvedZoom = lodTextures.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
+                zoomResolvedTexId = resolvedZoom.texId
                 val aspectTarget = computeAspectPreservingZoomTarget(fullVisW, fullVisH, resolvedZoom.aspectRatio)
                 cx = Math3D.quadBezier(cx, cx * 0.35f, 0f, zoomEase)
                 cy = Math3D.quadBezier(cy, cy * 0.35f + 0.08f, 0f, zoomEase)
@@ -1165,6 +1215,7 @@ class Paper3DTextureView(
                     uvRect = uvRect,
                     cardLeftRound = cardLeftRound,
                     requestHighRes = requestHighRes,
+                    resolvedTexId = zoomResolvedTexId,
                     sortKey = orderKey
                 )
             )
@@ -1189,7 +1240,11 @@ class Paper3DTextureView(
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         try {
             for (item in items) {
-                val tex = lodTextures.getPageTexture(item.page, requestHighRes = item.requestHighRes)
+                val tex = item.resolvedTexId ?: lodTextures.getPageTexture(
+                    item.page,
+                    requestHighRes = item.requestHighRes,
+                    matchViewportAspect = false
+                )
 
                 if (zoomP < 0.85f) {
                     val wingShadowFade = if (item.deltaFromFocus == 0) 1f else Math3D.smoothStep(0.08f, 0.45f, item.gfEase)
@@ -1290,18 +1345,22 @@ class Paper3DTextureView(
      * - Back-face culling + depth buffer cleanly cull folded-back wing panels with zero Z-fighting.
      * - Exact edge-to-edge Canvas entry zoom morphing cleanly to full screen with zero overshoot!
      */
-    private fun drawSteppedFanBook(alpha: Float, unfoldProgress: Float = 1f) {
+    private fun drawSteppedFanBook(
+        snap: Unified3DSceneController.RenderSnapshot,
+        alpha: Float,
+        unfoldProgress: Float = 1f
+    ) {
         val pages = controller.pages
         if (pages.isEmpty() || alpha <= 0.01f) return
 
-        val fanPos = controller.fanPageSpring.value.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
+        val fanPos = snap.fanPage.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
         val layout = controller.computeSteppedFanLayout(fanPos, unfoldProgress = unfoldProgress)
         if (layout.spreads.isEmpty()) return
 
         val baseIdx = layout.baseIdx
         val nextIdx = layout.nextIdx
         val frac = layout.frac
-        val zoomP = controller.canvasZoomSpring.value.coerceIn(0f, 1f)
+        val zoomP = snap.canvasZoom
         val zoomEase = Math3D.easeOutCubic(zoomP)
         val bgFade = (1f - Math3D.smoothStep(0f, 0.58f, zoomP)).coerceIn(0f, 1f)
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)

@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 
 internal interface GlTextureOps {
@@ -105,12 +106,13 @@ class LodTextureManager internal constructor(
     private data class PendingUpload(
         val key: String,
         val tier: Int, // 0 = L0 / cover, 1 = L1 LRU
-        val pageId: String?,
+        val evictPrefix: String?,
         val bitmap: Bitmap
     )
 
-    private val pendingUploads = ConcurrentLinkedQueue<PendingUpload>()
+    private val pendingUploads = ConcurrentLinkedDeque<PendingUpload>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+    private val cachedL1Keys = ConcurrentHashMap.newKeySet<String>()
     private val pendingInvalidatedPageIds = ConcurrentLinkedQueue<String>()
     private val pendingTextureDeletes = ConcurrentLinkedQueue<Int>()
 
@@ -207,12 +209,13 @@ class LodTextureManager internal constructor(
             if (texId == 0) continue
 
             if (item.tier == 0) {
-                item.pageId?.let { evictOlderPageVersions(l0Textures, "p0_${it}_", keepKey = item.key) }
+                item.evictPrefix?.let { evictOlderPageVersions(l0Textures, it, keepKey = item.key) }
                 l0Textures.put(item.key, texId)?.let { old -> enqueueTextureDelete(old) }
                 evictExcessL0()
             } else {
-                item.pageId?.let { evictOlderPageVersions(l1Textures, "p1_${it}_", keepKey = item.key) }
+                item.evictPrefix?.let { evictOlderPageVersions(l1Textures, it, keepKey = item.key, trackL1Keys = true) }
                 l1Textures.put(item.key, texId)?.let { old -> enqueueTextureDelete(old) }
+                cachedL1Keys.add(item.key)
                 evictExcessL1()
             }
             uploaded++
@@ -229,7 +232,7 @@ class LodTextureManager internal constructor(
             activeScope.launch {
                 try {
                     val bmp = coverRenderer(context, journal)
-                    pendingUploads.offer(PendingUpload(key, tier = 0, pageId = null, bitmap = bmp))
+                    pendingUploads.addLast(PendingUpload(key, tier = 0, evictPrefix = null, bitmap = bmp))
                     onTextureReady()
                 } catch (ce: CancellationException) {
                     inFlightKeys.remove(key)
@@ -254,7 +257,7 @@ class LodTextureManager internal constructor(
 
     internal fun currentViewportAspectRatio(): Float = viewportAspectRatio
 
-    internal fun computeL1Dimensions(matchViewportAspect: Boolean = true): Pair<Int, Int> {
+    internal fun computeL1Dimensions(matchViewportAspect: Boolean = false): Pair<Int, Int> {
         val aspect = if (matchViewportAspect) viewportAspectRatio else DEFAULT_L1_ASPECT
         return if (aspect >= 1f) {
             val w = L1_MAX_DIMENSION
@@ -267,43 +270,94 @@ class LodTextureManager internal constructor(
         }
     }
 
-    internal fun l1AspectBucket(matchViewportAspect: Boolean = true): Int {
+    internal fun l1AspectBucket(matchViewportAspect: Boolean = false): Int {
         val (w, h) = computeL1Dimensions(matchViewportAspect)
         return ((w.toFloat() / h.toFloat()) * 100f).toInt().coerceAtLeast(1)
     }
 
-    /**
-     * Returns best available GPU texture for a page (prefers L1 when highRes requested and cached,
-     * falls back instantaneously to L0 while L1 decodes asynchronously off-thread).
-     */
-    fun getPageTexture(page: PageEntity, requestHighRes: Boolean): Int =
-        getPageTextureWithAspect(page, requestHighRes, matchViewportAspect = true).texId
+    private fun buildL1Key(page: PageEntity, matchViewportAspect: Boolean, aspectBucket: Int): String {
+        val ns = if (matchViewportAspect) "p1_vp" else "p1_43"
+        return "${ns}_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}_ar$aspectBucket"
+    }
+
+    private fun buildL1EvictPrefix(pageId: String, matchViewportAspect: Boolean): String {
+        val ns = if (matchViewportAspect) "p1_vp" else "p1_43"
+        return "${ns}_${pageId}_"
+    }
 
     /**
-     * Returns best available GPU texture along with the rasterized texture's true width/height aspect ratio
-     * so callers can preserve aspect ratio (zero stretch) during portrait/landscape Canvas zoom transitions.
+     * Asynchronously pre-warms the viewport-aspect L1 texture for a page about to enter/exit
+     * the 2D Drawing Canvas so the transition frame is immediately pixel-aligned with CanvasScreen.
+     * Safe to call from either UI or GL thread; never evicts the 4:3 3D book page texture.
+     */
+    fun prewarmViewportPageTexture(page: PageEntity) {
+        val (l1W, l1H) = computeL1Dimensions(matchViewportAspect = true)
+        val aspectBucket = l1AspectBucket(matchViewportAspect = true)
+        val l1Key = buildL1Key(page, matchViewportAspect = true, aspectBucket = aspectBucket)
+        if (cachedL1Keys.contains(l1Key)) return
+        val activeScope = activeScopeOrNull() ?: return
+        if (inFlightKeys.add(l1Key)) {
+            val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect = true)
+            activeScope.launch {
+                try {
+                    val content = parsePageContent(page.contentJson)
+                    val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
+                    val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
+                    pendingUploads.addFirst(PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = bmp))
+                    onTextureReady()
+                } catch (ce: CancellationException) {
+                    inFlightKeys.remove(l1Key)
+                    throw ce
+                } catch (_: Throwable) {
+                    inFlightKeys.remove(l1Key)
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns best available GPU texture for a 3D book page (defaults to strict 4:3 geometry aspect
+     * so Fan Spread & Grid cards render with 0% stretch across portrait, landscape, and tablet).
+     */
+    fun getPageTexture(
+        page: PageEntity,
+        requestHighRes: Boolean,
+        matchViewportAspect: Boolean = false
+    ): Int =
+        getPageTextureWithAspect(page, requestHighRes, matchViewportAspect = matchViewportAspect).texId
+
+    /**
+     * Returns best available GPU texture along with the rasterized texture's true width/height aspect ratio.
+     * Defaults to `matchViewportAspect = false` (4:3) for 3D book pages; pass `matchViewportAspect = true`
+     * only for full-screen 2D Canvas zoom transitions so both texture sets coexist without evicting each other.
      */
     fun getPageTextureWithAspect(
         page: PageEntity,
         requestHighRes: Boolean,
-        matchViewportAspect: Boolean = true
+        matchViewportAspect: Boolean = false
     ): ResolvedPageTexture {
         val (l1W, l1H) = computeL1Dimensions(matchViewportAspect)
         val aspectBucket = l1AspectBucket(matchViewportAspect)
         val l1Aspect = l1W.toFloat() / l1H.toFloat()
-        val l1Key = "p1_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}_ar$aspectBucket"
+        val l1Key = buildL1Key(page, matchViewportAspect = matchViewportAspect, aspectBucket = aspectBucket)
         val l0Key = "p0_${page.id}_${page.updatedAt}_${page.paperTemplate}_${page.paperGrainEnabled}"
 
         if (requestHighRes) {
             l1Textures[l1Key]?.let { return ResolvedPageTexture(it, l1Aspect) }
             val activeScope = activeScopeOrNull()
             if (activeScope != null && inFlightKeys.add(l1Key)) {
+                val evictPrefix = buildL1EvictPrefix(page.id, matchViewportAspect)
                 activeScope.launch {
                     try {
                         val content = parsePageContent(page.contentJson)
                         val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                         val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
-                        pendingUploads.offer(PendingUpload(l1Key, tier = 1, pageId = page.id, bitmap = bmp))
+                        val upload = PendingUpload(l1Key, tier = 1, evictPrefix = evictPrefix, bitmap = bmp)
+                        if (matchViewportAspect) {
+                            pendingUploads.addFirst(upload)
+                        } else {
+                            pendingUploads.addLast(upload)
+                        }
                         onTextureReady()
                     } catch (ce: CancellationException) {
                         inFlightKeys.remove(l1Key)
@@ -312,6 +366,13 @@ class LodTextureManager internal constructor(
                         inFlightKeys.remove(l1Key)
                     }
                 }
+            }
+            // If viewport-aspect L1 is still decoding, fall back to crisp cached 4:3 L1 before blurry L0
+            if (matchViewportAspect) {
+                val (l1W43, l1H43) = computeL1Dimensions(matchViewportAspect = false)
+                val bucket43 = l1AspectBucket(matchViewportAspect = false)
+                val key43 = buildL1Key(page, matchViewportAspect = false, aspectBucket = bucket43)
+                l1Textures[key43]?.let { return ResolvedPageTexture(it, l1W43.toFloat() / l1H43.toFloat()) }
             }
         }
 
@@ -323,7 +384,7 @@ class LodTextureManager internal constructor(
                     val content = parsePageContent(page.contentJson)
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                     val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, DEFAULT_L0_WIDTH, DEFAULT_L0_HEIGHT)
-                    pendingUploads.offer(PendingUpload(l0Key, tier = 0, pageId = page.id, bitmap = bmp))
+                    pendingUploads.addLast(PendingUpload(l0Key, tier = 0, evictPrefix = "p0_${page.id}_", bitmap = bmp))
                     onTextureReady()
                 } catch (ce: CancellationException) {
                     inFlightKeys.remove(l0Key)
@@ -342,7 +403,11 @@ class LodTextureManager internal constructor(
      * Safe to call from the UI thread: queues cached GPU textures for deletion on the GL thread.
      */
     fun invalidatePage(pageId: String) {
-        inFlightKeys.removeAll { it.startsWith("p0_${pageId}_") || it.startsWith("p1_${pageId}_") }
+        inFlightKeys.removeAll {
+            it.startsWith("p0_${pageId}_") ||
+                it.startsWith("p1_43_${pageId}_") ||
+                it.startsWith("p1_vp_${pageId}_")
+        }
         pendingInvalidatedPageIds.offer(pageId)
     }
 
@@ -350,20 +415,23 @@ class LodTextureManager internal constructor(
         while (true) {
             val pageId = pendingInvalidatedPageIds.poll() ?: break
             evictOlderPageVersions(l0Textures, "p0_${pageId}_", keepKey = null)
-            evictOlderPageVersions(l1Textures, "p1_${pageId}_", keepKey = null)
+            evictOlderPageVersions(l1Textures, "p1_43_${pageId}_", keepKey = null, trackL1Keys = true)
+            evictOlderPageVersions(l1Textures, "p1_vp_${pageId}_", keepKey = null, trackL1Keys = true)
         }
     }
 
     private fun evictOlderPageVersions(
         cache: LinkedHashMap<String, Int>,
         keyPrefix: String,
-        keepKey: String?
+        keepKey: String?,
+        trackL1Keys: Boolean = false
     ) {
         val it = cache.entries.iterator()
         while (it.hasNext()) {
             val entry = it.next()
             if (entry.key.startsWith(keyPrefix) && entry.key != keepKey) {
                 enqueueTextureDelete(entry.value)
+                if (trackL1Keys) cachedL1Keys.remove(entry.key)
                 it.remove()
             }
         }
@@ -383,6 +451,7 @@ class LodTextureManager internal constructor(
         while (l1Textures.size > maxL1Capacity && it.hasNext()) {
             val oldest = it.next()
             enqueueTextureDelete(oldest.value)
+            cachedL1Keys.remove(oldest.key)
             it.remove()
         }
     }
@@ -417,6 +486,7 @@ class LodTextureManager internal constructor(
             if (!item.bitmap.isRecycled) item.bitmap.recycle()
         }
         inFlightKeys.clear()
+        cachedL1Keys.clear()
         pendingInvalidatedPageIds.clear()
         l0Textures.values.forEach { enqueueTextureDelete(it) }
         l0Textures.clear()

@@ -563,14 +563,14 @@ class Unified3DSceneControllerTest {
             prevCurve = v
         }
 
-        // Verify open duration lies within [650ms, 850ms] and does not snap early or flicker mode
+        // Verify unhurried open/close durations (no abrupt flash) and no mode flicker
         assertTrue(
-            "Book open duration should be in 650ms..850ms",
-            Unified3DSceneController.BOOK_OPEN_DURATION_SEC in 0.65f..0.85f
+            "Book open duration should be unhurried in 850ms..1150ms",
+            Unified3DSceneController.BOOK_OPEN_DURATION_SEC in 0.85f..1.15f
         )
         assertTrue(
-            "Book close duration should be in 650ms..850ms",
-            Unified3DSceneController.BOOK_CLOSE_DURATION_SEC in 0.65f..0.85f
+            "Book close duration should be coordinated in 750ms..1000ms",
+            Unified3DSceneController.BOOK_CLOSE_DURATION_SEC in 0.75f..1.00f
         )
 
         controller.openJournal("j-0", preferGrid = true)
@@ -578,7 +578,7 @@ class Unified3DSceneControllerTest {
         var elapsedSec = 0f
         var settledAtSec = -1f
         val dt = 1f / 60f
-        repeat(80) {
+        repeat(90) {
             val moving = controller.stepPhysics(dt)
             elapsedSec += dt
             val cur = controller.bookOpenSpring.value
@@ -590,8 +590,8 @@ class Unified3DSceneControllerTest {
                 settledAtSec = elapsedSec
             }
         }
-        assertTrue("Book open should still be smoothly animating at 200ms", settledAtSec >= 0.65f)
-        assertTrue("Book open should settle within 900ms (actual=$settledAtSec)", settledAtSec <= 0.90f)
+        assertTrue("Book open should be unhurried (>= 850ms, actual=$settledAtSec)", settledAtSec >= 0.85f)
+        assertTrue("Book open should settle within 1150ms (actual=$settledAtSec)", settledAtSec <= 1.15f)
         assertEquals(1f, controller.bookOpenSpring.value, 1e-4f)
 
         // Verify symmetric unhurried close back to Shelf
@@ -599,7 +599,7 @@ class Unified3DSceneControllerTest {
         var prevClose = controller.bookOpenSpring.value
         var closeElapsed = 0f
         var closeSettledAt = -1f
-        repeat(80) {
+        repeat(90) {
             val moving = controller.stepPhysics(dt)
             closeElapsed += dt
             val cur = controller.bookOpenSpring.value
@@ -965,5 +965,128 @@ class Unified3DSceneControllerTest {
         assertTrue("canvasZoomSpring should animate smoothly downward", controller.canvasZoomSpring.value < 1f && controller.canvasZoomSpring.value > 0f)
         settlePhysics(controller)
         assertEquals(0f, controller.canvasZoomSpring.value, 1e-3f)
+    }
+
+    @Test
+    fun `fan spread geometry strictly matches 4 to 3 texture aspect across portrait and landscape`() {
+        val controller = createController()
+
+        // Landscape 20:9 phone
+        controller.setViewport(2400, 1080)
+        val landscapeMetrics = controller.computeFanSpreadMetrics()
+        assertEquals("Landscape Fan Spread aspect must match 4:3 texture 1:1", 4f / 3f, landscapeMetrics.spreadW / landscapeMetrics.spreadH, 1e-3f)
+
+        // Portrait 9:20 phone
+        controller.setViewport(1080, 2400)
+        val portraitMetrics = controller.computeFanSpreadMetrics()
+        assertEquals("Portrait Fan Spread aspect must match 4:3 texture 1:1", 4f / 3f, portraitMetrics.spreadW / portraitMetrics.spreadH, 1e-3f)
+
+        // Tablet 4:3
+        controller.setViewport(2048, 1536)
+        val tabletMetrics = controller.computeFanSpreadMetrics()
+        assertEquals("Tablet Fan Spread aspect must match 4:3 texture 1:1", 4f / 3f, tabletMetrics.spreadW / tabletMetrics.spreadH, 1e-3f)
+    }
+
+    @Test
+    fun `book open unfold starts from graceful open V-angle with tucked non-intersecting wings`() {
+        val controller = createController()
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 6),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 6, "j-1" to 2, "j-2" to 1)
+        )
+        controller.setViewport(2400, 1080)
+        controller.openJournal("j-0", preferGrid = false)
+
+        // Unfold starts cleanly at BOOK_OPEN_UNFOLD_START (0.50) after hardcover swings open
+        assertEquals(0f, controller.computeBookOpenUnfoldProgress(Unified3DSceneController.BOOK_OPEN_UNFOLD_START), 1e-4f)
+        assertEquals(1f, controller.computeBookOpenUnfoldProgress(1f), 1e-4f)
+
+        // At unfold = 0, active spread starts at gentle V-angle (~26°), NOT crushed 86° edge-on!
+        val startLayout = controller.computeSteppedFanLayout(fanPos = 0f, unfoldProgress = 0f)
+        val activeLeftElev = startLayout.spreads[0].leftPanel.elevationDeg
+        val activeRightElev = startLayout.spreads[0].rightPanel.elevationDeg
+        assertTrue("Active spread must start from graceful V-angle <= 32° (actual=$activeLeftElev)", activeLeftElev in 18f..32f)
+        assertEquals(activeLeftElev, activeRightElev, 1e-3f)
+
+        // Wings at unfold = 0 must sit strictly behind spread 0 in -Z so they never clip through the active spread
+        val activeSpineZ = startLayout.spreads[0].spineZ
+        for (i in 1 until startLayout.spreads.size) {
+            assertTrue(
+                "Wing spread $i spineZ (${startLayout.spreads[i].spineZ}) must tuck behind spread 0 ($activeSpineZ)",
+                startLayout.spreads[i].spineZ < activeSpineZ - 0.02f
+            )
+        }
+    }
+
+    @Test
+    fun `fan drag start has zero jump and C1 velocity-preserving flip is strictly monotonic with zero overshoot`() {
+        val controller = createController()
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 6),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 6, "j-1" to 2, "j-2" to 1)
+        )
+        controller.setViewport(2400, 1080)
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(0f, controller.fanPageSpring.value, 1e-4f)
+
+        // Start dragging at x = 1400 -> first move at x = 1400 must produce ZERO jump
+        controller.onDragStart(1400f, 540f)
+        controller.onDragMove(1400f, 540f, 0f, 0f)
+        val (_, snap0) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        assertEquals("Drag start must have zero initial jump", 0f, snap0.fanPage, 1e-4f)
+
+        // Drag leftward smoothly toward page 1 and verify strictly monotonic VSYNC-paced progress
+        var prevFan = snap0.fanPage
+        for (step in 1..10) {
+            val curX = 1400f - step * 32f
+            controller.onDragMove(curX, 540f, -32f, 0f)
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertTrue("VSYNC-paced fan drag must advance monotonically without jitter", snap.fanPage >= prevFan - 1e-5f)
+            prevFan = snap.fanPage
+        }
+        assertTrue("Fan drag should advance meaningfully past 0.25", prevFan > 0.25f)
+
+        // Release with leftward flick velocity -> C1 Hermite handoff must finish monotonically to page 1 with ZERO overshoot
+        controller.onDragEnd(velXPxPerSec = -2200f, velYPxPerSec = 0f)
+        var prevFlip = controller.fanPageSpring.value
+        repeat(60) {
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertTrue("Flip handoff must be strictly monotonic (prev=$prevFlip, cur=${snap.fanPage})", snap.fanPage >= prevFlip - 1e-5f)
+            assertTrue("Flip handoff must never overshoot target page 1 (cur=${snap.fanPage})", snap.fanPage <= 1.0001f)
+            prevFlip = snap.fanPage
+        }
+        assertEquals(1f, controller.fanPageSpring.value, 1e-4f)
+    }
+
+    @Test
+    fun `shelf and pages safe area ratios are independent and never cause mid-open layout jump`() {
+        val controller = createController()
+        controller.setViewport(2400, 1080)
+
+        controller.setShelfSafeAreaRatios(topRatio = 0.20f, bottomRatio = 0.24f)
+        controller.setPagesSafeAreaRatios(topRatio = 0.11f, bottomRatio = 0.14f)
+
+        val shelfBefore = controller.computeShelfSlot(0)
+        val fanBefore = controller.computeFanSpreadMetrics()
+
+        // Updating Shelf safe area must NOT jump Fan Spread metrics
+        controller.setShelfSafeAreaRatios(topRatio = 0.26f, bottomRatio = 0.28f)
+        val fanAfterShelfChange = controller.computeFanSpreadMetrics()
+        assertEquals(fanBefore.spreadW, fanAfterShelfChange.spreadW, 1e-5f)
+        assertEquals(fanBefore.spreadH, fanAfterShelfChange.spreadH, 1e-5f)
+        assertEquals(fanBefore.centerY, fanAfterShelfChange.centerY, 1e-5f)
+
+        // Updating Pages safe area must NOT jump Shelf book metrics
+        controller.setShelfSafeAreaRatios(topRatio = 0.20f, bottomRatio = 0.24f)
+        controller.setPagesSafeAreaRatios(topRatio = 0.18f, bottomRatio = 0.20f)
+        val shelfAfterPagesChange = controller.computeShelfSlot(0)
+        assertEquals(shelfBefore.width, shelfAfterPagesChange.width, 1e-5f)
+        assertEquals(shelfBefore.height, shelfAfterPagesChange.height, 1e-5f)
+        assertEquals(shelfBefore.bottomY, shelfAfterPagesChange.bottomY, 1e-5f)
     }
 }

@@ -231,11 +231,8 @@ fun SpaceHudOverlay(
         val safeTopRatio = ((statusTopDp.value + headerClearanceDp) / viewportH).coerceIn(0.08f, 0.28f)
         val safeBottomRatio = ((navBottomDp.value + dockClearanceDp) / viewportH).coerceIn(0.12f, 0.28f)
 
-        val isShelfDominant = hud.openProgress < 0.5f
-        LaunchedEffect(isShelfDominant, safeTopRatio, safeBottomRatio) {
-            if (isShelfDominant) {
-                onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
-            }
+        LaunchedEffect(safeTopRatio, safeBottomRatio) {
+            onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
         }
 
         // TOP MINIMAL PAPER HEADER (Paper Store top-left, Centered Journal Title + ✓ N 页 subtitle, Translucent Utility Circles top-right)
@@ -926,11 +923,8 @@ fun PagesHudOverlay(
         val safeTopRatio = ((statusTopDp.value + headerHeightDp) / viewportH).coerceIn(0.08f, 0.28f)
         val safeBottomRatio = ((navBottomDp.value + dockHeightDp) / viewportH).coerceIn(0.10f, 0.28f)
 
-        val isPagesDominant = hud.openProgress >= 0.5f
-        LaunchedEffect(isPagesDominant, safeTopRatio, safeBottomRatio) {
-            if (isPagesDominant) {
-                onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
-            }
+        LaunchedEffect(safeTopRatio, safeBottomRatio) {
+            onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
         }
 
         val pageCounterLabel = if (isMultiSelectMode) {
