@@ -1440,7 +1440,7 @@ fun PagesHudOverlay(
                         onClick = { showSettingsSheet = true },
                         modifier = Modifier.testTag("pages_settings_button")
                     ) {
-                        FrostedTopCircle(icon = Icons.Rounded.Menu, contentDescription = "手写笔与备份设置")
+                        FrostedTopCircle(icon = Icons.Outlined.Settings, contentDescription = "手写笔与备份设置")
                     }
                 }
             }
@@ -1852,7 +1852,28 @@ fun PagesHudOverlay(
         ScrollableHudBottomSheet(
             onDismissRequest = { styleEditingPageId = null },
             header = {
-                Text("彩页底色与纸张底纹", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "彩页底色与纸张底纹",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = InkCharcoal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { styleEditingPageId = null },
+                        modifier = Modifier.testTag("paper_style_done_button")
+                    ) {
+                        Text(
+                            text = "完成",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TerracottaPrimary
+                        )
+                    }
+                }
             },
             contentSpacing = 14.dp
         ) {
@@ -1881,8 +1902,8 @@ fun PagesHudOverlay(
                                 )
                                 .clickable {
                                     onSetPageTint(editing.id, tintArgb)
-                                    styleEditingPageId = null
-                                },
+                                }
+                                .testTag("paper_style_tint_${tintArgb?.toString(16) ?: "default"}"),
                             contentAlignment = Alignment.Center
                         ) {
                             if (selected) {
@@ -1975,7 +1996,6 @@ fun PagesHudOverlay(
                             Button(
                                 onClick = {
                                     onSetPageTint(editing.id, previewCustomArgb)
-                                    styleEditingPageId = null
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
                                 shape = RoundedCornerShape(10.dp),
@@ -2081,7 +2101,6 @@ fun PagesHudOverlay(
                         Surface(
                             onClick = {
                                 onApplyTemplate(editing.id, tmpl, applyWholeJournal)
-                                styleEditingPageId = null
                             },
                             shape = RoundedCornerShape(12.dp),
                             color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,

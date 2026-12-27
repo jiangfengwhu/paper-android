@@ -421,4 +421,67 @@ class Unified3DHudOverlaysTest {
             composeRule.onAllNodesWithTag("pages_empty_hint_card").fetchSemanticsNodes().size
         )
     }
+
+    @Test
+    fun pagesHudOverlay_settingsButtonUsesSettingsSemanticsAndOpensSettingsSheet() {
+        val journal = sampleJournal()
+        val pages = samplePages(journal.id, count = 2)
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.FAN_SPREAD,
+                        focusedJournalIndex = 0,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 0f,
+                        canvasZoomProgress = 0f
+                    ),
+                    journal = journal,
+                    pages = pages,
+                    allJournals = listOf(journal),
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        // Top-right settings button preserves accessibility label and opens StudioSettingsSheet directly
+        composeRule.onNodeWithTag("pages_settings_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("pages_settings_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("手写笔与手势").assertIsDisplayed()
+    }
 }
