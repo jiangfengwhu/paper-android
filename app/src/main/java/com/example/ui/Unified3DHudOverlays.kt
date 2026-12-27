@@ -149,6 +149,7 @@ import com.example.data.model.StylusPreset
 import com.example.engine.PaperRenderer
 import com.example.engine3d.FanBoundaryAction
 import com.example.engine3d.SceneHudSnapshot
+import com.example.engine3d.SceneMode
 import com.example.ui.pages.PageActionDropdown
 import com.example.ui.space.DockCircleButton
 import com.example.ui.space.FrostedTopCircle
@@ -1013,6 +1014,81 @@ private fun SpaceEmptyShelfHintPill(
     }
 }
 
+@Composable
+private fun PagesEmptyJournalHintCard(
+    hudProvider: () -> SceneHudSnapshot,
+    onCreateFirstPage: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isVisible by remember(hudProvider) {
+        derivedStateOf {
+            val hud = hudProvider()
+            (hud.mode == SceneMode.FAN_SPREAD || hud.mode == SceneMode.GRID) &&
+                computePagesChromeAlpha(hud) > 0.1f
+        }
+    }
+    if (!isVisible) return
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xD81D2335),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+        shadowElevation = 8.dp,
+        modifier = modifier
+            .padding(horizontal = 28.dp)
+            .graphicsLayer { alpha = computePagesChromeAlpha(hudProvider()) }
+            .testTag("pages_empty_hint_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "当前画册暂无画页",
+                fontFamily = PlusJakartaSansFont,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                color = Color.White.copy(alpha = 0.94f)
+            )
+            Text(
+                text = "新建第一页，立即开始自由涂鸦与记录灵感",
+                fontFamily = PlusJakartaSansFont,
+                fontWeight = FontWeight.Normal,
+                fontSize = 13.sp,
+                color = Color.White.copy(alpha = 0.72f)
+            )
+            Surface(
+                onClick = onCreateFirstPage,
+                shape = RoundedCornerShape(999.dp),
+                color = Color.White,
+                shadowElevation = 4.dp,
+                modifier = Modifier.testTag("pages_empty_create_first_page_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = Color(0xFF1A1E2B),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "新建第一页",
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = Color(0xFF1A1E2B)
+                    )
+                }
+            }
+        }
+    }
+}
+
 /**
  * Layer 3 Transparent Compose HUD for Open Pages (3D Plane Grid <-> 3D Fan Spread).
  * Completely transparent in the center viewport so all 3D card raycasts, scrolling, 24x2 curling
@@ -1412,6 +1488,19 @@ fun PagesHudOverlay(
             hudProvider = hudProvider,
             modifier = Modifier.align(Alignment.TopCenter)
         )
+
+        // EMPTY JOURNAL GUIDANCE CARD (Centered in viewport when pages.isEmpty() in FAN_SPREAD or GRID)
+        if (pages.isEmpty()) {
+            PagesEmptyJournalHintCard(
+                hudProvider = hudProvider,
+                onCreateFirstPage = {
+                    onCreatePageAfter(null) { created ->
+                        onFocusPageWhenAvailable(created.id)
+                    }
+                },
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
 
         // SOFT NATURAL BOTTOM GRADIENT SCRIM IN GRID MODE:
         // Blends seamlessly with the deep twilight-navy backdrop (#272F46) beneath the 4 white floating Dock buttons

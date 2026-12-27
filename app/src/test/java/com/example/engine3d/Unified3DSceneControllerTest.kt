@@ -2349,4 +2349,133 @@ class Unified3DSceneControllerTest {
         controller.onPinchEnd()
         assertTrue("onReturnedToShelf must be invoked outside synchronized(lock)", backCallbackRanOffLock)
     }
+
+    @Test
+    fun `shelf and grid drag release keeps settlingDragId until dragLiftSpring settles and allows immediate re-drag`() {
+        val controller = createController()
+        // 1. Shelf book drag release -> settlingDragJournalId stays active while dragLift decays smoothly
+        controller.shelfScroll.snapTo(1f)
+        controller.stepPhysics(0.016f)
+        controller.onLongPress(540f, 960f)
+        assertEquals("j-1", controller.draggingJournalId)
+        repeat(20) { controller.stepPhysics(0.016f) }
+        assertTrue("dragLiftSpring should lift near 1f while dragging", controller.dragLiftSpring.value > 0.7f)
+
+        controller.onReorderDragEnd()
+        assertEquals("draggingJournalId must clear immediately on release", null, controller.draggingJournalId)
+        assertEquals("settlingDragJournalId must hold released journal while landing", "j-1", controller.settlingDragJournalId)
+        assertEquals(0f, controller.dragLiftSpring.target, 1e-4f)
+
+        // First few frames after release: settlingDragJournalId remains in RenderSnapshot while dragLift decreases monotonically
+        val (_, snap1) = controller.stepPhysicsAndCaptureSnapshot(0.016f)
+        val (_, snap2) = controller.stepPhysicsAndCaptureSnapshot(0.016f)
+        assertEquals(null, snap1.draggingJournalId)
+        assertEquals("j-1", snap1.settlingDragJournalId)
+        assertTrue("dragLift must remain elevated right after release", snap1.dragLift > 0.3f)
+        assertTrue("dragLift must decay smoothly frame over frame", snap2.dragLift < snap1.dragLift)
+
+        // Immediate new long press during settling must not be blocked and must clear settling state
+        controller.onLongPress(540f, 960f)
+        assertEquals("Immediate re-drag during settle must trigger cleanly", "j-1", controller.draggingJournalId)
+        assertEquals("Starting new drag must clear settlingDragJournalId", null, controller.settlingDragJournalId)
+        repeat(20) { controller.stepPhysics(0.016f) }
+        controller.onReorderDragEnd()
+        assertEquals("j-1", controller.settlingDragJournalId)
+
+        // After settling completes (< 0.01f), settlingDragJournalId clears automatically
+        settlePhysics(controller, 90)
+        assertEquals("settlingDragJournalId must clear once dragLift < 0.01f", null, controller.settlingDragJournalId)
+        assertTrue(controller.dragLiftSpring.value < Unified3DSceneController.DRAG_SETTLE_CLEAR_THRESHOLD)
+
+        // 2. Grid page card drag release -> settlingDragPageId behaves identically
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller, 90)
+        assertEquals(SceneMode.GRID, controller.mode)
+
+        // Pick a visible grid card by projecting slot 0 to screen space via a grid long press on center-left
+        val slot0 = controller.computeGridCardSlot(0)
+        val clip = FloatArray(4)
+        android.opengl.Matrix.multiplyMV(clip, 0, controller.viewProjMatrix, 0, floatArrayOf(slot0.cx, slot0.cy, slot0.cz, 1f), 0)
+        val sx = (clip[0] / clip[3] * 0.5f + 0.5f) * 1080f
+        val sy = (0.5f - clip[1] / clip[3] * 0.5f) * 1920f
+
+        controller.onLongPress(sx, sy)
+        val pickedPageId = controller.draggingPageId
+        assertTrue("Grid long press should pick up a page card", pickedPageId != null)
+        repeat(20) { controller.stepPhysics(0.016f) }
+        assertTrue(controller.dragLiftSpring.value > 0.7f)
+
+        controller.onReorderDragEnd()
+        assertEquals("draggingPageId must clear immediately on release", null, controller.draggingPageId)
+        assertEquals("settlingDragPageId must retain dropped page while settling", pickedPageId, controller.settlingDragPageId)
+
+        val (_, pageSnap1) = controller.stepPhysicsAndCaptureSnapshot(0.016f)
+        assertEquals(pickedPageId, pageSnap1.settlingDragPageId)
+        assertTrue(pageSnap1.dragLift > 0.3f)
+
+        settlePhysics(controller, 90)
+        assertEquals("settlingDragPageId must clear once dragLift < 0.01f", null, controller.settlingDragPageId)
+    }
+
+    @Test
+    fun `applyShelfOverscrollDamping is strictly monotonic with progressive resistance and smooth rebound`() {
+        val maxIdx = 4f
+        val maxOver = Unified3DSceneController.SHELF_MAX_OVERSCROLL
+
+        // 1. Lower bound overscroll: equal negative pulls yield strictly decreasing increments (growing resistance)
+        var pos = 0f
+        val lowerSteps = mutableListOf<Float>()
+        repeat(8) {
+            val next = Unified3DSceneController.applyShelfOverscrollDamping(pos, -0.25f, maxIdx, maxOver)
+            assertTrue("Overscroll must move strictly further left ($next < $pos)", next < pos)
+            assertTrue("Overscroll must remain strictly within -maxOver ($next > ${-maxOver})", next > -maxOver)
+            lowerSteps += (pos - next)
+            pos = next
+        }
+        for (i in 1 until lowerSteps.size) {
+            assertTrue(
+                "Progressive resistance must shrink marginal displacement: step[$i]=${lowerSteps[i]} < step[${i - 1}]=${lowerSteps[i - 1]}",
+                lowerSteps[i] < lowerSteps[i - 1]
+            )
+        }
+
+        // 2. Upper bound overscroll: equal positive pulls yield strictly decreasing increments
+        pos = maxIdx
+        val upperSteps = mutableListOf<Float>()
+        repeat(8) {
+            val next = Unified3DSceneController.applyShelfOverscrollDamping(pos, 0.25f, maxIdx, maxOver)
+            assertTrue("Overscroll must move strictly further right ($next > $pos)", next > pos)
+            assertTrue("Overscroll must remain strictly within maxIdx + maxOver", next < maxIdx + maxOver)
+            upperSteps += (next - pos)
+            pos = next
+        }
+        for (i in 1 until upperSteps.size) {
+            assertTrue(
+                "Progressive resistance must shrink upper marginal displacement",
+                upperSteps[i] < upperSteps[i - 1]
+            )
+        }
+
+        // 3. Frame-rate independence: two 0.3f pulls equal one 0.6f pull
+        val twoStep = Unified3DSceneController.applyShelfOverscrollDamping(
+            Unified3DSceneController.applyShelfOverscrollDamping(0f, -0.3f, maxIdx, maxOver),
+            -0.3f,
+            maxIdx,
+            maxOver
+        )
+        val oneStep = Unified3DSceneController.applyShelfOverscrollDamping(0f, -0.6f, maxIdx, maxOver)
+        assertEquals("Progressive damping should be frame-rate independent", oneStep, twoStep, 1e-5f)
+
+        // 4. End-to-end shelf drag past first/last book rebounds smoothly to 0 and maxIdx on release
+        val controller = createController()
+        controller.shelfScroll.snapTo(0f)
+        controller.onDragStart(540f, 960f)
+        repeat(6) { controller.onDragMove(540f + it * 90f, 960f, dxPx = 90f, dyPx = 0f) }
+        assertTrue("Pulling right past book 0 should produce negative rubber-band overscroll", controller.shelfScroll.value < -0.05f)
+        assertTrue("Overscroll must never exceed -SHELF_MAX_OVERSCROLL", controller.shelfScroll.value > -maxOver)
+        controller.onDragEnd(velXPxPerSec = 0f, velYPxPerSec = 0f)
+        assertEquals("Release past first book must target book 0", 0f, controller.shelfScroll.target, 1e-4f)
+        settlePhysics(controller, 90)
+        assertEquals(0f, controller.shelfScroll.value, 0.01f)
+    }
 }

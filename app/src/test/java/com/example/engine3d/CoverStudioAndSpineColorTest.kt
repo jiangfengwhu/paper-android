@@ -196,4 +196,57 @@ class CoverStudioAndSpineColorTest {
         assertNotEquals("Invalidated cover must upload a fresh GL texture", firstTexId, secondTexId)
         assertEquals("Live cover handles must match resident cache entries", 1, uploaded.size - deleted.size)
     }
+
+    @Test
+    fun calculateCoverInSampleSize_computesSafePowerOfTwoDownsampling() {
+        // Invalid or small images stay at sampleSize = 1
+        assertEquals(1, CoverBitmapFactory.calculateCoverInSampleSize(0, 0, 463, 700))
+        assertEquals(1, CoverBitmapFactory.calculateCoverInSampleSize(320, 480, 463, 700))
+        assertEquals(1, CoverBitmapFactory.calculateCoverInSampleSize(463, 700, 463, 700))
+
+        // 2x image -> sampleSize = 2
+        assertEquals(2, CoverBitmapFactory.calculateCoverInSampleSize(1000, 1500, 463, 700))
+
+        // 12MP portrait & landscape camera photos -> sampleSize = 4 (16x memory reduction)
+        assertEquals(4, CoverBitmapFactory.calculateCoverInSampleSize(3000, 4000, 463, 700))
+        assertEquals(4, CoverBitmapFactory.calculateCoverInSampleSize(4000, 3000, 463, 700))
+
+        // 48MP photo -> sampleSize = 8 (64x memory reduction)
+        assertEquals(8, CoverBitmapFactory.calculateCoverInSampleSize(6000, 8000, 463, 700))
+
+        // Extreme aspect-ratio panorama is still safely capped to avoid memory spikes
+        val panoSample = CoverBitmapFactory.calculateCoverInSampleSize(12000, 500, 463, 700)
+        assertTrue("Extreme panorama must be downsampled (was $panoSample)", panoSample >= 8)
+    }
+
+    @Test
+    fun decodeDownsampledBitmapForSize_downsamplesLargeCustomCoverFile() {
+        val largeFile = File(context.cacheDir, "large_custom_cover_downsample_test.png")
+        val largeBmp = createSolidBitmap(Color.rgb(52, 118, 174), width = 1024, height = 1400)
+        FileOutputStream(largeFile).use { out ->
+            largeBmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+        }
+        largeBmp.recycle()
+
+        try {
+            val decoded = CoverBitmapFactory.decodeDownsampledBitmapForSize(
+                file = largeFile,
+                reqWidth = 232,
+                reqHeight = 350
+            )
+            assertTrue("Decoded downsampled bitmap should not be null", decoded != null)
+            // 1024x1400 for 232x350 -> inSampleSize = 4 -> 256x350
+            assertTrue(
+                "Downsampled width ${decoded!!.width} should be strictly smaller than source 1024",
+                decoded.width <= 512
+            )
+            assertTrue(
+                "Downsampled height ${decoded.height} should be strictly smaller than source 1400",
+                decoded.height <= 700
+            )
+            decoded.recycle()
+        } finally {
+            largeFile.delete()
+        }
+    }
 }
