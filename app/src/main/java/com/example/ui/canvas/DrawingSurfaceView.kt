@@ -213,6 +213,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var isDrawingStroke = false
     private var activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
     private var isActiveStrokeStylus = false
+    private var gestureSawStylus = false
     private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
     private var smartShapeApplied = false
     private var smartShapePoints: List<StrokePoint>? = null
@@ -552,6 +553,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     internal fun getSmartShapeSnapAnchorsForTest(): List<StrokePoint> = smartShapeSnapAnchors
+
+    internal fun isDrawingStrokeForTest(): Boolean = isDrawingStroke
+
+    internal fun getActiveStrokePointerIdForTest(): Int = activeStrokePointerId
 
     private fun syncPhotoBitmapCache() {
         if (isViewDetached) return
@@ -1340,11 +1345,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val action = event.actionMasked
         val pointerCount = event.pointerCount
-        val primaryToolType = event.getToolType(0)
-        val isStylus = isStylusToolType(primaryToolType)
-        val barrelPressed = stylusBarrelEraser &&
-            ((event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
-                primaryToolType == MotionEvent.TOOL_TYPE_ERASER)
+        if (pointerCount <= 0) return true
 
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -1375,74 +1376,62 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 smartShapePoints = null
                 onSmartShapeRecognized?.invoke(null)
 
-                if (palmRejectionEnabled && !isStylus && activeTool != BrushTool.SMUDGE) {
+                val downIndex = event.actionIndex.takeIf { it in 0 until pointerCount } ?: 0
+                val downIsStylus = isStylusAtIndex(event, downIndex)
+                gestureSawStylus = downIsStylus
+
+                if (palmRejectionEnabled && !downIsStylus && activeTool != BrushTool.SMUDGE) {
                     isMultiTouchTransforming = true
-                    prevFocusX = event.x
-                    prevFocusY = event.y
+                    prevFocusX = event.getX(downIndex)
+                    prevFocusY = event.getY(downIndex)
                     return true
                 }
 
-                if (loupeState.active && width > 0 && height > 0) {
-                    when (hitTestCurrentLoupe(event.x, event.y)) {
-                        CanvasZoomMath.LoupeHitZone.BEZEL_DRAG -> {
-                            val loupeCx = loupeState.centerXNorm * width.toFloat()
-                            val loupeCy = loupeState.centerYNorm * height.toFloat()
-                            isDraggingLoupe = true
-                            loupeDragGrabOffsetX = event.x - loupeCx
-                            loupeDragGrabOffsetY = event.y - loupeCy
-                            invalidate()
-                            return true
-                        }
-                        CanvasZoomMath.LoupeHitZone.INSIDE_DRAW -> {
-                            strokeStartedInLoupe = true
-                        }
-                        CanvasZoomMath.LoupeHitZone.OUTSIDE -> {
-                            strokeStartedInLoupe = false
-                        }
-                    }
-                }
-
-                val normPt = toNormalizedPoint(event, 0, isStylus, strokeStartedInLoupe)
-
-                if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty() && isNearSelectedLasso(normPt.x, normPt.y)) {
-                    isDraggingLasso = true
-                    isTwoFingerLassoTransforming = false
-                    lassoStartNormX = normPt.x
-                    lassoStartNormY = normPt.y
-                    lassoDragDx = 0f
-                    lassoDragDy = 0f
-                    lassoScale = 1f
-                    lassoRotationRad = 0f
-                    dryInkDirty = true
-                    invalidate()
-                    return true
-                }
-
-                activeDrawingTool = if (barrelPressed) BrushTool.ERASER else activeTool
-                isDrawingStroke = true
-                activeStrokePointerId = event.getPointerId(0)
-                isActiveStrokeStylus = isStylus
-                activePoints.clear()
-                activePoints.add(normPt)
-                lastMovementX = event.x
-                lastMovementY = event.y
-                beginWetInkStroke()
-                onDrawingActiveChanged?.invoke(true)
-                scheduleSmartShapeCheck()
-                invalidate()
+                startStrokeOrInteractionAtPointer(
+                    event = event,
+                    pointerIndex = downIndex,
+                    isStylus = downIsStylus,
+                    allowLoupeBezelDrag = true
+                )
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                val downIndex = event.actionIndex
+                val downIsStylus = isStylusAtIndex(event, downIndex)
+                val anyStylus = downIsStylus || hasAnyStylusPointer(event)
+                if (anyStylus) {
+                    gestureSawStylus = true
+                }
+
+                // Active stylus stroke always takes precedence over subsequent non-stylus contacts
+                if (isDrawingStroke && isActiveStrokeStylus) {
+                    return true
+                }
+
+                // When palm rejection is enabled and a palm/finger landed first, a subsequent stylus
+                // pointer cancels palm-induced pan/transform state and starts a stylus stroke immediately.
+                if (palmRejectionEnabled && downIsStylus && downIndex in 0 until pointerCount) {
+                    cancelPalmInducedTransformForStylus()
+                    startStrokeOrInteractionAtPointer(
+                        event = event,
+                        pointerIndex = downIndex,
+                        isStylus = true,
+                        allowLoupeBezelDrag = false
+                    )
+                    return true
+                }
+
                 if (suppressRemainingPointersUntilUp) {
                     return true
                 }
-                val downIndex = event.actionIndex
-                val downToolType = event.getToolType(downIndex)
-                if (palmRejectionEnabled && isDrawingStroke && isActiveStrokeStylus && !isStylusToolType(downToolType)) {
-                    // Silently ignore palm/finger contact while an active stylus stroke is in progress
+
+                // Multi-touch gestures (pinch zoom, pan, Rewind, two-finger lasso, multi-finger tap)
+                // are strictly gated to pure non-stylus pointers with no active stylus stroke.
+                if (!allPointersNonStylus(event) || isActiveStrokeStylus) {
                     return true
                 }
+
                 maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
@@ -1493,6 +1482,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
+                val allNonStylus = allPointersNonStylus(event)
+                if (!allNonStylus) {
+                    gestureSawStylus = true
+                }
                 if (suppressRemainingPointersUntilUp) {
                     return true
                 }
@@ -1501,8 +1494,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val hF = height.toFloat()
                     val density = resources.displayMetrics.density.coerceAtLeast(1f)
                     val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
-                    val targetCxNorm = (event.x - loupeDragGrabOffsetX) / wF
-                    val targetCyNorm = (event.y - loupeDragGrabOffsetY) / hF
+                    val targetCxNorm = (event.getX(0) - loupeDragGrabOffsetX) / wF
+                    val targetCyNorm = (event.getY(0) - loupeDragGrabOffsetY) / hF
                     val (clampedX, clampedY) = CanvasZoomMath.clampLoupeCenterNorm(
                         cxNorm = targetCxNorm,
                         cyNorm = targetCyNorm,
@@ -1516,7 +1509,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
-                if (isTwoFingerLassoTransforming && pointerCount >= 2) {
+                if (isTwoFingerLassoTransforming && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus) {
                     val focusX = (event.getX(0) + event.getX(1)) * 0.5f
                     val focusY = (event.getY(0) + event.getY(1)) * 0.5f
                     val span = getTwoFingerSpan(event)
@@ -1552,8 +1545,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
-                if (isDraggingLasso) {
-                    val normPt = toNormalizedPoint(event, 0, isStylus)
+                if (isDraggingLasso && !isTwoFingerLassoTransforming) {
+                    val dragIndex = if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID) {
+                        findActiveStrokePointerIndex(event)
+                    } else {
+                        0
+                    }
+                    if (dragIndex < 0) return true
+                    val normPt = toNormalizedPoint(event, dragIndex, isStylusAtIndex(event, dragIndex))
                     val nextDx = normPt.x - lassoStartNormX
                     val nextDy = normPt.y - lassoStartNormY
                     if (abs(nextDx - lassoDragDx) > 0.002f || abs(nextDy - lassoDragDy) > 0.002f) {
@@ -1565,7 +1564,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
-                if (pointerCount >= 2 && isMultiTouchTransforming) {
+                if (pointerCount >= 2 && isMultiTouchTransforming && !isActiveStrokeStylus && allNonStylus) {
                     val focusX = (event.getX(0) + event.getX(1)) * 0.5f
                     val focusY = (event.getY(0) + event.getY(1)) * 0.5f
                     val span = getTwoFingerSpan(event)
@@ -1672,11 +1671,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
-                if (isMultiTouchTransforming && pointerCount == 1 && palmRejectionEnabled && !isStylus) {
-                    offsetX += event.x - prevFocusX
-                    offsetY += event.y - prevFocusY
-                    prevFocusX = event.x
-                    prevFocusY = event.y
+                if (isMultiTouchTransforming && pointerCount == 1 && palmRejectionEnabled && !isActiveStrokeStylus && allNonStylus) {
+                    offsetX += event.getX(0) - prevFocusX
+                    offsetY += event.getY(0) - prevFocusY
+                    prevFocusX = event.getX(0)
+                    prevFocusY = event.getY(0)
                     clampOffsets()
                     onViewportChanged?.invoke(viewScale, offsetX, offsetY)
                     invalidate()
@@ -1684,13 +1683,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 if (isDrawingStroke) {
-                    val strokeIndex = if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID) {
-                        event.findPointerIndex(activeStrokePointerId)
-                    } else {
-                        0
-                    }
+                    val strokeIndex = findActiveStrokePointerIndex(event)
                     if (strokeIndex < 0) return true
-                    val strokeIsStylus = isActiveStrokeStylus || isStylusToolType(event.getToolType(strokeIndex))
+                    val strokeIsStylus = isActiveStrokeStylus || isStylusAtIndex(event, strokeIndex)
                     val histSize = event.historySize
                     for (h in 0 until histSize) {
                         val (hCanvasX, hCanvasY) = screenToCanvasCoords(
@@ -1737,9 +1732,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (suppressRemainingPointersUntilUp) {
                     return true
                 }
-                if (palmRejectionEnabled && isDrawingStroke && isActiveStrokeStylus) {
-                    val upPointerId = event.getPointerId(event.actionIndex)
-                    if (upPointerId == activeStrokePointerId) {
+                if (isDrawingStroke) {
+                    val upPointerId = getActionPointerId(event)
+                    if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
                         commitActiveStroke()
                         cancelActiveStroke()
                         suppressRemainingPointersUntilUp = true
@@ -1749,7 +1744,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isTwoFingerLassoTransforming) {
                     if (pointerCount == 2) {
                         val remainingIndex = if (event.actionIndex == 0) 1 else 0
-                        val remainingNorm = toNormalizedPoint(event, remainingIndex, isStylus)
+                        activeStrokePointerId = event.getPointerId(remainingIndex)
+                        val remainingNorm = toNormalizedPoint(event, remainingIndex, isStylusAtIndex(event, remainingIndex))
                         lassoStartNormX = remainingNorm.x - lassoDragDx
                         lassoStartNormY = remainingNorm.y - lassoDragDy
                         isTwoFingerLassoTransforming = false
@@ -1806,10 +1802,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 val gestureDuration = event.eventTime - gestureStartTime
-                val isQuickMultiFingerTap = action == MotionEvent.ACTION_UP &&
+                val canTriggerMultiFingerTap = action == MotionEvent.ACTION_UP &&
+                    !gestureSawStylus &&
+                    !isActiveStrokeStylus &&
+                    allPointersNonStylus(event) &&
                     !gestureMoved &&
-                    gestureDuration < 320L &&
-                    maxPointersInGesture >= 2
+                    gestureDuration < 320L
+                val isQuickMultiFingerTap = canTriggerMultiFingerTap && maxPointersInGesture >= 2
 
                 if (isDraggingLasso || isTwoFingerLassoTransforming) {
                     val dx = lassoDragDx
@@ -1845,7 +1844,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                 }
 
-                if (action == MotionEvent.ACTION_UP && !gestureMoved && gestureDuration < 320L) {
+                if (canTriggerMultiFingerTap) {
                     if (maxPointersInGesture == 2) {
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         onUndoRequested?.invoke()
@@ -1891,7 +1890,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
-                    commitActiveStroke()
+                    val upPointerId = getActionPointerId(event)
+                    if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
+                        commitActiveStroke()
+                    }
                 }
 
                 cancelActiveStroke()
@@ -1904,6 +1906,140 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun isStylusToolType(toolType: Int): Boolean {
         return toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    private fun isStylusAtIndex(event: MotionEvent, index: Int): Boolean {
+        return index in 0 until event.pointerCount && isStylusToolType(event.getToolType(index))
+    }
+
+    private fun isBarrelEraserForIndex(event: MotionEvent, index: Int): Boolean {
+        if (index !in 0 until event.pointerCount) return false
+        val toolType = event.getToolType(index)
+        return toolType == MotionEvent.TOOL_TYPE_ERASER ||
+            (stylusBarrelEraser && (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0)
+    }
+
+    private fun hasAnyStylusPointer(event: MotionEvent): Boolean {
+        for (i in 0 until event.pointerCount) {
+            if (isStylusToolType(event.getToolType(i))) return true
+        }
+        return false
+    }
+
+    private fun allPointersNonStylus(event: MotionEvent): Boolean {
+        return !hasAnyStylusPointer(event)
+    }
+
+    private fun findActiveStrokePointerIndex(event: MotionEvent): Int {
+        if (activeStrokePointerId == MotionEvent.INVALID_POINTER_ID) return -1
+        val index = event.findPointerIndex(activeStrokePointerId)
+        return if (index in 0 until event.pointerCount) index else -1
+    }
+
+    private fun getActionPointerId(event: MotionEvent): Int {
+        val index = event.actionIndex
+        return if (index in 0 until event.pointerCount) {
+            event.getPointerId(index)
+        } else {
+            MotionEvent.INVALID_POINTER_ID
+        }
+    }
+
+    private fun cancelPalmInducedTransformForStylus() {
+        if (isRewinding) {
+            isRewinding = false
+            cumulativeRewindAngle = 0f
+            notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
+            onRewindDeltaChanged?.invoke(0)
+        }
+        if (isMultiTouchTransforming) {
+            isMultiTouchTransforming = false
+            onViewportTransformingChanged?.invoke(false)
+        }
+        if (isDraggingLasso || isTwoFingerLassoTransforming) {
+            resetLassoTransformState()
+            dryInkDirty = true
+        }
+        if (isDrawingStroke) {
+            cancelActiveStroke()
+        }
+        isDraggingLoupe = false
+        strokeStartedInLoupe = false
+        isViewportZoomPanLocked = false
+        suppressRemainingPointersUntilUp = false
+        hasTriggeredPinchExitHaptic = false
+        hasTriggeredSnapToOneHaptic = false
+        gestureStartSpan = 0f
+        gestureStartFocusX = 0f
+        gestureStartFocusY = 0f
+        totalGestureAngle = 0f
+        maxPointersInGesture = 1
+        gestureMoved = true
+    }
+
+    private fun startStrokeOrInteractionAtPointer(
+        event: MotionEvent,
+        pointerIndex: Int,
+        isStylus: Boolean,
+        allowLoupeBezelDrag: Boolean
+    ) {
+        if (pointerIndex !in 0 until event.pointerCount) return
+        val px = event.getX(pointerIndex)
+        val py = event.getY(pointerIndex)
+
+        if (loupeState.active && width > 0 && height > 0) {
+            when (hitTestCurrentLoupe(px, py)) {
+                CanvasZoomMath.LoupeHitZone.BEZEL_DRAG -> {
+                    if (allowLoupeBezelDrag) {
+                        val loupeCx = loupeState.centerXNorm * width.toFloat()
+                        val loupeCy = loupeState.centerYNorm * height.toFloat()
+                        isDraggingLoupe = true
+                        loupeDragGrabOffsetX = px - loupeCx
+                        loupeDragGrabOffsetY = py - loupeCy
+                        invalidate()
+                        return
+                    }
+                    strokeStartedInLoupe = false
+                }
+                CanvasZoomMath.LoupeHitZone.INSIDE_DRAW -> {
+                    strokeStartedInLoupe = true
+                }
+                CanvasZoomMath.LoupeHitZone.OUTSIDE -> {
+                    strokeStartedInLoupe = false
+                }
+            }
+        }
+
+        val normPt = toNormalizedPoint(event, pointerIndex, isStylus, strokeStartedInLoupe)
+
+        if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty() && isNearSelectedLasso(normPt.x, normPt.y)) {
+            isDraggingLasso = true
+            isTwoFingerLassoTransforming = false
+            activeStrokePointerId = event.getPointerId(pointerIndex)
+            lassoStartNormX = normPt.x
+            lassoStartNormY = normPt.y
+            lassoDragDx = 0f
+            lassoDragDy = 0f
+            lassoScale = 1f
+            lassoRotationRad = 0f
+            dryInkDirty = true
+            invalidate()
+            return
+        }
+
+        val barrelPressed = isBarrelEraserForIndex(event, pointerIndex)
+        activeDrawingTool = if (barrelPressed) BrushTool.ERASER else activeTool
+        isDrawingStroke = true
+        activeStrokePointerId = event.getPointerId(pointerIndex)
+        isActiveStrokeStylus = isStylus
+        activePoints.clear()
+        activePoints.add(normPt)
+        lastMovementX = px
+        lastMovementY = py
+        beginWetInkStroke()
+        onDrawingActiveChanged?.invoke(true)
+        scheduleSmartShapeCheck()
+        invalidate()
     }
 
     private fun notifyRewindActive(active: Boolean, isBack: Boolean) {
@@ -1973,6 +2109,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         strokeStartedInLoupe = false
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
         isActiveStrokeStylus = false
+        gestureSawStylus = false
         maxPointersInGesture = 0
         gestureStartSpan = 0f
         gestureStartFocusX = 0f
