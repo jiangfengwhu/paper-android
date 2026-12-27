@@ -429,12 +429,31 @@ fun PhysicalToolTray(
                             label = "colorDrawerInlineMixerTransition"
                         ) { showInlineMixer ->
                             if (showInlineMixer) {
+                                val activeCustomPage = palettePages.getOrNull(safePaletteIndex)?.takeIf { it.isCustom }
+                                    ?: palettePages.firstOrNull { it.isCustom }
+                                val customPageIndex = activeCustomPage?.customPageIndex ?: 0
+                                val customSlotColors = activeCustomPage?.colors
+                                    ?: favoriteColors.take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
                                 InlineColorMixerPanel(
                                     initialColorArgb = toolState.activeColorArgb,
                                     favoriteColors = favoriteColors,
                                     onColorChanged = onSelectColor,
                                     onSaveFavorite = onSaveFavoriteColor,
-                                    onClose = { onCloseColorMixer() }
+                                    onClose = { onCloseColorMixer() },
+                                    paletteSlotColors = customSlotColors,
+                                    paletteSlotCount = CUSTOM_PALETTE_SLOTS_PER_PAGE,
+                                    onAssignColorToSlot = { slotIndex, argb ->
+                                        if (slotIndex < customSlotColors.size) {
+                                            if (customPalettePages != null) {
+                                                onReplaceCustomPaletteColor(customPageIndex, slotIndex, argb)
+                                            } else {
+                                                onSaveFavoriteColor(argb)
+                                            }
+                                        } else {
+                                            onAddColorToCustomPalettePage(customPageIndex, argb)
+                                        }
+                                        onSelectColor(argb)
+                                    }
                                 )
                             } else {
                                 val displayedPageIndex = palettePagerState.currentPage.coerceIn(0, palettePages.lastIndex)

@@ -1,0 +1,291 @@
+package com.example.ui.canvas
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import com.example.ui.theme.InkPaperTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ColorMixerBlendTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun blendPigments_boundariesStrictlyReturnEndpoints() {
+        val blue = Color(0xFF0000FF)
+        val yellow = Color(0xFFFFFF00)
+
+        assertEquals(blue, blendPigments(blue, yellow, 0f))
+        assertEquals(blue, blendPigments(blue, yellow, -0.5f))
+        assertEquals(blue, blendPigments(blue, null, 0.5f))
+        assertEquals(yellow, blendPigments(blue, yellow, 1f))
+        assertEquals(yellow, blendPigments(blue, yellow, 1.5f))
+    }
+
+    @Test
+    fun blendPigments_blueAndYellowProduceNaturalGreenNotGray() {
+        val blue = Color(0xFF0000FF)
+        val yellow = Color(0xFFFFFF00)
+
+        val mixed = blendPigments(blue, yellow, 0.5f)
+        assertTrue(
+            "Expected Blue + Yellow green channel (${mixed.green}) to be significantly higher than red (${mixed.red})",
+            mixed.green - mixed.red > 0.18f
+        )
+        assertTrue(
+            "Expected Blue + Yellow green channel (${mixed.green}) to be significantly higher than blue (${mixed.blue})",
+            mixed.green - mixed.blue > 0.18f
+        )
+        assertTrue(
+            "Expected Blue + Yellow mixed green channel (${mixed.green}) to remain vibrant (not dark gray)",
+            mixed.green > 0.45f
+        )
+    }
+
+    @Test
+    fun blendPigments_redAndYellowProduceOrange() {
+        val red = Color(0xFFFF0000)
+        val yellow = Color(0xFFFFFF00)
+
+        val mixed = blendPigments(red, yellow, 0.5f)
+        assertTrue("Expected Orange red channel high, got ${mixed.red}", mixed.red > 0.80f)
+        assertTrue("Expected Orange green channel in mid-range, got ${mixed.green}", mixed.green in 0.30f..0.75f)
+        assertTrue("Expected Orange blue channel very low, got ${mixed.blue}", mixed.blue < 0.15f)
+        assertTrue("Expected Orange R > G > B, got $mixed", mixed.red > mixed.green && mixed.green > mixed.blue)
+    }
+
+    @Test
+    fun blendPigments_redAndBlueProducePurple() {
+        val red = Color(0xFFFF0000)
+        val blue = Color(0xFF0000FF)
+
+        val mixed = blendPigments(red, blue, 0.5f)
+        assertTrue(
+            "Expected Purple red channel (${mixed.red}) significantly higher than green (${mixed.green})",
+            mixed.red - mixed.green > 0.25f
+        )
+        assertTrue(
+            "Expected Purple blue channel (${mixed.blue}) significantly higher than green (${mixed.green})",
+            mixed.blue - mixed.green > 0.25f
+        )
+    }
+
+    @Test
+    fun blendPigments_whiteTintsLighterAndBlackShadesDarkerNaturally() {
+        val cobalt = Color(0xFF2B59C3)
+        val white = Color(0xFFFFFFFF)
+        val black = Color(0xFF000000)
+
+        val tint25 = blendPigments(cobalt, white, 0.25f)
+        val tint50 = blendPigments(cobalt, white, 0.50f)
+        val tint75 = blendPigments(cobalt, white, 0.75f)
+        assertTrue("Expected luminance to increase monotonically when mixing white", cobalt.luminance() < tint25.luminance())
+        assertTrue("Expected luminance to increase monotonically when mixing white", tint25.luminance() < tint50.luminance())
+        assertTrue("Expected luminance to increase monotonically when mixing white", tint50.luminance() < tint75.luminance())
+        assertTrue("Expected luminance to stay below pure white", tint75.luminance() < white.luminance())
+
+        val shade25 = blendPigments(cobalt, black, 0.25f)
+        val shade50 = blendPigments(cobalt, black, 0.50f)
+        val shade75 = blendPigments(cobalt, black, 0.75f)
+        assertTrue("Expected luminance to decrease monotonically when mixing black", cobalt.luminance() > shade25.luminance())
+        assertTrue("Expected luminance to decrease monotonically when mixing black", shade25.luminance() > shade50.luminance())
+        assertTrue("Expected luminance to decrease monotonically when mixing black", shade50.luminance() > shade75.luminance())
+        assertTrue("Expected luminance to stay above pure black", shade75.luminance() > black.luminance())
+    }
+
+    @Test
+    fun blendPigments_sameColorIsInvariantAndMixingIsSymmetric() {
+        val teal = Color(0xFF2A9D8F)
+        val coral = Color(0xFFE76F51)
+
+        val same = blendPigments(teal, teal, 0.5f)
+        assertEquals(teal.toArgb(), same.toArgb())
+
+        val ab = blendPigments(teal, coral, 0.35f)
+        val ba = blendPigments(coral, teal, 0.65f)
+        assertTrue("Expected symmetric R", abs(ab.red - ba.red) < 0.01f)
+        assertTrue("Expected symmetric G", abs(ab.green - ba.green) < 0.01f)
+        assertTrue("Expected symmetric B", abs(ab.blue - ba.blue) < 0.01f)
+    }
+
+    @Test
+    fun inlineColorMixer_externalColorSyncUpdatesBaseAAndResetsMixRatio() {
+        var activeColor by mutableStateOf(0xFF1D3557L)
+        val secondColor = 0xFFE9C46AL
+        val secondHex = String.format("%06X", secondColor and 0xFFFFFFL)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineColorMixerPanel(
+                    initialColorArgb = activeColor,
+                    favoriteColors = listOf(secondColor),
+                    onColorChanged = { activeColor = it },
+                    onSaveFavorite = {},
+                    onClose = {}
+                )
+            }
+        }
+
+        // Select secondary pigment and swirl to make mixRatio > 0
+        composeRule.onNodeWithTag("mixer_swatch_$secondHex").performClick()
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 12
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        assertNotEquals("Expected swirling to change active color", 0xFF1D3557L, activeColor)
+
+        // Simulate external eyedropper pick
+        val eyedropperPicked = 0xFF00A896L
+        activeColor = eyedropperPicked
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#00A896 · 0%")
+    }
+
+    @Test
+    fun inlineColorMixer_swirlingWithoutSecondaryPigmentShowsPromptHint() {
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineColorMixerPanel(
+                    initialColorArgb = 0xFF264653L,
+                    favoriteColors = listOf(0xFFE76F51L),
+                    onColorChanged = {},
+                    onSaveFavorite = {},
+                    onClose = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+
+        // Swirl in the bowl with targetColorB == null -> triggers prompt hint & swatch strip pulse
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 12
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("mixer_hint_text")
+            .assertTextContains("请先点选或拖入第二种颜料", substring = true)
+
+        // Selecting a secondary pigment clears the prompt hint and enters mixing mode
+        composeRule.onNodeWithTag("mixer_swatch_E76F51").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_hint_text")
+            .assertTextContains("碗内打圈揉搓", substring = true)
+    }
+
+    @Test
+    fun inlineColorMixer_dragCenterBeadToSpecificPaletteSlotAssignsTargetSlot() {
+        val initialColor = 0xFF0000FFL
+        val yellow = 0xFFFFFF00L
+        val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
+        var slots by mutableStateOf(listOf(0xFFE63946L, 0xFF457B9DL))
+        var assignedSlotIndex: Int? = null
+        var assignedArgb: Long? = null
+        var liveColor = initialColor
+        var closed = false
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineColorMixerPanel(
+                    initialColorArgb = initialColor,
+                    favoriteColors = listOf(yellow),
+                    onColorChanged = { liveColor = it },
+                    onSaveFavorite = {},
+                    onClose = { closed = true },
+                    paletteSlotColors = slots,
+                    paletteSlotCount = 6,
+                    onAssignColorToSlot = { idx, argb ->
+                        assignedSlotIndex = idx
+                        assignedArgb = argb
+                        slots = slots.toMutableList().apply {
+                            if (idx < size) this[idx] = argb else add(argb)
+                        }
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("mixer_palette_slot_strip").assertIsDisplayed()
+
+        // Mix blue + yellow
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 12
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        val mixedColor = liveColor
+        assertNotEquals(initialColor, mixedColor)
+
+        // Drag center mixed bead directly onto palette slot index 1
+        val beadBounds = composeRule.onNodeWithTag("mixer_center_bead").getUnclippedBoundsInRoot()
+        val slotBounds = composeRule.onNodeWithTag("mixer_palette_slot_1").getUnclippedBoundsInRoot()
+        val dx = with(composeRule.density) {
+            (slotBounds.left + slotBounds.width / 2 - (beadBounds.left + beadBounds.width / 2)).toPx()
+        }
+        val dy = with(composeRule.density) {
+            (slotBounds.top + slotBounds.height / 2 - (beadBounds.top + beadBounds.height / 2)).toPx()
+        }
+        composeRule.onNodeWithTag("mixer_center_bead").performTouchInput {
+            down(center)
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            up()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(1, assignedSlotIndex)
+        assertEquals(mixedColor, assignedArgb)
+        assertEquals(mixedColor, slots[1])
+        assertFalse("Dragging center bead to a palette slot must not close the mixer", closed)
+    }
+}

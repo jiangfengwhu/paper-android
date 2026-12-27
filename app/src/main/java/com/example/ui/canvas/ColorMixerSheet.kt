@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -31,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -45,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -61,7 +64,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -87,8 +89,12 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 private val MixerAccentBlue = Color(0xFF2F80ED)
 private val MixerSaveGreen = Color(0xFF34C759)
@@ -104,22 +110,128 @@ private data class ActiveBeadDrag(
     val pointerInRoot: Offset
 )
 
+// 6-band visible spectral reflectance curves (430nm, 465nm, 505nm, 545nm, 585nm, 635nm)
+// for 8 partition-of-unity pigment primaries used by Kubelka-Munk subtractive mixing.
+private const val SPECTRAL_BANDS = 6
+private val SPEC_WHITE = floatArrayOf(0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f)
+private val SPEC_BLACK = floatArrayOf(0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.02f)
+private val SPEC_RED = floatArrayOf(0.16f, 0.06f, 0.03f, 0.03f, 0.45f, 0.96f)
+private val SPEC_YELLOW = floatArrayOf(0.02f, 0.03f, 0.58f, 0.96f, 0.97f, 0.96f)
+private val SPEC_GREEN = floatArrayOf(0.03f, 0.06f, 0.72f, 0.96f, 0.42f, 0.04f)
+private val SPEC_CYAN = floatArrayOf(0.72f, 0.95f, 0.96f, 0.78f, 0.06f, 0.02f)
+private val SPEC_BLUE = floatArrayOf(0.94f, 0.96f, 0.56f, 0.24f, 0.03f, 0.08f)
+private val SPEC_MAGENTA = floatArrayOf(0.86f, 0.78f, 0.04f, 0.03f, 0.35f, 0.95f)
+
+private fun srgbToLinear(c: Float): Float {
+    val clamped = c.coerceIn(0f, 1f)
+    return if (clamped <= 0.04045f) {
+        clamped / 12.92f
+    } else {
+        ((clamped + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
+    }
+}
+
+private fun linearToSrgb(c: Float): Float {
+    val clamped = c.coerceIn(0f, 1f)
+    return if (clamped <= 0.0031308f) {
+        clamped * 12.92f
+    } else {
+        (1.055f * clamped.toDouble().pow(1.0 / 2.4).toFloat() - 0.055f).coerceIn(0f, 1f)
+    }
+}
+
+private fun linearRgbToSpectrum(r: Float, g: Float, b: Float): FloatArray {
+    val w = min(r, min(g, b))
+    val maxC = max(r, max(g, b))
+    val k = 1f - maxC
+    val rPrime = r - w
+    val gPrime = g - w
+    val bPrime = b - w
+
+    val yellow = min(rPrime, gPrime)
+    val cyan = min(gPrime, bPrime)
+    val magenta = min(rPrime, bPrime)
+    val red = rPrime - yellow - magenta
+    val green = gPrime - yellow - cyan
+    val blue = bPrime - cyan - magenta
+
+    val out = FloatArray(SPECTRAL_BANDS)
+    for (i in 0 until SPECTRAL_BANDS) {
+        val refl = w * SPEC_WHITE[i] +
+            k * SPEC_BLACK[i] +
+            red * SPEC_RED[i] +
+            yellow * SPEC_YELLOW[i] +
+            green * SPEC_GREEN[i] +
+            cyan * SPEC_CYAN[i] +
+            blue * SPEC_BLUE[i] +
+            magenta * SPEC_MAGENTA[i]
+        out[i] = refl.coerceIn(0.005f, 0.995f)
+    }
+    return out
+}
+
+private fun spectrumToLinearRgb(spec: FloatArray): FloatArray {
+    val r = 0.16f * spec[0] + 0.28f * spec[4] + 0.56f * spec[5]
+    val g = 0.38f * spec[2] + 0.50f * spec[3] + 0.12f * spec[4]
+    val b = 0.45f * spec[0] + 0.55f * spec[1]
+    return floatArrayOf(r, g, b)
+}
+
+private fun reflectanceToKS(reflectance: Float): Float {
+    val r = reflectance.coerceIn(0.005f, 0.995f)
+    val oneMinusR = 1f - r
+    return (oneMinusR * oneMinusR) / (2f * r)
+}
+
+private fun ksToReflectance(ks: Float): Float {
+    val safeKs = ks.coerceAtLeast(0f)
+    return (1f + safeKs - sqrt(safeKs * safeKs + 2f * safeKs)).coerceIn(0.005f, 0.995f)
+}
+
 /**
- * Pure artistic pigment blend helper:
+ * Physically-inspired subtractive pigment blend using a 6-band spectral Kubelka-Munk model:
  * - When [colorB] is null or [mixRatio] <= 0f, strictly returns [colorA] (pure current color).
  * - When [mixRatio] >= 1f, strictly returns [colorB].
- * - In between, applies a slightly richer subtractive-inspired midtone blend.
+ * - In between, converts sRGB -> linear RGB -> 6-band pigment reflectance -> K/S absorption/scattering ratio,
+ *   linearly blends K/S by [mixRatio], solves back to reflectance -> linear RGB with residual preservation,
+ *   and converts back to sRGB so Blue+Yellow yields natural Green, Red+Yellow yields Orange, Red+Blue yields Purple.
  */
 internal fun blendPigments(colorA: Color, colorB: Color?, mixRatio: Float): Color {
     if (colorB == null || mixRatio <= 0f) return colorA.copy(alpha = 1f)
     if (mixRatio >= 1f) return colorB.copy(alpha = 1f)
-    val clamped = mixRatio.coerceIn(0f, 1f)
-    val linear = lerp(colorA, colorB, clamped)
-    val midWeight = 1f - abs(clamped - 0.5f) * 2f
+    val t = mixRatio.coerceIn(0f, 1f)
+
+    val linAR = srgbToLinear(colorA.red)
+    val linAG = srgbToLinear(colorA.green)
+    val linAB = srgbToLinear(colorA.blue)
+
+    val linBR = srgbToLinear(colorB.red)
+    val linBG = srgbToLinear(colorB.green)
+    val linBB = srgbToLinear(colorB.blue)
+
+    val specA = linearRgbToSpectrum(linAR, linAG, linAB)
+    val specB = linearRgbToSpectrum(linBR, linBG, linBB)
+
+    val reconA = spectrumToLinearRgb(specA)
+    val reconB = spectrumToLinearRgb(specB)
+
+    val mixedSpec = FloatArray(SPECTRAL_BANDS)
+    for (i in 0 until SPECTRAL_BANDS) {
+        val ksA = reflectanceToKS(specA[i])
+        val ksB = reflectanceToKS(specB[i])
+        val ksMix = ksA * (1f - t) + ksB * t
+        mixedSpec[i] = ksToReflectance(ksMix)
+    }
+
+    val mixedLin = spectrumToLinearRgb(mixedSpec)
+    val resR = (linAR - reconA[0]) * (1f - t) + (linBR - reconB[0]) * t
+    val resG = (linAG - reconA[1]) * (1f - t) + (linBG - reconB[1]) * t
+    val resB = (linAB - reconA[2]) * (1f - t) + (linBB - reconB[2]) * t
+
     return Color(
-        red = (linear.red * (1f - 0.06f * midWeight)).coerceIn(0f, 1f),
-        green = (linear.green * (1f - 0.04f * midWeight)).coerceIn(0f, 1f),
-        blue = (linear.blue * (1f - 0.05f * midWeight)).coerceIn(0f, 1f),
+        red = linearToSrgb(mixedLin[0] + resR),
+        green = linearToSrgb(mixedLin[1] + resG),
+        blue = linearToSrgb(mixedLin[2] + resB),
         alpha = 1f
     )
 }
@@ -139,7 +251,10 @@ fun InlineColorMixerPanel(
     onColorChanged: (Long) -> Unit,
     onSaveFavorite: (Long) -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    paletteSlotColors: List<Long> = favoriteColors.take(8),
+    paletteSlotCount: Int = 8,
+    onAssignColorToSlot: ((slotIndex: Int, argb: Long) -> Unit)? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -151,8 +266,42 @@ fun InlineColorMixerPanel(
     var mixRatio by remember { mutableFloatStateOf(0f) } // 0 = pure A, 1 = pure B
     var swirlAngleDeg by remember { mutableFloatStateOf(0f) }
     var lastEmittedArgb by remember { mutableStateOf(initialColorArgb) }
+    val pendingEmittedArgbs = remember { ArrayDeque<Long>() }
     var savedFeedbackPulse by remember { mutableIntStateOf(0) }
+    var savedFeedbackLabel by remember { mutableStateOf("已收藏") }
     var showSavedBadge by remember { mutableStateOf(false) }
+    var needSecondaryHintPulse by remember { mutableIntStateOf(0) }
+    var highlightSwatchStrip by remember { mutableStateOf(false) }
+    var showSecondaryPromptHint by remember { mutableStateOf(false) }
+
+    // Sync base color A when external color changes (e.g., eyedropper or external swatch selection)
+    LaunchedEffect(initialColorArgb) {
+        if (initialColorArgb == lastEmittedArgb) {
+            pendingEmittedArgbs.clear()
+        } else if (pendingEmittedArgbs.remove(initialColorArgb)) {
+            // In-flight self-emitted color arriving asynchronously; ignore to avoid resetting mixRatio
+        } else {
+            pendingEmittedArgbs.clear()
+            lastEmittedArgb = initialColorArgb
+            targetColorA = Color(initialColorArgb)
+            mixRatio = 0f
+        }
+    }
+
+    LaunchedEffect(targetColorB) {
+        if (targetColorB != null) {
+            highlightSwatchStrip = false
+            showSecondaryPromptHint = false
+        }
+    }
+
+    LaunchedEffect(needSecondaryHintPulse) {
+        if (needSecondaryHintPulse > 0) {
+            highlightSwatchStrip = true
+            delay(1300)
+            highlightSwatchStrip = false
+        }
+    }
 
     LaunchedEffect(savedFeedbackPulse) {
         if (savedFeedbackPulse > 0) {
@@ -188,6 +337,10 @@ fun InlineColorMixerPanel(
     LaunchedEffect(mixedArgb) {
         if (mixedArgb != lastEmittedArgb) {
             lastEmittedArgb = mixedArgb
+            if (pendingEmittedArgbs.size >= 16) {
+                pendingEmittedArgbs.removeFirst()
+            }
+            pendingEmittedArgbs.addLast(mixedArgb)
             onColorChanged(mixedArgb)
         }
     }
@@ -202,7 +355,26 @@ fun InlineColorMixerPanel(
     var panelRootPosition by remember { mutableStateOf(Offset.Zero) }
     var bowlBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var favoriteDropZoneBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
+    val slotBoundsInRoot = remember { mutableStateMapOf<Int, Rect>() }
     var activeDrag by remember { mutableStateOf<ActiveBeadDrag?>(null) }
+
+    fun findHoveredPaletteSlot(pointerInRoot: Offset): Int? {
+        var bestSlot: Int? = null
+        var bestDistSq = Float.MAX_VALUE
+        for ((slotIdx, rect) in slotBoundsInRoot) {
+            if (!rect.isEmpty && rect.inflate(10f).contains(pointerInRoot)) {
+                val center = rect.center
+                val dx = pointerInRoot.x - center.x
+                val dy = pointerInRoot.y - center.y
+                val distSq = dx * dx + dy * dy
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq
+                    bestSlot = slotIdx
+                }
+            }
+        }
+        return bestSlot
+    }
 
     val isSwatchDragOverBowl = activeDrag?.let { drag ->
         drag.source == DragBeadSource.SWATCH_TO_BOWL &&
@@ -210,8 +382,17 @@ fun InlineColorMixerPanel(
             bowlBoundsInRoot.inflate(20f).contains(drag.pointerInRoot)
     } ?: false
 
+    val hoveredPaletteSlotIndex = activeDrag?.let { drag ->
+        if (drag.source == DragBeadSource.MIXED_TO_FAVORITE) {
+            findHoveredPaletteSlot(drag.pointerInRoot)
+        } else {
+            null
+        }
+    }
+
     val isMixedDragOverFavorite = activeDrag?.let { drag ->
         drag.source == DragBeadSource.MIXED_TO_FAVORITE &&
+            hoveredPaletteSlotIndex == null &&
             !favoriteDropZoneBoundsInRoot.isEmpty &&
             favoriteDropZoneBoundsInRoot.inflate(24f).contains(drag.pointerInRoot)
     } ?: false
@@ -219,6 +400,7 @@ fun InlineColorMixerPanel(
     val currentBowlBounds by rememberUpdatedState(bowlBoundsInRoot)
     val currentFavoriteBounds by rememberUpdatedState(favoriteDropZoneBoundsInRoot)
     val currentOnSaveFavorite by rememberUpdatedState(onSaveFavorite)
+    val currentOnAssignColorToSlot by rememberUpdatedState(onAssignColorToSlot)
 
     // Continuous multi-round chaining when dropping a pigment bead into the bowl
     fun dropColorIntoBowl(incomingArgb: Long) {
@@ -253,12 +435,26 @@ fun InlineColorMixerPanel(
     fun triggerSaveFavorite(argbToSave: Long) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         currentOnSaveFavorite(argbToSave)
+        savedFeedbackLabel = "已收藏"
+        savedFeedbackPulse += 1
+    }
+
+    fun triggerAssignToSlot(slotIndex: Int, argbToSave: Long) {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val slotHandler = currentOnAssignColorToSlot
+        if (slotHandler != null) {
+            slotHandler(slotIndex, argbToSave)
+        } else {
+            currentOnSaveFavorite(argbToSave)
+        }
+        savedFeedbackLabel = "已存入槽位 ${slotIndex + 1}"
         savedFeedbackPulse += 1
     }
 
     val currentDropIntoBowl by rememberUpdatedState(::dropColorIntoBowl)
     val currentTapSwatch by rememberUpdatedState(::tapSwatchColor)
     val currentTriggerSave by rememberUpdatedState(::triggerSaveFavorite)
+    val currentTriggerAssignToSlot by rememberUpdatedState(::triggerAssignToSlot)
     val currentMixedArgb by rememberUpdatedState(mixedArgb)
 
     BoxWithConstraints(
@@ -286,7 +482,7 @@ fun InlineColorMixerPanel(
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 2.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             // 1. Compact Header Row: Title + Dynamic Hint + Favorite & Collapse Icon Buttons
             Row(
@@ -313,7 +509,7 @@ fun InlineColorMixerPanel(
                                 modifier = Modifier.testTag("mixer_saved_feedback_badge")
                             ) {
                                 Text(
-                                    text = "已收藏",
+                                    text = savedFeedbackLabel,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = Color(0xFF9DE0AD),
@@ -322,14 +518,25 @@ fun InlineColorMixerPanel(
                             }
                         }
                     }
-                    Text(
-                        text = if (targetColorB == null) {
-                            "拖入或点选辅色开始揉搓"
+                    val hintTextColor by animateColorAsState(
+                        targetValue = if (targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint)) {
+                            Color(0xFFFFD166)
                         } else {
-                            "碗内打圈揉搓 · 拖中心色球入槽收藏"
+                            Color.White.copy(alpha = 0.62f)
+                        },
+                        animationSpec = tween(durationMillis = 180),
+                        label = "mixerHintColor"
+                    )
+                    Text(
+                        text = when {
+                            targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint) ->
+                                "请先点选或拖入第二种颜料，再揉搓混色"
+                            targetColorB == null -> "拖入或点选辅色开始揉搓"
+                            hoveredPaletteSlotIndex != null -> "松手存入槽位 ${hoveredPaletteSlotIndex + 1}"
+                            else -> "碗内打圈揉搓 · 拖中心色球入槽收藏"
                         },
                         fontSize = 11.sp,
-                        color = Color.White.copy(alpha = 0.62f),
+                        color = hintTextColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("mixer_hint_text")
@@ -433,9 +640,16 @@ fun InlineColorMixerPanel(
                         .pointerInput(targetColorB) {
                             var prevAngle: Float? = null
                             var tickAccum = 0f
+                            var missingBAccum = 0f
                             detectDragGestures(
-                                onDragEnd = { prevAngle = null },
-                                onDragCancel = { prevAngle = null }
+                                onDragEnd = {
+                                    prevAngle = null
+                                    missingBAccum = 0f
+                                },
+                                onDragCancel = {
+                                    prevAngle = null
+                                    missingBAccum = 0f
+                                }
                             ) { change, _ ->
                                 change.consume()
                                 val cx = size.width * 0.5f
@@ -455,6 +669,15 @@ fun InlineColorMixerPanel(
                                         tickAccum += abs(delta)
                                         if (tickAccum > 0.55f) {
                                             tickAccum = 0f
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    } else {
+                                        missingBAccum += abs(delta)
+                                        if (missingBAccum > 0.45f) {
+                                            missingBAccum = 0f
+                                            highlightSwatchStrip = true
+                                            showSecondaryPromptHint = true
+                                            needSecondaryHintPulse += 1
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
                                     }
@@ -625,12 +848,15 @@ fun InlineColorMixerPanel(
                                         },
                                         onDragEnd = {
                                             val drag = activeDrag
-                                            if (drag != null &&
-                                                drag.source == DragBeadSource.MIXED_TO_FAVORITE &&
-                                                !currentFavoriteBounds.isEmpty &&
-                                                currentFavoriteBounds.inflate(24f).contains(drag.pointerInRoot)
-                                            ) {
-                                                currentTriggerSave(drag.argb)
+                                            if (drag != null && drag.source == DragBeadSource.MIXED_TO_FAVORITE) {
+                                                val targetSlot = findHoveredPaletteSlot(drag.pointerInRoot)
+                                                if (targetSlot != null) {
+                                                    currentTriggerAssignToSlot(targetSlot, drag.argb)
+                                                } else if (!currentFavoriteBounds.isEmpty &&
+                                                    currentFavoriteBounds.inflate(24f).contains(drag.pointerInRoot)
+                                                ) {
+                                                    currentTriggerSave(drag.argb)
+                                                }
                                             }
                                             activeDrag = null
                                         },
@@ -763,11 +989,42 @@ fun InlineColorMixerPanel(
             } else {
                 targetColorB?.toArgb()?.toLong()?.and(0xFFFFFFFFL)
             }
+            val stripPulseScale by animateFloatAsState(
+                targetValue = if (highlightSwatchStrip && targetColorB == null) 1.02f else 1.0f,
+                animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
+                label = "swatchStripPulseScale"
+            )
+            val stripBorderColor by animateColorAsState(
+                targetValue = if (highlightSwatchStrip && targetColorB == null) {
+                    Color(0xFFFFD166).copy(alpha = 0.85f)
+                } else {
+                    Color.Transparent
+                },
+                animationSpec = tween(durationMillis = 200),
+                label = "swatchStripBorderColor"
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        scaleX = stripPulseScale
+                        scaleY = stripPulseScale
+                    }
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (highlightSwatchStrip && targetColorB == null) {
+                            Color(0x22FFD166)
+                        } else {
+                            Color.Transparent
+                        }
+                    )
+                    .border(
+                        width = if (highlightSwatchStrip && targetColorB == null) 1.2.dp else 0.dp,
+                        color = stripBorderColor,
+                        shape = RoundedCornerShape(14.dp)
+                    )
                     .horizontalScroll(rememberScrollState())
-                    .padding(vertical = 2.dp)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
                     .testTag("mixer_swatch_strip"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -893,6 +1150,113 @@ fun InlineColorMixerPanel(
                                 }
                             }
                     )
+                }
+            }
+
+            // 4. Compact Bottom Palette Slot Strip: drag center mixed bead directly onto a specific slot
+            val resolvedSlotCount = paletteSlotCount.coerceIn(1, 8)
+            val isDraggingMixedBead = activeDrag?.source == DragBeadSource.MIXED_TO_FAVORITE
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (isDraggingMixedBead) Color(0xFF2E323A) else Color(0xFF26262C)
+                    )
+                    .border(
+                        width = if (isDraggingMixedBead) 1.dp else 0.7.dp,
+                        color = if (isDraggingMixedBead) {
+                            MixerSaveGreen.copy(alpha = 0.55f)
+                        } else {
+                            Color.White.copy(alpha = 0.12f)
+                        },
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("mixer_palette_slot_strip"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (isDraggingMixedBead) "拖入槽位" else "色板槽位",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isDraggingMixedBead) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.60f),
+                    maxLines = 1
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    val slotSize = if (isCompactWidth) 22.dp else 24.dp
+                    for (slotIdx in 0 until resolvedSlotCount) {
+                        val slotColorArgb = paletteSlotColors.getOrNull(slotIdx)
+                        val isHovered = hoveredPaletteSlotIndex == slotIdx
+                        val slotScale by animateFloatAsState(
+                            targetValue = if (isHovered) 1.24f else 1.0f,
+                            animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                            label = "paletteSlotDropScale_$slotIdx"
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(slotSize + 4.dp)
+                                .onGloballyPositioned { slotBoundsInRoot[slotIdx] = it.boundsInRoot() }
+                                .graphicsLayer {
+                                    scaleX = slotScale
+                                    scaleY = slotScale
+                                }
+                                .clip(CircleShape)
+                                .then(
+                                    if (isHovered) {
+                                        Modifier
+                                            .border(2.dp, MixerSaveGreen, CircleShape)
+                                            .padding(2.dp)
+                                    } else {
+                                        Modifier.padding(2.dp)
+                                    }
+                                )
+                                .clip(CircleShape)
+                                .background(
+                                    if (slotColorArgb != null) Color(slotColorArgb) else Color(0xFF34343D)
+                                )
+                                .border(
+                                    width = if (isHovered) 1.2.dp else 0.9.dp,
+                                    color = when {
+                                        isHovered -> Color.White
+                                        slotColorArgb != null -> Color.White.copy(alpha = 0.35f)
+                                        else -> Color.White.copy(alpha = 0.24f)
+                                    },
+                                    shape = CircleShape
+                                )
+                                .clickable {
+                                    if (slotColorArgb != null) {
+                                        currentTapSwatch(slotColorArgb)
+                                    } else {
+                                        currentTriggerAssignToSlot(slotIdx, currentMixedArgb)
+                                    }
+                                }
+                                .testTag("mixer_palette_slot_$slotIdx")
+                                .semantics {
+                                    contentDescription = if (slotColorArgb != null) {
+                                        "色板槽位 ${slotIdx + 1}"
+                                    } else {
+                                        "空色板槽位 ${slotIdx + 1}"
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (slotColorArgb == null) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = if (isHovered) MixerSaveGreen else Color.White.copy(alpha = 0.55f),
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
