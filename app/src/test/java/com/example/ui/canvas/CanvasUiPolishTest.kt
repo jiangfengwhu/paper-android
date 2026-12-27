@@ -767,4 +767,77 @@ class CanvasUiPolishTest {
         composeRule.waitForIdle()
         assertEquals(listOf(replacementColor), customPages[0])
     }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h800dp-xxhdpi")
+    fun physicalToolTray_allEightSkeuomorphicInstrumentsAndLiveColorDipping_switchCleanly() {
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeTool = BrushTool.FOUNTAIN_PEN,
+                activeColorArgb = 0xFF1F4E79L
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = listOf(0xFFE63946L, 0xFF2A9D8FL),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        val allTools = listOf(
+            "tool_eraser_smudge" to BrushTool.ERASER,
+            "tool_fountain_pen" to BrushTool.FOUNTAIN_PEN,
+            "tool_pencil" to BrushTool.PENCIL,
+            "tool_marker" to BrushTool.MARKER,
+            "tool_watercolor" to BrushTool.WATERCOLOR,
+            "tool_fill_cut" to BrushTool.FILL,
+            "tool_cut_scissors" to BrushTool.CUT_LASSO,
+            "tool_smudge" to BrushTool.SMUDGE
+        )
+        val dipColors = listOf(0xFFE63946L, 0xFF2A9D8FL, 0xFFE9C46AL, 0xFF1F1C19L)
+
+        for ((index, pair) in allTools.withIndex()) {
+            val (tag, expectedTool) = pair
+            composeRule.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertEquals(expectedTool, toolState.activeTool)
+
+            // Update active color to exercise live nib ink dipping on each instrument
+            toolState = toolState.copy(activeColorArgb = dipColors[index % dipColors.size])
+            composeRule.waitForIdle()
+        }
+
+        // Right-side pinned controls and palette HorizontalPager stay intact
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("palette_horizontal_pager").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_physical_mixer_button").assertIsDisplayed()
+    }
 }

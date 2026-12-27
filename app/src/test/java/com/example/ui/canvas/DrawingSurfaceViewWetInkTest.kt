@@ -9,10 +9,13 @@ import android.view.MotionEvent
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CollagePhotoItem
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
@@ -653,6 +656,195 @@ class DrawingSurfaceViewWetInkTest {
             paperBgInt,
             screenBmp.getPixel(300, 300)
         )
+        screenBmp.recycle()
+    }
+
+    @Test
+    fun eraserLivePreview_overCollagePhoto_revealsPhotoPixelsDuringDragAndAfterCommit() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val photoColor = Color.rgb(34, 177, 76)
+        val photoFile = File(context.cacheDir, "test_eraser_collage_photo.png")
+        val photoBmp = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        photoBmp.eraseColor(photoColor)
+        FileOutputStream(photoFile).use { out ->
+            photoBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        photoBmp.recycle()
+
+        try {
+            val paperBg = 0xFFFAF6EEL
+            val paperBgInt = paperBg.toInt()
+            val collagePhoto = CollagePhotoItem(
+                id = "photo_center",
+                filePath = photoFile.absolutePath,
+                centerX = 0.5f,
+                centerY = 0.5f,
+                widthNorm = 0.6f,
+                aspectRatio = 1.0f
+            )
+            val drySeedStroke = CanvasStroke(
+                id = "dry_over_photo",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFFD84315L,
+                baseSize = 60f,
+                points = listOf(
+                    StrokePoint(0.2f, 0.5f, 0.9f),
+                    StrokePoint(0.5f, 0.5f, 0.9f),
+                    StrokePoint(0.8f, 0.5f, 0.9f)
+                )
+            )
+            val view = DrawingSurfaceView(context)
+            view.layout(0, 0, 800, 800)
+            view.updateState(
+                strokes = listOf(drySeedStroke),
+                photos = listOf(collagePhoto),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = paperBg,
+                tool = BrushTool.ERASER,
+                colorArgb = 0xFF1F4E79L,
+                eraserSoftness = EraserSoftness.SOFT,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false
+            )
+            var committedStroke: CanvasStroke? = null
+            view.onStrokeCompleted = { committedStroke = it }
+
+            val deadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < deadline) {
+                Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                if (view.getCachedPhotoBitmapsForTest().containsKey(photoFile.absolutePath)) break
+                Thread.sleep(10L)
+            }
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue(
+                "Expected collage photo to finish async decode",
+                view.getCachedPhotoBitmapsForTest().containsKey(photoFile.absolutePath)
+            )
+
+            val screenBmp = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+            val screenCanvas = Canvas(screenBmp)
+            view.draw(screenCanvas)
+
+            val dryBmp = view.getDryInkBitmapForTest()!!
+            val dryPixelBefore = dryBmp.getPixel(400, 400)
+            assertTrue("Expected dry ink covering photo center before erase", Color.alpha(dryPixelBefore) > 200)
+            assertTrue(
+                "Center pixel should be covered by ink before erase",
+                screenBmp.getPixel(400, 400) != photoColor
+            )
+
+            val downTime = SystemClock.uptimeMillis()
+            val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 250f, 400f)
+            view.onTouchEvent(down)
+            down.recycle()
+
+            for (i in 1..10) {
+                val move = obtainTouch(downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, 250f + i * 30f, 400f)
+                view.onTouchEvent(move)
+                move.recycle()
+            }
+
+            screenBmp.eraseColor(Color.TRANSPARENT)
+            view.draw(screenCanvas)
+
+            val duringPixel = screenBmp.getPixel(400, 400)
+            assertEquals("Erasing over collage photo must reveal underlying photo pixel", photoColor, duringPixel)
+            assertTrue("Erasing over collage photo must not punch through to paper", duringPixel != paperBgInt)
+            assertEquals("dryInkBitmap must not be mutated mid-drag", dryPixelBefore, dryBmp.getPixel(400, 400))
+
+            // Commit stroke and feed back into DrawingSurfaceView to confirm wet->dry visual continuity
+            val up = obtainTouch(downTime, downTime + 100L, MotionEvent.ACTION_UP, 550f, 400f)
+            view.onTouchEvent(up)
+            up.recycle()
+            assertNotNull(committedStroke)
+
+            view.updateState(
+                strokes = listOf(drySeedStroke, committedStroke!!),
+                photos = listOf(collagePhoto),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = paperBg,
+                tool = BrushTool.ERASER,
+                colorArgb = 0xFF1F4E79L,
+                eraserSoftness = EraserSoftness.SOFT,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false
+            )
+            screenBmp.eraseColor(Color.TRANSPARENT)
+            view.draw(screenCanvas)
+            assertEquals(
+                "Underlying collage photo must stay revealed after committing eraser stroke",
+                photoColor,
+                screenBmp.getPixel(400, 400)
+            )
+            screenBmp.recycle()
+        } finally {
+            photoFile.delete()
+        }
+    }
+
+    @Test
+    fun eraserLivePreview_300Frames_maintainsLinearSegmentCountAndDynamicCursorRadius() {
+        val drySeedStroke = CanvasStroke(
+            id = "dry_seed_300",
+            tool = BrushTool.MARKER.name,
+            colorArgb = 0xFFD84315L,
+            baseSize = 48f,
+            points = listOf(StrokePoint(0.1f, 0.5f, 0.8f), StrokePoint(0.9f, 0.5f, 0.8f))
+        )
+        val view = createView(
+            tool = BrushTool.ERASER,
+            width = 800,
+            height = 800,
+            strokes = listOf(drySeedStroke),
+            smartShape = false,
+            eraserSoftness = EraserSoftness.SOFT
+        )
+        val screenBmp = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+        val screenCanvas = Canvas(screenBmp)
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 80f, 400f)
+        view.onTouchEvent(down)
+        down.recycle()
+        view.draw(screenCanvas)
+
+        for (i in 1 until 300) {
+            val t = i / 299f
+            val x = 80f + t * 640f
+            val y = 400f + sin(t * 8f) * 40f
+            val move = obtainTouch(downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, x, y)
+            view.onTouchEvent(move)
+            move.recycle()
+            view.draw(screenCanvas)
+        }
+
+        val session = view.getLiveStrokeSessionForTest()
+        assertTrue(
+            "Expected O(P) segments in 295..300 for 300-frame live erase, got ${session.totalSegmentsProcessed}",
+            session.totalSegmentsProcessed in 295..300
+        )
+        assertTrue(
+            "Expected dynamic eraser cursor radius > 8px on 800px canvas, got ${session.getCurrentEraserRadiusPx(800f)}",
+            session.getCurrentEraserRadiusPx(800f) > 8f
+        )
+
+        val up = obtainTouch(downTime, downTime + 300 * 8L, MotionEvent.ACTION_UP, 720f, 400f)
+        view.onTouchEvent(up)
+        up.recycle()
         screenBmp.recycle()
     }
 }

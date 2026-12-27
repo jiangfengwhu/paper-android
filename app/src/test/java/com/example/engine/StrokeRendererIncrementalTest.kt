@@ -224,4 +224,196 @@ class StrokeRendererIncrementalTest {
         fullBmp.recycle()
         sourceInk.recycle()
     }
+
+    @Test
+    fun eraserIncrementalRendering_hardAndSoft_processesLinearSegmentsAndTracksRadius() {
+        val pointCount = 300
+        val raw = generateTestPoints(pointCount)
+        val wetBmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+
+        for (isSoft in listOf(false, true)) {
+            wetBmp.eraseColor(Color.TRANSPARENT)
+            session.begin(
+                tool = BrushTool.ERASER,
+                colorArgb = 0xFF000000L,
+                baseSize = BrushTool.ERASER.defaultSize,
+                opacity = 1f,
+                isSmartShape = false,
+                width = 512f,
+                height = 512f,
+                isSoftEraser = isSoft
+            )
+            val active = ArrayList<StrokePoint>(pointCount)
+            var prevProcessed = 0
+            for (pt in raw) {
+                active.add(pt)
+                session.appendPoints(wetCanvas, active)
+                val delta = session.totalSegmentsProcessed - prevProcessed
+                assertTrue(
+                    "Expected O(delta_P) <= 1 segment per move for ERASER (soft=$isSoft), got $delta",
+                    delta in 0..1
+                )
+                prevProcessed = session.totalSegmentsProcessed
+            }
+            assertTrue(
+                "Expected O(P) total segments in 295..300 for ERASER (soft=$isSoft), got ${session.totalSegmentsProcessed}",
+                session.totalSegmentsProcessed in 295..300
+            )
+            assertTrue(
+                "Expected positive dynamic eraser radius for soft=$isSoft",
+                session.getCurrentEraserRadiusPx(512f) > 4f
+            )
+            val pixels = IntArray(wetBmp.width * wetBmp.height)
+            wetBmp.getPixels(pixels, 0, wetBmp.width, 0, 0, wetBmp.width, wetBmp.height)
+            assertTrue(
+                "Expected non-empty eraser mask pixels for soft=$isSoft",
+                pixels.any { Color.alpha(it) > 0 }
+            )
+        }
+        wetBmp.recycle()
+    }
+
+    @Test
+    fun expressiveBrushes_wetAndDryRenderNonEmptyPixelsAndFountainPenVelocityResponse() {
+        val width = 512
+        val height = 512
+        val raw = generateTestPoints(40)
+        val sourceInk = createDryInkWithPigment(width, height)
+        val wetBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val dryBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val dryCanvas = Canvas(dryBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+
+        fun countVisible(bmp: Bitmap): Int {
+            val px = IntArray(bmp.width * bmp.height)
+            bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            var c = 0
+            for (p in px) if (Color.alpha(p) > 0) c++
+            return c
+        }
+
+        val wetDryTools = listOf(
+            BrushTool.FOUNTAIN_PEN,
+            BrushTool.PENCIL,
+            BrushTool.MARKER,
+            BrushTool.WATERCOLOR,
+            BrushTool.SMUDGE
+        )
+        for (tool in wetDryTools) {
+            wetBmp.eraseColor(Color.TRANSPARENT)
+            dryBmp.eraseColor(Color.TRANSPARENT)
+
+            session.begin(
+                tool = tool,
+                colorArgb = 0xFF1F4E79L,
+                baseSize = tool.defaultSize,
+                opacity = 1f,
+                isSmartShape = false,
+                width = width.toFloat(),
+                height = height.toFloat()
+            )
+            val active = ArrayList<StrokePoint>(raw.size)
+            for (pt in raw) {
+                active.add(pt)
+                session.appendPoints(wetCanvas, active, sourceInk)
+            }
+            session.drawLiveTailPreview(wetCanvas, active, width.toFloat(), height.toFloat())
+
+            StrokeRenderer.renderStroke(
+                dryCanvas,
+                CanvasStroke("dry_${tool.name}", tool.name, 0xFF1F4E79L, tool.defaultSize, points = raw),
+                width.toFloat(),
+                height.toFloat(),
+                sourceInk
+            )
+
+            assertTrue("Expected wet pixels for $tool", countVisible(wetBmp) > 50)
+            assertTrue("Expected dry pixels for $tool", countVisible(dryBmp) > 50)
+        }
+
+        // Fountain pen non-linear velocity curve: slow stroke should cover more ink area than fast stroke
+        val slowPoints = List(24) { i ->
+            StrokePoint(0.15f + i * 0.03f, 0.5f, pressure = 0.7f, timestamp = 1000L + i * 45L)
+        }
+        val fastPoints = List(24) { i ->
+            StrokePoint(0.15f + i * 0.03f, 0.5f, pressure = 0.7f, timestamp = 1000L + i * 4L)
+        }
+        dryBmp.eraseColor(Color.TRANSPARENT)
+        StrokeRenderer.renderStroke(
+            dryCanvas,
+            CanvasStroke("slow_fp", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 10f, points = slowPoints),
+            width.toFloat(),
+            height.toFloat()
+        )
+        val slowInkPixels = countVisible(dryBmp)
+
+        dryBmp.eraseColor(Color.TRANSPARENT)
+        StrokeRenderer.renderStroke(
+            dryCanvas,
+            CanvasStroke("fast_fp", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 10f, points = fastPoints),
+            width.toFloat(),
+            height.toFloat()
+        )
+        val fastInkPixels = countVisible(dryBmp)
+        assertTrue(
+            "Expected slow fountain pen stroke ($slowInkPixels px) to be wider than fast stroke ($fastInkPixels px)",
+            slowInkPixels > fastInkPixels
+        )
+
+        wetBmp.recycle()
+        dryBmp.recycle()
+        sourceInk.recycle()
+    }
+
+    @Test
+    fun allBrushes_extremeCoordinatesAndSinglePointTaps_doNotThrowOrCrash() {
+        val width = 256
+        val height = 256
+        val sourceInk = createDryInkWithPigment(width, height)
+        val wetBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val dryBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val dryCanvas = Canvas(dryBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+
+        val extremePoints = listOf(
+            StrokePoint(Float.NaN, Float.POSITIVE_INFINITY, pressure = Float.NaN, tilt = Float.NaN, orientation = Float.NEGATIVE_INFINITY, timestamp = 10L),
+            StrokePoint(1e7f, -1e7f, pressure = 50f, tilt = -10f, orientation = 100f, timestamp = 20L),
+            StrokePoint(0.5f, 0.5f, pressure = 0.6f, timestamp = 30L)
+        )
+        val singleTap = listOf(StrokePoint(0.5f, 0.5f, pressure = 0.6f, timestamp = 100L))
+
+        for (tool in BrushTool.entries) {
+            for (pts in listOf(singleTap, extremePoints)) {
+                dryBmp.eraseColor(Color.TRANSPARENT)
+                StrokeRenderer.renderStroke(
+                    dryCanvas,
+                    CanvasStroke("ext_${tool.name}", tool.name, 0xFF2B5B84L, tool.defaultSize, points = pts),
+                    width.toFloat(),
+                    height.toFloat(),
+                    sourceInk
+                )
+                wetBmp.eraseColor(Color.TRANSPARENT)
+                session.begin(
+                    tool = tool,
+                    colorArgb = 0xFF2B5B84L,
+                    baseSize = tool.defaultSize,
+                    opacity = 1f,
+                    isSmartShape = false,
+                    width = width.toFloat(),
+                    height = height.toFloat(),
+                    isSoftEraser = true
+                )
+                session.appendPoints(wetCanvas, pts, sourceInk)
+                session.drawLiveTailPreview(wetCanvas, pts, width.toFloat(), height.toFloat())
+            }
+        }
+
+        wetBmp.recycle()
+        dryBmp.recycle()
+        sourceInk.recycle()
+    }
 }

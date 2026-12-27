@@ -1042,7 +1042,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (!bmp.isRecycled) {
                 bitmapDestRect.set(0f, 0f, wF, hF)
                 if (isDrawingStroke && activeDrawingTool == BrushTool.ERASER && wetInkHasContent) {
-                    val saveCount = canvas.saveLayer(0f, 0f, wF, hF, null)
+                    val saveCount = canvas.saveLayer(bitmapDestRect, null)
                     canvas.drawBitmap(bmp, null, bitmapDestRect, null)
                     wetInkBitmap?.let { wetBmp ->
                         if (!wetBmp.isRecycled) {
@@ -1126,7 +1126,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 BrushTool.ERASER -> {
                     val last = renderPts.last()
-                    val r = (activeDrawingTool.defaultSize * (wF / 1000f) * 0.55f).coerceAtLeast(10f)
+                    val r = liveStrokeSession.getCurrentEraserRadiusPx(wF).coerceAtLeast(4f)
                     canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
                 }
                 else -> {
