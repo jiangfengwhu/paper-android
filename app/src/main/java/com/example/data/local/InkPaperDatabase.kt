@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
@@ -18,13 +20,24 @@ import kotlin.math.sin
 
 @Database(
     entities = [JournalEntity::class, PageEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class InkPaperDatabase : RoomDatabase() {
     abstract fun dao(): InkPaperDao
 
     companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pages_journalId_pageIndex` ON `pages` (`journalId`, `pageIndex`)"
+                )
+                db.execSQL(
+                    "DROP INDEX IF EXISTS `index_pages_journalId`"
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: InkPaperDatabase? = null
 
@@ -34,7 +47,10 @@ abstract class InkPaperDatabase : RoomDatabase() {
                     context.applicationContext,
                     InkPaperDatabase::class.java,
                     "inkpaper_studio.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

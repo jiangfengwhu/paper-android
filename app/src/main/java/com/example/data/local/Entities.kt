@@ -28,7 +28,7 @@ data class JournalEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index(value = ["journalId"])]
+    indices = [Index(value = ["journalId", "pageIndex"])]
 )
 data class PageEntity(
     @PrimaryKey val id: String,

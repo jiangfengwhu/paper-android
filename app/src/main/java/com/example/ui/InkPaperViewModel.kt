@@ -92,7 +92,7 @@ class InkPaperViewModel internal constructor(
 
     private val database = InkPaperDatabase.getInstance(application)
     private val preferencesRepository = PreferencesRepository(application)
-    val repository = InkPaperRepository(application, database.dao(), preferencesRepository)
+    val repository = InkPaperRepository(application, database.dao(), preferencesRepository, database)
 
     private val _tier = MutableStateFlow<AppTier>(AppTier.Space)
     val tier: StateFlow<AppTier> = _tier.asStateFlow()
@@ -465,7 +465,7 @@ class InkPaperViewModel internal constructor(
     fun duplicatePages(pages: List<PageEntity>) {
         if (pages.isEmpty()) return
         viewModelScope.launch {
-            pages.forEach { repository.duplicatePage(it) }
+            repository.duplicatePages(pages)
             showSnackbar("已复制 ${pages.size} 张画页")
         }
     }
@@ -549,7 +549,7 @@ class InkPaperViewModel internal constructor(
     fun movePagesToJournal(pages: List<PageEntity>, targetJournal: JournalEntity) {
         if (pages.isEmpty()) return
         viewModelScope.launch {
-            pages.forEach { repository.movePageToJournal(it, targetJournal.id) }
+            repository.movePagesToJournal(pages, targetJournal.id)
             showSnackbar("已将 ${pages.size} 张画页移动至《${targetJournal.title}》")
         }
     }
