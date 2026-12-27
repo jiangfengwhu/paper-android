@@ -65,7 +65,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onRewindActiveChanged: ((active: Boolean, isRewindingBack: Boolean) -> Unit)? = null
     var onEyedropperColorPicked: ((Long) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
-    var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float) -> Unit)? = null
+    var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
     var onViewportTransformingChanged: ((Boolean) -> Unit)? = null
 
@@ -1066,10 +1066,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val pivotPxX = lassoPivotX * wF
                 val pivotPxY = lassoPivotY * hF
                 canvas.translate(pivotPxX + lassoDragDx * wF, pivotPxY + lassoDragDy * hF)
-                canvas.scale(wF, hF)
                 canvas.rotate(Math.toDegrees(lassoRotationRad.toDouble()).toFloat())
                 canvas.scale(lassoScale, lassoScale)
-                canvas.scale(1f / wF, 1f / hF)
                 canvas.translate(-pivotPxX, -pivotPxY)
             }
             var minX = Float.MAX_VALUE
@@ -1747,6 +1745,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                 abs(scale - 1f) > 0.005f ||
                                 abs(rot) > 0.005f
                             if (hasTransform) {
+                                val aspectRatio = if (height > 0) width.toFloat() / height.toFloat() else 1f
                                 onLassoTransformCommitted?.invoke(
                                     selectedLassoIds,
                                     dx,
@@ -1754,7 +1753,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                     scale,
                                     rot,
                                     lassoPivotX,
-                                    lassoPivotY
+                                    lassoPivotY,
+                                    aspectRatio
                                 )
                             }
                         }

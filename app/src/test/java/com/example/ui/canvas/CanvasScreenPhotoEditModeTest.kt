@@ -3,11 +3,14 @@ package com.example.ui.canvas
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
 import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
 import com.example.data.model.CollagePhotoItem
@@ -15,6 +18,7 @@ import com.example.data.model.PageContent
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -74,7 +78,7 @@ class CanvasScreenPhotoEditModeTest {
                     onSmartShapeBanner = {},
                     onRewindDelta = {},
                     onLassoSelectionChanged = {},
-                    onLassoTransformCommitted = { _, _, _, _, _, _, _ -> },
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
                     onDuplicateLasso = {},
                     onDeleteLasso = {},
                     onTogglePalmRejection = {},
@@ -172,7 +176,7 @@ class CanvasScreenPhotoEditModeTest {
                     onSmartShapeBanner = {},
                     onRewindDelta = {},
                     onLassoSelectionChanged = {},
-                    onLassoTransformCommitted = { _, _, _, _, _, _, _ -> },
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
                     onDuplicateLasso = {},
                     onDeleteLasso = {},
                     onTogglePalmRejection = {},
@@ -266,7 +270,7 @@ class CanvasScreenPhotoEditModeTest {
                     onSmartShapeBanner = {},
                     onRewindDelta = {},
                     onLassoSelectionChanged = {},
-                    onLassoTransformCommitted = { _, _, _, _, _, _, _ -> },
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
                     onDuplicateLasso = {},
                     onDeleteLasso = {},
                     onTogglePalmRejection = {},
@@ -334,5 +338,341 @@ class CanvasScreenPhotoEditModeTest {
         assertEquals(afterFill.widthNorm, content.photos.first().widthNorm, 0.001f)
         composeRule.onNodeWithTag("canvas_redo_button").performClick()
         assertEquals(afterFit.widthNorm, content.photos.first().widthNorm, 0.001f)
+    }
+
+    @Test
+    fun multiFrameDragAndPinch_commitsExactlyOncePerGesture_andCancelDoesNotCommit() {
+        val initialPhoto = makePhoto("ph_gesture")
+        var content by mutableStateOf(PageContent(photos = listOf(initialPhoto)))
+        var toolState by mutableStateOf(CanvasToolState())
+        var updateCalls = 0
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = { updated ->
+                        updateCalls++
+                        content = content.copy(
+                            photos = content.photos.map { if (it.id == updated.id) updated else it }
+                        )
+                    },
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Enter edit mode via top bar shortcut
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_gesture").assertIsDisplayed()
+
+        // 1. Multi-frame drag (5 move steps) -> must commit ONLY ONCE on pointer up
+        composeRule.onNodeWithTag("photo_edit_frame_ph_gesture").performTouchInput {
+            down(center)
+            repeat(5) {
+                moveBy(Offset(24f, 18f))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals("Multi-frame drag must commit exactly once on pointer up", 1, updateCalls)
+        val afterDrag = content.photos.first()
+        assertTrue("centerX should move right, was ${afterDrag.centerX}", afterDrag.centerX > initialPhoto.centerX + 0.02f)
+        assertTrue("centerY should move down, was ${afterDrag.centerY}", afterDrag.centerY > initialPhoto.centerY + 0.01f)
+
+        // 2. Multi-frame two-finger pinch -> must commit ONLY ONCE on pointer up
+        updateCalls = 0
+        composeRule.onNodeWithTag("photo_edit_frame_ph_gesture").performTouchInput {
+            pinch(
+                start0 = center + Offset(-40f, 0f),
+                end0 = center + Offset(-90f, 0f),
+                start1 = center + Offset(40f, 0f),
+                end1 = center + Offset(90f, 0f),
+                durationMillis = 200L
+            )
+        }
+        composeRule.waitForIdle()
+        assertEquals("Multi-frame pinch must commit exactly once on pointer up", 1, updateCalls)
+        val afterPinch = content.photos.first()
+        assertTrue("widthNorm should grow after pinch-out, was ${afterPinch.widthNorm}", afterPinch.widthNorm > afterDrag.widthNorm + 0.05f)
+
+        // 3. Cancelled gesture -> must NOT commit and must leave photo unchanged
+        updateCalls = 0
+        composeRule.onNodeWithTag("photo_edit_frame_ph_gesture").performTouchInput {
+            down(center)
+            repeat(3) { moveBy(Offset(30f, 20f)) }
+            cancel()
+        }
+        composeRule.waitForIdle()
+        assertEquals("Cancelled gesture must not commit", 0, updateCalls)
+        assertEquals(afterPinch, content.photos.first())
+    }
+
+    @Test
+    fun topBarEditPhotosShortcut_showsOnlyWhenPhotosExistAndNotEditing() {
+        var content by mutableStateOf(PageContent())
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // No photos -> top bar shortcut hidden
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertDoesNotExist()
+
+        // Add photo -> auto-enters edit mode, so top bar shortcut stays hidden while editing
+        content = PageContent(photos = listOf(makePhoto("ph_top")))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertDoesNotExist()
+
+        // Exit edit mode -> top bar shortcut appears
+        composeRule.onNodeWithTag("photo_edit_done_button").performClick()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed()
+
+        // Tap top bar shortcut -> enters photo edit mode again
+        composeRule.onNodeWithTag("canvas_edit_photos_button").performClick()
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertDoesNotExist()
+    }
+
+    @Test
+    fun minimalOvalRotated180Photo_decoupledCapsuleRemainsVisibleClickable_withPR39ButtonsIntact() {
+        val tinyOvalPhoto = CollagePhotoItem(
+            id = "ph_tiny_oval",
+            filePath = "/tmp/tiny.png",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.16f,
+            aspectRatio = 1.0f,
+            rotationDeg = 180f,
+            cropShape = "FREEHAND_OVAL"
+        )
+        var content by mutableStateOf(PageContent(photos = listOf(tinyOvalPhoto)))
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = { updated ->
+                        content = content.copy(
+                            photos = content.photos.map { if (it.id == updated.id) updated else it }
+                        )
+                    },
+                    onDeleteCollagePhoto = { id ->
+                        content = content.copy(photos = content.photos.filterNot { it.id == id })
+                    },
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_tiny_oval").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_crop_ph_tiny_oval").assertIsDisplayed().performClick()
+        assertEquals("RECT", content.photos.first().cropShape)
+
+        // PR #39 Fill Page button remains visible and functional
+        composeRule.onNodeWithTag("photo_edit_fill_page_button").assertIsDisplayed().performClick()
+        assertEquals(0.5f, content.photos.first().centerX, 0.001f)
+        assertEquals(0.5f, content.photos.first().centerY, 0.001f)
+        assertEquals(0f, content.photos.first().rotationDeg, 0.001f)
+        assertTrue(content.photos.first().widthNorm >= 1.0f)
+
+        // Delete button on decoupled capsule remains clickable even when photo fills page
+        composeRule.onNodeWithTag("photo_edit_delete_ph_tiny_oval").assertIsDisplayed().performClick()
+        assertTrue(content.photos.isEmpty())
+    }
+
+    @Test
+    fun lassoSelectionAndPhotoEditMode_mutuallyExcludeTopFloatingBanners() {
+        val photo = makePhoto("ph_mutex")
+        var content by mutableStateOf(PageContent(photos = listOf(photo)))
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeTool = BrushTool.CUT_LASSO,
+                selectedLassoStrokeIds = setOf("s_1", "s_2")
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = { ids ->
+                        toolState = toolState.copy(selectedLassoStrokeIds = ids)
+                    },
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Initially lasso banner is displayed, photo edit banner is absent
+        composeRule.onNodeWithTag("lasso_action_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+
+        // Enter photo edit mode via top bar shortcut -> lasso selection auto-clears, only photo edit banner shows
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertTrue("Lasso selection must be cleared on entering photo edit mode", toolState.selectedLassoStrokeIds.isEmpty())
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("lasso_action_banner").assertDoesNotExist()
+
+        // Producing a new lasso selection -> auto-exits photo edit mode, only lasso banner shows
+        toolState = toolState.copy(selectedLassoStrokeIds = setOf("s_3"))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("lasso_action_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
     }
 }

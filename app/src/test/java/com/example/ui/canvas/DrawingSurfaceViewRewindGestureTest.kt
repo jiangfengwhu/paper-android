@@ -633,7 +633,7 @@ class DrawingSurfaceViewRewindGestureTest {
                         toolState = toolState.copy(rewindIndicatorDelta = delta)
                     },
                     onLassoSelectionChanged = {},
-                    onLassoTransformCommitted = { _, _, _, _, _, _, _ -> },
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
                     onDuplicateLasso = {},
                     onDeleteLasso = {},
                     onTogglePalmRejection = {},

@@ -857,19 +857,23 @@ class InkPaperViewModel internal constructor(
         scaleFactor: Float,
         rotationRad: Float,
         pivotX: Float,
-        pivotY: Float
+        pivotY: Float,
+        aspectRatio: Float = 1f
     ) {
         if (selectedIds.isEmpty()) return
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 1f
+        val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
         val cosA = kotlin.math.cos(rotationRad)
         val sinA = kotlin.math.sin(rotationRad)
         val current = _livePageContent.value
         val updated = current.strokes.map { stroke ->
             if (stroke.id !in selectedIds) stroke
             else stroke.copy(
+                baseSize = (stroke.baseSize * safeScale).coerceIn(0.5f, 120f),
                 points = stroke.points.map { p ->
-                    val rx = (p.x - pivotX) * scaleFactor
-                    val ry = (p.y - pivotY) * scaleFactor
-                    val nx = rx * cosA - ry * sinA + pivotX + dxNorm
+                    val rx = (p.x - pivotX) * safeAspect * safeScale
+                    val ry = (p.y - pivotY) * safeScale
+                    val nx = (rx * cosA - ry * sinA) / safeAspect + pivotX + dxNorm
                     val ny = rx * sinA + ry * cosA + pivotY + dyNorm
                     p.copy(x = nx, y = ny)
                 }
@@ -990,6 +994,8 @@ class InkPaperViewModel internal constructor(
 
     fun updateCollagePhoto(updated: CollagePhotoItem) {
         val current = _livePageContent.value
+        val existing = current.photos.firstOrNull { it.id == updated.id } ?: return
+        if (existing == updated) return
         commitContentMutation(
             current.copy(photos = current.photos.map { if (it.id == updated.id) updated else it })
         )

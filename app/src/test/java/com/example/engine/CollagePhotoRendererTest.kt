@@ -523,4 +523,43 @@ class CollagePhotoRendererTest {
             exported.recycle()
         }
     }
+
+    @Test
+    fun computeScreenBounds_enclosesRotatedFrameAccuratelyFor0_45_90_180Degrees() {
+        val baseItem = CollagePhotoItem(
+            id = "ph_aabb",
+            filePath = "mem://aabb",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.4f,
+            aspectRatio = 2.0f,
+            rotationDeg = 0f,
+            cropShape = "RECT"
+        )
+        val w = 1000f
+        val h = 2000f
+
+        val t0 = CollagePhotoRenderer.computeScreenTransform(baseItem, w, h, 1f, 0f, 0f)
+        val b0 = CollagePhotoRenderer.computeScreenBounds(t0)
+        assertEquals(t0.leftPx, b0.leftPx, 0.01f)
+        assertEquals(t0.topPx, b0.topPx, 0.01f)
+        assertEquals(t0.leftPx + t0.widthPx, b0.rightPx, 0.01f)
+        assertEquals(t0.topPx + t0.heightPx, b0.bottomPx, 0.01f)
+
+        // 90 degrees swaps width and height of AABB
+        val b90 = CollagePhotoRenderer.computeScreenBounds(baseItem.copy(rotationDeg = 90f), w, h, 1f, 0f, 0f)
+        assertEquals(t0.heightPx, b90.widthPx, 0.05f)
+        assertEquals(t0.widthPx, b90.heightPx, 0.05f)
+
+        // 180 degrees keeps same width and height
+        val b180 = CollagePhotoRenderer.computeScreenBounds(baseItem.copy(rotationDeg = 180f), w, h, 1f, 0f, 0f)
+        assertEquals(t0.widthPx, b180.widthPx, 0.05f)
+        assertEquals(t0.heightPx, b180.heightPx, 0.05f)
+
+        // 45 degrees expands both width and height to (w + h) / sqrt(2)
+        val b45 = CollagePhotoRenderer.computeScreenBounds(baseItem.copy(rotationDeg = 45f), w, h, 1f, 0f, 0f)
+        val expected45 = ((t0.widthPx + t0.heightPx) / kotlin.math.sqrt(2.0)).toFloat()
+        assertEquals(expected45, b45.widthPx, 0.1f)
+        assertEquals(expected45, b45.heightPx, 0.1f)
+    }
 }
