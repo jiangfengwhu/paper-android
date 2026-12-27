@@ -96,6 +96,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -106,6 +108,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -1704,6 +1707,20 @@ fun PagesHudOverlay(
                             onClick = { showExportSheet = true }
                         )
 
+                        if (allJournals.size > 1) {
+                            WhiteActionCircleButton(
+                                icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                                contentDescription = "移至其他画册",
+                                testTag = "pages_move_to_journal_button",
+                                enabled = hasFocusedPage,
+                                onClick = {
+                                    if (focusedPage != null) {
+                                        movingPages = listOf(focusedPage)
+                                    }
+                                }
+                            )
+                        }
+
                         WhiteActionCircleButton(
                             icon = Icons.Outlined.ContentCopy,
                             contentDescription = "复制当前画页",
@@ -1816,6 +1833,21 @@ fun PagesHudOverlay(
         val currentTemplate = PaperTemplate.entries.firstOrNull { it.name == editing.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
         var applyWholeJournal by remember(editing.id) { mutableStateOf(false) }
+        val currentTintArgb = content?.pageBackgroundArgb
+        val isCustomTintSelected = currentTintArgb != null &&
+            PageTintCatalog.swatches.none { it.first == currentTintArgb }
+        var showCustomTintEditor by remember(editing.id) { mutableStateOf(false) }
+        var customHue by remember(editing.id) { mutableFloatStateOf(36f) }
+        var customSat by remember(editing.id) { mutableFloatStateOf(0.45f) }
+        var customLight by remember(editing.id) { mutableFloatStateOf(0.88f) }
+        LaunchedEffect(editing.id, currentTintArgb) {
+            val seed = currentTintArgb ?: PaperRenderer.getPaperBaseColor(currentTemplate).toLong().and(0xFFFFFFFFL)
+            val hsl = PaperRenderer.argbToHsl(seed)
+            customHue = hsl[0]
+            customSat = hsl[1].coerceIn(0.18f, 0.90f)
+            customLight = hsl[2].coerceIn(0.12f, 0.98f)
+        }
+        val previewCustomArgb = PaperRenderer.hslToOpaqueArgb(customHue, customSat, customLight)
 
         ScrollableHudBottomSheet(
             onDismissRequest = { styleEditingPageId = null },
@@ -1833,7 +1865,8 @@ fun PagesHudOverlay(
                 PageTintCatalog.swatches.forEach { (tintArgb, label) ->
                     val parsedContent = content
                     val selected = parsedContent != null && parsedContent.pageBackgroundArgb == tintArgb
-                    val previewColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(currentTemplate))
+                    val previewColorInt = tintArgb?.toInt() ?: PaperRenderer.getPaperBaseColor(currentTemplate)
+                    val previewColor = Color(previewColorInt)
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
@@ -1856,13 +1889,158 @@ fun PagesHudOverlay(
                                 Icon(
                                     Icons.Rounded.Check,
                                     contentDescription = label,
-                                    tint = if (tintArgb in listOf(0xFFC9262FL, 0xFF28A994L, 0xFFA282D8L, 0xFF4783C9L)) Color.White else InkCharcoal,
+                                    tint = if (PaperRenderer.isDarkColor(previewColorInt)) Color.White else InkCharcoal,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(label, style = MaterialTheme.typography.labelSmall, color = InkMuted)
+                    }
+                }
+
+                // Custom arbitrary ARGB paper color swatch entry
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    val customColorInt = (currentTintArgb ?: previewCustomArgb).toInt()
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isCustomTintSelected || showCustomTintEditor) {
+                                    Color(previewCustomArgb)
+                                } else {
+                                    Color.White
+                                }
+                            )
+                            .border(
+                                width = if (isCustomTintSelected || showCustomTintEditor) 2.5.dp else 1.2.dp,
+                                color = if (isCustomTintSelected || showCustomTintEditor) TerracottaPrimary else StudioTrayBorder,
+                                shape = CircleShape
+                            )
+                            .clickable { showCustomTintEditor = !showCustomTintEditor }
+                            .testTag("paper_style_custom_tint_toggle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isCustomTintSelected && !showCustomTintEditor) Icons.Rounded.Check else Icons.Outlined.Palette,
+                            contentDescription = "自定义底色",
+                            tint = if ((isCustomTintSelected || showCustomTintEditor) && PaperRenderer.isDarkColor(customColorInt)) {
+                                Color.White
+                            } else {
+                                InkCharcoal
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text("自定义底色", style = MaterialTheme.typography.labelSmall, color = InkMuted)
+                }
+            }
+
+            AnimatedVisibility(visible = showCustomTintEditor) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, StudioTrayBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(previewCustomArgb))
+                                        .border(1.dp, StudioTrayBorder, CircleShape)
+                                )
+                                Text(
+                                    text = "自定义纸色 #${(previewCustomArgb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = InkCharcoal
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    onSetPageTint(editing.id, previewCustomArgb)
+                                    styleEditingPageId = null
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("paper_style_apply_custom_tint_button")
+                            ) {
+                                Text("应用底色")
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("色相", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                            Slider(
+                                value = customHue,
+                                onValueChange = { customHue = it },
+                                valueRange = 0f..360f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(previewCustomArgb),
+                                    activeTrackColor = TerracottaPrimary
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("paper_style_custom_hue_slider")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("饱和度", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                            Slider(
+                                value = customSat,
+                                onValueChange = { customSat = it },
+                                valueRange = 0f..1f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(previewCustomArgb),
+                                    activeTrackColor = TerracottaPrimary
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("paper_style_custom_sat_slider")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("亮度", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                            Slider(
+                                value = customLight,
+                                onValueChange = { customLight = it },
+                                valueRange = 0.12f..0.98f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(previewCustomArgb),
+                                    activeTrackColor = TerracottaPrimary
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("paper_style_custom_light_slider")
+                            )
+                        }
                     }
                 }
             }

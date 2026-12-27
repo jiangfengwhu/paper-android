@@ -1120,18 +1120,46 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun movePageToJournal(page: PageEntity, targetJournal: JournalEntity) {
+    fun movePageToJournal(pageId: String, targetJournalId: String) {
+        if (pageId.isBlank() || targetJournalId.isBlank()) return
         viewModelScope.launch {
-            repository.movePageToJournal(page, targetJournal.id)
-            showSnackbar("已移动至《${targetJournal.title}》")
+            flushPendingPageSaveAndAwait()
+            val moved = repository.movePageToJournal(pageId, targetJournalId)
+            if (!moved) return@launch
+            if (_activePageId.value == pageId) {
+                _activeJournalId.value = targetJournalId
+                if (_tier.value is AppTier.Canvas) {
+                    _tier.value = AppTier.Canvas(targetJournalId, pageId)
+                }
+            }
+            val targetTitle = activeJournals.value.firstOrNull { it.id == targetJournalId }?.title
+                ?: repository.getJournalOnce(targetJournalId)?.title
+                ?: "目标画册"
+            showSnackbar("已移动至《$targetTitle》")
         }
+    }
+
+    fun movePageToJournal(page: PageEntity, targetJournal: JournalEntity) {
+        movePageToJournal(page.id, targetJournal.id)
     }
 
     fun movePagesToJournal(pages: List<PageEntity>, targetJournal: JournalEntity) {
         if (pages.isEmpty()) return
         viewModelScope.launch {
-            repository.movePagesToJournal(pages, targetJournal.id)
-            showSnackbar("已将 ${pages.size} 张画页移动至《${targetJournal.title}》")
+            flushPendingPageSaveAndAwait()
+            val movedResult = repository.movePagesToJournalInternal(pages, targetJournal.id) ?: return@launch
+            val activeId = _activePageId.value
+            if (activeId != null && activeId in movedResult.movedPageIds) {
+                _activeJournalId.value = targetJournal.id
+                if (_tier.value is AppTier.Canvas) {
+                    _tier.value = AppTier.Canvas(targetJournal.id, activeId)
+                }
+            }
+            val count = movedResult.movedPageIds.size
+            showSnackbar(
+                if (count == 1) "已移动至《${targetJournal.title}》"
+                else "已将 $count 张画页移动至《${targetJournal.title}》"
+            )
         }
     }
 

@@ -65,6 +65,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -260,6 +262,14 @@ fun PhysicalToolTray(
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }
     var showPaletteGroups by remember { mutableStateOf(false) }
     var showTintSubRow by remember { mutableStateOf(false) }
+    var showCustomTintSliders by remember { mutableStateOf(false) }
+    val initialHsl = remember(pageBackgroundArgb) {
+        val seed = pageBackgroundArgb ?: PaperRenderer.getPaperBaseColor(currentTemplate).toLong().and(0xFFFFFFFFL)
+        PaperRenderer.argbToHsl(seed)
+    }
+    var customTintHue by remember { mutableFloatStateOf(initialHsl[0]) }
+    var customTintSat by remember { mutableFloatStateOf(initialHsl[1].coerceIn(0.28f, 0.82f)) }
+    var customTintLight by remember { mutableFloatStateOf(initialHsl[2].coerceIn(0.18f, 0.94f)) }
     var showClearCanvasConfirmDialog by remember { mutableStateOf(false) }
     var editingCustomSwatch by remember { mutableStateOf<EditingCustomSwatch?>(null) }
     var whisperLabel by remember { mutableStateOf<String?>(null) }
@@ -1090,51 +1100,250 @@ fun PhysicalToolTray(
                         )
                         // Optional Rainbow Page Tint & Cold-Press Grain Sub-Row toggled by Blue `+` Card
                         AnimatedVisibility(visible = showTintSubRow) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            val isCustomNonPresetTint = pageBackgroundArgb != null &&
+                                PageTintCatalog.swatches.none { it.first == pageBackgroundArgb }
+                            val previewCustomArgb = PaperRenderer.hslToOpaqueArgb(
+                                customTintHue,
+                                customTintSat,
+                                customTintLight
+                            )
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                // Grain pill toggle
-                                Box(
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(if (grainEnabled) TemplateActiveGreen.copy(alpha = 0.22f) else Color(0xFF3A3A40))
-                                        .border(
-                                            1.dp,
-                                            if (grainEnabled) TemplateActiveGreen else Color.White.copy(alpha = 0.16f),
-                                            RoundedCornerShape(14.dp)
-                                        )
-                                        .clickable { onToggleGrain(!grainEnabled) }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Text(
-                                        text = if (grainEnabled) "纸纹肌理 · 开" else "纸纹肌理 · 关",
-                                        fontSize = 11.sp,
-                                        color = Color.White
-                                    )
-                                }
-
-                                PageTintCatalog.swatches.forEach { (tintArgb, label) ->
-                                    val selected = pageBackgroundArgb == tintArgb
-                                    val dotColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(currentTemplate))
+                                    // Grain pill toggle
                                     Box(
                                         modifier = Modifier
-                                            .minimumInteractiveComponentSize()
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (grainEnabled) TemplateActiveGreen.copy(alpha = 0.22f) else Color(0xFF3A3A40))
                                             .border(
-                                                width = if (selected) 2.5.dp else 1.dp,
-                                                color = if (selected) TemplateActiveGreen else Color.White.copy(alpha = 0.35f),
-                                                shape = CircleShape
+                                                1.dp,
+                                                if (grainEnabled) TemplateActiveGreen else Color.White.copy(alpha = 0.16f),
+                                                RoundedCornerShape(14.dp)
                                             )
-                                            .clickable { onSetPageTint(tintArgb) }
-                                            .semantics { contentDescription = label }
-                                    )
+                                            .clickable { onToggleGrain(!grainEnabled) }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (grainEnabled) "纸纹肌理 · 开" else "纸纹肌理 · 关",
+                                            fontSize = 11.sp,
+                                            color = Color.White
+                                        )
+                                    }
+
+                                    // One-tap: use active brush color as custom page background tint
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Color(0xFF3A3A40))
+                                            .border(
+                                                1.dp,
+                                                if (pageBackgroundArgb == toolState.activeColorArgb) TemplateActiveGreen else Color.White.copy(alpha = 0.16f),
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .clickable { onSetPageTint(toolState.activeColorArgb) }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            .testTag("template_tint_use_brush"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(activeColor)
+                                                .border(0.8.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                                        )
+                                        Text(
+                                            text = "用画笔色",
+                                            fontSize = 11.sp,
+                                            color = Color.White
+                                        )
+                                    }
+
+                                    // Custom arbitrary ARGB page tint toggle pill
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (showCustomTintSliders || isCustomNonPresetTint) {
+                                                    TemplateActiveGreen.copy(alpha = 0.22f)
+                                                } else {
+                                                    Color(0xFF3A3A40)
+                                                }
+                                            )
+                                            .border(
+                                                1.dp,
+                                                if (showCustomTintSliders || isCustomNonPresetTint) TemplateActiveGreen else Color.White.copy(alpha = 0.16f),
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .clickable {
+                                                if (!showCustomTintSliders) {
+                                                    val seed = pageBackgroundArgb ?: toolState.activeColorArgb
+                                                    val hsl = PaperRenderer.argbToHsl(seed)
+                                                    customTintHue = hsl[0]
+                                                    customTintSat = hsl[1].coerceIn(0.25f, 0.85f)
+                                                    customTintLight = hsl[2].coerceIn(0.14f, 0.96f)
+                                                }
+                                                showCustomTintSliders = !showCustomTintSliders
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            .testTag("template_custom_tint_toggle"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (isCustomNonPresetTint) {
+                                                        Color(pageBackgroundArgb)
+                                                    } else {
+                                                        Color(previewCustomArgb)
+                                                    }
+                                                )
+                                                .border(0.8.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                                        )
+                                        Text(
+                                            text = "自定义底色",
+                                            fontSize = 11.sp,
+                                            color = Color.White
+                                        )
+                                    }
+
+                                    PageTintCatalog.swatches.forEach { (tintArgb, label) ->
+                                        val selected = pageBackgroundArgb == tintArgb
+                                        val dotColor = tintArgb?.let { Color(it) } ?: Color(PaperRenderer.getPaperBaseColor(currentTemplate))
+                                        Box(
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(dotColor)
+                                                .border(
+                                                    width = if (selected) 2.5.dp else 1.dp,
+                                                    color = if (selected) TemplateActiveGreen else Color.White.copy(alpha = 0.35f),
+                                                    shape = CircleShape
+                                                )
+                                                .clickable { onSetPageTint(tintArgb) }
+                                                .semantics { contentDescription = label }
+                                        )
+                                    }
+                                }
+
+                                AnimatedVisibility(visible = showCustomTintSliders) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFF2D2D34))
+                                            .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(20.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(previewCustomArgb))
+                                                        .border(1.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                                                )
+                                                Text(
+                                                    text = "任意纸色 #${(previewCustomArgb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')}",
+                                                    fontSize = 11.sp,
+                                                    color = Color.White.copy(alpha = 0.88f)
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(TemplateActiveGreen)
+                                                    .clickable { onSetPageTint(previewCustomArgb) }
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    .testTag("template_custom_tint_apply")
+                                            ) {
+                                                Text(
+                                                    text = "应用底色",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text("色相", fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f))
+                                            Slider(
+                                                value = customTintHue,
+                                                onValueChange = { customTintHue = it },
+                                                onValueChangeFinished = {
+                                                    onSetPageTint(
+                                                        PaperRenderer.hslToOpaqueArgb(
+                                                            customTintHue,
+                                                            customTintSat,
+                                                            customTintLight
+                                                        )
+                                                    )
+                                                },
+                                                valueRange = 0f..360f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = Color(previewCustomArgb),
+                                                    activeTrackColor = Color(previewCustomArgb),
+                                                    inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(28.dp)
+                                                    .testTag("template_custom_tint_hue_slider")
+                                            )
+                                            Text("亮度", fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f))
+                                            Slider(
+                                                value = customTintLight,
+                                                onValueChange = { customTintLight = it },
+                                                onValueChangeFinished = {
+                                                    onSetPageTint(
+                                                        PaperRenderer.hslToOpaqueArgb(
+                                                            customTintHue,
+                                                            customTintSat,
+                                                            customTintLight
+                                                        )
+                                                    )
+                                                },
+                                                valueRange = 0.12f..0.98f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = Color.White,
+                                                    activeTrackColor = Color.White.copy(alpha = 0.85f),
+                                                    inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(28.dp)
+                                                    .testTag("template_custom_tint_lightness_slider")
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1949,6 +2158,36 @@ private fun MiniTemplatePatternCanvas(
                             style = Stroke(width = 1.1f)
                         )
                     }
+                }
+            }
+            PaperTemplate.ISOMETRIC -> {
+                val step = 12f
+                val dx = step * 0.866f
+                val diagY = w * 0.577f
+                var x = dx
+                while (x < w) {
+                    drawLine(ink, Offset(x, 0f), Offset(x, h), strokeWidth = 0.7f)
+                    x += dx
+                }
+                var y = -diagY
+                while (y < h + diagY) {
+                    drawLine(ink, Offset(0f, y), Offset(w, y + diagY), strokeWidth = 0.7f)
+                    drawLine(ink, Offset(0f, y + diagY), Offset(w, y), strokeWidth = 0.7f)
+                    y += step
+                }
+            }
+            PaperTemplate.PLANNER -> {
+                val pad = 6f
+                val headerY = h * 0.22f
+                val splitX = w * 0.38f
+                drawLine(Color(0x66C85D3E), Offset(pad, headerY), Offset(w - pad, headerY), strokeWidth = 1.2f)
+                drawLine(ink, Offset(splitX, headerY + 3f), Offset(splitX, h - 12f), strokeWidth = 0.9f)
+                var ly = headerY + 8f
+                while (ly < h - 12f) {
+                    drawRect(ink, topLeft = Offset(pad, ly - 3f), size = Size(3.5f, 3.5f), style = Stroke(0.7f))
+                    drawLine(ink, Offset(pad + 6f, ly), Offset(splitX - 3f, ly), strokeWidth = 0.7f)
+                    drawLine(ink, Offset(splitX + 3f, ly), Offset(w - pad, ly), strokeWidth = 0.7f)
+                    ly += 7f
                 }
             }
         }
