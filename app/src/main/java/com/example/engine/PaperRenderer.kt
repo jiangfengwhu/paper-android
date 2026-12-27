@@ -102,27 +102,10 @@ object PaperRenderer {
             canvas.drawRect(0f, 0f, width, height, grainPaint)
         }
 
-        if (isSpreadGutter) {
-            val gutterWidth = width * 0.042f
-            val centerX = width * 0.5f
-            val gutterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = android.graphics.LinearGradient(
-                    centerX - gutterWidth, 0f,
-                    centerX + gutterWidth, 0f,
-                    intArrayOf(
-                        Color.TRANSPARENT,
-                        Color.argb(24, 32, 26, 20),
-                        Color.argb(56, 20, 16, 12),
-                        Color.argb(18, 255, 255, 255),
-                        Color.argb(20, 32, 26, 20),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 0.36f, 0.49f, 0.53f, 0.68f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-            }
-            canvas.drawRect(centerX - gutterWidth, 0f, centerX + gutterWidth, height, gutterPaint)
-        }
+        // Note: `isSpreadGutter` is retained for signature compatibility; 2D edit-mode paper stays
+        // completely crease-free (3D book mode renders its own dynamic valley crease outside edit transitions).
+        @Suppress("UNUSED_EXPRESSION")
+        isSpreadGutter
     }
 
     private fun drawDotGrid(canvas: Canvas, width: Float, height: Float, darkBg: Boolean) {

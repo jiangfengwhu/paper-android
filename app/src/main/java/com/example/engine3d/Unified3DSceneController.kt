@@ -2140,13 +2140,25 @@ class Unified3DSceneController(
                             val fm = computeFanSpreadMetrics()
                             val worldVelX = (velXPxPerSec / viewportW.coerceAtLeast(1)) * visW
                             val rawPageVel = -worldVelX / (fm.spreadW * 0.85f).coerceAtLeast(0.5f)
-                            val pageVel = if (abs(rawPageVel) > 0.08f) rawPageVel else smoothedDragOmega
+                            val pageVel = (if (abs(rawPageVel) > 0.08f) rawPageVel else smoothedDragOmega)
+                                .coerceIn(-14f, 14f)
                             val targetIdx = computeFanInertiaTargetPage(
                                 currentPos = cur,
                                 pageVel = pageVel,
                                 pageCount = pages.size
                             )
-                            launchAccordionFlipTo(targetIdx.toFloat(), initialSpeed = pageVel)
+                            val signedDist = targetIdx.toFloat() - cur
+                            val visualVel = fanPageSpring.velocity
+                            val releaseSpeed = if (abs(visualVel) > 0.05f && visualVel * signedDist > 0f) {
+                                val minBound = min(abs(visualVel) * 0.65f, abs(visualVel) * 1.35f)
+                                val maxBound = max(abs(visualVel) * 0.65f, abs(visualVel) * 1.35f)
+                                val blended = visualVel * 0.65f + pageVel * 0.35f
+                                val sign = if (signedDist >= 0f) 1f else -1f
+                                sign * abs(blended).coerceIn(minBound, maxBound)
+                            } else {
+                                pageVel
+                            }
+                            launchAccordionFlipTo(targetIdx.toFloat(), initialSpeed = releaseSpeed)
                         }
                     }
                 }
@@ -2345,16 +2357,16 @@ class Unified3DSceneController(
             val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
             val pos = fanDragTargetPage
             when {
-                pos < -0.005f -> {
+                pos < -0.015f -> {
                     boundaryAction = FanBoundaryAction.CLOSE_TO_SHELF
                     val rawRatio = (-pos / FAN_BOUNDARY_TRIGGER_THRESHOLD).coerceIn(0f, 1f)
-                    boundaryProgress = (rawRatio * 50f).roundToInt() / 50f
+                    boundaryProgress = (rawRatio * 20f).roundToInt() / 20f
                     boundaryReached = -pos >= FAN_BOUNDARY_TRIGGER_THRESHOLD
                 }
-                pos > maxPage + 0.005f -> {
+                pos > maxPage + 0.015f -> {
                     boundaryAction = FanBoundaryAction.CREATE_NEW_PAGE
                     val rawRatio = ((pos - maxPage) / FAN_BOUNDARY_TRIGGER_THRESHOLD).coerceIn(0f, 1f)
-                    boundaryProgress = (rawRatio * 50f).roundToInt() / 50f
+                    boundaryProgress = (rawRatio * 20f).roundToInt() / 20f
                     boundaryReached = (pos - maxPage) >= FAN_BOUNDARY_TRIGGER_THRESHOLD
                 }
             }
