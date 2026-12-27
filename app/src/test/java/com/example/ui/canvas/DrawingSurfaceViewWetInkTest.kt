@@ -195,13 +195,16 @@ class DrawingSurfaceViewWetInkTest {
         // Check that pixels far above/below the snapped horizontal line are transparent (no ghosting)
         assertEquals(0, Color.alpha(wetBmp.getPixel(300, 360)))
 
-        // Move > 10px away from last point to unsnap back to freehand stroke
-        val unsnapMove = obtainTouch(downTime, downTime + 900L, MotionEvent.ACTION_MOVE, 560f, 380f)
-        view.onTouchEvent(unsnapMove)
-        unsnapMove.recycle()
+        // Dragging after snap stays in SmartShape adjust mode and redraws the adjusted line without ghosting
+        val adjustMove = obtainTouch(downTime, downTime + 900L, MotionEvent.ACTION_MOVE, 560f, 380f)
+        view.onTouchEvent(adjustMove)
+        adjustMove.recycle()
 
-        assertNull("Expected smart shape to unsnap on movement > 10px", recognizedLabel)
-        assertTrue("Freehand wet ink should be redrawn after unsnap", countNonTransparentPixels(wetBmp) > 0)
+        assertEquals("直线", recognizedLabel)
+        assertTrue("SmartShape should remain active in adjust mode while dragging", view.isSmartShapeAppliedForTest())
+        assertTrue("Adjusted smart shape wet ink should be redrawn", countNonTransparentPixels(wetBmp) > 0)
+        // Old horizontal line region at (540, 300) should be cleared cleanly when endpoint moved to (560, 380)
+        assertEquals(0, Color.alpha(wetBmp.getPixel(540, 300)))
 
         // Cancel clears wet ink cleanly
         val cancel = obtainTouch(downTime, downTime + 920L, MotionEvent.ACTION_CANCEL, 560f, 380f)
