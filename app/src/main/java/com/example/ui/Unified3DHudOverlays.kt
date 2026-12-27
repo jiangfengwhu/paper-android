@@ -7,6 +7,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -109,6 +110,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -200,7 +202,7 @@ fun SpaceHudOverlay(
     val chromeAlpha by animateFloatAsState(
         targetValue = rawChromeAlpha,
         animationSpec = spring(
-            dampingRatio = 0.86f,
+            dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "spaceChromeSpring"
@@ -320,6 +322,7 @@ fun SpaceHudOverlay(
                             fontWeight = FontWeight.Medium,
                             fontSize = 13.sp,
                             color = Color.White.copy(alpha = 0.88f),
+                            style = TextStyle(fontFeatureSettings = "tnum"),
                             maxLines = 1
                         )
                     }
@@ -365,16 +368,19 @@ fun SpaceHudOverlay(
             // Portrait: Clean centered Journal Title + subtle ✓ N 页 subtitle right below top bar
             if (!isCompactLandscape && focusedJournal != null) {
                 AnimatedContent(
-                    targetState = focusedJournal.id to focusedPageCount,
-                    transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(120)) },
+                    targetState = Triple(focusedJournal.id, focusedJournal.title, focusedPageCount),
+                    transitionSpec = {
+                        (fadeIn(tween(170)) togetherWith fadeOut(tween(120)))
+                            .using(SizeTransform(clip = false))
+                    },
                     label = "space3dTitle"
-                ) {
+                ) { (_, targetTitle, targetPageCount) ->
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(top = 2.dp, bottom = 2.dp, start = 24.dp, end = 24.dp)
                     ) {
                         Text(
-                            text = focusedJournal.title,
+                            text = targetTitle,
                             fontFamily = PlusJakartaSansFont,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 20.sp,
@@ -395,11 +401,12 @@ fun SpaceHudOverlay(
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "$focusedPageCount 页",
+                                text = "$targetPageCount 页",
                                 fontFamily = PlusJakartaSansFont,
                                 fontWeight = FontWeight.Medium,
                                 fontSize = 13.sp,
-                                color = Color.White.copy(alpha = 0.84f)
+                                color = Color.White.copy(alpha = 0.84f),
+                                style = TextStyle(fontFeatureSettings = "tnum")
                             )
                         }
                     }
@@ -902,7 +909,7 @@ fun PagesHudOverlay(
     val chromeAlpha by animateFloatAsState(
         targetValue = rawChromeAlpha,
         animationSpec = spring(
-            dampingRatio = 0.86f,
+            dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "pagesChromeSpring"
@@ -1022,6 +1029,7 @@ fun PagesHudOverlay(
                             fontWeight = FontWeight.Medium,
                             fontSize = 13.sp,
                             color = Color.White.copy(alpha = 0.88f),
+                            style = TextStyle(fontFeatureSettings = "tnum"),
                             maxLines = 1
                         )
                     }
@@ -1077,7 +1085,8 @@ fun PagesHudOverlay(
                             fontFamily = PlusJakartaSansFont,
                             fontWeight = FontWeight.Medium,
                             fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.84f)
+                            color = Color.White.copy(alpha = 0.84f),
+                            style = TextStyle(fontFeatureSettings = "tnum")
                         )
                     }
                 }

@@ -926,4 +926,96 @@ class LodTextureManagerTest {
             Paper3DTextureView.isShelfBookHorizontallyVisible(distantRightSlot, visW, isOpeningBook = true)
         )
     }
+
+    @Test
+    fun `page flip preserves cached L1 texture without L0 downgrade and configures trilinear mipmap with anisotropy`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var renderCalls = 0
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, w, h ->
+                renderCalls++
+                Bitmap.createBitmap(w.coerceAtMost(64), h.coerceAtMost(48), Bitmap.Config.ARGB_8888)
+            }
+        )
+        manager.initSystemTextures()
+
+        // 1. L0 and L1 4:3 page dimensions must share the exact same aspect ratio (zero UV/text shift)
+        val (l1W, l1H) = manager.computeL1Dimensions(matchViewportAspect = false)
+        val l0Aspect = LodTextureManager.DEFAULT_L0_WIDTH.toFloat() / LodTextureManager.DEFAULT_L0_HEIGHT.toFloat()
+        val l1Aspect = l1W.toFloat() / l1H.toFloat()
+        assertEquals("L0 and L1 page texture aspect ratios must match strictly", l1Aspect, l0Aspect, 1e-5f)
+        assertEquals("Page texture aspect ratio must be 4:3", 4f / 3f, l1Aspect, 1e-5f)
+
+        // 2. Texture upload filter spec must enable trilinear mipmapping and anisotropic filtering cap >= 4x
+        val filterSpec = manager.textureFilterSpec
+        assertEquals(android.opengl.GLES30.GL_LINEAR_MIPMAP_LINEAR, filterSpec.minFilter)
+        assertEquals(android.opengl.GLES30.GL_LINEAR, filterSpec.magFilter)
+        assertTrue("Mipmaps must be generated for 3D tilted page text stability", filterSpec.generateMipmap)
+        assertTrue("Anisotropic filtering cap must be >= 4x", filterSpec.maxAnisotropyCap >= 4f)
+
+        // 3. Warm L1 textures for spreads 0..3 (active ± 2 window)
+        val pages = (0 until 4).map { idx -> samplePage("p-flip-$idx", updatedAt = 10L) }
+        for (page in pages) {
+            manager.getPageTexture(page, requestHighRes = true, preferCachedHighRes = true)
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+        repeat(8) { manager.processPendingUploadsOnGlThread(maxPerFrame = 4) }
+
+        val l1TexIds = pages.map { page ->
+            val tex = manager.getPageTexture(page, requestHighRes = true, preferCachedHighRes = true)
+            assertNotEquals("Page ${page.id} must have a cached L1 texture", manager.whiteFallbackTex, tex)
+            tex
+        }
+        val rendersAfterWarmup = renderCalls
+        val uploadsAfterWarmup = fakeGl.uploadedIds.size
+
+        // 4. Simulate fast flip frames (isFastFlippingFan == true -> requestHighRes = false, preferCachedHighRes = true):
+        //    cached L1 pages must NOT downgrade to blurry L0 and must NOT trigger any renders or uploads
+        repeat(10) {
+            for (idx in pages.indices) {
+                val texDuringFlip = manager.getPageTexture(
+                    pages[idx],
+                    requestHighRes = false,
+                    preferCachedHighRes = true
+                )
+                assertEquals(
+                    "Fast flip must keep cached L1 texture for ${pages[idx].id} without downgrading to L0",
+                    l1TexIds[idx],
+                    texDuringFlip
+                )
+            }
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        }
+        assertEquals("Fast flip over cached L1 pages must trigger 0 extra renders", rendersAfterWarmup, renderCalls)
+        assertEquals("Fast flip over cached L1 pages must trigger 0 extra GL uploads", uploadsAfterWarmup, fakeGl.uploadedIds.size)
+
+        // 5. Simulate 10 settled frames after flip finishes (requestHighRes = true, preferCachedHighRes = true):
+        //    must continue returning the exact same L1 handle with 0 re-uploads (zero post-settle pop)
+        repeat(10) {
+            for (idx in pages.indices) {
+                val texSettled = manager.getPageTexture(
+                    pages[idx],
+                    requestHighRes = true,
+                    preferCachedHighRes = true
+                )
+                assertEquals(
+                    "Settled frame must keep exact same L1 handle for ${pages[idx].id}",
+                    l1TexIds[idx],
+                    texSettled
+                )
+            }
+            dispatcher.scheduler.advanceUntilIdle()
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        }
+        assertEquals("Settled frames must trigger 0 extra renders", rendersAfterWarmup, renderCalls)
+        assertEquals("Settled frames must trigger 0 extra GL uploads", uploadsAfterWarmup, fakeGl.uploadedIds.size)
+    }
 }

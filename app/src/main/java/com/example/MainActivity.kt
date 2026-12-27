@@ -159,7 +159,9 @@ private fun InkPaperAppRoot(
         controller = Unified3DSceneController(
             onHudSnapshotChanged = { snap ->
                 mainHandler.post {
-                    hudSnap = snap
+                    if (hudSnap != snap) {
+                        hudSnap = snap
+                    }
                     val nextJournalId = controller.activeJournalId ?: snap.focusedJournalId
                     if (nextJournalId != lastReportedShelfJournalId) {
                         lastReportedShelfJournalId = nextJournalId

@@ -24,12 +24,37 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 
+internal data class TextureFilterSpec(
+    val minFilter: Int,
+    val magFilter: Int,
+    val generateMipmap: Boolean,
+    val maxAnisotropyCap: Float
+)
+
 internal interface GlTextureOps {
+    val filterSpec: TextureFilterSpec
+        get() = DEFAULT_TEXTURE_FILTER_SPEC
+
     fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int
     fun deleteTextures(textureIds: IntArray)
+
+    companion object {
+        const val GL_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
+        const val GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF
+        const val MAX_ANISOTROPY_CAP = 4f
+
+        val DEFAULT_TEXTURE_FILTER_SPEC = TextureFilterSpec(
+            minFilter = GLES30.GL_LINEAR_MIPMAP_LINEAR,
+            magFilter = GLES30.GL_LINEAR,
+            generateMipmap = true,
+            maxAnisotropyCap = MAX_ANISOTROPY_CAP
+        )
+    }
 }
 
 internal object AndroidGlTextureOps : GlTextureOps {
+    override val filterSpec: TextureFilterSpec = GlTextureOps.DEFAULT_TEXTURE_FILTER_SPEC
+
     override fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int {
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
@@ -39,15 +64,31 @@ internal object AndroidGlTextureOps : GlTextureOps {
             return 0
         }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, filterSpec.minFilter)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, filterSpec.magFilter)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        applyAnisotropicFilteringIfSupported(filterSpec.maxAnisotropyCap)
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
-        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        if (filterSpec.generateMipmap) {
+            GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         if (recycle && !bitmap.isRecycled) bitmap.recycle()
         return texId
+    }
+
+    private fun applyAnisotropicFilteringIfSupported(maxCap: Float) {
+        if (maxCap <= 1f) return
+        val extensions = runCatching { GLES30.glGetString(GLES30.GL_EXTENSIONS) }.getOrNull() ?: return
+        if (!extensions.contains("GL_EXT_texture_filter_anisotropic")) return
+        val maxAnisoBuf = FloatArray(1)
+        GLES30.glGetFloatv(GlTextureOps.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, maxAnisoBuf, 0)
+        val hwMax = maxAnisoBuf[0]
+        if (hwMax.isFinite() && hwMax > 1f) {
+            val target = hwMax.coerceAtMost(maxCap)
+            GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GlTextureOps.GL_TEXTURE_MAX_ANISOTROPY_EXT, target)
+        }
     }
 
     override fun deleteTextures(textureIds: IntArray) {
@@ -190,6 +231,9 @@ class LodTextureManager internal constructor(
 
     internal val isScopeActive: Boolean
         get() = synchronized(scopeLock) { isAttached && scope.isActive }
+
+    internal val textureFilterSpec: TextureFilterSpec
+        get() = glOps.filterSpec
 
     /**
      * Dynamically aligns the L1 LRU pool capacity with the active 3D grid working set plus [headroom],
@@ -449,13 +493,21 @@ class LodTextureManager internal constructor(
     /**
      * Returns best available GPU texture for a 3D book page (defaults to strict 4:3 geometry aspect
      * so Fan Spread & Grid cards render with 0% stretch across portrait, landscape, and tablet).
+     * When [preferCachedHighRes] is true and [requestHighRes] is false, an already-resident fresh L1
+     * texture is retained instead of downgrading to L0 (eliminates L1 -> L0 -> L1 flicker during fast flips).
      */
     fun getPageTexture(
         page: PageEntity,
         requestHighRes: Boolean,
-        matchViewportAspect: Boolean = false
+        matchViewportAspect: Boolean = false,
+        preferCachedHighRes: Boolean = false
     ): Int =
-        getPageTextureWithAspect(page, requestHighRes, matchViewportAspect = matchViewportAspect).texId
+        getPageTextureWithAspect(
+            page = page,
+            requestHighRes = requestHighRes,
+            matchViewportAspect = matchViewportAspect,
+            preferCachedHighRes = preferCachedHighRes
+        ).texId
 
     /**
      * Returns best available GPU texture along with the rasterized texture's true width/height aspect ratio.
@@ -465,7 +517,8 @@ class LodTextureManager internal constructor(
     fun getPageTextureWithAspect(
         page: PageEntity,
         requestHighRes: Boolean,
-        matchViewportAspect: Boolean = false
+        matchViewportAspect: Boolean = false,
+        preferCachedHighRes: Boolean = false
     ): ResolvedPageTexture {
         val (l1W, l1H) = computeL1Dimensions(matchViewportAspect)
         val aspectBucket = l1AspectBucket(matchViewportAspect)
@@ -475,6 +528,13 @@ class LodTextureManager internal constructor(
         val l0Key = buildL0PageKey(page.id)
         val l0Sig = buildPageSignature(page)
         val gen = invalidationGenerations[page.id] ?: 0L
+
+        if (!requestHighRes && preferCachedHighRes && !matchViewportAspect) {
+            val cachedL1 = l1Textures[l1Key]
+            if (cachedL1 != null && cachedL1.signature == l1Sig && cachedL1.invalidationGeneration == gen) {
+                return ResolvedPageTexture(cachedL1.texId, l1Aspect)
+            }
+        }
 
         if (requestHighRes) {
             latestRequestedSignatures[l1Key] = l1Sig
