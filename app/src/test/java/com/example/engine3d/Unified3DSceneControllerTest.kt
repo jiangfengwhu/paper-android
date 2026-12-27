@@ -1845,4 +1845,162 @@ class Unified3DSceneControllerTest {
             assertEquals(1f, settledUv[3], 1e-5f)
         }
     }
+
+    @Test
+    fun `fan flip tail frames converge smoothly without last-frame snap jump and hold bit-identical settled pose`() {
+        val controller = createController()
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 10),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 10)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.scrollToFanPage(2)
+        settlePhysics(controller)
+
+        // 1. Single-page flick from page 2 -> page 3
+        controller.onDragStart(780f, 960f)
+        controller.onDragMove(640f, 960f, -140f, 0f)
+        controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        controller.onDragEnd(velXPxPerSec = -1100f, velYPxPerSec = 0f)
+
+        val flickHistory = mutableListOf<Float>()
+        repeat(90) {
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            flickHistory.add(snap.fanPage)
+        }
+        assertEquals("Flick must settle accurately on page 3", 3f, flickHistory.last(), 1e-4f)
+
+        // Find first frame that settles to target and verify the final 5 converging frames decay without any snap jump
+        val settleIdx = flickHistory.indexOfFirst { abs(it - 3f) <= 1e-4f }
+        assertTrue("Flick must converge within 90 frames (settleIdx=$settleIdx)", settleIdx in 5..80)
+        val lastStepDelta = abs(flickHistory[settleIdx] - flickHistory[settleIdx - 1])
+        val prevStepDelta = abs(flickHistory[settleIdx - 1] - flickHistory[settleIdx - 2])
+        assertTrue(
+            "Final converging step ($lastStepDelta) must not jump larger than preceding step ($prevStepDelta)",
+            lastStepDelta <= prevStepDelta + 1e-3f
+        )
+        assertTrue(
+            "Final converging step ($lastStepDelta) must stay small and smooth",
+            lastStepDelta < 0.03f
+        )
+
+        // Verify 30 consecutive post-settle frames have bit-identical fanPage and panel coordinates (zero oscillation)
+        val settledLayout = controller.computeSteppedFanLayout(controller.fanPageSpring.value)
+        val settledActive = settledLayout.spreads[3]
+        repeat(30) { frame ->
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertEquals("Post-settle frame $frame fanPage must stay bit-identical", 3f, snap.fanPage, 0f)
+            val layout = controller.computeSteppedFanLayout(snap.fanPage)
+            val active = layout.spreads[3]
+            assertEquals("Post-settle frame $frame left tipX must stay bit-identical", settledActive.leftPanel.tipX, active.leftPanel.tipX, 0f)
+            assertEquals("Post-settle frame $frame right tipX must stay bit-identical", settledActive.rightPanel.tipX, active.rightPanel.tipX, 0f)
+            assertEquals("Post-settle frame $frame left elev must stay bit-identical", settledActive.leftPanel.elevationDeg, active.leftPanel.elevationDeg, 0f)
+            assertEquals("Post-settle frame $frame right elev must stay bit-identical", settledActive.rightPanel.elevationDeg, active.rightPanel.elevationDeg, 0f)
+        }
+
+        // 2. Programmatic scrollToFanPage(5) also converges smoothly with zero post-settle drift
+        controller.scrollToFanPage(5)
+        val progHistory = mutableListOf<Float>()
+        repeat(90) {
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            progHistory.add(snap.fanPage)
+        }
+        assertEquals("Programmatic scroll must settle accurately on page 5", 5f, progHistory.last(), 1e-4f)
+        val progSettleIdx = progHistory.indexOfFirst { abs(it - 5f) <= 1e-4f }
+        assertTrue("Programmatic scroll must converge within 90 frames", progSettleIdx in 5..80)
+        val progLastDelta = abs(progHistory[progSettleIdx] - progHistory[progSettleIdx - 1])
+        assertTrue("Programmatic scroll final step ($progLastDelta) must stay smooth", progLastDelta < 0.03f)
+        repeat(30) { frame ->
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertEquals("Post-programmatic-settle frame $frame must stay bit-identical", 5f, snap.fanPage, 0f)
+        }
+    }
+
+    @Test
+    fun `settling handoff from fractional turn to integer spread has zero panel displacement and continuous gutter AO`() {
+        val controller = createController()
+        val pageCount = 8
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", pageCount),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to pageCount)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        fun assertPanelClose(
+            label: String,
+            a: Unified3DSceneController.AccordionPanelPose,
+            b: Unified3DSceneController.AccordionPanelPose
+        ) {
+            assertEquals("$label hingeX discontinuity", a.hingeX, b.hingeX, 1e-3f)
+            assertEquals("$label hingeZ discontinuity", a.hingeZ, b.hingeZ, 1e-3f)
+            assertEquals("$label tipX discontinuity", a.tipX, b.tipX, 1e-3f)
+            assertEquals("$label tipZ discontinuity", a.tipZ, b.tipZ, 1e-3f)
+            assertEquals("$label elevationDeg discontinuity", a.elevationDeg, b.elevationDeg, 0.05f)
+        }
+
+        for ((vpLabel, vw, vh) in listOf(Triple("Portrait", 1080, 1920), Triple("Landscape", 2400, 1080))) {
+            controller.setViewport(vw, vh)
+
+            // 1. Mid-journal handoff: frac = 0.0001f -> 0.0f on spread 3
+            val midBefore = controller.computeSteppedFanLayout(3.0001f)
+            val midSettled = controller.computeSteppedFanLayout(3.0f)
+            for (i in 0 until pageCount) {
+                if (midSettled.spreads[i].leftPanel.visible) {
+                    assertPanelClose("$vpLabel mid spread[$i].left", midSettled.spreads[i].leftPanel, midBefore.spreads[i].leftPanel)
+                }
+                if (midSettled.spreads[i].rightPanel.visible) {
+                    assertPanelClose("$vpLabel mid spread[$i].right", midSettled.spreads[i].rightPanel, midBefore.spreads[i].rightPanel)
+                }
+            }
+
+            // 2. Last-page handoff (baseIdx != nextIdx -> baseIdx == nextIdx, hasTurnPair: true -> false)
+            val lastIdx = pageCount - 1
+            val lastBefore = controller.computeSteppedFanLayout(lastIdx.toFloat() - 0.0001f)
+            val lastSettled = controller.computeSteppedFanLayout(lastIdx.toFloat())
+            for (i in 0 until pageCount) {
+                if (lastSettled.spreads[i].leftPanel.visible) {
+                    assertPanelClose("$vpLabel last spread[$i].left", lastSettled.spreads[i].leftPanel, lastBefore.spreads[i].leftPanel)
+                }
+                if (lastSettled.spreads[i].rightPanel.visible) {
+                    assertPanelClose("$vpLabel last spread[$i].right", lastSettled.spreads[i].rightPanel, lastBefore.spreads[i].rightPanel)
+                }
+            }
+        }
+
+        // 3. Gutter AO continuity across isTurningPanel: true -> false handoff at resting V-angle
+        val restElev = Unified3DSceneController.FAN_ACTIVE_HALF_V_DEG
+        val aoTurningAtRest = Paper3DTextureView.computeAccordionPanelGutterAo(
+            elevationDeg = restElev,
+            stackDepth = 0f,
+            isTurningPanel = true
+        )
+        val aoSettledAtRest = Paper3DTextureView.computeAccordionPanelGutterAo(
+            elevationDeg = restElev,
+            stackDepth = 0f,
+            isTurningPanel = false
+        )
+        assertEquals(
+            "Gutter AO must be strictly continuous across turning -> settled handoff at rest angle",
+            aoSettledAtRest,
+            aoTurningAtRest,
+            1e-4f
+        )
+        // Turning panel raised to 60° should still get deeper crease AO than resting 8.4°
+        val aoTurningRaised = Paper3DTextureView.computeAccordionPanelGutterAo(
+            elevationDeg = 60f,
+            stackDepth = 0f,
+            isTurningPanel = true
+        )
+        assertTrue(
+            "Raised turning panel AO ($aoTurningRaised) must exceed resting AO ($aoTurningAtRest)",
+            aoTurningRaised > aoTurningAtRest + 0.05f
+        )
+    }
 }

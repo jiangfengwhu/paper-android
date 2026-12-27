@@ -27,6 +27,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -545,8 +546,10 @@ class Paper3DTextureView(
                 lodTextures.getPageTexture(page, requestHighRes = true, matchViewportAspect = false)
             }
         } else if (snap.openP > 0.95f && snap.gridFan < 0.05f && !snap.isDraggingFan && !snap.isFastFlippingFan && controller.pages.isNotEmpty()) {
-            val focusIdx = snap.fanPage.toInt().coerceIn(0, controller.pages.lastIndex)
-            lodTextures.prewarmViewportPageTexture(controller.pages[focusIdx])
+            val focusIdx = snap.fanPage.roundToInt().coerceIn(0, controller.pages.lastIndex)
+            if (abs(snap.fanPage - focusIdx) < 0.02f) {
+                lodTextures.prewarmViewportPageTexture(controller.pages[focusIdx])
+            }
         }
 
         GLES30.glClearColor(0.23f, 0.26f, 0.36f, 1f)
@@ -1532,8 +1535,12 @@ class Paper3DTextureView(
             if (finalA <= 0.01f) return
 
             val page = pages.getOrNull(panel.spreadIndex) ?: return
-            val highRes = !snap.isFastFlippingFan && (s < 1.8f || panel.isTurningPanel)
-            val pageTex = lodTextures.getPageTexture(page, requestHighRes = highRes)
+            val highRes = !snap.isFastFlippingFan && (s < 2.5f || panel.isTurningPanel)
+            val pageTex = lodTextures.getPageTexture(
+                page = page,
+                requestHighRes = highRes,
+                preferCachedHighRes = true
+            )
             val mesh = if (panel.isRightPanel) rightThickCard else leftThickCard
             val uvRect = if (panel.isRightPanel) RIGHT_HALF_UV else LEFT_HALF_UV
             val leftRoundMode = if (panel.isRightPanel) 0.0f else 2.0f
@@ -1545,15 +1552,13 @@ class Paper3DTextureView(
             } else {
                 Math3D.smoothStep(0.35f, 1.0f, s) * 0.80f
             }
-            // Subtle, airy valley crease AO along each spread's moving spine, deepening gently during a fold
-            // (strictly 0f during 2D Canvas entry/exit zoom or CANVAS_HANDOFF so no crease appears in edit transitions)
-            val elevRad = Math.toRadians(panel.elevationDeg.coerceIn(0f, 90f).toDouble())
-            val foldBoost = sin(elevRad).toFloat().coerceIn(0f, 1f)
-            val rawGutterAo = if (panel.isTurningPanel) {
-                0.18f + 0.14f * foldBoost
-            } else {
-                Math3D.lerp(0.18f, 0.08f, (s / 2.0f).coerceIn(0f, 1f))
-            }
+            // Subtle, airy valley crease AO along each spread's moving spine, deepening smoothly during a fold
+            // with strictly C0/C1 continuity across the turning-panel handoff (zero settling brightness flash)
+            val rawGutterAo = computeAccordionPanelGutterAo(
+                elevationDeg = panel.elevationDeg,
+                stackDepth = s,
+                isTurningPanel = panel.isTurningPanel
+            )
             val gutterAo = computeCanvasTransitionGutterStrength(snap.mode, zoomP, rawGutterAo)
 
             Matrix.setIdentityM(modelMatrix, 0)
@@ -2097,6 +2102,26 @@ class Paper3DTextureView(
         ): Float {
             if (mode == SceneMode.CANVAS_HANDOFF || zoomP > 0.001f) return 0f
             return baseGutter.coerceAtLeast(0f)
+        }
+
+        /**
+         * Computes continuous valley-crease AO for an accordion panel so that `foldBoost` smoothly vanishes
+         * at `elevationDeg == FAN_ACTIVE_HALF_V_DEG` (zero step-function shading pop when `isTurningPanel`
+         * transitions to false on the settling frame).
+         */
+        internal fun computeAccordionPanelGutterAo(
+            elevationDeg: Float,
+            stackDepth: Float,
+            isTurningPanel: Boolean
+        ): Float {
+            val baseAo = Math3D.lerp(0.18f, 0.08f, (stackDepth / 2.0f).coerceIn(0f, 1f))
+            if (!isTurningPanel) return baseAo
+            val foldBoost = Math3D.smoothStep(
+                Unified3DSceneController.FAN_ACTIVE_HALF_V_DEG,
+                48f,
+                elevationDeg.coerceIn(0f, 90f)
+            )
+            return baseAo + 0.14f * foldBoost
         }
     }
 }
