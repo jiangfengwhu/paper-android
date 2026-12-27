@@ -232,8 +232,8 @@ object CoverBitmapFactory {
             }
             builtIn!!.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
             builtIn.type == CoverArtType.VIDEO_2024_MEADOW -> draw2024Meadow(context, canvas, panelW, h)
-            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h)
-            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h, journal.title)
+            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h, journal.title)
             builtIn.type == CoverArtType.VIDEO_2021_MINIMAL -> draw2021Minimal(context, canvas, panelW, h)
             builtIn.type == CoverArtType.DRAWABLE && builtIn.drawableRes != null -> {
                 val resBmp = runCatching { BitmapFactory.decodeResource(context.resources, builtIn.drawableRes) }.getOrNull()
@@ -241,10 +241,10 @@ object CoverBitmapFactory {
                     drawCenterCropBitmap(canvas, resBmp, panelW, h)
                     resBmp.recycle()
                 } else {
-                    drawProceduralCloth(canvas, builtIn, panelW, h)
+                    drawProceduralCloth(canvas, builtIn, panelW, h, journal.title)
                 }
             }
-            else -> drawProceduralCloth(canvas, builtIn, panelW, h)
+            else -> drawProceduralCloth(canvas, builtIn, panelW, h, journal.title)
         }
 
         // Crisp debossed hinge groove right beside the cloth spine (iOS Paper hardbound signature)
@@ -698,12 +698,20 @@ object CoverBitmapFactory {
     /**
      * Screenshot 3 Right-1 Cover: Minimal Sunny Mustard Yellow Cloth Hardcover.
      */
-    private fun draw2023Diary(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+    private fun draw2023Diary(
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        title: String
+    ) {
+        val primary = Color.parseColor("#F5BF2B")
+        val secondary = Color.parseColor("#EBAD1D")
         val bg = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, w, h,
-                Color.parseColor("#F5BF2B"),
-                Color.parseColor("#EBAD1D"),
+                primary,
+                secondary,
                 Shader.TileMode.CLAMP
             )
         }
@@ -715,17 +723,26 @@ object CoverBitmapFactory {
             canvas.drawLine(0f, y, w, y, weave)
             y += 9f
         }
+        drawClothCoverTitle(canvas, title, w, h, primary, secondary)
     }
 
     /**
      * Screenshot 3 Right-2 Cover: Rich Vermilion Terracotta Cloth Hardcover.
      */
-    private fun draw2022Tiger(@Suppress("UNUSED_PARAMETER") context: Context, canvas: Canvas, w: Float, h: Float) {
+    private fun draw2022Tiger(
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        title: String
+    ) {
+        val primary = Color.parseColor("#DF4A2B")
+        val secondary = Color.parseColor("#D13F23")
         val bg = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, w, h,
-                Color.parseColor("#DF4A2B"),
-                Color.parseColor("#D13F23"),
+                primary,
+                secondary,
                 Shader.TileMode.CLAMP
             )
         }
@@ -736,6 +753,7 @@ object CoverBitmapFactory {
             canvas.drawLine(0f, y, w, y, weave)
             y += 9f
         }
+        drawClothCoverTitle(canvas, title, w, h, primary, secondary)
     }
 
     /**
@@ -802,12 +820,20 @@ object CoverBitmapFactory {
         canvas.drawCircle(w * 0.51f, h * 0.50f, w * 0.095f, p)
     }
 
-    private fun drawProceduralCloth(canvas: Canvas, builtIn: BuiltInCover, w: Float, h: Float) {
+    private fun drawProceduralCloth(
+        canvas: Canvas,
+        builtIn: BuiltInCover,
+        w: Float,
+        h: Float,
+        title: String
+    ) {
+        val primary = builtIn.primaryColor.toArgb()
+        val secondary = builtIn.secondaryColor.toArgb()
         val bg = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, w, h,
-                builtIn.primaryColor.toArgb(),
-                builtIn.secondaryColor.toArgb(),
+                primary,
+                secondary,
                 Shader.TileMode.CLAMP
             )
         }
@@ -818,5 +844,157 @@ object CoverBitmapFactory {
             canvas.drawLine(0f, y, w, y, linePaint)
             y += 10f
         }
+        drawClothCoverTitle(canvas, title, w, h, primary, secondary)
     }
+
+    internal fun computeRelativeLuminance(colorInt: Int): Float {
+        val r = Color.red(colorInt) / 255f
+        val g = Color.green(colorInt) / 255f
+        val b = Color.blue(colorInt) / 255f
+        return 0.2126f * r + 0.7152f * g + 0.0722f * b
+    }
+
+    internal fun shouldUseDarkTitleInk(primaryColor: Int, secondaryColor: Int): Boolean {
+        val avgR = (Color.red(primaryColor) + Color.red(secondaryColor)) / 2
+        val avgG = (Color.green(primaryColor) + Color.green(secondaryColor)) / 2
+        val avgB = (Color.blue(primaryColor) + Color.blue(secondaryColor)) / 2
+        return computeRelativeLuminance(Color.rgb(avgR, avgG, avgB)) >= 0.59f
+    }
+
+    internal fun layoutClothTitleLines(
+        title: String,
+        maxWidthPx: Float,
+        measureText: (String) -> Float,
+        maxLines: Int = 2
+    ): List<String> {
+        val normalized = title.trim().replace(Regex("\\s+"), " ")
+        if (normalized.isEmpty() || maxWidthPx <= 0f || maxLines <= 0) return emptyList()
+        if (measureText(normalized) <= maxWidthPx) return listOf(normalized)
+
+        val lines = ArrayList<String>(maxLines)
+        var remaining = normalized
+        val ellipsis = "…"
+
+        while (remaining.isNotEmpty() && lines.size < maxLines) {
+            val isLastLine = lines.size == maxLines - 1
+            if (measureText(remaining) <= maxWidthPx) {
+                lines.add(remaining)
+                break
+            }
+
+            if (isLastLine) {
+                var end = remaining.length
+                while (end > 0) {
+                    val candidate = remaining.substring(0, end).trimEnd() + ellipsis
+                    if (measureText(candidate) <= maxWidthPx) {
+                        lines.add(candidate)
+                        break
+                    }
+                    end--
+                }
+                if (lines.size < maxLines) {
+                    lines.add(ellipsis)
+                }
+                break
+            }
+
+            var fitEnd = 1
+            for (i in 1..remaining.length) {
+                if (measureText(remaining.substring(0, i)) <= maxWidthPx) {
+                    fitEnd = i
+                } else {
+                    break
+                }
+            }
+
+            var breakIndex = fitEnd
+            if (fitEnd < remaining.length && !remaining[fitEnd].isWhitespace()) {
+                val lastSpace = remaining.lastIndexOf(' ', startIndex = fitEnd - 1)
+                if (lastSpace > 0) {
+                    breakIndex = lastSpace
+                }
+            }
+
+            val line = remaining.substring(0, breakIndex).trimEnd()
+            if (line.isNotEmpty()) {
+                lines.add(line)
+            } else {
+                lines.add(remaining.substring(0, fitEnd))
+                breakIndex = fitEnd
+            }
+            remaining = remaining.substring(breakIndex).trimStart()
+        }
+
+        return lines
+    }
+
+    private fun drawClothCoverTitle(
+        canvas: Canvas,
+        title: String,
+        w: Float,
+        h: Float,
+        primaryColor: Int,
+        secondaryColor: Int
+    ) {
+        val leftMargin = w * CLOTH_TITLE_LEFT_MARGIN_RATIO
+        val rightMargin = w * CLOTH_TITLE_RIGHT_MARGIN_RATIO
+        val maxTextW = (w - leftMargin - rightMargin).coerceAtLeast(1f)
+        val textSizePx = (w * 0.082f).coerceIn(16f, 44f)
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = textSizePx
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            letterSpacing = 0.03f
+        }
+
+        val lines = layoutClothTitleLines(
+            title = title,
+            maxWidthPx = maxTextW,
+            measureText = paint::measureText,
+            maxLines = 2
+        )
+        if (lines.isEmpty()) return
+
+        val useDarkInk = shouldUseDarkTitleInk(primaryColor, secondaryColor)
+        val textColor = if (useDarkInk) {
+            Color.argb(226, 36, 30, 24)
+        } else {
+            Color.argb(238, 250, 246, 238)
+        }
+        val debossShadowColor = if (useDarkInk) {
+            Color.argb(64, 255, 255, 255)
+        } else {
+            Color.argb(88, 16, 12, 10)
+        }
+        val accentRuleColor = if (useDarkInk) {
+            Color.argb(72, 36, 30, 24)
+        } else {
+            Color.argb(88, 250, 246, 238)
+        }
+
+        val lineHeight = textSizePx * 1.32f
+        val startBaselineY = h * 0.34f
+        val debossOffsetY = (h * 0.0024f).coerceIn(1.0f, 2.2f)
+
+        // Subtle blind-debossed accent hairline above title block
+        val ruleY = startBaselineY - textSizePx * 1.20f
+        val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentRuleColor
+            strokeWidth = (w * 0.0045f).coerceIn(1.2f, 2.4f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        canvas.drawLine(leftMargin, ruleY, leftMargin + (w * 0.14f).coerceAtMost(maxTextW), ruleY, rulePaint)
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val baselineY = startBaselineY + i * lineHeight
+            paint.color = debossShadowColor
+            canvas.drawText(line, leftMargin, baselineY + debossOffsetY, paint)
+            paint.color = textColor
+            canvas.drawText(line, leftMargin, baselineY, paint)
+        }
+    }
+
+    internal const val CLOTH_TITLE_LEFT_MARGIN_RATIO = 0.12f
+    internal const val CLOTH_TITLE_RIGHT_MARGIN_RATIO = 0.10f
 }
