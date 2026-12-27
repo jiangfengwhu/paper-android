@@ -109,6 +109,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -409,8 +410,7 @@ fun CanvasScreen(
 
     var showExportSheet by remember { mutableStateOf(false) }
     var showPhotoSourceDialog by remember { mutableStateOf(false) }
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var isPhotoEditMode by remember { mutableStateOf(false) }
@@ -564,19 +564,19 @@ fun CanvasScreen(
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        val file = pendingCameraFile
-        val uri = pendingCameraUri
-        pendingCameraFile = null
-        pendingCameraUri = null
-        if (success && uri != null && file != null && file.exists() && file.length() > 0L) {
+        val path = pendingCameraFilePath
+        pendingCameraFilePath = null
+        val restored = if (success) restorePendingCameraCapture(context, path) else null
+        if (restored != null) {
+            val (capturedFile, captureUri) = restored
             if (onAddCameraPhoto != null) {
-                onAddCameraPhoto(uri) { deleteCameraTempFileQuietly(file) }
+                onAddCameraPhoto(captureUri) { deleteCameraTempFileQuietly(capturedFile) }
             } else {
-                onAddCollagePhoto(uri)
-                deleteCameraTempFileQuietly(file)
+                // Do not synchronously delete here: onAddCollagePhoto may import asynchronously.
+                onAddCollagePhoto(captureUri)
             }
         } else {
-            deleteCameraTempFileQuietly(file)
+            deleteCameraTempFileQuietly(path?.let { File(it) })
             notifyUser("已取消拍照")
         }
     }
@@ -607,13 +607,11 @@ fun CanvasScreen(
             notifyUser("无法初始化相机文件访问权限")
             return
         }
-        pendingCameraFile = createdFile
-        pendingCameraUri = captureUri
+        pendingCameraFilePath = createdFile.absolutePath
         runCatching {
             cameraCaptureLauncher.launch(captureUri)
         }.onFailure { error ->
-            pendingCameraFile = null
-            pendingCameraUri = null
+            pendingCameraFilePath = null
             deleteCameraTempFileQuietly(createdFile)
             val message = when (error) {
                 is ActivityNotFoundException -> "当前设备无可用相机应用"
@@ -2318,6 +2316,14 @@ internal fun createCameraCaptureUri(context: Context, tempFile: File): Uri {
     )
 }
 
+internal fun restorePendingCameraCapture(context: Context, filePath: String?): Pair<File, Uri>? {
+    if (filePath.isNullOrBlank()) return null
+    val file = File(filePath)
+    if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+    val uri = runCatching { createCameraCaptureUri(context, file) }.getOrNull() ?: return null
+    return file to uri
+}
+
 internal fun deleteCameraTempFileQuietly(file: File?) {
     if (file == null) return
     runCatching {
@@ -2922,6 +2928,39 @@ private fun FloatingTextNoteItem(
     }
 }
 
+internal data class InlineNoteEditorAnchor(
+    val xPx: Int,
+    val yPx: Int
+)
+
+internal fun computeInlineNoteEditorAnchor(
+    anchorNormX: Float,
+    anchorNormY: Float,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    availableWidthPx: Float,
+    availableHeightPx: Float,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float,
+    minXPx: Float,
+    minYPx: Float,
+    minEditorWidthReservePx: Float,
+    toolbarReservePx: Float,
+    minEditorHeightReservePx: Float
+): InlineNoteEditorAnchor {
+    val canvasWidthPx = if (containerWidthPx > 0f) containerWidthPx else availableWidthPx
+    val canvasHeightPx = if (containerHeightPx > 0f) containerHeightPx else availableHeightPx
+    val rawXPx = anchorNormX * canvasWidthPx * viewScale + viewOffsetX
+    val rawYPx = anchorNormY * canvasHeightPx * viewScale + viewOffsetY
+    val maxX = (availableWidthPx - minEditorWidthReservePx).coerceAtLeast(minXPx)
+    val maxY = (availableHeightPx - toolbarReservePx - minEditorHeightReservePx).coerceAtLeast(minYPx)
+    return InlineNoteEditorAnchor(
+        xPx = rawXPx.coerceIn(minXPx, maxX).roundToInt(),
+        yPx = rawYPx.coerceIn(minYPx, maxY).roundToInt()
+    )
+}
+
 @Composable
 internal fun InlineCanvasTextNoteEditor(
     initial: CanvasTextNote?,
@@ -3026,16 +3065,26 @@ internal fun InlineCanvasTextNoteEditor(
         val availableHeightPx = with(density) { maxHeight.toPx() }.let { if (it > 0f) it else containerHeightPx }
         val toolbarReserveDp = if (activeTraySection != InlineNoteTraySection.NONE) 116.dp else 64.dp
         val toolbarReservePx = with(density) { toolbarReserveDp.toPx() }
-        val rawXPx = anchorNormX * availableWidthPx * viewScale + viewOffsetX
-        val rawYPx = anchorNormY * availableHeightPx * viewScale + viewOffsetY
         val minX = with(density) { 16.dp.toPx() }
         val minY = with(density) { if (maxHeight < 480.dp) 12.dp.toPx() else 76.dp.toPx() }
-        val maxX = (availableWidthPx - with(density) { 160.dp.toPx() }).coerceAtLeast(minX)
-        val maxY = (availableHeightPx - toolbarReservePx - with(density) { 64.dp.toPx() })
-            .coerceAtMost(availableHeightPx * 0.56f)
-            .coerceAtLeast(minY)
-        val clampedXPx = rawXPx.coerceIn(minX, maxX).roundToInt()
-        val clampedYPx = rawYPx.coerceIn(minY, maxY).roundToInt()
+        val anchor = computeInlineNoteEditorAnchor(
+            anchorNormX = anchorNormX,
+            anchorNormY = anchorNormY,
+            containerWidthPx = containerWidthPx,
+            containerHeightPx = containerHeightPx,
+            availableWidthPx = availableWidthPx,
+            availableHeightPx = availableHeightPx,
+            viewScale = viewScale,
+            viewOffsetX = viewOffsetX,
+            viewOffsetY = viewOffsetY,
+            minXPx = minX,
+            minYPx = minY,
+            minEditorWidthReservePx = with(density) { 160.dp.toPx() },
+            toolbarReservePx = toolbarReservePx,
+            minEditorHeightReservePx = with(density) { 64.dp.toPx() }
+        )
+        val clampedXPx = anchor.xPx
+        val clampedYPx = anchor.yPx
         val maxEditorWidthDp = with(density) {
             ((availableWidthPx - clampedXPx - minX).coerceAtLeast(180f * density.density)).toDp()
         }
