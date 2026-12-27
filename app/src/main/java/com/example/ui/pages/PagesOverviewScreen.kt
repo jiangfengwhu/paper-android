@@ -1136,7 +1136,8 @@ internal fun PageActionDropdown(
     onDuplicate: () -> Unit,
     onMoveOrder: (Int) -> Unit,
     onRequestCrossJournalMove: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onSetAsJournalCover: (() -> Unit)? = null
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         DropdownMenuItem(
@@ -1147,6 +1148,17 @@ internal fun PageActionDropdown(
                 onEditPaper()
             }
         )
+        if (onSetAsJournalCover != null) {
+            DropdownMenuItem(
+                text = { Text("设为笔记本封面") },
+                leadingIcon = { Icon(Icons.Outlined.Image, null) },
+                onClick = {
+                    onDismiss()
+                    onSetAsJournalCover()
+                },
+                modifier = Modifier.testTag("page_menu_set_as_cover")
+            )
+        }
         DropdownMenuItem(
             text = { Text("复制此页") },
             leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },

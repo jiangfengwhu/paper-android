@@ -1,11 +1,13 @@
 package com.example.data.local
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.room.withTransaction
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.engine.ExportEngine
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -655,6 +657,57 @@ class InkPaperRepository(
                 }
                 dest.absolutePath to aspect
             }.getOrNull()
+        }
+
+    /**
+     * Rasterizes a hand-drawn page offscreen and saves it into app-private `covers` storage
+     * so it can be used directly as a CUSTOM_PHOTO journal cover (backup-compatible).
+     */
+    suspend fun renderPageAsCoverFile(
+        page: PageEntity,
+        width: Int = 512,
+        height: Int = 700
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = File(context.filesDir, "covers").apply { mkdirs() }
+            val dest = File(dir, "page_cover_${UUID.randomUUID()}.jpg")
+            val content = parsePageContent(page.contentJson)
+            val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
+                ?: PaperTemplate.PURE_WHITE
+            val bmp = ExportEngine.renderPageToBitmap(
+                context = context,
+                content = content,
+                template = template,
+                grainEnabled = page.paperGrainEnabled,
+                transparentBackground = false,
+                width = width,
+                height = height
+            )
+            try {
+                FileOutputStream(dest).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                }
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            dest
+        }.getOrNull()
+    }
+
+    /**
+     * Rasterizes [page] into the app-private `covers` folder and updates [journal] to use it
+     * as a `CUSTOM_PHOTO` cover. Returns the saved file path on success.
+     */
+    suspend fun setPageAsJournalCover(journal: JournalEntity, page: PageEntity): String? =
+        withContext(Dispatchers.IO) {
+            val file = renderPageAsCoverFile(page) ?: return@withContext null
+            updateJournalMeta(
+                journal = journal,
+                newTitle = journal.title,
+                newCoverType = "CUSTOM_PHOTO",
+                newCoverValue = file.absolutePath
+            )
+            file.absolutePath
         }
 
     /**

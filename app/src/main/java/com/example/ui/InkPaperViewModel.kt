@@ -241,6 +241,14 @@ class InkPaperViewModel internal constructor(
     internal var lastLocationSaver: suspend (String, String) -> Unit = { journalId, pageId ->
         preferencesRepository.saveLastLocation(journalId, pageId)
     }
+    internal var lastLocationReader: suspend () -> Pair<String, String> = {
+        preferencesRepository.getLastLocation()
+    }
+    internal var journalLastPageSaver: suspend (String, Int) -> Unit = { journalId, pageIndex ->
+        preferencesRepository.saveJournalLastPageIndex(journalId, pageIndex)
+    }
+    internal var enableColdStartRestore: Boolean = autoSeed
+    private var coldStartRestoreAttempted: Boolean = false
 
     private val _undoStack = MutableStateFlow<List<PageContent>>(emptyList())
     private val _redoStack = MutableStateFlow<List<PageContent>>(emptyList())
@@ -336,7 +344,42 @@ class InkPaperViewModel internal constructor(
         if (autoSeed) {
             viewModelScope.launch {
                 repository.ensureSeededAndPurgeTrash()
+                if (enableColdStartRestore) {
+                    attemptColdStartRestoreIfNeeded()
+                }
             }
+        }
+    }
+
+    /**
+     * One-shot cold-start position restoration: reads persisted (lastOpenedJournalId, lastOpenedPageId),
+     * verifies the journal is not soft-deleted and the page still exists, and opens the Canvas directly.
+     * Falls back silently to AppTier.Space if missing/trashed or if the user already navigated away.
+     */
+    internal suspend fun attemptColdStartRestoreIfNeeded(): Boolean {
+        if (coldStartRestoreAttempted) return false
+        coldStartRestoreAttempted = true
+        if (_tier.value !is AppTier.Space) return false
+
+        val (journalId, pageId) = runCatching { lastLocationReader() }.getOrNull() ?: return false
+        if (journalId.isBlank() || pageId.isBlank()) return false
+
+        val journal = runCatching { repository.getJournalOnce(journalId) }.getOrNull() ?: return false
+        if (journal.deletedAt != null) return false
+
+        val page = runCatching { repository.getPageOnce(pageId) }.getOrNull() ?: return false
+        if (page.journalId != journalId) return false
+        if (_tier.value !is AppTier.Space) return false
+
+        openPageCanvas(journalId, pageId)
+        return true
+    }
+
+    fun rememberJournalLastPage(journalId: String, pageIndex: Int) {
+        if (journalId.isBlank()) return
+        val safeIdx = pageIndex.coerceAtLeast(0)
+        viewModelScope.launch {
+            runCatching { journalLastPageSaver(journalId, safeIdx) }
         }
     }
 
@@ -459,10 +502,11 @@ class InkPaperViewModel internal constructor(
         journal: JournalEntity,
         newTitle: String,
         newCoverType: String,
-        newCoverValue: String
+        newCoverValue: String,
+        newTemplate: PaperTemplate? = null
     ) {
         viewModelScope.launch {
-            repository.updateJournalMeta(journal, newTitle, newCoverType, newCoverValue)
+            repository.updateJournalMeta(journal, newTitle, newCoverType, newCoverValue, newTemplate)
             showSnackbar("已更新《$newTitle》")
         }
     }
@@ -520,6 +564,40 @@ class InkPaperViewModel internal constructor(
                 onImported(res.first)
             } else {
                 showSnackbar("封面图片导入失败")
+            }
+        }
+    }
+
+    fun loadPagesForJournalOnce(journalId: String, onLoaded: (List<PageEntity>) -> Unit) {
+        viewModelScope.launch {
+            val pages = repository.getPagesOnce(journalId)
+            onLoaded(pages)
+        }
+    }
+
+    fun renderPageAsCover(page: PageEntity, onRendered: (String) -> Unit) {
+        viewModelScope.launch {
+            val file = repository.renderPageAsCoverFile(page)
+            if (file != null) {
+                onRendered(file.absolutePath)
+            } else {
+                showSnackbar("画页封面生成失败")
+            }
+        }
+    }
+
+    fun setPageAsJournalCover(
+        journal: JournalEntity,
+        page: PageEntity,
+        onCompleted: ((String) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val savedPath = repository.setPageAsJournalCover(journal, page)
+            if (savedPath != null) {
+                onCompleted?.invoke(savedPath)
+                showSnackbar("已设为笔记本封面")
+            } else {
+                showSnackbar("设置笔记本封面失败")
             }
         }
     }
@@ -614,9 +692,13 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun duplicatePage(page: PageEntity) {
+    fun duplicatePage(
+        page: PageEntity,
+        onCreated: ((PageEntity) -> Unit)? = null
+    ) {
         viewModelScope.launch {
-            repository.duplicatePage(page)
+            val created = repository.duplicatePage(page)
+            onCreated?.invoke(created)
             showSnackbar("已复制画页")
         }
     }

@@ -57,7 +57,8 @@ data class StudioSettings(
     val webDavPass: String = "",
     val lastWebDavSyncAt: Long = 0L,
     val lastOpenedJournalId: String = "",
-    val lastOpenedPageId: String = ""
+    val lastOpenedPageId: String = "",
+    val journalLastPageIndices: Map<String, Int> = emptyMap()
 )
 
 class PreferencesRepository(
@@ -85,6 +86,7 @@ class PreferencesRepository(
         val LAST_WEBDAV_SYNC_URL = stringPreferencesKey("last_webdav_sync_url")
         val LAST_JOURNAL_ID = stringPreferencesKey("last_journal_id")
         val LAST_PAGE_ID = stringPreferencesKey("last_page_id")
+        val JOURNAL_LAST_PAGES = stringPreferencesKey("journal_last_pages_v1")
         val INITIAL_SEED_COMPLETED = booleanPreferencesKey("initial_seed_completed_v1")
         val SHOWCASE_SEEDED = booleanPreferencesKey("showcase_journal_seeded_v1")
     }
@@ -160,7 +162,8 @@ class PreferencesRepository(
             webDavPass = credentialStore.readPassword(),
             lastWebDavSyncAt = prefs[Keys.LAST_WEBDAV_SYNC_AT] ?: 0L,
             lastOpenedJournalId = prefs[Keys.LAST_JOURNAL_ID] ?: "",
-            lastOpenedPageId = prefs[Keys.LAST_PAGE_ID] ?: ""
+            lastOpenedPageId = prefs[Keys.LAST_PAGE_ID] ?: "",
+            journalLastPageIndices = decodeJournalLastPages(prefs[Keys.JOURNAL_LAST_PAGES])
         )
     }
 
@@ -367,10 +370,61 @@ class PreferencesRepository(
         }
     }
 
+    private fun decodeJournalLastPages(raw: String?): Map<String, Int> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val result = LinkedHashMap<String, Int>()
+        raw.split(";").forEach { entry ->
+            val sep = entry.indexOf('=')
+            if (sep > 0 && sep < entry.lastIndex) {
+                val journalId = entry.substring(0, sep).trim()
+                val pageIndex = entry.substring(sep + 1).trim().toIntOrNull()
+                if (journalId.isNotEmpty() && pageIndex != null && pageIndex >= 0) {
+                    result[journalId] = pageIndex
+                }
+            }
+        }
+        return result
+    }
+
+    private fun encodeJournalLastPages(map: Map<String, Int>): String {
+        return map.entries
+            .filter { it.key.isNotBlank() && it.value >= 0 }
+            .joinToString(";") { (journalId, pageIndex) -> "${journalId.replace(";", "").replace("=", "")}=$pageIndex" }
+    }
+
     suspend fun saveLastLocation(journalId: String, pageId: String) {
         dataStore.edit { prefs ->
             prefs[Keys.LAST_JOURNAL_ID] = journalId
             prefs[Keys.LAST_PAGE_ID] = pageId
+        }
+    }
+
+    suspend fun getLastLocation(): Pair<String, String> {
+        val prefs = dataStore.data.first()
+        return (prefs[Keys.LAST_JOURNAL_ID] ?: "") to (prefs[Keys.LAST_PAGE_ID] ?: "")
+    }
+
+    suspend fun getJournalLastPageIndices(): Map<String, Int> {
+        val prefs = dataStore.data.first()
+        return decodeJournalLastPages(prefs[Keys.JOURNAL_LAST_PAGES])
+    }
+
+    suspend fun saveJournalLastPageIndex(journalId: String, pageIndex: Int) {
+        if (journalId.isBlank()) return
+        val safeIdx = pageIndex.coerceAtLeast(0)
+        dataStore.edit { prefs ->
+            val current = decodeJournalLastPages(prefs[Keys.JOURNAL_LAST_PAGES]).toMutableMap()
+            if (current[journalId] == safeIdx) return@edit
+            current[journalId] = safeIdx
+            prefs[Keys.JOURNAL_LAST_PAGES] = encodeJournalLastPages(current)
+        }
+    }
+
+    internal suspend fun clearLastLocationForTest() {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.LAST_JOURNAL_ID)
+            prefs.remove(Keys.LAST_PAGE_ID)
+            prefs.remove(Keys.JOURNAL_LAST_PAGES)
         }
     }
 

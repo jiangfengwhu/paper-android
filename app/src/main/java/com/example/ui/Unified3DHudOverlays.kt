@@ -186,7 +186,11 @@ fun SpaceHudOverlay(
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
     onDownloadWebDav: (String, String, String) -> Unit,
-    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
+    onUpdateJournalWithTemplate: ((JournalEntity, String, String, String, PaperTemplate) -> Unit)? = null,
+    editingJournalPages: List<PageEntity> = emptyList(),
+    onRequestJournalPages: (String) -> Unit = {},
+    onRenderPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
 ) {
     var showCreateSheet by remember { mutableStateOf(false) }
     var showQuickNoteDialog by remember { mutableStateOf(false) }
@@ -620,18 +624,31 @@ fun SpaceHudOverlay(
     }
 
     editingJournal?.let { target ->
+        LaunchedEffect(target.id) {
+            onRequestJournalPages(target.id)
+        }
+        val initialTemplate = remember(target.id, target.defaultTemplate) {
+            PaperTemplate.entries.firstOrNull { it.name == target.defaultTemplate }
+                ?: PaperTemplate.PURE_WHITE
+        }
         JournalCoverStudioSheet(
             initialTitle = target.title,
             initialCoverType = target.coverType,
             initialCoverValue = target.coverValue,
-            initialTemplate = PaperTemplate.PURE_WHITE,
+            initialTemplate = initialTemplate,
             isEditing = true,
             onDismiss = { editingJournal = null },
             onImportCustomCover = onImportCustomCover,
-            onConfirm = { title, cType, cVal, _ ->
-                onUpdateJournal(target, title, cType, cVal)
+            onConfirm = { title, cType, cVal, tmpl ->
+                if (onUpdateJournalWithTemplate != null) {
+                    onUpdateJournalWithTemplate(target, title, cType, cVal, tmpl)
+                } else {
+                    onUpdateJournal(target, title, cType, cVal)
+                }
                 editingJournal = null
-            }
+            },
+            journalPages = editingJournalPages,
+            onSelectPageAsCover = onRenderPageAsCover
         )
     }
 
@@ -869,7 +886,10 @@ fun PagesHudOverlay(
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
     onDownloadWebDav: (String, String, String) -> Unit,
-    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
+    onDuplicatePageWithCallback: ((PageEntity, (PageEntity) -> Unit) -> Unit)? = null,
+    onFocusPageWhenAvailable: (String) -> Unit = {},
+    onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null
 ) {
     val isGridMode = hud.gridFanBlend >= 0.5f
     val isMultiSelectMode = hud.isMultiSelectMode
@@ -1312,7 +1332,11 @@ fun PagesHudOverlay(
                             icon = Icons.Rounded.Add,
                             contentDescription = "新建空白画页",
                             testTag = "pages_new_page_fab",
-                            onClick = { onCreatePageAfter(null) { } }
+                            onClick = {
+                                onCreatePageAfter(null) { created ->
+                                    onFocusPageWhenAvailable(created.id)
+                                }
+                            }
                         )
                     }
                 } else {
@@ -1335,14 +1359,27 @@ fun PagesHudOverlay(
                                     canMoveToOtherJournal = allJournals.size > 1,
                                     onDismiss = { showPageMenu = false },
                                     onEditPaper = { styleEditingPageId = focusedPage.id },
-                                    onDuplicate = { onDuplicatePage(focusedPage) },
+                                    onDuplicate = {
+                                        if (onDuplicatePageWithCallback != null) {
+                                            onDuplicatePageWithCallback(focusedPage) { created ->
+                                                onFocusPageWhenAvailable(created.id)
+                                            }
+                                        } else {
+                                            onDuplicatePage(focusedPage)
+                                        }
+                                    },
                                     onMoveOrder = { delta ->
                                         val target = (currentIdx + delta).coerceIn(0, pages.lastIndex)
                                         onReorderPage(focusedPage.id, delta)
                                         onScrollToFanPage(target)
                                     },
                                     onRequestCrossJournalMove = { movingPages = listOf(focusedPage) },
-                                    onDelete = { onDeletePage(focusedPage) }
+                                    onDelete = { onDeletePage(focusedPage) },
+                                    onSetAsJournalCover = if (journal != null && onSetPageAsJournalCover != null) {
+                                        { onSetPageAsJournalCover(journal, focusedPage) }
+                                    } else {
+                                        null
+                                    }
                                 )
                             }
                         }
@@ -1360,8 +1397,13 @@ fun PagesHudOverlay(
                             testTag = "pages_duplicate_button",
                             onClick = {
                                 if (focusedPage != null) {
-                                    onDuplicatePage(focusedPage)
-                                    onScrollToFanPage(currentIdx + 1)
+                                    if (onDuplicatePageWithCallback != null) {
+                                        onDuplicatePageWithCallback(focusedPage) { created ->
+                                            onFocusPageWhenAvailable(created.id)
+                                        }
+                                    } else {
+                                        onDuplicatePage(focusedPage)
+                                    }
                                 }
                             }
                         )
@@ -1371,8 +1413,8 @@ fun PagesHudOverlay(
                             contentDescription = "新建空白画页",
                             testTag = "pages_new_page_fab",
                             onClick = {
-                                onCreatePageAfter(currentIdx) {
-                                    onScrollToFanPage(currentIdx + 1)
+                                onCreatePageAfter(currentIdx) { created ->
+                                    onFocusPageWhenAvailable(created.id)
                                 }
                             }
                         )

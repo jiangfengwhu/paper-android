@@ -1,0 +1,176 @@
+package com.example.ui
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import com.example.data.local.PageEntity
+import com.example.data.model.CoverCatalog
+import com.example.data.model.PaperTemplate
+import com.example.ui.pages.PageActionDropdown
+import com.example.ui.space.JournalCoverStudioSheet
+import com.example.ui.theme.InkPaperTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
+class CoverStudioSheetUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun coverStudioSheet_rendersLivePreviewAllSixTemplatesAndConfirmsSelection() {
+        var confirmedTitle = ""
+        var confirmedCoverType = ""
+        var confirmedCoverValue = ""
+        var confirmedTemplate: PaperTemplate? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = CoverCatalog.builtInCovers.first().id,
+                    initialTemplate = PaperTemplate.PURE_WHITE,
+                    isEditing = false,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { title, cType, cVal, tmpl ->
+                        confirmedTitle = title
+                        confirmedCoverType = cType
+                        confirmedCoverValue = cVal
+                        confirmedTemplate = tmpl
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cover_studio_preview_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("cover_studio_preview_spine").assertIsDisplayed()
+
+        // All 6 templates must exist in the horizontal template row
+        PaperTemplate.entries.forEach { tmpl ->
+            composeRule.onNodeWithTag("cover_studio_template_${tmpl.name}").assertExists()
+        }
+
+        // Update title and choose DOT_GRID template
+        composeRule.onNodeWithTag("journal_title_input").performTextReplacement("2026 灵感手帐")
+        composeRule.onNodeWithTag("cover_studio_template_${PaperTemplate.DOT_GRID.name}")
+            .performScrollTo()
+            .performClick()
+
+        composeRule.onNodeWithTag("journal_confirm_button")
+            .performScrollTo()
+            .performClick()
+
+        assertEquals("2026 灵感手帐", confirmedTitle)
+        assertEquals("BUILTIN", confirmedCoverType)
+        assertEquals(CoverCatalog.builtInCovers.first().id, confirmedCoverValue)
+        assertEquals(PaperTemplate.DOT_GRID, confirmedTemplate)
+    }
+
+    @Test
+    fun coverStudioSheet_editModeShowsPagePickerAndSwitchesToCustomSelectedState() {
+        val samplePages = listOf(
+            PageEntity(
+                id = "p-1",
+                journalId = "j-1",
+                pageIndex = 0,
+                title = "京都樱花速写",
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                updatedAt = 1000L
+            ),
+            PageEntity(
+                id = "p-2",
+                journalId = "j-1",
+                pageIndex = 1,
+                title = "咖啡馆草图",
+                paperTemplate = PaperTemplate.DOT_GRID.name,
+                updatedAt = 2000L
+            )
+        )
+
+        var selectedPageId: String? = null
+        var confirmedCoverType = ""
+        var confirmedCoverValue = ""
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "京都游记",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = CoverCatalog.builtInCovers.first().id,
+                    initialTemplate = PaperTemplate.CREAM_JOURNAL,
+                    isEditing = true,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { _, cType, cVal, _ ->
+                        confirmedCoverType = cType
+                        confirmedCoverValue = cVal
+                    },
+                    journalPages = samplePages,
+                    onSelectPageAsCover = { page, onSaved ->
+                        selectedPageId = page.id
+                        onSaved("/tmp/mock_page_cover_${page.id}.png")
+                    }
+                )
+            }
+        }
+
+        // Initially no custom selected badge
+        assertEquals(0, composeRule.onAllNodesWithTag("cover_studio_custom_selected_badge").fetchSemanticsNodes().size)
+
+        // Pick page 2 as cover
+        composeRule.onNodeWithTag("cover_studio_page_picker_row").performScrollTo()
+        composeRule.onNodeWithTag("cover_studio_page_item_p-2").performClick()
+
+        assertEquals("p-2", selectedPageId)
+        composeRule.onNodeWithTag("cover_studio_custom_selected_badge").assertExists()
+
+        // Confirm saves CUSTOM_PHOTO with the rasterized page path
+        composeRule.onNodeWithTag("journal_confirm_button")
+            .performScrollTo()
+            .performClick()
+
+        assertEquals("CUSTOM_PHOTO", confirmedCoverType)
+        assertEquals("/tmp/mock_page_cover_p-2.png", confirmedCoverValue)
+    }
+
+    @Test
+    fun pageActionDropdown_rendersSetAsJournalCoverMenuItemAndTriggersCallback() {
+        var setAsCoverClicked = false
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PageActionDropdown(
+                    expanded = true,
+                    index = 0,
+                    totalCount = 2,
+                    canMoveToOtherJournal = false,
+                    onDismiss = {},
+                    onEditPaper = {},
+                    onDuplicate = {},
+                    onMoveOrder = {},
+                    onRequestCrossJournalMove = {},
+                    onDelete = {},
+                    onSetAsJournalCover = { setAsCoverClicked = true }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("设为笔记本封面").assertIsDisplayed()
+        composeRule.onNodeWithTag("page_menu_set_as_cover").performClick()
+        assertTrue("Clicking 设为笔记本封面 must invoke onSetAsJournalCover", setAsCoverClicked)
+    }
+}

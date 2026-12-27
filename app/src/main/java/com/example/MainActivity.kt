@@ -76,6 +76,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.BackupRestoreSummary
+import com.example.data.local.PageEntity
 import com.example.data.local.RestoreConflictStrategy
 import com.example.engine3d.Paper3DTextureView
 import com.example.engine3d.SceneHudSnapshot
@@ -149,6 +150,7 @@ private fun InkPaperAppRoot(
     var hudSnap by remember { mutableStateOf(SceneHudSnapshot()) }
     var shelfCoverMenuToken by remember { mutableStateOf(0) }
     var renderErrorMessage by remember { mutableStateOf<String?>(null) }
+    var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
@@ -202,6 +204,11 @@ private fun InkPaperAppRoot(
                     )
                 }
             },
+            onJournalLastPageChanged = { journalId, pageIndex ->
+                mainHandler.post {
+                    viewModel.rememberJournalLastPage(journalId, pageIndex)
+                }
+            },
             onHapticTick = {
                 mainHandler.post {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -246,23 +253,27 @@ private fun InkPaperAppRoot(
         }
     }
 
+    LaunchedEffect(settings.journalLastPageIndices) {
+        sceneController.seedRememberedPageIndices(settings.journalLastPageIndices)
+    }
+
     LaunchedEffect(tier, journals, currentTargetPages, currentTargetJournalId, journalPageCounts) {
-        if (tier is AppTier.Canvas) return@LaunchedEffect
         sceneController.updateData(
             newJournals = journals,
             newPages = currentTargetPages,
             currentJournalId = currentTargetJournalId,
-            pageCounts = journalPageCounts
+            pageCounts = journalPageCounts,
+            requestFrame = tier !is AppTier.Canvas
         )
     }
 
     // Keep 3D state machine synchronized if ViewModel tier changes programmatically
-    // (e.g. creating a new journal, jumping directly from Global Search, or exiting Canvas)
+    // (e.g. creating a new journal, jumping directly from Global Search, cold-start resume, or exiting Canvas)
     LaunchedEffect(tier) {
         when (val t = tier) {
             is AppTier.Canvas -> {
                 paper3DView.pauseRendering()
-                sceneController.syncFanPageToPageId(t.pageId)
+                sceneController.syncToCanvasSession(t.journalId, t.pageId)
             }
             is AppTier.Pages -> {
                 paper3DView.resumeRendering()
@@ -417,7 +428,23 @@ private fun InkPaperAppRoot(
                     },
                     onUpdateJournal = { j, t, ct, cv ->
                         viewModel.updateJournal(j, t, ct, cv)
+                        paper3DView.lodTextures.invalidateCover(j.id)
                         paper3DView.requestRender()
+                    },
+                    onUpdateJournalWithTemplate = { j, t, ct, cv, tmpl ->
+                        viewModel.updateJournal(j, t, ct, cv, tmpl)
+                        paper3DView.lodTextures.invalidateCover(j.id)
+                        paper3DView.requestRender()
+                    },
+                    editingJournalPages = editingJournalPages,
+                    onRequestJournalPages = { jId ->
+                        editingJournalPages = emptyList()
+                        viewModel.loadPagesForJournalOnce(jId) { loaded ->
+                            editingJournalPages = loaded
+                        }
+                    },
+                    onRenderPageAsCover = { page, onSaved ->
+                        viewModel.renderPageAsCover(page, onSaved)
                     },
                     onDuplicateJournal = { j -> viewModel.duplicateJournal(j) },
                     onExportJournalPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
@@ -488,6 +515,18 @@ private fun InkPaperAppRoot(
                         )
                     },
                     onDuplicatePage = { pg -> viewModel.duplicatePage(pg) },
+                    onDuplicatePageWithCallback = { pg, onCreated ->
+                        viewModel.duplicatePage(pg, onCreated = onCreated)
+                    },
+                    onFocusPageWhenAvailable = { pageId ->
+                        sceneController.requestFocusPageWhenAvailable(pageId)
+                    },
+                    onSetPageAsJournalCover = { j, pg ->
+                        viewModel.setPageAsJournalCover(j, pg) {
+                            paper3DView.lodTextures.invalidateCover(j.id)
+                            paper3DView.requestRender()
+                        }
+                    },
                     onDuplicatePages = { list -> viewModel.duplicatePages(list) },
                     onDeletePage = { pg -> viewModel.deletePage(pg) },
                     onDeletePages = { list -> viewModel.deletePages(list) },
