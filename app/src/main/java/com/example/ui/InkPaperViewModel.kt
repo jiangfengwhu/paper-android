@@ -9,6 +9,7 @@ import com.example.data.local.InkPaperDatabase
 import com.example.data.local.InkPaperRepository
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.local.PageSearchResult
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.RestoreConflictStrategy
 import com.example.data.local.StagedBackupRestore
@@ -30,13 +31,17 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -144,18 +149,71 @@ class InkPaperViewModel internal constructor(
         .map { list -> list.associate { it.journalId to it.pageCount } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val allPages: StateFlow<List<PageEntity>> = repository.allPages
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     val settings: StateFlow<StudioSettings> = preferencesRepository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StudioSettings())
 
     private val _activeJournalId = MutableStateFlow<String?>(null)
-    val activeJournalPages: StateFlow<List<PageEntity>> = _activeJournalId
+    private val _focusedShelfJournalId = MutableStateFlow<String?>(null)
+
+    val targetJournalId: StateFlow<String?> = combine(
+        _tier,
+        _activeJournalId,
+        _focusedShelfJournalId
+    ) { currentTier, activeId, focusedShelfId ->
+        when (currentTier) {
+            is AppTier.Pages -> currentTier.journalId
+            is AppTier.Canvas -> currentTier.journalId
+            is AppTier.Space -> focusedShelfId ?: activeId
+        }
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val targetJournalPages: StateFlow<List<PageEntity>> = targetJournalId
         .flatMapLatest { id ->
             if (id == null) flowOf(emptyList()) else repository.observePages(id)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeJournalPages: StateFlow<List<PageEntity>>
+        get() = targetJournalPages
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    internal var searchDebounceMillis: Long = 180L
+    internal var pageSearcher: suspend (String) -> List<PageSearchResult> = { query ->
+        repository.searchPages(query)
+    }
+
+    val searchResults: StateFlow<List<PageSearchResult>> = _searchQuery
+        .map { it.trim() }
+        .distinctUntilChanged()
+        .flatMapLatest { trimmed ->
+            if (trimmed.isEmpty()) {
+                flowOf(emptyList())
+            } else {
+                flow {
+                    if (searchDebounceMillis > 0L) {
+                        delay(searchDebounceMillis)
+                    }
+                    emit(pageSearcher(trimmed))
+                }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun setFocusedShelfJournalId(journalId: String?) {
+        _focusedShelfJournalId.value = journalId
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun clearSearchQuery() {
+        _searchQuery.value = ""
+    }
 
     private val _activePageId = MutableStateFlow<String?>(null)
     val activePageEntity: StateFlow<PageEntity?> = _activePageId
@@ -612,17 +670,17 @@ class InkPaperViewModel internal constructor(
     }
 
     fun movePageToIndex(journalId: String, pageId: String, targetIndex: Int) {
-        val source = activeJournalPages.value
-            .takeIf { list -> list.any { it.id == pageId } }
-            ?: allPages.value.filter { it.journalId == journalId }.sortedBy { it.pageIndex }
-        val pages = source.toMutableList()
-        val currentIdx = pages.indexOfFirst { it.id == pageId }
-        if (currentIdx < 0 || pages.size < 2) return
-        val clampedTarget = targetIndex.coerceIn(0, pages.lastIndex)
-        if (currentIdx == clampedTarget) return
-        val moved = pages.removeAt(currentIdx)
-        pages.add(clampedTarget, moved)
         viewModelScope.launch {
+            val source = targetJournalPages.value
+                .takeIf { list -> list.any { it.id == pageId && it.journalId == journalId } }
+                ?: repository.getPagesOnce(journalId)
+            val pages = source.toMutableList()
+            val currentIdx = pages.indexOfFirst { it.id == pageId }
+            if (currentIdx < 0 || pages.size < 2) return@launch
+            val clampedTarget = targetIndex.coerceIn(0, pages.lastIndex)
+            if (currentIdx == clampedTarget) return@launch
+            val moved = pages.removeAt(currentIdx)
+            pages.add(clampedTarget, moved)
             repository.reorderPages(journalId, pages.map { it.id })
         }
     }
