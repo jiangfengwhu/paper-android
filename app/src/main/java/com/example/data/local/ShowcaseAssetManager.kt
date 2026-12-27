@@ -50,6 +50,12 @@ object ShowcaseAssetManager {
     const val KEY_COASTAL_TOWN = "coastal_town"
     const val KEY_FOREST_LEAVES = "forest_leaves"
     const val KEY_FILM_POUROVER = "film_pourover"
+    const val KEY_2026_PROLOGUE = "summary_2026_prologue"
+    const val KEY_2026_SPRING = "summary_2026_spring"
+    const val KEY_2026_SUMMER = "summary_2026_summer"
+    const val KEY_2026_AUTUMN = "summary_2026_autumn"
+    const val KEY_2026_WINTER = "summary_2026_winter"
+    const val KEY_2026_TO_2027 = "summary_2026_to_2027"
 
     val allSpecs: List<ShowcaseAssetSpec> = listOf(
         ShowcaseAssetSpec(
@@ -195,6 +201,60 @@ object ShowcaseAssetManager {
             attribution = "Unsplash Contributor",
             license = "Unsplash License",
             sourceUrl = "https://images.unsplash.com/photo-1442512595331-e89e73853f31"
+        ),
+        ShowcaseAssetSpec(
+            key = KEY_2026_PROLOGUE,
+            fileName = "showcase_2026_prologue.jpg",
+            aspectRatio = 900f / 1200f,
+            title = "暮光山谷序章",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1506744038136-46273834b3fb"
+        ),
+        ShowcaseAssetSpec(
+            key = KEY_2026_SPRING,
+            fileName = "showcase_2026_spring.jpg",
+            aspectRatio = 900f / 1200f,
+            title = "春日樱花竖版",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1462275646964-a0e3386b89fa"
+        ),
+        ShowcaseAssetSpec(
+            key = KEY_2026_SUMMER,
+            fileName = "showcase_2026_summer.jpg",
+            aspectRatio = 900f / 1200f,
+            title = "海盐晨光海岸",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1507525428034-b723cf961d3e"
+        ),
+        ShowcaseAssetSpec(
+            key = KEY_2026_AUTUMN,
+            fileName = "showcase_2026_autumn.jpg",
+            aspectRatio = 900f / 1200f,
+            title = "秋日暖光落叶",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1507783548227-544c3b8fc065"
+        ),
+        ShowcaseAssetSpec(
+            key = KEY_2026_WINTER,
+            fileName = "showcase_2026_winter.jpg",
+            aspectRatio = 900f / 1200f,
+            title = "冬日手冲微光",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1442512595331-e89e73853f31"
+        ),
+        ShowcaseAssetSpec(
+            key = KEY_2026_TO_2027,
+            fileName = "showcase_2026_to_2027.jpg",
+            aspectRatio = 900f / 1200f,
+            title = "橘子海落日栈桥",
+            attribution = "Unsplash Contributor",
+            license = "Unsplash License",
+            sourceUrl = "https://images.unsplash.com/photo-1495616811223-4d98c6e9c869"
         )
     )
 
