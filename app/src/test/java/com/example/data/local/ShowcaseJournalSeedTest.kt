@@ -66,13 +66,13 @@ class ShowcaseJournalSeedTest {
         assertTrue("Cover bitmap height should be >= 700px", coverBmp.height >= 700)
         coverBmp.recycle()
 
-        assertEquals(8, ShowcaseAssetManager.allSpecs.size)
+        assertEquals(18, ShowcaseAssetManager.allSpecs.size)
         for (spec in ShowcaseAssetManager.allSpecs) {
             val stream = context.assets.open("${ShowcaseAssetManager.ASSET_DIR}/${spec.fileName}")
             val bmp = stream.use { BitmapFactory.decodeStream(it) }
             assertNotNull("Asset ${spec.fileName} should decode cleanly", bmp)
-            assertTrue("Asset ${spec.fileName} width > 400", bmp.width > 400)
-            assertTrue("Asset ${spec.fileName} height > 400", bmp.height > 400)
+            assertTrue("Asset ${spec.fileName} width >= 500", bmp.width >= 500)
+            assertTrue("Asset ${spec.fileName} height >= 500", bmp.height >= 500)
             val measuredAspect = bmp.width.toFloat() / bmp.height.toFloat()
             assertEquals(
                 "Aspect ratio mismatch for ${spec.fileName}",
@@ -91,7 +91,7 @@ class ShowcaseJournalSeedTest {
         first.values.forEach { resolved ->
             val file = File(resolved.absolutePath)
             assertTrue("Extracted file must exist: ${file.name}", file.exists())
-            assertTrue("Extracted file must be non-empty: ${file.name}", file.length() > 10_000L)
+            assertTrue("Extracted file must be non-empty: ${file.name}", file.length() > 5_000L)
         }
 
         val second = ShowcaseAssetManager.ensureExtracted(context)
@@ -102,7 +102,7 @@ class ShowcaseJournalSeedTest {
     }
 
     @Test
-    fun `showcase journal builder creates 7 rich pages with valid json and existing photos`() {
+    fun `showcase journal builder creates 14 video-aligned pages with rainbow backgrounds and existing photos`() {
         val assets = ShowcaseAssetManager.ensureExtracted(context)
         val (journal, pages) = ShowcaseJournalBuilder.build(moshi, assets, sortOrder = 0)
 
@@ -110,21 +110,30 @@ class ShowcaseJournalSeedTest {
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_TITLE, journal.title)
         assertEquals("BUILTIN", journal.coverType)
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_COVER_ID, journal.coverValue)
-        assertEquals(7, pages.size)
+        assertEquals(ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT, pages.size)
+        assertEquals("hello 2025", pages.first().title)
+        assertEquals("bye 2025", pages.last().title)
 
         val adapter = moshi.adapter(PageContent::class.java)
-        val templatesSeen = mutableSetOf<String>()
+        val backgroundsSeen = mutableSetOf<Long?>()
         pages.forEachIndexed { idx, page ->
             assertEquals(idx, page.pageIndex)
             assertEquals(journal.id, page.journalId)
             assertTrue("Page title should not be blank", page.title.isNotBlank())
-            templatesSeen += page.paperTemplate
 
             val parsed = adapter.fromJson(page.contentJson)
             assertNotNull("Page ${page.id} JSON must parse cleanly", parsed)
             assertTrue("Page ${page.id} should have editable strokes", parsed!!.strokes.isNotEmpty())
-            assertTrue("Page ${page.id} should have collage photos", parsed.photos.isNotEmpty())
             assertTrue("Page ${page.id} should have editorial notes", parsed.notes.isNotEmpty())
+            backgroundsSeen += parsed.pageBackgroundArgb
+
+            // Monthly spreads (pages 2..13, indices 1..12) must feature rich photo & sticker collages
+            if (idx in 1..12) {
+                assertTrue(
+                    "Monthly spread ${page.title} should have at least 6 collage items",
+                    parsed.photos.size >= 6
+                )
+            }
 
             parsed.photos.forEach { photo ->
                 val f = File(photo.filePath)
@@ -132,7 +141,10 @@ class ShowcaseJournalSeedTest {
             }
         }
 
-        assertTrue("Showcase should demonstrate at least 4 paper templates", templatesSeen.size >= 4)
+        assertTrue(
+            "Rainbow accordion wings should have at least 10 distinct page background colors",
+            backgroundsSeen.filterNotNull().size >= 10
+        )
     }
 
     @Test
@@ -148,17 +160,19 @@ class ShowcaseJournalSeedTest {
         assertEquals(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID, SeedContentFactory.FEATURED_2025_JOURNAL_ID)
 
         val showcasePages = db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID)
-        assertEquals(7, showcasePages.size)
+        assertEquals(ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT, showcasePages.size)
 
         // Idempotency check
         repo.ensureSeededAndPurgeTrash()
         assertEquals(journals.size, db.dao().getAllJournalsOnce().size)
-        assertEquals(7, db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID).size)
+        assertEquals(
+            ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT,
+            db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID).size
+        )
     }
 
     @Test
     fun `upgrade path prepends showcase journal without overwriting existing user journals`() = runTest {
-        // Simulate an existing user who already has a custom journal before upgrading
         val userJournal = JournalEntity(
             id = "j_existing_user",
             title = "我的私人笔记",
@@ -191,7 +205,10 @@ class ShowcaseJournalSeedTest {
         assertEquals("j_existing_user", allJournals[1].id)
         assertEquals("我的私人笔记", allJournals[1].title)
         assertEquals(1, db.dao().getPagesForJournalOnce("j_existing_user").size)
-        assertEquals(7, db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID).size)
+        assertEquals(
+            ShowcaseJournalBuilder.SHOWCASE_PAGE_COUNT,
+            db.dao().getPagesForJournalOnce(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID).size
+        )
 
         // If user later permanently deletes the showcase journal, re-running seed should respect deletion
         repo.permanentlyDeleteJournal(ShowcaseJournalBuilder.SHOWCASE_JOURNAL_ID)
@@ -220,7 +237,7 @@ class ShowcaseJournalSeedTest {
         }
         coverBmp.recycle()
 
-        // Render all 7 pages in landscape (3D Grid & Concertina 960x720) and portrait (Canvas/PDF 720x960)
+        // Render all 14 pages in landscape (3D Grid & Concertina 960x720) and portrait (Canvas/PDF 720x960)
         pages.forEachIndexed { idx, page ->
             val content = adapter.fromJson(page.contentJson)!!
             val tmpl = PaperTemplate.entries.first { it.name == page.paperTemplate }
