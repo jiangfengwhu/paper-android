@@ -402,7 +402,7 @@ class GlShaderPrograms internal constructor(
                     lit += vec3(0.075, 0.072, 0.064) * rimFresnel;
                 }
 
-                // Dynamic Spine / Gutter Ambient Occlusion (symmetric V-crease shading along the binding seam)
+                // Dynamic Spine / Gutter Ambient Occlusion (soft, broad warm-paper V-crease shading)
                 if (uGutterStrength > 0.001) {
                     float gutterDist;
                     if (uLeftRoundFactor > 1.5) {
@@ -412,13 +412,13 @@ class GlShaderPrograms internal constructor(
                     } else {
                         gutterDist = abs(vUv.x - 0.5) * 2.0; // Full-spread card: spine at center (vUv.x = 0.5)
                     }
-                    // Two-band V-fold crease shadow: tight deep valley right at the hinge + smooth broad trough
-                    float deepFold = smoothstep(0.0, 0.036, gutterDist);
-                    float softFalloff = smoothstep(0.0, 0.25, gutterDist);
-                    float crease = mix(deepFold, softFalloff, 0.52);
-                    float strength = clamp(uGutterStrength, 0.0, 1.50);
-                    float ao = crease * (0.34 * strength) + (1.0 - 0.34 * strength);
-                    lit *= ao;
+                    // Wide, airy two-band crease falloff with warm-gray paper tint (zero harsh black seam)
+                    float innerFold = smoothstep(0.0, 0.11, gutterDist);
+                    float broadFold = smoothstep(0.0, 0.38, gutterDist);
+                    float shadowMask = 1.0 - mix(innerFold, broadFold, 0.68);
+                    float strength = clamp(uGutterStrength, 0.0, 1.0);
+                    vec3 warmCreaseTint = lit * vec3(0.72, 0.705, 0.68);
+                    lit = mix(lit, warmCreaseTint, shadowMask * strength * 0.78);
                 }
 
                 // Concertina Wing Separation Shadow & Outer Cardstock Rim Highlight:

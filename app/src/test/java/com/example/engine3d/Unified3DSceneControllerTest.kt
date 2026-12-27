@@ -703,4 +703,135 @@ class Unified3DSceneControllerTest {
             )
         }
     }
+
+    @Test
+    fun `page turn shifts turned and unturned wings synchronously with strictly monotonic unobstructed tipX edges`() {
+        val controller = createController()
+        val pages12 = samplePages("j-0", 12)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = pages12,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 12)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+
+        val fracs = listOf(0.0f, 0.15f, 0.30f, 0.50f, 0.70f, 0.85f, 1.0f)
+        val viewports = listOf(
+            Triple("Landscape", 2400, 1080),
+            Triple("Portrait", 1080, 1920)
+        )
+
+        for ((label, vw, vh) in viewports) {
+            controller.setViewport(vw, vh)
+            val minExposedRatio = if (vw > vh) 0.12f else 0.10f
+            val minProjExposedRatio = if (vw > vh) 0.055f else 0.075f
+            val camZ = controller.baseCameraZ
+
+            // Turn from spread 5 -> spread 6 (ample visible wings on both left and right sides)
+            val baseSpreadIdx = 5
+            val prevLeftRelTipX = HashMap<Int, Float>()
+            val prevRightRelTipX = HashMap<Int, Float>()
+
+            for (frac in fracs) {
+                val pos = baseSpreadIdx.toFloat() + frac
+                val layout = controller.computeSteppedFanLayout(pos)
+                val leafW = layout.leafW
+                val centerX = layout.fanCenterX
+
+                // 1. All visible left wings (spread 0..baseSpreadIdx) must have strictly increasing tipX
+                //    AND strictly increasing perspective-projected screen X with a clear exposed strip.
+                val leftStart = maxOf(0, baseSpreadIdx - 5)
+                var prevLeftTip = Float.NEGATIVE_INFINITY
+                var prevLeftProjTip = Float.NEGATIVE_INFINITY
+                for (i in leftStart..baseSpreadIdx) {
+                    val panel = layout.spreads[i].leftPanel
+                    assertTrue("$label frac=$frac: L[$i] must be visible", panel.visible)
+                    val projTipX = panel.tipX * (camZ / (camZ - panel.tipZ))
+                    if (prevLeftTip.isFinite()) {
+                        val gapRatio = (panel.tipX - prevLeftTip) / leafW
+                        assertTrue(
+                            "$label frac=$frac: L[$i].tipX (${panel.tipX}) must stay strictly right of L[${i - 1}].tipX ($prevLeftTip) with clear exposed strip (gapRatio=$gapRatio)",
+                            gapRatio >= minExposedRatio
+                        )
+                        val projGapRatio = (projTipX - prevLeftProjTip) / leafW
+                        assertTrue(
+                            "$label frac=$frac: L[$i] projected screen X ($projTipX) must stay strictly right of L[${i - 1}] ($prevLeftProjTip) with clear visible edge (projGapRatio=$projGapRatio)",
+                            projGapRatio >= minProjExposedRatio
+                        )
+                    }
+                    prevLeftTip = panel.tipX
+                    prevLeftProjTip = projTipX
+
+                    // Each left page's relative edge (tipX - fanCenterX) must glide monotonically leftward without overshoot/rebound
+                    val relTip = panel.tipX - centerX
+                    val prevRel = prevLeftRelTipX[i]
+                    if (prevRel != null) {
+                        assertTrue(
+                            "$label frac=$frac: L[$i] must shift monotonically leftward (prev=$prevRel, cur=$relTip)",
+                            relTip <= prevRel + 1e-4f
+                        )
+                    }
+                    prevLeftRelTipX[i] = relTip
+                }
+
+                // Incoming turning left panel L[baseSpreadIdx + 1] (when visible) must stay strictly right of L[baseSpreadIdx]
+                val incomingLeft = layout.spreads[baseSpreadIdx + 1].leftPanel
+                if (incomingLeft.visible) {
+                    val incomingGapRatio = (incomingLeft.tipX - prevLeftTip) / leafW
+                    assertTrue(
+                        "$label frac=$frac: incoming L[${baseSpreadIdx + 1}] must stay strictly right of outgoing L[$baseSpreadIdx] (gapRatio=$incomingGapRatio)",
+                        incomingGapRatio >= minExposedRatio
+                    )
+                }
+
+                // 2. All visible right wings (from outermost right wing inward to baseSpreadIdx + 1)
+                //    must have strictly decreasing tipX AND strictly decreasing perspective-projected screen X.
+                val rightEnd = minOf(pages12.lastIndex, baseSpreadIdx + 6)
+                var prevOuterRightTip = Float.POSITIVE_INFINITY
+                var prevOuterRightProjTip = Float.POSITIVE_INFINITY
+                for (i in rightEnd downTo (baseSpreadIdx + 1)) {
+                    val panel = layout.spreads[i].rightPanel
+                    assertTrue("$label frac=$frac: R[$i] must be visible", panel.visible)
+                    val projTipX = panel.tipX * (camZ / (camZ - panel.tipZ))
+                    if (prevOuterRightTip.isFinite()) {
+                        val gapRatio = (prevOuterRightTip - panel.tipX) / leafW
+                        assertTrue(
+                            "$label frac=$frac: R[$i].tipX (${panel.tipX}) must stay strictly left of outer R[${i + 1}].tipX ($prevOuterRightTip) with clear exposed strip (gapRatio=$gapRatio)",
+                            gapRatio >= minExposedRatio
+                        )
+                        val projGapRatio = (prevOuterRightProjTip - projTipX) / leafW
+                        assertTrue(
+                            "$label frac=$frac: R[$i] projected screen X ($projTipX) must stay strictly left of outer R[${i + 1}] ($prevOuterRightProjTip) with clear visible edge (projGapRatio=$projGapRatio)",
+                            projGapRatio >= minProjExposedRatio
+                        )
+                    }
+                    prevOuterRightTip = panel.tipX
+                    prevOuterRightProjTip = projTipX
+
+                    // Each right page's relative edge (tipX - fanCenterX) must glide monotonically leftward
+                    val relTip = panel.tipX - centerX
+                    val prevRel = prevRightRelTipX[i]
+                    if (prevRel != null) {
+                        assertTrue(
+                            "$label frac=$frac: R[$i] must shift monotonically leftward (prev=$prevRel, cur=$relTip)",
+                            relTip <= prevRel + 1e-4f
+                        )
+                    }
+                    prevRightRelTipX[i] = relTip
+                }
+
+                // Outgoing turning right panel R[baseSpreadIdx] (when visible) must stay strictly left of R[baseSpreadIdx + 1]
+                val outgoingRight = layout.spreads[baseSpreadIdx].rightPanel
+                if (outgoingRight.visible) {
+                    val outgoingGapRatio = (prevOuterRightTip - outgoingRight.tipX) / leafW
+                    assertTrue(
+                        "$label frac=$frac: outgoing R[$baseSpreadIdx] must stay strictly left of R[${baseSpreadIdx + 1}] (gapRatio=$outgoingGapRatio)",
+                        outgoingGapRatio >= minExposedRatio
+                    )
+                }
+            }
+        }
+    }
 }
