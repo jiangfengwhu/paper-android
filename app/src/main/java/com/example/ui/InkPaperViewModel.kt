@@ -21,7 +21,11 @@ import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.engine.ExportEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -33,6 +37,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.InputStream
@@ -66,7 +71,17 @@ data class ExportResultEvent(
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class InkPaperViewModel(application: Application) : AndroidViewModel(application) {
+class InkPaperViewModel internal constructor(
+    application: Application,
+    autoSeed: Boolean
+) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(application, autoSeed = true)
+
+    private sealed interface PageWriteCommand {
+        data class Save(val pageId: String, val content: PageContent) : PageWriteCommand
+        data class Flush(val ack: CompletableDeferred<Unit>) : PageWriteCommand
+    }
 
     private val database = InkPaperDatabase.getInstance(application)
     private val preferencesRepository = PreferencesRepository(application)
@@ -109,6 +124,22 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
     private val _livePageContent = MutableStateFlow(PageContent())
     val livePageContent: StateFlow<PageContent> = _livePageContent.asStateFlow()
 
+    private val _loadedPageId = MutableStateFlow<String?>(null)
+    internal val loadedPageId: StateFlow<String?> = _loadedPageId.asStateFlow()
+
+    private var pageLoadJob: Job? = null
+    private val pageWriteChannel = Channel<PageWriteCommand>(Channel.UNLIMITED)
+
+    internal var pageLoader: suspend (String) -> PageEntity? = { pageId ->
+        repository.getPageOnce(pageId)
+    }
+    internal var pageContentSaver: suspend (String, PageContent) -> Unit = { pageId, content ->
+        repository.savePageContent(pageId, content)
+    }
+    internal var lastLocationSaver: suspend (String, String) -> Unit = { journalId, pageId ->
+        preferencesRepository.saveLastLocation(journalId, pageId)
+    }
+
     private val _undoStack = MutableStateFlow<List<PageContent>>(emptyList())
     private val _redoStack = MutableStateFlow<List<PageContent>>(emptyList())
     val canUndo: StateFlow<Boolean> = MutableStateFlow(false)
@@ -130,42 +161,93 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
 
     init {
         viewModelScope.launch {
-            repository.ensureSeededAndPurgeTrash()
+            for (command in pageWriteChannel) {
+                when (command) {
+                    is PageWriteCommand.Save -> {
+                        try {
+                            pageContentSaver(command.pageId, command.content)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            // Keep the write consumer alive on transient persistence errors
+                        }
+                    }
+                    is PageWriteCommand.Flush -> {
+                        command.ack.complete(Unit)
+                    }
+                }
+            }
         }
+        if (autoSeed) {
+            viewModelScope.launch {
+                repository.ensureSeededAndPurgeTrash()
+            }
+        }
+    }
+
+    private fun enqueuePageSave(pageId: String, content: PageContent) {
+        pageWriteChannel.trySend(PageWriteCommand.Save(pageId, content))
+    }
+
+    private suspend fun awaitPendingPageWrites() {
+        val ack = CompletableDeferred<Unit>()
+        pageWriteChannel.send(PageWriteCommand.Flush(ack))
+        ack.await()
     }
 
     // region Navigation across the 3 minimalist tiers
 
     fun openJournalPages(journalId: String) {
+        pageLoadJob?.cancel()
+        pageLoadJob = null
+        _loadedPageId.value = null
+        _activePageId.value = null
         _activeJournalId.value = journalId
         _tier.value = AppTier.Pages(journalId)
     }
 
     fun openPageCanvas(journalId: String, pageId: String) {
+        pageLoadJob?.cancel()
+        _loadedPageId.value = null
         _activeJournalId.value = journalId
         _activePageId.value = pageId
         _tier.value = AppTier.Canvas(journalId, pageId)
         _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
-        viewModelScope.launch {
-            val page = repository.getPageOnce(pageId)
+        _undoStack.value = emptyList()
+        _redoStack.value = emptyList()
+        updateUndoRedoFlags()
+
+        pageLoadJob = viewModelScope.launch {
+            awaitPendingPageWrites()
+            val page = pageLoader(pageId)
+            if (!isActive || _activePageId.value != pageId) return@launch
             val parsed = page?.let { repository.parsePageContent(it.contentJson) } ?: PageContent()
             _livePageContent.value = parsed
+            _loadedPageId.value = pageId
             _undoStack.value = emptyList()
             _redoStack.value = emptyList()
             updateUndoRedoFlags()
-            preferencesRepository.saveLastLocation(journalId, pageId)
+            lastLocationSaver(journalId, pageId)
         }
     }
 
     fun backToPages() {
         val current = _tier.value
         if (current is AppTier.Canvas) {
+            pageLoadJob?.cancel()
+            pageLoadJob = null
+            _loadedPageId.value = null
+            _activePageId.value = null
             _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
             _tier.value = AppTier.Pages(current.journalId)
         }
     }
 
     fun backToSpace() {
+        pageLoadJob?.cancel()
+        pageLoadJob = null
+        _loadedPageId.value = null
+        _activePageId.value = null
         _tier.value = AppTier.Space
     }
 
@@ -446,9 +528,10 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
             commitContentMutation(current.copy(pageBackgroundArgb = tintArgb))
         } else {
             viewModelScope.launch {
-                val page = repository.getPageOnce(pageId) ?: return@launch
+                awaitPendingPageWrites()
+                val page = pageLoader(pageId) ?: return@launch
                 val content = repository.parsePageContent(page.contentJson)
-                repository.savePageContent(pageId, content.copy(pageBackgroundArgb = tintArgb))
+                enqueuePageSave(pageId, content.copy(pageBackgroundArgb = tintArgb))
             }
         }
     }
@@ -457,7 +540,10 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
 
     // region Canvas Tools, Undo/Redo, Collage, Text & Instant Async Persistence (Tier 3)
 
-    private fun commitContentMutation(newContent: PageContent) {
+    private fun commitContentMutation(newContent: PageContent): Boolean {
+        val pageId = _loadedPageId.value
+        if (pageId == null || pageId != _activePageId.value) return false
+
         val previous = _livePageContent.value
         val updatedUndo = (_undoStack.value + previous).takeLast(maxHistorySteps)
         _undoStack.value = updatedUndo
@@ -465,10 +551,8 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
         _livePageContent.value = newContent
         updateUndoRedoFlags()
 
-        val pageId = _activePageId.value ?: return
-        viewModelScope.launch {
-            repository.savePageContent(pageId, newContent)
-        }
+        enqueuePageSave(pageId, newContent)
+        return true
     }
 
     fun addStroke(stroke: CanvasStroke) {
@@ -516,17 +600,19 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
                     points = stroke.points.map { it.copy(x = (it.x + 0.04f).coerceAtMost(0.98f), y = (it.y + 0.03f).coerceAtMost(0.98f)) }
                 )
             }
-        commitContentMutation(current.copy(strokes = current.strokes + copies))
-        _toolState.update { it.copy(selectedLassoStrokeIds = copies.map { c -> c.id }.toSet()) }
-        _snackbarMessage.tryEmit("已复制所选笔迹")
+        if (commitContentMutation(current.copy(strokes = current.strokes + copies))) {
+            _toolState.update { it.copy(selectedLassoStrokeIds = copies.map { c -> c.id }.toSet()) }
+            _snackbarMessage.tryEmit("已复制所选笔迹")
+        }
     }
 
     fun deleteSelectedStrokes() {
         val ids = _toolState.value.selectedLassoStrokeIds
         if (ids.isEmpty()) return
         val current = _livePageContent.value
-        commitContentMutation(current.copy(strokes = current.strokes.filterNot { it.id in ids }))
-        _toolState.update { it.copy(selectedLassoStrokeIds = emptySet()) }
+        if (commitContentMutation(current.copy(strokes = current.strokes.filterNot { it.id in ids }))) {
+            _toolState.update { it.copy(selectedLassoStrokeIds = emptySet()) }
+        }
     }
 
     fun setLassoSelection(ids: Set<String>) {
@@ -534,6 +620,8 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun undo(): Boolean {
+        val pageId = _loadedPageId.value
+        if (pageId == null || pageId != _activePageId.value) return false
         val stack = _undoStack.value
         if (stack.isEmpty()) return false
         val previous = stack.last()
@@ -547,6 +635,8 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun redo(): Boolean {
+        val pageId = _loadedPageId.value
+        if (pageId == null || pageId != _activePageId.value) return false
         val stack = _redoStack.value
         if (stack.isEmpty()) return false
         val next = stack.last()
@@ -562,15 +652,15 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
     fun clearPageStrokes() {
         val current = _livePageContent.value
         if (current.strokes.isEmpty() && current.photos.isEmpty() && current.notes.isEmpty()) return
-        commitContentMutation(PageContent())
-        _snackbarMessage.tryEmit("已清空画布（双指轻点可撤回）")
+        if (commitContentMutation(PageContent())) {
+            _snackbarMessage.tryEmit("已清空画布（双指轻点可撤回）")
+        }
     }
 
     private fun persistLiveContentAsync(content: PageContent) {
-        val pageId = _activePageId.value ?: return
-        viewModelScope.launch {
-            repository.savePageContent(pageId, content)
-        }
+        val pageId = _loadedPageId.value
+        if (pageId == null || pageId != _activePageId.value) return
+        enqueuePageSave(pageId, content)
     }
 
     private fun updateUndoRedoFlags() {
@@ -595,8 +685,9 @@ class InkPaperViewModel(application: Application) : AndroidViewModel(application
                     cropShape = "RECT"
                 )
                 val current = _livePageContent.value
-                commitContentMutation(current.copy(photos = current.photos + item))
-                _snackbarMessage.tryEmit("已添加拼贴照片，可双指缩放或拖动")
+                if (commitContentMutation(current.copy(photos = current.photos + item))) {
+                    _snackbarMessage.tryEmit("已添加拼贴照片，可双指缩放或拖动")
+                }
             } else {
                 _snackbarMessage.tryEmit("图片导入失败")
             }
