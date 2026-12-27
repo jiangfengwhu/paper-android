@@ -1,0 +1,164 @@
+package com.example.ui.canvas
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+class CanvasRulerMathTest {
+
+    @Test
+    fun snapAngle_snapsWithinThreeDegreesOfCanonicalAngles() {
+        val cases = listOf(
+            0f to 0f,
+            2.9f to 0f,
+            -2.5f to 0f,
+            177.2f to 0f,
+            180f to 0f,
+            182.8f to 0f,
+            42.1f to 45f,
+            45f to 45f,
+            47.9f to 45f,
+            87.0f to 90f,
+            90f to 90f,
+            93.0f to 90f,
+            132.5f to 135f,
+            135f to 135f,
+            137.9f to 135f
+        )
+        for ((input, expected) in cases) {
+            val res = CanvasRulerMath.snapAngle(input)
+            assertTrue("Expected $input° to snap", res.snapped)
+            assertEquals("Expected $input° to snap to $expected°", expected, res.angleDeg, 0.001f)
+            assertEquals(expected, res.snappedTargetDeg ?: -1f, 0.001f)
+        }
+    }
+
+    @Test
+    fun snapAngle_doesNotSnapOutsideThreeDegreeBand() {
+        val freeAngles = listOf(3.5f, 22f, 41.5f, 48.5f, 86.5f, 93.5f, 131.5f, 138.5f, 176.5f)
+        for (input in freeAngles) {
+            val res = CanvasRulerMath.snapAngle(input)
+            assertFalse("Expected $input° not to snap", res.snapped)
+            assertNull(res.snappedTargetDeg)
+            assertEquals(input, res.angleDeg, 0.001f)
+        }
+    }
+
+    @Test
+    fun formatAngleLabel_formatsRoundedDegreesInZeroTo179() {
+        assertEquals("0°", CanvasRulerMath.formatAngleLabel(0f))
+        assertEquals("0°", CanvasRulerMath.formatAngleLabel(179.8f))
+        assertEquals("45°", CanvasRulerMath.formatAngleLabel(45f))
+        assertEquals("90°", CanvasRulerMath.formatAngleLabel(90f))
+        assertEquals("135°", CanvasRulerMath.formatAngleLabel(135f))
+        assertEquals("23°", CanvasRulerMath.formatAngleLabel(23.4f))
+    }
+
+    @Test
+    fun findNearestLockEdge_detectsWithinThresholdAndRejectsOutside() {
+        val state = CanvasRulerState(
+            active = true,
+            centerX = 500f,
+            centerY = 400f,
+            angleDeg = 0f,
+            halfLengthPx = 300f,
+            halfThicknessPx = 40f
+        )
+        val threshold = 48f // 24dp at 2x density
+
+        // Positive edge is y = 440, Negative edge is y = 360
+        assertEquals(
+            CanvasRulerMath.RulerEdge.POSITIVE,
+            CanvasRulerMath.findNearestLockEdge(520f, 440f + 20f, state, threshold)
+        )
+        assertEquals(
+            CanvasRulerMath.RulerEdge.NEGATIVE,
+            CanvasRulerMath.findNearestLockEdge(480f, 360f - 30f, state, threshold)
+        )
+        // Slightly inside the ruler near the positive edge also locks to positive edge
+        assertEquals(
+            CanvasRulerMath.RulerEdge.POSITIVE,
+            CanvasRulerMath.findNearestLockEdge(500f, 432f, state, threshold)
+        )
+        // Beyond threshold (440 + 50 = 490 -> dist 50 >= 48) -> null
+        assertNull(CanvasRulerMath.findNearestLockEdge(500f, 490f, state, threshold))
+        // Beyond longitudinal span -> null
+        assertNull(CanvasRulerMath.findNearestLockEdge(900f, 440f, state, threshold))
+        // Inactive ruler -> null
+        assertNull(CanvasRulerMath.findNearestLockEdge(500f, 442f, state.copy(active = false), threshold))
+    }
+
+    @Test
+    fun projectPointToEdge_orthogonallyProjectsOnHorizontalVerticalAndDiagonalRuler() {
+        // 1. Horizontal ruler (0°)
+        val horiz = CanvasRulerState(
+            active = true,
+            centerX = 500f,
+            centerY = 400f,
+            angleDeg = 0f,
+            halfLengthPx = 350f,
+            halfThicknessPx = 30f
+        )
+        val (hx, hy) = CanvasRulerMath.projectPointToEdge(612f, 445f, horiz, CanvasRulerMath.RulerEdge.POSITIVE)
+        assertEquals(612f, hx, 0.01f)
+        assertEquals(430f, hy, 0.01f)
+        assertEquals(0f, CanvasRulerMath.distanceToLongEdge(hx, hy, horiz, CanvasRulerMath.RulerEdge.POSITIVE), 0.01f)
+
+        // 2. Vertical ruler (90°) -> u = (0, 1), n = (-1, 0), POSITIVE edge at x = 500 - 30 = 470
+        val vert = horiz.copy(angleDeg = 90f)
+        val (vx, vy) = CanvasRulerMath.projectPointToEdge(455f, 525f, vert, CanvasRulerMath.RulerEdge.POSITIVE)
+        assertEquals(470f, vx, 0.01f)
+        assertEquals(525f, vy, 0.01f)
+        assertEquals(0f, CanvasRulerMath.distanceToLongEdge(vx, vy, vert, CanvasRulerMath.RulerEdge.POSITIVE), 0.01f)
+
+        // 3. Diagonal ruler (45°): verify projected point lies strictly on edge and displacement is orthogonal to tangent
+        val diag = horiz.copy(angleDeg = 45f)
+        val rawX = 620f
+        val rawY = 490f
+        val (dx, dy) = CanvasRulerMath.projectPointToEdge(rawX, rawY, diag, CanvasRulerMath.RulerEdge.NEGATIVE)
+        assertEquals(0f, CanvasRulerMath.distanceToLongEdge(dx, dy, diag, CanvasRulerMath.RulerEdge.NEGATIVE), 0.01f)
+        val ux = cos(Math.toRadians(45.0)).toFloat()
+        val uy = sin(Math.toRadians(45.0)).toFloat()
+        val dotWithTangent = (dx - rawX) * ux + (dy - rawY) * uy
+        assertTrue("Projection vector must be orthogonal to ruler tangent", abs(dotWithTangent) < 0.01f)
+    }
+
+    @Test
+    fun isTwoFingerGestureHittingRuler_arbitratesRulerVsCanvasPinch() {
+        val state = CanvasRulerState(
+            active = true,
+            centerX = 500f,
+            centerY = 500f,
+            angleDeg = 0f,
+            halfLengthPx = 300f,
+            halfThicknessPx = 30f
+        )
+        val padding = 28f
+
+        // Both fingers directly on ruler -> true
+        assertTrue(
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(420f, 500f, 580f, 500f, state, padding)
+        )
+        // One finger on ruler, second slightly outside but midpoint on ruler -> true
+        assertTrue(
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(480f, 500f, 540f, 570f, state, padding)
+        )
+        // Both fingers far outside (e.g. top-left canvas pinch) -> false
+        assertFalse(
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(100f, 100f, 220f, 180f, state, padding)
+        )
+        // Wide canvas pinch straddling the ruler (top and bottom of screen) -> false
+        assertFalse(
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(500f, 120f, 500f, 880f, state, padding)
+        )
+        // Inactive ruler -> false
+        assertFalse(
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(420f, 500f, 580f, 500f, state.copy(active = false), padding)
+        )
+    }
+}

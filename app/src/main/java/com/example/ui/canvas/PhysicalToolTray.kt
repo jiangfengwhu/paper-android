@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoNotTouch
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Straighten
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,6 +73,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -262,6 +264,15 @@ fun PhysicalToolTray(
     val collapseMaxOffsetPx = with(density) { TRAY_COLLAPSE_DRAG_MAX_OFFSET_DP.toPx() }
     val activeColor = Color(toolState.activeColorArgb)
     val activeRollerPattern by RollerPatternSelection.activePattern.collectAsState()
+    val isRulerActive by CanvasRulerSelection.isActive.collectAsState()
+    LaunchedEffect(isPhotoEditMode) {
+        CanvasRulerSelection.setPhotoEditMode(isPhotoEditMode)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            CanvasRulerSelection.setPhotoEditMode(false)
+        }
+    }
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }
     var showPaletteGroups by remember { mutableStateOf(false) }
     var showTintSubRow by remember { mutableStateOf(false) }
@@ -1014,6 +1025,22 @@ fun PhysicalToolTray(
                             onClick = {
                                 openDrawer = TrayDrawer.NONE
                                 onAddTextNote()
+                            }
+                        )
+                        val rulerLabel = stringResource(R.string.action_ruler)
+                        val rulerContentDesc = stringResource(
+                            if (isRulerActive) R.string.cd_ruler_hide else R.string.cd_ruler_show
+                        )
+                        DarkDrawerActionCard(
+                            icon = Icons.Rounded.Straighten,
+                            label = rulerLabel,
+                            contentDescription = rulerContentDesc,
+                            highlighted = isRulerActive,
+                            testTag = "drawer_ruler_toggle",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                CanvasRulerSelection.toggle()
+                                openDrawer = TrayDrawer.NONE
                             }
                         )
                         DarkDrawerActionCard(
@@ -2013,6 +2040,7 @@ private fun DarkDrawerActionCard(
     label: String,
     accent: Color = Color(0xFF3A3A42),
     highlighted: Boolean = false,
+    contentDescription: String = label,
     testTag: String,
     onClick: () -> Unit
 ) {
@@ -2045,7 +2073,7 @@ private fun DarkDrawerActionCard(
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = label,
+                contentDescription = contentDescription,
                 tint = Color.White,
                 modifier = Modifier.size(19.dp)
             )

@@ -1,0 +1,241 @@
+package com.example.ui.canvas
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/**
+ * Pure, deterministic geometry & gesture arbitration helpers for the iOS Paper-style
+ * translucent physical canvas ruler:
+ * - Local-frame OBB hit-testing and two-finger gesture arbitration
+ * - ±3° magnetic angle snapping at 0° / 45° / 90° / 135° / 180°
+ * - Long-edge proximity locking (< 24.dp) and orthogonal point projection
+ */
+data class CanvasRulerState(
+    val active: Boolean = false,
+    val centerX: Float = 0f,
+    val centerY: Float = 0f,
+    val angleDeg: Float = 0f,
+    val halfLengthPx: Float = 0f,
+    val halfThicknessPx: Float = 0f
+)
+
+object CanvasRulerMath {
+
+    const val SNAP_THRESHOLD_DEG = 3.0f
+    const val EDGE_LOCK_THRESHOLD_DP = 24f
+    const val RULER_HALF_THICKNESS_DP = 26f
+    const val TWO_FINGER_HIT_PADDING_DP = 28f
+
+    val SNAP_TARGETS_DEG: FloatArray = floatArrayOf(0f, 45f, 90f, 135f, 180f)
+
+    enum class RulerEdge(val normalSign: Float) {
+        POSITIVE(1f),
+        NEGATIVE(-1f)
+    }
+
+    data class AngleSnapResult(
+        val angleDeg: Float,
+        val snapped: Boolean,
+        val snappedTargetDeg: Float?
+    )
+
+    /**
+     * Normalizes any angle in degrees into [0f, 180f), matching the 180° rotational symmetry
+     * of a straightedge ruler.
+     */
+    fun normalizeAngleDeg(angleDeg: Float): Float {
+        if (!angleDeg.isFinite()) return 0f
+        val mod = ((angleDeg % 180f) + 180f) % 180f
+        return if (mod >= 180f || mod == -0f) 0f else mod
+    }
+
+    /**
+     * Applies ±[thresholdDeg] magnetic snapping to 0°/45°/90°/135°/180°.
+     * Because 180° is geometrically identical to 0° for a symmetric straightedge,
+     * angles within ±threshold of 180° snap cleanly to 0° so crossing horizontal
+     * behaves as a single seamless detent.
+     */
+    fun snapAngle(
+        rawAngleDeg: Float,
+        thresholdDeg: Float = SNAP_THRESHOLD_DEG
+    ): AngleSnapResult {
+        val normalized = normalizeAngleDeg(rawAngleDeg)
+        val safeThreshold = thresholdDeg.coerceAtLeast(0f)
+        for (target in SNAP_TARGETS_DEG) {
+            if (abs(normalized - target) <= safeThreshold) {
+                val canonical = if (target >= 180f) 0f else target
+                return AngleSnapResult(
+                    angleDeg = canonical,
+                    snapped = true,
+                    snappedTargetDeg = canonical
+                )
+            }
+        }
+        return AngleSnapResult(
+            angleDeg = normalized,
+            snapped = false,
+            snappedTargetDeg = null
+        )
+    }
+
+    /**
+     * Formats the ruler angle for the centered readout badge (e.g., "0°", "45°", "90°", "135°").
+     */
+    fun formatAngleLabel(angleDeg: Float): String {
+        val normalized = normalizeAngleDeg(angleDeg)
+        val rounded = normalized.roundToInt() % 180
+        return "${rounded}°"
+    }
+
+    /**
+     * Transforms a point (x, y) into the ruler's local (along, across) frame, where
+     * `along` runs along the ruler length and `across` runs perpendicular to the long edges.
+     */
+    fun toLocalCoords(
+        x: Float,
+        y: Float,
+        state: CanvasRulerState
+    ): Pair<Float, Float> {
+        val rad = state.angleDeg.toDouble() * PI / 180.0
+        val ux = cos(rad).toFloat()
+        val uy = sin(rad).toFloat()
+        val nx = -uy
+        val ny = ux
+        val dx = x - state.centerX
+        val dy = y - state.centerY
+        val along = dx * ux + dy * uy
+        val across = dx * nx + dy * ny
+        return along to across
+    }
+
+    /**
+     * Returns true if (x, y) lies inside the ruler's oriented bounding box expanded by [paddingPx].
+     */
+    fun isPointOnRuler(
+        x: Float,
+        y: Float,
+        state: CanvasRulerState,
+        paddingPx: Float = 0f
+    ): Boolean {
+        if (!state.active || state.halfLengthPx <= 0f || state.halfThicknessPx <= 0f) return false
+        val safePad = paddingPx.coerceAtLeast(0f)
+        val (along, across) = toLocalCoords(x, y, state)
+        return abs(along) <= state.halfLengthPx + safePad &&
+            abs(across) <= state.halfThicknessPx + safePad
+    }
+
+    /**
+     * Arbitrates whether a two-finger touch should be owned by the physical ruler instead of
+     * canvas pinch-zoom/pan. Requires either both fingers on/near the ruler body, or at least
+     * one finger on/near the ruler together with their midpoint on/near the ruler, preventing
+     * wide canvas pinches that merely straddle the ruler from falsely grabbing it.
+     */
+    fun isTwoFingerGestureHittingRuler(
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        state: CanvasRulerState,
+        paddingPx: Float
+    ): Boolean {
+        if (!state.active || state.halfLengthPx <= 0f || state.halfThicknessPx <= 0f) return false
+        val hit0 = isPointOnRuler(x0, y0, state, paddingPx)
+        val hit1 = isPointOnRuler(x1, y1, state, paddingPx)
+        if (hit0 && hit1) return true
+        if (hit0 || hit1) {
+            val midX = (x0 + x1) * 0.5f
+            val midY = (y0 + y1) * 0.5f
+            return isPointOnRuler(midX, midY, state, paddingPx)
+        }
+        return false
+    }
+
+    /**
+     * Perpendicular distance from (x, y) to the infinite line of the specified ruler long edge.
+     */
+    fun distanceToLongEdge(
+        x: Float,
+        y: Float,
+        state: CanvasRulerState,
+        edge: RulerEdge
+    ): Float {
+        val (_, across) = toLocalCoords(x, y, state)
+        val edgeAcross = edge.normalSign * state.halfThicknessPx
+        return abs(across - edgeAcross)
+    }
+
+    /**
+     * Returns the closest long edge if (x, y) is strictly within [maxDistancePx] of either
+     * long edge (and within the ruler's longitudinal span + [maxDistancePx]); otherwise null.
+     */
+    fun findNearestLockEdge(
+        x: Float,
+        y: Float,
+        state: CanvasRulerState,
+        maxDistancePx: Float
+    ): RulerEdge? {
+        if (!state.active || state.halfLengthPx <= 0f || state.halfThicknessPx <= 0f || maxDistancePx <= 0f) {
+            return null
+        }
+        val (along, across) = toLocalCoords(x, y, state)
+        if (abs(along) > state.halfLengthPx + maxDistancePx) {
+            return null
+        }
+        val distPos = abs(across - state.halfThicknessPx)
+        val distNeg = abs(across + state.halfThicknessPx)
+        return when {
+            distPos <= distNeg && distPos < maxDistancePx -> RulerEdge.POSITIVE
+            distNeg < distPos && distNeg < maxDistancePx -> RulerEdge.NEGATIVE
+            else -> null
+        }
+    }
+
+    /**
+     * Orthogonally projects (x, y) onto the specified ruler long edge line, allowing strokes
+     * to extend freely along the straightedge direction.
+     */
+    fun projectPointToEdge(
+        x: Float,
+        y: Float,
+        state: CanvasRulerState,
+        edge: RulerEdge
+    ): Pair<Float, Float> {
+        val rad = state.angleDeg.toDouble() * PI / 180.0
+        val ux = cos(rad).toFloat()
+        val uy = sin(rad).toFloat()
+        val nx = -uy
+        val ny = ux
+        val dx = x - state.centerX
+        val dy = y - state.centerY
+        val along = dx * ux + dy * uy
+        val edgeOffset = edge.normalSign * state.halfThicknessPx
+        val projX = state.centerX + along * ux + edgeOffset * nx
+        val projY = state.centerY + along * uy + edgeOffset * ny
+        return projX to projY
+    }
+
+    /**
+     * Creates a default centered horizontal ruler sized comfortably for the given canvas viewport.
+     */
+    fun createDefaultState(
+        viewWidth: Float,
+        viewHeight: Float,
+        density: Float,
+        active: Boolean = false
+    ): CanvasRulerState {
+        val safeW = viewWidth.coerceAtLeast(1f)
+        val safeH = viewHeight.coerceAtLeast(1f)
+        val safeDensity = density.coerceAtLeast(1f)
+        return CanvasRulerState(
+            active = active,
+            centerX = safeW * 0.5f,
+            centerY = safeH * 0.45f,
+            angleDeg = 0f,
+            halfLengthPx = maxOf(safeW, safeH) * 0.72f,
+            halfThicknessPx = RULER_HALF_THICKNESS_DP * safeDensity
+        )
+    }
+}
