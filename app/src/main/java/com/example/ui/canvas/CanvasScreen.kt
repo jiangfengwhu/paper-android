@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,6 +83,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -169,11 +171,15 @@ fun CanvasScreen(
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
     var knownPhotoIds by remember(page?.id) { mutableStateOf(content.photos.map { it.id }.toSet()) }
     var isEyedropperActive by remember { mutableStateOf(false) }
+    var isLoupeActive by remember { mutableStateOf(false) }
+    var loupeMagnification by remember { mutableFloatStateOf(CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION) }
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
 
     BackHandler {
         if (toolState.showColorMixer) {
             onSetColorMixerVisible(false)
+        } else if (isLoupeActive) {
+            isLoupeActive = false
         } else if (isPhotoEditMode) {
             isPhotoEditMode = false
             selectedPhotoId = null
@@ -206,6 +212,8 @@ fun CanvasScreen(
         editingNote = null
         showNewNoteDialog = false
         isEyedropperActive = false
+        isLoupeActive = false
+        loupeMagnification = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
     }
 
     LaunchedEffect(page?.id, content.photos) {
@@ -215,6 +223,7 @@ fun CanvasScreen(
             isPhotoEditMode = true
             selectedPhotoId = newlyAdded.last().id
             isEyedropperActive = false
+            isLoupeActive = false
         } else if (content.photos.isEmpty()) {
             isPhotoEditMode = false
             selectedPhotoId = null
@@ -318,7 +327,9 @@ fun CanvasScreen(
                     barrelEraser = settings.stylusBarrelEraser,
                     preset = settings.stylusPreset,
                     selectedLassoIds = toolState.selectedLassoStrokeIds,
-                    eyedropperActive = isEyedropperActive
+                    eyedropperActive = isEyedropperActive,
+                    loupeActive = isLoupeActive,
+                    loupeMagnification = loupeMagnification
                 )
             }
         )
@@ -369,9 +380,19 @@ fun CanvasScreen(
         } else {
             Color(0xFF1F1C19).copy(alpha = 0.05f)
         }
+        val adaptiveBadgeBg = if (paperLuma < 0.62f) {
+            Color.Black.copy(alpha = 0.32f)
+        } else {
+            Color.White.copy(alpha = 0.84f)
+        }
+        val adaptiveBadgeBorder = if (paperLuma < 0.62f) {
+            Color.White.copy(alpha = 0.18f)
+        } else {
+            InkCharcoal.copy(alpha = 0.12f)
+        }
 
-        // 1:1 Video Ultra-Minimal Canvas Top Bar (00:29–00:43):
-        // ONLY crisp `×` on top-left and minimal `↶ ↷` Undo/Redo on top-right!
+        // 1:1 Ultra-Minimal Canvas Top Bar:
+        // Left: `×` Close | Center: adaptive Zoom Reset Pill & Loupe Controls | Right: Loupe + `↶ ↷` Undo/Redo
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -398,10 +419,127 @@ fun CanvasScreen(
                 )
             }
 
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AnimatedVisibility(
+                        visible = viewScale > CanvasZoomMath.ZOOM_PILL_VISIBLE_THRESHOLD,
+                        enter = fadeIn(tween(150)),
+                        exit = fadeOut(tween(150))
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = adaptiveBadgeBg,
+                            border = BorderStroke(1.dp, adaptiveBadgeBorder),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(enabled = !shouldHideChrome) {
+                                    drawingSurfaceViewRef[0]?.animateViewportBackToIdentity()
+                                }
+                                .testTag("canvas_zoom_reset_pill")
+                        ) {
+                            Text(
+                                text = CanvasZoomMath.formatZoomPercentage(viewScale),
+                                fontFamily = JetBrainsMonoFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = chromeTint.copy(alpha = 0.90f),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = isLoupeActive,
+                        enter = fadeIn(tween(150)),
+                        exit = fadeOut(tween(150))
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = adaptiveBadgeBg,
+                            border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.35f)),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier.testTag("canvas_loupe_controls")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                            ) {
+                                Text(
+                                    text = CanvasZoomMath.formatLoupeMagnification(loupeMagnification),
+                                    fontFamily = JetBrainsMonoFont,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                    color = TerracottaPrimary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = !shouldHideChrome) {
+                                            loupeMagnification = CanvasZoomMath.nextLoupeMagnification(loupeMagnification)
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        .testTag("loupe_magnification_button")
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = !shouldHideChrome) {
+                                            isLoupeActive = false
+                                        }
+                                        .testTag("loupe_close_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "关闭放大镜",
+                                        tint = chromeTint.copy(alpha = 0.78f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                IconButton(
+                    onClick = {
+                        if (!isLoupeActive) {
+                            isEyedropperActive = false
+                            isPhotoEditMode = false
+                            selectedPhotoId = null
+                        }
+                        isLoupeActive = !isLoupeActive
+                    },
+                    enabled = !shouldHideChrome,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isLoupeActive) TerracottaPrimary.copy(alpha = 0.18f) else chromePillBg
+                        )
+                        .testTag("canvas_loupe_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ZoomIn,
+                        contentDescription = if (isLoupeActive) "关闭放大镜" else "开启放大镜",
+                        tint = if (isLoupeActive) TerracottaPrimary else chromeTint.copy(alpha = 0.80f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
                 IconButton(
                     onClick = onUndo,
                     enabled = canUndo && !shouldHideChrome,
@@ -616,6 +754,7 @@ fun CanvasScreen(
             onToggleEyedropper = {
                 isPhotoEditMode = false
                 selectedPhotoId = null
+                isLoupeActive = false
                 isEyedropperActive = !isEyedropperActive
             },
             onSelectTool = {
@@ -651,6 +790,7 @@ fun CanvasScreen(
                     selectedPhotoId = null
                 } else if (content.photos.isNotEmpty()) {
                     isEyedropperActive = false
+                    isLoupeActive = false
                     isPhotoEditMode = true
                     selectedPhotoId = selectedPhotoId ?: content.photos.lastOrNull()?.id
                 }
