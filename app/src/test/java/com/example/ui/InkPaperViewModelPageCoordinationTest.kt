@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.JournalTemplateSnapshot
 import com.example.data.local.PageEntity
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
@@ -734,4 +735,151 @@ class InkPaperViewModelPageCoordinationTest {
         assertEquals(listOf("s_after_style"), vm.livePageContent.value.strokes.map { it.id })
         assertFalse(vm.canRedo.value)
     }
+
+    @Test
+    fun applyPaperTemplate_wholeJournal_undoRedoAndReUndoRestoresHeterogeneousPagesAndDefaultTemplate() =
+        runTest(testDispatcher) {
+            val vm = createViewModel().apply {
+                pageSaveDebounceMillis = 0L
+            }
+            var defaultTemplate = PaperTemplate.CREAM_JOURNAL
+            val pageTemplates = linkedMapOf(
+                "p1" to PaperTemplate.DOT_GRID,
+                "p2" to PaperTemplate.RULED_LINES,
+                "p3" to PaperTemplate.PURE_WHITE
+            )
+
+            vm.pageLoader = { pageId ->
+                pageTemplates[pageId]?.let { tmpl ->
+                    PageEntity(
+                        id = pageId,
+                        journalId = "j_hetero",
+                        pageIndex = 0,
+                        title = "Page $pageId",
+                        paperTemplate = tmpl.name,
+                        paperGrainEnabled = true,
+                        contentJson = vm.repository.serializePageContent(PageContent()),
+                        updatedAt = 1000L
+                    )
+                }
+            }
+            vm.journalTemplateSnapshotReader = { journalId ->
+                if (journalId == "j_hetero") {
+                    JournalTemplateSnapshot(
+                        journalId = journalId,
+                        defaultTemplate = defaultTemplate,
+                        pageTemplates = pageTemplates.toMap()
+                    )
+                } else {
+                    null
+                }
+            }
+            vm.journalTemplateSnapshotRestorer = { snapshot ->
+                assertEquals("j_hetero", snapshot.journalId)
+                defaultTemplate = snapshot.defaultTemplate
+                snapshot.pageTemplates.forEach { (id, tmpl) ->
+                    if (id in pageTemplates) {
+                        pageTemplates[id] = tmpl
+                    }
+                }
+            }
+            vm.pageTemplateSaver = { pageId, template, applyToJournalId ->
+                if (applyToJournalId != null) {
+                    assertEquals("j_hetero", applyToJournalId)
+                    defaultTemplate = template
+                    pageTemplates.keys.toList().forEach { id -> pageTemplates[id] = template }
+                } else if (pageId in pageTemplates) {
+                    pageTemplates[pageId] = template
+                }
+            }
+
+            vm.openPageCanvas("j_hetero", "p1")
+            advanceUntilIdle()
+            assertFalse(vm.canUndo.value)
+
+            // 1. Apply DOT_GRID (same as current page p1, but differs from p2/p3/defaultTemplate) to whole journal
+            vm.applyPaperTemplate("p1", PaperTemplate.DOT_GRID, applyToWholeJournal = true)
+            advanceUntilIdle()
+            assertTrue("Whole-journal apply must push undo even when active page already has target template", vm.canUndo.value)
+            assertEquals(PaperTemplate.DOT_GRID, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.DOT_GRID, "p2" to PaperTemplate.DOT_GRID, "p3" to PaperTemplate.DOT_GRID),
+                pageTemplates
+            )
+
+            // Undo -> restores heterogeneous templates and original defaultTemplate
+            assertTrue(vm.undo())
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.CREAM_JOURNAL, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.DOT_GRID, "p2" to PaperTemplate.RULED_LINES, "p3" to PaperTemplate.PURE_WHITE),
+                pageTemplates
+            )
+            assertFalse(vm.canUndo.value)
+            assertTrue(vm.canRedo.value)
+
+            // Redo -> reapplies DOT_GRID to whole journal
+            assertTrue(vm.redo())
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.DOT_GRID, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.DOT_GRID, "p2" to PaperTemplate.DOT_GRID, "p3" to PaperTemplate.DOT_GRID),
+                pageTemplates
+            )
+
+            // Re-undo -> restores heterogeneous templates again
+            assertTrue(vm.undo())
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.CREAM_JOURNAL, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.DOT_GRID, "p2" to PaperTemplate.RULED_LINES, "p3" to PaperTemplate.PURE_WHITE),
+                pageTemplates
+            )
+
+            // 2. Apply SQUARE_GRID (different from p1 as well) to whole journal, then simulate add/delete page before undo
+            vm.applyPaperTemplate("p1", PaperTemplate.SQUARE_GRID, applyToWholeJournal = true)
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.SQUARE_GRID, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.SQUARE_GRID, "p2" to PaperTemplate.SQUARE_GRID, "p3" to PaperTemplate.SQUARE_GRID),
+                pageTemplates
+            )
+
+            // Delete p3 and add p4 before undoing
+            pageTemplates.remove("p3")
+            pageTemplates["p4"] = PaperTemplate.SQUARE_GRID
+
+            assertTrue(vm.undo())
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.CREAM_JOURNAL, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.DOT_GRID, "p2" to PaperTemplate.RULED_LINES, "p4" to PaperTemplate.SQUARE_GRID),
+                pageTemplates
+            )
+
+            // Redo reapplies SQUARE_GRID across all currently existing pages in the journal
+            assertTrue(vm.redo())
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.SQUARE_GRID, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.SQUARE_GRID, "p2" to PaperTemplate.SQUARE_GRID, "p4" to PaperTemplate.SQUARE_GRID),
+                pageTemplates
+            )
+
+            // 3. Single-page apply only affects active page p1 and leaves other pages + defaultTemplate untouched
+            vm.applyPaperTemplate("p1", PaperTemplate.PLANNER, applyToWholeJournal = false)
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.SQUARE_GRID, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.PLANNER, "p2" to PaperTemplate.SQUARE_GRID, "p4" to PaperTemplate.SQUARE_GRID),
+                pageTemplates
+            )
+            assertTrue(vm.undo())
+            advanceUntilIdle()
+            assertEquals(PaperTemplate.SQUARE_GRID, defaultTemplate)
+            assertEquals(
+                mapOf("p1" to PaperTemplate.SQUARE_GRID, "p2" to PaperTemplate.SQUARE_GRID, "p4" to PaperTemplate.SQUARE_GRID),
+                pageTemplates
+            )
+        }
 }

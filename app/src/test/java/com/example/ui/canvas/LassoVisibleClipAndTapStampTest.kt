@@ -17,11 +17,13 @@ import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
 import com.example.engine.RollerPattern
 import com.example.ui.InkPaperViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -319,6 +321,129 @@ class LassoVisibleClipAndTapStampTest {
             canvasHeight = 1000f
         )
         assertTrue("Lassoing an erased-only region must select nothing", selected.isEmpty())
+    }
+
+    @Test
+    fun lassoClip_modifiedStrokes_pushesUndoTriggersPersistenceAndRestoresOriginalOnUndo() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val penStroke = CanvasStroke(
+            id = "pen_clip_undo",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFC8262FL,
+            baseSize = 14f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.10f, 0.50f, 0.7f, timestamp = 0L),
+                StrokePoint(0.90f, 0.50f, 0.7f, timestamp = 500L)
+            )
+        )
+        val eraserStroke = CanvasStroke(
+            id = "eraser_clip_undo",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0x00000000L,
+            baseSize = 48f,
+            opacity = 1f,
+            isSoftEraser = false,
+            points = listOf(
+                StrokePoint(0.50f, 0.35f, 0.8f, timestamp = 600L),
+                StrokePoint(0.50f, 0.65f, 0.8f, timestamp = 700L)
+            )
+        )
+        val originalStrokes = listOf(penStroke, eraserStroke)
+        val persistedSnapshots = mutableListOf<Pair<String, List<CanvasStroke>>>()
+        val page = pageEntity(vm, "page_clip_undo", originalStrokes)
+        vm.pageLoader = { if (it == "page_clip_undo") page else null }
+        vm.pageContentSaver = { pageId, content ->
+            persistedSnapshots += pageId to content.strokes
+        }
+
+        vm.openPageCanvas("j_lasso_clip", "page_clip_undo")
+        advanceUntilIdle()
+        assertFalse(vm.canUndo.value)
+        assertTrue(persistedSnapshots.isEmpty())
+
+        val selectedIds = vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.25f, 0.40f, 0.75f, 0.60f),
+            canvasWidth = 1000f,
+            canvasHeight = 1000f
+        )
+        advanceUntilIdle()
+
+        assertEquals("Expected 2 clipped fragments selected", 2, selectedIds.size)
+        assertEquals(selectedIds, vm.toolState.value.selectedLassoStrokeIds)
+        assertTrue("Lasso clip must push original strokes onto undo stack", vm.canUndo.value)
+        assertEquals("Lasso clip must trigger pageContentSaver persistence", 1, persistedSnapshots.size)
+        assertEquals("page_clip_undo", persistedSnapshots.first().first)
+        assertEquals(vm.livePageContent.value.strokes, persistedSnapshots.first().second)
+
+        // Undo must restore the exact original unclipped strokes and clear stale clipped selection IDs
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+
+        assertEquals(originalStrokes, vm.livePageContent.value.strokes)
+        assertTrue(vm.toolState.value.selectedLassoStrokeIds.isEmpty())
+        assertFalse(vm.canUndo.value)
+        assertTrue(vm.canRedo.value)
+        assertEquals(2, persistedSnapshots.size)
+        assertEquals(originalStrokes, persistedSnapshots.last().second)
+    }
+
+    @Test
+    fun lassoClip_unmodifiedStrokes_doesNotPushUndoOrPersist() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val penStroke = CanvasStroke(
+            id = "pen_plain",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 8f,
+            points = listOf(StrokePoint(0.40f, 0.50f), StrokePoint(0.60f, 0.50f))
+        )
+        var saveCount = 0
+        val page = pageEntity(vm, "page_plain_lasso", listOf(penStroke))
+        vm.pageLoader = { if (it == "page_plain_lasso") page else null }
+        vm.pageContentSaver = { _, _ -> saveCount++ }
+
+        vm.openPageCanvas("j_lasso_clip", "page_plain_lasso")
+        advanceUntilIdle()
+
+        val selectedIds = vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.30f, 0.40f, 0.70f, 0.60f),
+            canvasWidth = 1000f,
+            canvasHeight = 1000f
+        )
+        advanceUntilIdle()
+
+        assertEquals(setOf("pen_plain"), selectedIds)
+        assertEquals(setOf("pen_plain"), vm.toolState.value.selectedLassoStrokeIds)
+        assertFalse("Unmodified lasso selection must not push to undo stack", vm.canUndo.value)
+        assertEquals("Unmodified lasso selection must not trigger persistence", 0, saveCount)
+    }
+
+    @Test
+    fun lassoClip_whilePageLoading_abortsSelectionWithoutMutatingOrPersisting() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val loadGate = CompletableDeferred<PageEntity?>()
+        var saveCount = 0
+        vm.pageLoader = { loadGate.await() }
+        vm.pageContentSaver = { _, _ -> saveCount++ }
+
+        vm.openPageCanvas("j_lasso_clip", "page_loading")
+        runCurrent()
+        assertTrue(vm.isPageLoading.value)
+
+        val selectedIds = vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.20f, 0.20f, 0.80f, 0.80f),
+            canvasWidth = 1000f,
+            canvasHeight = 1000f
+        )
+        advanceUntilIdle()
+
+        assertTrue(selectedIds.isEmpty())
+        assertTrue(vm.toolState.value.selectedLassoStrokeIds.isEmpty())
+        assertFalse(vm.canUndo.value)
+        assertEquals(0, saveCount)
+        loadGate.complete(null)
+        advanceUntilIdle()
     }
 
     // =========================================================================

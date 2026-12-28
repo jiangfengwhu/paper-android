@@ -631,4 +631,103 @@ class BatchPageTransactionAndMigrationTest {
         assertTrue("Delete SQL statements should decrease significantly", delAfter.sqlCount < delBefore.sqlCount / 5)
         assertTrue("Move SQL statements should decrease significantly", moveAfter.sqlCount < moveBefore.sqlCount / 5)
     }
+
+    @Test
+    fun journalTemplateSnapshot_restoresHeterogeneousPagesAndSafelyHandlesAddedAndDeletedPages() = runBlocking {
+        val now = 1_700_000_000_000L
+        val journalId = "j_tmpl_snap"
+        dao.upsertJournal(
+            JournalEntity(
+                id = journalId,
+                title = "模板快照测试本",
+                coverType = "COLOR",
+                coverValue = "#28A994",
+                defaultTemplate = PaperTemplate.CREAM_JOURNAL.name,
+                sortOrder = 0,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        dao.insertPages(
+            listOf(
+                PageEntity(
+                    id = "p1",
+                    journalId = journalId,
+                    pageIndex = 0,
+                    title = "第 1 页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    contentJson = "{}",
+                    updatedAt = now
+                ),
+                PageEntity(
+                    id = "p2",
+                    journalId = journalId,
+                    pageIndex = 1,
+                    title = "第 2 页",
+                    paperTemplate = PaperTemplate.DOT_GRID.name,
+                    contentJson = "{}",
+                    updatedAt = now
+                ),
+                PageEntity(
+                    id = "p3",
+                    journalId = journalId,
+                    pageIndex = 2,
+                    title = "第 3 页",
+                    paperTemplate = PaperTemplate.RULED_LINES.name,
+                    contentJson = "{}",
+                    updatedAt = now
+                )
+            )
+        )
+
+        val snapshot = repo.getJournalTemplateSnapshot(journalId)
+        requireNotNull(snapshot)
+        assertEquals(PaperTemplate.CREAM_JOURNAL, snapshot.defaultTemplate)
+        assertEquals(
+            mapOf(
+                "p1" to PaperTemplate.PURE_WHITE,
+                "p2" to PaperTemplate.DOT_GRID,
+                "p3" to PaperTemplate.RULED_LINES
+            ),
+            snapshot.pageTemplates
+        )
+
+        // Apply SQUARE_GRID to the whole journal
+        repo.setPageTemplate("p1", PaperTemplate.SQUARE_GRID, applyToJournalId = journalId)
+        assertEquals(PaperTemplate.SQUARE_GRID.name, dao.getJournalById(journalId)?.defaultTemplate)
+        assertEquals(
+            mapOf(
+                "p1" to PaperTemplate.SQUARE_GRID.name,
+                "p2" to PaperTemplate.SQUARE_GRID.name,
+                "p3" to PaperTemplate.SQUARE_GRID.name
+            ),
+            dao.getPagesForJournalOnce(journalId).associate { it.id to it.paperTemplate }
+        )
+
+        // Delete p3 and insert a newly added p4 before restoring the snapshot
+        dao.deletePageById("p3")
+        dao.insertPage(
+            PageEntity(
+                id = "p4",
+                journalId = journalId,
+                pageIndex = 2,
+                title = "新增第 4 页",
+                paperTemplate = PaperTemplate.SQUARE_GRID.name,
+                contentJson = "{}",
+                updatedAt = now + 10L
+            )
+        )
+
+        repo.restoreJournalTemplateSnapshot(snapshot)
+
+        assertEquals(PaperTemplate.CREAM_JOURNAL.name, dao.getJournalById(journalId)?.defaultTemplate)
+        assertEquals(
+            mapOf(
+                "p1" to PaperTemplate.PURE_WHITE.name,
+                "p2" to PaperTemplate.DOT_GRID.name,
+                "p4" to PaperTemplate.SQUARE_GRID.name
+            ),
+            dao.getPagesForJournalOnce(journalId).associate { it.id to it.paperTemplate }
+        )
+    }
 }
