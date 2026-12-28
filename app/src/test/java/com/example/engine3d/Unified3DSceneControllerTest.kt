@@ -2266,19 +2266,27 @@ class Unified3DSceneControllerTest {
         settlePhysics(controller)
         assertEquals(SceneMode.GRID, controller.mode)
 
-        // GRID: pinch out -> reverse to pinch in -> reverse back to pinch out
+        // GRID: pinch out (Stage 1 -> FAN_SPREAD, Stage 2 -> CANVAS_HANDOFF) -> reverse to pinch in -> reverse back to pinch out
         controller.onPinchBegin(540f, 960f)
-        controller.onPinchScale(1.30f) // delta > 0
-        assertTrue("GRID pinch out must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        controller.onPinchScale(1.30f) // delta = +0.30 -> Stage 1 drives gridFanSpring from 1f toward 0f first
+        assertTrue("GRID moderate pinch out must drive gridFanSpring below 1f toward FAN_SPREAD", controller.gridFanSpring.value < 0.7f)
+        assertEquals("GRID moderate pinch out must keep canvasZoomSpring at 0f before reaching FAN_SPREAD", 0f, controller.canvasZoomSpring.value, 1e-4f)
         assertEquals("GRID pinch out must keep bookOpenSpring at 1f", 1f, controller.bookOpenSpring.value, 1e-4f)
 
-        controller.onPinchScale(0.55f) // accum = 0.715 -> delta < 0
+        controller.onPinchScale(1.60f) // accum = 2.08 -> delta = +1.08 -> past gridFanSpring=0f into Stage 2 canvasZoomSpring
+        assertEquals("GRID deep pinch out must reach gridFanSpring 0f", 0f, controller.gridFanSpring.value, 1e-4f)
+        assertTrue("GRID deep pinch out must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        assertEquals("GRID deep pinch out must keep bookOpenSpring at 1f", 1f, controller.bookOpenSpring.value, 1e-4f)
+
+        controller.onPinchScale(0.34f) // accum ~= 0.707 -> delta < 0
         assertEquals("GRID pinch in reversal must zero canvasZoomSpring", 0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals("GRID pinch in reversal must restore gridFanSpring to 1f", 1f, controller.gridFanSpring.value, 1e-4f)
         assertTrue("GRID pinch in reversal must fold bookOpenSpring below 1f", controller.bookOpenSpring.value < 0.9f)
 
-        controller.onPinchScale(1.80f) // accum = 1.287 -> delta > 0 again
+        controller.onPinchScale(2.90f) // accum ~= 2.05 -> delta > 0 again
         assertEquals("GRID pinch out reversal must restore bookOpenSpring to 1f", 1f, controller.bookOpenSpring.value, 1e-4f)
-        assertTrue("GRID pinch out reversal must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
+        assertEquals("GRID deep pinch out reversal must zero gridFanSpring", 0f, controller.gridFanSpring.value, 1e-4f)
+        assertTrue("GRID deep pinch out reversal must advance canvasZoomSpring", controller.canvasZoomSpring.value > 0.1f)
         controller.onPinchEnd()
 
         // Switch to FAN_SPREAD and test pinch out <-> pinch in reversal

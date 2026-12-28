@@ -516,6 +516,9 @@ fun CanvasScreen(
     onPasteLassoFromClipboard: (() -> Unit)? = null,
     onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null,
     onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
+    onPinchExitStart: (() -> Unit)? = null,
+    onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
+    onPinchExitEnd: ((committed: Boolean, finalScale: Float, releaseZoomVelocity: Float) -> Unit)? = null,
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null
 ) {
@@ -527,6 +530,9 @@ fun CanvasScreen(
     val latestRewindGestureEnabled by rememberUpdatedState(settings.rewindGestureEnabled)
     val latestOnUndo by rememberUpdatedState(onUndo)
     val latestOnRedo by rememberUpdatedState(onRedo)
+    val latestOnPinchExitStart by rememberUpdatedState(onPinchExitStart)
+    val latestOnPinchExitUpdate by rememberUpdatedState(onPinchExitUpdate)
+    val latestOnPinchExitEnd by rememberUpdatedState(onPinchExitEnd)
     val template = remember(page?.paperTemplate) {
         PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
@@ -550,6 +556,7 @@ fun CanvasScreen(
     var isRewindActive by remember { mutableStateOf(false) }
     var isRewindingBack by remember { mutableStateOf(true) }
     var rewindBoundaryState by remember { mutableStateOf(RewindBoundaryState.NONE) }
+    var isLivePinchExiting by remember(page?.id) { mutableStateOf(false) }
 
     fun enterPhotoEditMode(targetPhotoId: String? = null) {
         if (content.photos.isEmpty()) return
@@ -776,10 +783,11 @@ fun CanvasScreen(
         }
     }
 
+    val live3DPinchHandoffActive = isLivePinchExiting && latestOnPinchExitStart != null
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFFEBEAE6))
+            .background(if (live3DPinchHandoffActive) Color.Transparent else Color(0xFFEBEAE6))
     ) {
         val isWideDevice = maxWidth >= 820.dp
         val showSpreadGutter = toolState.spreadModeEnabled || isWideDevice
@@ -824,6 +832,22 @@ fun CanvasScreen(
                     this.onPinchExitRequested = {
                         markGestureHintPerformed(GestureHintType.PINCH_EXIT)
                         onBackToPages()
+                    }
+                    if (latestOnPinchExitStart != null || latestOnPinchExitUpdate != null || latestOnPinchExitEnd != null) {
+                        this.onPinchExitStart = {
+                            isLivePinchExiting = true
+                            latestOnPinchExitStart?.invoke()
+                        }
+                        this.onPinchExitUpdate = { sc, ox, oy ->
+                            latestOnPinchExitUpdate?.invoke(sc, ox, oy)
+                        }
+                        this.onPinchExitEnd = { committed, finalScale, releaseZoomVelocity ->
+                            isLivePinchExiting = false
+                            if (committed) {
+                                markGestureHintPerformed(GestureHintType.PINCH_EXIT)
+                            }
+                            latestOnPinchExitEnd?.invoke(committed, finalScale, releaseZoomVelocity)
+                        }
                     }
                     this.onDrawingActiveChanged = { active ->
                         if (active && isPhotoEditMode) exitPhotoEditMode()
@@ -981,6 +1005,11 @@ fun CanvasScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
+                        alpha = if (live3DPinchHandoffActive) {
+                            ((viewportState.scale - 0.96f) / 0.04f).coerceIn(0f, 1f)
+                        } else {
+                            1f
+                        }
                         val clipPath = buildFloatingNotesLayerClipPath(
                             size = size,
                             viewScale = viewportState.scale,
@@ -1150,7 +1179,7 @@ fun CanvasScreen(
         // 1:1 Ultra-Minimal Canvas Top Bar:
         // Left: `×` Close | Center: adaptive Zoom Reset Pill & Loupe Controls | Right: Loupe + `↶ ↷` Undo/Redo
         CanvasTopBar(
-            isDrawingActive = toolState.isDrawingActive,
+            isDrawingActive = toolState.isDrawingActive || live3DPinchHandoffActive,
             isNoteEditing = showNewNoteDialog || editingNote != null,
             viewportState = viewportState,
             hasPhotos = content.photos.isNotEmpty(),

@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -201,6 +202,46 @@ internal fun createMainCanvasCustomPaletteBindings(
     }
 )
 
+internal class MainCanvasLivePinchExitCoordinator(
+    private val invalidatePageTexture: (String) -> Unit,
+    private val resume3DRendering: () -> Unit,
+    private val pause3DRendering: () -> Unit,
+    private val sceneController: Unified3DSceneController,
+    private val onSkipExitFadeChanged: (Boolean) -> Unit,
+    private val onBackToPages: () -> Unit
+) {
+    private var activeSession = false
+
+    fun onStart(journalId: String, pageId: String) {
+        activeSession = true
+        invalidatePageTexture(pageId)
+        sceneController.beginLiveCanvasPinchExit(journalId, pageId)
+        resume3DRendering()
+    }
+
+    fun onUpdate(scale: Float) {
+        if (!activeSession) return
+        val progress = com.example.ui.canvas.CanvasZoomMath.mapPinchScaleToCanvasZoomProgress(scale)
+        sceneController.updateLiveCanvasPinchExit(progress)
+    }
+
+    fun onEnd(committed: Boolean, releaseZoomVelocity: Float) {
+        if (!activeSession && !committed) return
+        activeSession = false
+        if (committed) {
+            onSkipExitFadeChanged(true)
+            sceneController.finishLiveCanvasPinchExit(
+                committed = true,
+                releaseZoomVelocity = releaseZoomVelocity
+            )
+            onBackToPages()
+        } else {
+            sceneController.finishLiveCanvasPinchExit(committed = false)
+            pause3DRendering()
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -320,6 +361,7 @@ private fun InkPaperAppRoot(
     var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
     var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
+    var skipCanvasExitFade by remember { mutableStateOf(false) }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
@@ -452,6 +494,7 @@ private fun InkPaperAppRoot(
         when (val t = tier) {
             is AppTier.Canvas -> {
                 shelfCoverMenuToken = 0
+                skipCanvasExitFade = false
                 paper3DView.pauseRendering()
                 sceneController.syncToCanvasSession(t.journalId, t.pageId)
             }
@@ -806,7 +849,7 @@ private fun InkPaperAppRoot(
         AnimatedVisibility(
             visible = tier is AppTier.Canvas,
             enter = fadeIn(tween(110)),
-            exit = fadeOut(tween(110)),
+            exit = if (skipCanvasExitFade) ExitTransition.None else fadeOut(tween(110)),
             modifier = Modifier.fillMaxSize()
         ) {
             val canvasTier = tier as? AppTier.Canvas
@@ -815,6 +858,16 @@ private fun InkPaperAppRoot(
                 val total = currentTargetPages.size.coerceAtLeast(1)
                 val customPaletteBindings = remember(viewModel) {
                     createMainCanvasCustomPaletteBindings(viewModel)
+                }
+                val livePinchExitCoordinator = remember(paper3DView, sceneController, viewModel) {
+                    MainCanvasLivePinchExitCoordinator(
+                        invalidatePageTexture = { pageId -> paper3DView.lodTextures.invalidatePage(pageId) },
+                        resume3DRendering = { paper3DView.resumeRendering() },
+                        pause3DRendering = { paper3DView.pauseRendering() },
+                        sceneController = sceneController,
+                        onSkipExitFadeChanged = { skip -> skipCanvasExitFade = skip },
+                        onBackToPages = { viewModel.backToPages() }
+                    )
                 }
                 CanvasScreen(
                     page = activePage,
@@ -826,11 +879,22 @@ private fun InkPaperAppRoot(
                     canRedo = canRedo,
                     isPageLoading = isPageLoading,
                     onBackToPages = {
+                        // Explicit close button / system back: retain smooth 110ms fade-out + 1f -> 0f zoom-out
+                        skipCanvasExitFade = false
                         // Writeback invalidation: re-bake updated strokes/notes/photos into 3D LOD GPU texture
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
                         sceneController.returnFromCanvas(canvasTier.journalId, canvasTier.pageId)
                         paper3DView.resumeRendering()
                         viewModel.backToPages()
+                    },
+                    onPinchExitStart = {
+                        livePinchExitCoordinator.onStart(canvasTier.journalId, canvasTier.pageId)
+                    },
+                    onPinchExitUpdate = { sc, _, _ ->
+                        livePinchExitCoordinator.onUpdate(sc)
+                    },
+                    onPinchExitEnd = { committed, _, releaseZoomVelocity ->
+                        livePinchExitCoordinator.onEnd(committed, releaseZoomVelocity)
                     },
                     onFlipPage = { delta ->
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
