@@ -79,6 +79,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,10 +103,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -1487,6 +1494,7 @@ fun PhysicalToolTray(
                 }
 
                 // FLUSH-BOTTOM 1:1 MATTE DARK CHARCOAL RECESSED INSTRUMENT BAR (00:29–00:42)
+                val hideTrayDesc = stringResource(R.string.action_hide_tray)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1511,6 +1519,14 @@ fun PhysicalToolTray(
                                         dragOffsetY + dragAmount,
                                         collapseMaxOffsetPx
                                     )
+                                }
+                            )
+                        }
+                        .semantics {
+                            customActions = listOf(
+                                CustomAccessibilityAction(label = hideTrayDesc) {
+                                    collapseTray()
+                                    true
                                 }
                             )
                         }
@@ -1540,6 +1556,36 @@ fun PhysicalToolTray(
                     )
 
                     val toolScrollState = rememberScrollState()
+                    var brushViewportWidthPx by remember { mutableIntStateOf(0) }
+                    val toolItemBounds = remember { mutableStateMapOf<BrushTool, Pair<Float, Float>>() }
+                    val activeToolBounds = toolItemBounds[toolState.activeTool]
+
+                    LaunchedEffect(
+                        toolState.activeTool,
+                        brushViewportWidthPx,
+                        toolScrollState.maxValue,
+                        activeToolBounds
+                    ) {
+                        if (toolScrollState.maxValue <= 0 || brushViewportWidthPx <= 0) return@LaunchedEffect
+                        val (itemLeftPx, itemWidthPx) = activeToolBounds ?: return@LaunchedEffect
+                        val targetScrollPx = computeCenteredToolScrollTargetPx(
+                            itemLeftPx = itemLeftPx,
+                            itemWidthPx = itemWidthPx,
+                            viewportWidthPx = brushViewportWidthPx,
+                            maxScrollPx = toolScrollState.maxValue
+                        )
+                        if (toolScrollState.value != targetScrollPx) {
+                            toolScrollState.animateScrollTo(targetScrollPx)
+                        }
+                    }
+
+                    fun trackToolBounds(tool: BrushTool): Modifier = Modifier.onGloballyPositioned { coords ->
+                        val nextBounds = coords.positionInParent().x to coords.size.width.toFloat()
+                        if (toolItemBounds[tool] != nextBounds) {
+                            toolItemBounds[tool] = nextBounds
+                        }
+                    }
+
                     Row(
                         modifier = Modifier
                             .widthIn(max = 840.dp)
@@ -1554,6 +1600,11 @@ fun PhysicalToolTray(
                             modifier = Modifier
                                 .weight(1f, fill = false)
                                 .fillMaxHeight()
+                                .onSizeChanged { size ->
+                                    if (brushViewportWidthPx != size.width) {
+                                        brushViewportWidthPx = size.width
+                                    }
+                                }
                         ) {
                             Row(
                                 modifier = Modifier
@@ -1569,6 +1620,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.ERASER,
                                     inkColor = if (toolState.eraserSoftness == EraserSoftness.SOFT) Color(0xFFE7B6AE) else Color(0xFFD68D84),
                                     testTag = "tool_eraser_smudge",
+                                    modifier = trackToolBounds(BrushTool.ERASER),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         if (toolState.activeTool == BrushTool.ERASER) {
@@ -1585,6 +1637,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.FOUNTAIN_PEN,
                                     inkColor = activeColor,
                                     testTag = "tool_fountain_pen",
+                                    modifier = trackToolBounds(BrushTool.FOUNTAIN_PEN),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.FOUNTAIN_PEN)
@@ -1597,6 +1650,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.PENCIL,
                                     inkColor = activeColor,
                                     testTag = "tool_pencil",
+                                    modifier = trackToolBounds(BrushTool.PENCIL),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.PENCIL)
@@ -1609,6 +1663,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.MARKER,
                                     inkColor = activeColor,
                                     testTag = "tool_marker",
+                                    modifier = trackToolBounds(BrushTool.MARKER),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.MARKER)
@@ -1621,6 +1676,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.WATERCOLOR,
                                     inkColor = activeColor,
                                     testTag = "tool_watercolor",
+                                    modifier = trackToolBounds(BrushTool.WATERCOLOR),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.WATERCOLOR)
@@ -1633,6 +1689,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.FILL,
                                     inkColor = activeColor,
                                     testTag = "tool_fill_cut",
+                                    modifier = trackToolBounds(BrushTool.FILL),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.FILL)
@@ -1645,6 +1702,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.CUT_LASSO,
                                     inkColor = activeColor,
                                     testTag = "tool_cut_scissors",
+                                    modifier = trackToolBounds(BrushTool.CUT_LASSO),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.CUT_LASSO)
@@ -1657,6 +1715,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.SMUDGE,
                                     inkColor = activeColor,
                                     testTag = "tool_smudge",
+                                    modifier = trackToolBounds(BrushTool.SMUDGE),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.SMUDGE)
@@ -1669,6 +1728,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.ROLLER,
                                     inkColor = activeColor,
                                     testTag = "tool_roller",
+                                    modifier = trackToolBounds(BrushTool.ROLLER),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.ROLLER)
@@ -1681,6 +1741,7 @@ fun PhysicalToolTray(
                                     isSelected = toolState.activeTool == BrushTool.SPOTLIGHT,
                                     inkColor = activeColor,
                                     testTag = "tool_spotlight",
+                                    modifier = trackToolBounds(BrushTool.SPOTLIGHT),
                                     onClick = {
                                         openDrawer = TrayDrawer.NONE
                                         onSelectTool(BrushTool.SPOTLIGHT)
@@ -1878,31 +1939,6 @@ fun PhysicalToolTray(
                                 MiniTemplatePatternCanvas(template = currentTemplate, modifier = Modifier.fillMaxSize())
                             }
                         }
-                    }
-
-                    // Subtle centered hide-tray grip placed above Row so taps always register cleanly
-                    val hideTrayDesc = stringResource(R.string.action_hide_tray)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .width(56.dp)
-                            .height(14.dp)
-                            .clickable {
-                                if (toolState.showColorMixer) onCloseColorMixer()
-                                openDrawer = TrayDrawer.NONE
-                                onSetTrayExpanded(false)
-                            }
-                            .semantics { contentDescription = hideTrayDesc }
-                            .testTag("hide_tray_handle"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(30.dp)
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(Color.White.copy(alpha = 0.24f))
-                        )
                     }
                 }
             }
@@ -2282,6 +2318,18 @@ private fun MiniTemplatePatternCanvas(
     }
 }
 
+internal fun computeCenteredToolScrollTargetPx(
+    itemLeftPx: Float,
+    itemWidthPx: Float,
+    viewportWidthPx: Int,
+    maxScrollPx: Int
+): Int {
+    if (maxScrollPx <= 0 || viewportWidthPx <= 0) return 0
+    val itemCenterPx = itemLeftPx + itemWidthPx * 0.5f
+    val rawTarget = (itemCenterPx - viewportWidthPx * 0.5f).roundToInt()
+    return rawTarget.coerceIn(0, maxScrollPx)
+}
+
 /**
  * 1:1 Photorealistic 3D-shaded physical instrument emerging from the dark charcoal tray edge,
  * rising smoothly by 14dp with spring physics when selected (matching video 00:29–00:42!).
@@ -2292,6 +2340,7 @@ private fun PaperInstrumentItem(
     isSelected: Boolean,
     inkColor: Color,
     testTag: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
@@ -2331,7 +2380,7 @@ private fun PaperInstrumentItem(
     )
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .minimumInteractiveComponentSize()
             .width(42.dp)
             .height(82.dp)

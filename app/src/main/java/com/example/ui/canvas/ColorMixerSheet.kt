@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BookmarkAdd
@@ -71,6 +73,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -98,6 +101,66 @@ import kotlin.math.sqrt
 
 private val MixerAccentBlue = Color(0xFF2F80ED)
 private val MixerSaveGreen = Color(0xFF34C759)
+
+internal val INLINE_MIXER_COMPACT_HEIGHT_THRESHOLD_DP = 460.dp
+internal val INLINE_MIXER_DUAL_COLUMN_MIN_WIDTH_DP = 520.dp
+
+internal data class InlineMixerLayoutSpec(
+    val isCompactHeight: Boolean,
+    val isDualColumn: Boolean,
+    val isCompactWidth: Boolean,
+    val bowlOuterSize: Dp,
+    val bowlInnerSize: Dp,
+    val bowlCanvasSize: Dp,
+    val centerBeadSize: Dp,
+    val sideColumnWidth: Dp,
+    val favoriteDropZoneHeight: Dp
+)
+
+internal fun computeInlineMixerLayoutSpec(maxWidth: Dp, maxHeight: Dp): InlineMixerLayoutSpec {
+    val isCompactHeight = maxHeight <= INLINE_MIXER_COMPACT_HEIGHT_THRESHOLD_DP
+    val isDualColumn = isCompactHeight && maxWidth >= INLINE_MIXER_DUAL_COLUMN_MIN_WIDTH_DP
+    val isCompactWidth = maxWidth <= 370.dp
+    val bowlOuterSize: Dp = if (isCompactHeight) {
+        when {
+            maxHeight <= 350.dp -> 108.dp
+            maxHeight <= 400.dp -> 116.dp
+            else -> 124.dp
+        }
+    } else {
+        when {
+            isCompactWidth -> 148.dp
+            maxWidth <= 420.dp -> 160.dp
+            else -> 172.dp
+        }
+    }
+    val bezelInset: Dp = if (isCompactHeight) 18.dp else 22.dp
+    val canvasInset: Dp = if (isCompactHeight) 4.dp else 6.dp
+    val bowlInnerSize: Dp = bowlOuterSize - bezelInset
+    val bowlCanvasSize: Dp = bowlInnerSize - canvasInset
+    val centerBeadSize: Dp = when {
+        isCompactHeight -> 30.dp
+        isCompactWidth -> 38.dp
+        else -> 42.dp
+    }
+    val sideColumnWidth: Dp = if (isCompactWidth) 74.dp else 84.dp
+    val favoriteDropZoneHeight: Dp = when {
+        isCompactHeight -> 84.dp
+        isCompactWidth -> 96.dp
+        else -> 104.dp
+    }
+    return InlineMixerLayoutSpec(
+        isCompactHeight = isCompactHeight,
+        isDualColumn = isDualColumn,
+        isCompactWidth = isCompactWidth,
+        bowlOuterSize = bowlOuterSize,
+        bowlInnerSize = bowlInnerSize,
+        bowlCanvasSize = bowlCanvasSize,
+        centerBeadSize = centerBeadSize,
+        sideColumnWidth = sideColumnWidth,
+        favoriteDropZoneHeight = favoriteDropZoneHeight
+    )
+}
 
 private enum class DragBeadSource {
     SWATCH_TO_BOWL,
@@ -464,34 +527,84 @@ fun InlineColorMixerPanel(
             .onGloballyPositioned { panelRootPosition = it.positionInRoot() }
             .testTag("inline_color_mixer_panel")
     ) {
-        // Adaptive compact bowl diameter: 148dp–172dp on 360dp–412dp+ screens
-        val isCompactWidth = maxWidth <= 370.dp
-        val bowlOuterSize: Dp = when {
-            isCompactWidth -> 148.dp
-            maxWidth <= 420.dp -> 160.dp
-            else -> 172.dp
+        val configuration = LocalConfiguration.current
+        val effectiveMaxHeight = if (constraints.hasBoundedHeight) {
+            maxHeight
+        } else {
+            configuration.screenHeightDp.dp
         }
-        val bowlInnerSize: Dp = bowlOuterSize - 22.dp
-        val bowlCanvasSize: Dp = bowlInnerSize - 6.dp
-        val centerBeadSize: Dp = if (isCompactWidth) 38.dp else 42.dp
-        val sideColumnWidth: Dp = if (isCompactWidth) 74.dp else 84.dp
-        val favoriteDropZoneHeight: Dp = if (isCompactWidth) 96.dp else 104.dp
+        val layoutSpec = computeInlineMixerLayoutSpec(
+            maxWidth = maxWidth,
+            maxHeight = effectiveMaxHeight
+        )
+        val bowlOuterSize = layoutSpec.bowlOuterSize
+        val bowlInnerSize = layoutSpec.bowlInnerSize
+        val bowlCanvasSize = layoutSpec.bowlCanvasSize
+        val centerBeadSize = layoutSpec.centerBeadSize
+        val sideColumnWidth = layoutSpec.sideColumnWidth
+        val favoriteDropZoneHeight = layoutSpec.favoriteDropZoneHeight
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            // 1. Compact Header Row: Title + Dynamic Hint + Favorite & Collapse Icon Buttons
+        val activeSlotArgb = if (activeSlot == 0) {
+            targetColorA.toArgb().toLong() and 0xFFFFFFFFL
+        } else {
+            targetColorB?.toArgb()?.toLong()?.and(0xFFFFFFFFL)
+        }
+        val resolvedSlotCount = paletteSlotCount.coerceIn(1, 8)
+        val isDraggingMixedBead = activeDrag?.source == DragBeadSource.MIXED_TO_FAVORITE
+
+        val hintTextColor by animateColorAsState(
+            targetValue = if (targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint)) {
+                Color(0xFFFFD166)
+            } else {
+                Color.White.copy(alpha = 0.62f)
+            },
+            animationSpec = tween(durationMillis = 180),
+            label = "mixerHintColor"
+        )
+        val hintText = when {
+            targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint) ->
+                "请先点选或拖入第二种颜料，再揉搓混色"
+            targetColorB == null -> "拖入或点选辅色开始揉搓"
+            hoveredPaletteSlotIndex != null -> "松手存入槽位 ${hoveredPaletteSlotIndex + 1}"
+            else -> "碗内打圈揉搓 · 拖中心色球入槽收藏"
+        }
+
+        val bowlScale by animateFloatAsState(
+            targetValue = if (isSwatchDragOverBowl) 1.04f else 1.0f,
+            animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
+            label = "bowlDropScale"
+        )
+        val dropZoneScale by animateFloatAsState(
+            targetValue = if (isMixedDragOverFavorite) 1.07f else 1.0f,
+            animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+            label = "favoriteDropZoneScale"
+        )
+        val stripPulseScale by animateFloatAsState(
+            targetValue = if (highlightSwatchStrip && targetColorB == null) 1.02f else 1.0f,
+            animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
+            label = "swatchStripPulseScale"
+        )
+        val stripBorderColor by animateColorAsState(
+            targetValue = if (highlightSwatchStrip && targetColorB == null) {
+                Color(0xFFFFD166).copy(alpha = 0.85f)
+            } else {
+                Color.Transparent
+            },
+            animationSpec = tween(durationMillis = 200),
+            label = "swatchStripBorderColor"
+        )
+
+        @Composable
+        fun HeaderRow(singleLineCompact: Boolean) {
+            val buttonSize = if (singleLineCompact) 32.dp else 36.dp
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                if (singleLineCompact) {
                     Row(
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -499,7 +612,8 @@ fun InlineColorMixerPanel(
                             text = "物理调色碗",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White
+                            color = Color.White,
+                            maxLines = 1
                         )
                         if (showSavedBadge) {
                             Surface(
@@ -517,37 +631,62 @@ fun InlineColorMixerPanel(
                                 )
                             }
                         }
+                        Text(
+                            text = hintText,
+                            fontSize = 11.sp,
+                            color = hintTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mixer_hint_text")
+                        )
                     }
-                    val hintTextColor by animateColorAsState(
-                        targetValue = if (targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint)) {
-                            Color(0xFFFFD166)
-                        } else {
-                            Color.White.copy(alpha = 0.62f)
-                        },
-                        animationSpec = tween(durationMillis = 180),
-                        label = "mixerHintColor"
-                    )
-                    Text(
-                        text = when {
-                            targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint) ->
-                                "请先点选或拖入第二种颜料，再揉搓混色"
-                            targetColorB == null -> "拖入或点选辅色开始揉搓"
-                            hoveredPaletteSlotIndex != null -> "松手存入槽位 ${hoveredPaletteSlotIndex + 1}"
-                            else -> "碗内打圈揉搓 · 拖中心色球入槽收藏"
-                        },
-                        fontSize = 11.sp,
-                        color = hintTextColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("mixer_hint_text")
-                    )
+                } else {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "物理调色碗",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                            if (showSavedBadge) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MixerSaveGreen.copy(alpha = 0.24f),
+                                    border = BorderStroke(0.8.dp, MixerSaveGreen.copy(alpha = 0.7f)),
+                                    modifier = Modifier.testTag("mixer_saved_feedback_badge")
+                                ) {
+                                    Text(
+                                        text = savedFeedbackLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color(0xFF9DE0AD),
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = hintText,
+                            fontSize = 11.sp,
+                            color = hintTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("mixer_hint_text")
+                        )
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = { triggerSaveFavorite(mixedArgb) },
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(buttonSize)
                             .testTag("mixer_save_favorite_button")
                     ) {
                         Icon(
@@ -563,7 +702,7 @@ fun InlineColorMixerPanel(
                             onClose()
                         },
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(buttonSize)
                             .testTag("mixer_close_button")
                     ) {
                         Icon(
@@ -575,363 +714,354 @@ fun InlineColorMixerPanel(
                     }
                 }
             }
+        }
 
-            // 2. Compact Middle Studio Stage: [A/B Pigment Chips] [Mixing Bowl] [Favorite Drop Slot]
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+        @Composable
+        fun MixingBowlContent() {
+            Box(
+                modifier = Modifier
+                    .size(bowlOuterSize)
+                    .onGloballyPositioned { bowlBoundsInRoot = it.boundsInRoot() }
+                    .graphicsLayer {
+                        scaleX = bowlScale
+                        scaleY = bowlScale
+                    }
+                    .shadow(12.dp, CircleShape, ambientColor = Color(0x88000000))
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(Color(0xFF33333A), Color(0xFF1A1A1E))
+                        )
+                    )
+                    .border(
+                        width = if (isSwatchDragOverBowl) 2.2.dp else 1.2.dp,
+                        color = if (isSwatchDragOverBowl) MixerAccentBlue else Color.White.copy(alpha = 0.16f),
+                        shape = CircleShape
+                    )
+                    .testTag("color_mixer_bowl")
+                    .pointerInput(targetColorB) {
+                        var prevAngle: Float? = null
+                        var tickAccum = 0f
+                        var missingBAccum = 0f
+                        detectDragGestures(
+                            onDragEnd = {
+                                prevAngle = null
+                                missingBAccum = 0f
+                            },
+                            onDragCancel = {
+                                prevAngle = null
+                                missingBAccum = 0f
+                            }
+                        ) { change, _ ->
+                            change.consume()
+                            val cx = size.width * 0.5f
+                            val cy = size.height * 0.5f
+                            val angle = atan2(
+                                (change.position.y - cy).toDouble(),
+                                (change.position.x - cx).toDouble()
+                            ).toFloat()
+                            val last = prevAngle
+                            if (last != null) {
+                                var delta = angle - last
+                                if (delta > PI) delta -= (2.0 * PI).toFloat()
+                                if (delta < -PI) delta += (2.0 * PI).toFloat()
+                                swirlAngleDeg += Math.toDegrees(delta.toDouble()).toFloat()
+                                if (targetColorB != null) {
+                                    mixRatio = (mixRatio + delta * 0.14f).coerceIn(0f, 1f)
+                                    tickAccum += abs(delta)
+                                    if (tickAccum > 0.55f) {
+                                        tickAccum = 0f
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                } else {
+                                    missingBAccum += abs(delta)
+                                    if (missingBAccum > 0.45f) {
+                                        missingBAccum = 0f
+                                        highlightSwatchStrip = true
+                                        showSecondaryPromptHint = true
+                                        needSecondaryHintPulse += 1
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                            }
+                            prevAngle = angle
+                        }
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                // Left column: Pigment A & Pigment B status chips
-                Column(
-                    modifier = Modifier.width(sideColumnWidth),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalAlignment = Alignment.Start
-                ) {
-                    CompactPigmentSlotChip(
-                        label = "底色 A",
-                        color = targetColorA,
-                        selected = activeSlot == 0,
-                        testTag = "mixer_slot_a",
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            activeSlot = 0
-                        }
-                    )
-                    CompactPigmentSlotChip(
-                        label = if (targetColorB == null) "辅色待选" else "混入 B",
-                        color = targetColorB,
-                        selected = activeSlot == 1,
-                        testTag = "mixer_slot_b",
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            activeSlot = 1
-                        }
-                    )
+                // Outer radial studio wheel ticks & live mixRatio indicator dot
+                Canvas(modifier = Modifier.size(bowlOuterSize - 4.dp)) {
+                    val r = size.minDimension * 0.5f
+                    val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                    for (i in 0 until 24) {
+                        val a = (i / 24.0) * 2.0 * PI
+                        val isMajor = i % 6 == 0
+                        val inner = r - if (isMajor) 8.5f else 5f
+                        val outer = r - 2f
+                        drawLine(
+                            color = Color.White.copy(alpha = if (isMajor) 0.40f else 0.16f),
+                            start = Offset(
+                                center.x + (cos(a) * inner).toFloat(),
+                                center.y + (sin(a) * inner).toFloat()
+                            ),
+                            end = Offset(
+                                center.x + (cos(a) * outer).toFloat(),
+                                center.y + (sin(a) * outer).toFloat()
+                            ),
+                            strokeWidth = if (isMajor) 1.6f else 1.0f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                    if (targetColorB != null) {
+                        val indicatorRad = Math.toRadians((mixRatio * 360f - 90f).toDouble())
+                        val dotR = r - 5f
+                        drawCircle(
+                            color = Color.White,
+                            radius = 3.2f,
+                            center = Offset(
+                                center.x + (cos(indicatorRad) * dotR).toFloat(),
+                                center.y + (sin(indicatorRad) * dotR).toFloat()
+                            )
+                        )
+                    }
                 }
 
-                // Center: Tactile Studio Mixing Wheel (148dp–172dp)
-                val bowlScale by animateFloatAsState(
-                    targetValue = if (isSwatchDragOverBowl) 1.04f else 1.0f,
-                    animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
-                    label = "bowlDropScale"
-                )
+                // Inner beveled porcelain mixing basin
                 Box(
                     modifier = Modifier
-                        .size(bowlOuterSize)
-                        .onGloballyPositioned { bowlBoundsInRoot = it.boundsInRoot() }
-                        .graphicsLayer {
-                            scaleX = bowlScale
-                            scaleY = bowlScale
-                        }
-                        .shadow(12.dp, CircleShape, ambientColor = Color(0x88000000))
+                        .size(bowlInnerSize)
                         .clip(CircleShape)
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(Color(0xFF33333A), Color(0xFF1A1A1E))
-                            )
-                        )
+                        .background(Color(0xFFF6F1E9))
                         .border(
-                            width = if (isSwatchDragOverBowl) 2.2.dp else 1.2.dp,
-                            color = if (isSwatchDragOverBowl) MixerAccentBlue else Color.White.copy(alpha = 0.16f),
+                            width = 2.5.dp,
+                            brush = Brush.linearGradient(
+                                colors = listOf(Color.White.copy(alpha = 0.85f), Color(0xFF9EA0AA))
+                            ),
                             shape = CircleShape
-                        )
-                        .testTag("color_mixer_bowl")
-                        .pointerInput(targetColorB) {
-                            var prevAngle: Float? = null
-                            var tickAccum = 0f
-                            var missingBAccum = 0f
-                            detectDragGestures(
-                                onDragEnd = {
-                                    prevAngle = null
-                                    missingBAccum = 0f
-                                },
-                                onDragCancel = {
-                                    prevAngle = null
-                                    missingBAccum = 0f
-                                }
-                            ) { change, _ ->
-                                change.consume()
-                                val cx = size.width * 0.5f
-                                val cy = size.height * 0.5f
-                                val angle = atan2(
-                                    (change.position.y - cy).toDouble(),
-                                    (change.position.x - cx).toDouble()
-                                ).toFloat()
-                                val last = prevAngle
-                                if (last != null) {
-                                    var delta = angle - last
-                                    if (delta > PI) delta -= (2.0 * PI).toFloat()
-                                    if (delta < -PI) delta += (2.0 * PI).toFloat()
-                                    swirlAngleDeg += Math.toDegrees(delta.toDouble()).toFloat()
-                                    if (targetColorB != null) {
-                                        mixRatio = (mixRatio + delta * 0.14f).coerceIn(0f, 1f)
-                                        tickAccum += abs(delta)
-                                        if (tickAccum > 0.55f) {
-                                            tickAccum = 0f
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    } else {
-                                        missingBAccum += abs(delta)
-                                        if (missingBAccum > 0.45f) {
-                                            missingBAccum = 0f
-                                            highlightSwatchStrip = true
-                                            showSecondaryPromptHint = true
-                                            needSecondaryHintPulse += 1
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    }
-                                }
-                                prevAngle = angle
-                            }
-                        },
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
-                    // Outer radial studio wheel ticks & live mixRatio indicator dot
-                    Canvas(modifier = Modifier.size(bowlOuterSize - 4.dp)) {
+                    val agslShader = remember {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            android.graphics.RuntimeShader(AGSL_PIGMENT_SWIRL_SHADER)
+                        } else null
+                    }
+                    Canvas(modifier = Modifier.size(bowlCanvasSize)) {
                         val r = size.minDimension * 0.5f
                         val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                        for (i in 0 until 24) {
-                            val a = (i / 24.0) * 2.0 * PI
-                            val isMajor = i % 6 == 0
-                            val inner = r - if (isMajor) 8.5f else 5f
-                            val outer = r - 2f
-                            drawLine(
-                                color = Color.White.copy(alpha = if (isMajor) 0.40f else 0.16f),
-                                start = Offset(
-                                    center.x + (cos(a) * inner).toFloat(),
-                                    center.y + (sin(a) * inner).toFloat()
-                                ),
-                                end = Offset(
-                                    center.x + (cos(a) * outer).toFloat(),
-                                    center.y + (sin(a) * outer).toFloat()
-                                ),
-                                strokeWidth = if (isMajor) 1.6f else 1.0f,
-                                cap = StrokeCap.Round
-                            )
-                        }
-                        if (targetColorB != null) {
-                            val indicatorRad = Math.toRadians((mixRatio * 360f - 90f).toDouble())
-                            val dotR = r - 5f
+                        val shaderColorB = if (targetColorB == null) displayColorA else displayColorB
+
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU && agslShader != null) {
+                            agslShader.setFloatUniform("uResolution", size.width, size.height)
+                            agslShader.setFloatUniform("uColorA", displayColorA.red, displayColorA.green, displayColorA.blue)
+                            agslShader.setFloatUniform("uColorB", shaderColorB.red, shaderColorB.green, shaderColorB.blue)
+                            agslShader.setFloatUniform("uMixed", displayMixedColor.red, displayMixedColor.green, displayMixedColor.blue)
+                            agslShader.setFloatUniform("uSwirlRad", Math.toRadians(swirlAngleDeg.toDouble()).toFloat())
+                            agslShader.setFloatUniform("uMixRatio", if (targetColorB == null) 0f else mixRatio)
                             drawCircle(
-                                color = Color.White,
-                                radius = 3.2f,
-                                center = Offset(
-                                    center.x + (cos(indicatorRad) * dotR).toFloat(),
-                                    center.y + (sin(indicatorRad) * dotR).toFloat()
+                                brush = androidx.compose.ui.graphics.ShaderBrush(agslShader),
+                                radius = r,
+                                center = center
+                            )
+                        } else {
+                            // Porcelain inner bowl gradient shadow
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(Color(0xFFFAF7F0), Color(0xFFE7DFD3)),
+                                    center = center,
+                                    radius = r
+                                ),
+                                radius = r,
+                                center = center
+                            )
+
+                            if (targetColorB != null) {
+                                val rad = Math.toRadians(swirlAngleDeg.toDouble())
+                                val offsetA = Offset(
+                                    center.x + (cos(rad) * r * 0.24f).toFloat(),
+                                    center.y + (sin(rad) * r * 0.24f).toFloat()
                                 )
+                                val offsetB = Offset(
+                                    center.x - (cos(rad) * r * 0.24f).toFloat(),
+                                    center.y - (sin(rad) * r * 0.24f).toFloat()
+                                )
+
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(displayColorA.copy(alpha = 0.85f), displayColorA.copy(alpha = 0.0f)),
+                                        center = offsetA,
+                                        radius = r * 0.68f
+                                    ),
+                                    radius = r * 0.68f,
+                                    center = offsetA
+                                )
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(displayColorB.copy(alpha = 0.85f), displayColorB.copy(alpha = 0.0f)),
+                                        center = offsetB,
+                                        radius = r * 0.68f
+                                    ),
+                                    radius = r * 0.68f,
+                                    center = offsetB
+                                )
+                            }
+
+                            // Core blended pigment pool
+                            drawCircle(
+                                color = displayMixedColor,
+                                radius = if (targetColorB == null) r * 0.72f else r * 0.56f,
+                                center = center
                             )
                         }
+
+                        // Subtle swirling glossy highlight arc
+                        drawArc(
+                            color = Color.White.copy(alpha = 0.42f),
+                            startAngle = swirlAngleDeg - 40f,
+                            sweepAngle = 85f,
+                            useCenter = false,
+                            topLeft = Offset(center.x - r * 0.44f, center.y - r * 0.44f),
+                            size = Size(r * 0.88f, r * 0.88f),
+                            style = Stroke(width = 5.5f, cap = StrokeCap.Round)
+                        )
                     }
 
-                    // Inner beveled porcelain mixing basin
+                    // Center draggable mixed-color bead (isolated from outer ring swirl gesture)
+                    var centerBeadPosInRoot by remember { mutableStateOf(Offset.Zero) }
                     Box(
                         modifier = Modifier
-                            .size(bowlInnerSize)
+                            .size(centerBeadSize)
+                            .onGloballyPositioned { centerBeadPosInRoot = it.positionInRoot() }
+                            .shadow(6.dp, CircleShape, ambientColor = Color(0x88000000))
                             .clip(CircleShape)
-                            .background(Color(0xFFF6F1E9))
-                            .border(
-                                width = 2.5.dp,
-                                brush = Brush.linearGradient(
-                                    colors = listOf(Color.White.copy(alpha = 0.85f), Color(0xFF9EA0AA))
-                                ),
-                                shape = CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val agslShader = remember {
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                                android.graphics.RuntimeShader(AGSL_PIGMENT_SWIRL_SHADER)
-                            } else null
-                        }
-                        Canvas(modifier = Modifier.size(bowlCanvasSize)) {
-                            val r = size.minDimension * 0.5f
-                            val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                            val shaderColorB = if (targetColorB == null) displayColorA else displayColorB
-
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU && agslShader != null) {
-                                agslShader.setFloatUniform("uResolution", size.width, size.height)
-                                agslShader.setFloatUniform("uColorA", displayColorA.red, displayColorA.green, displayColorA.blue)
-                                agslShader.setFloatUniform("uColorB", shaderColorB.red, shaderColorB.green, shaderColorB.blue)
-                                agslShader.setFloatUniform("uMixed", displayMixedColor.red, displayMixedColor.green, displayMixedColor.blue)
-                                agslShader.setFloatUniform("uSwirlRad", Math.toRadians(swirlAngleDeg.toDouble()).toFloat())
-                                agslShader.setFloatUniform("uMixRatio", if (targetColorB == null) 0f else mixRatio)
-                                drawCircle(
-                                    brush = androidx.compose.ui.graphics.ShaderBrush(agslShader),
-                                    radius = r,
-                                    center = center
-                                )
-                            } else {
-                                // Porcelain inner bowl gradient shadow
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = listOf(Color(0xFFFAF7F0), Color(0xFFE7DFD3)),
-                                        center = center,
-                                        radius = r
-                                    ),
-                                    radius = r,
-                                    center = center
-                                )
-
-                                if (targetColorB != null) {
-                                    val rad = Math.toRadians(swirlAngleDeg.toDouble())
-                                    val offsetA = Offset(
-                                        center.x + (cos(rad) * r * 0.24f).toFloat(),
-                                        center.y + (sin(rad) * r * 0.24f).toFloat()
-                                    )
-                                    val offsetB = Offset(
-                                        center.x - (cos(rad) * r * 0.24f).toFloat(),
-                                        center.y - (sin(rad) * r * 0.24f).toFloat()
-                                    )
-
-                                    drawCircle(
-                                        brush = Brush.radialGradient(
-                                            colors = listOf(displayColorA.copy(alpha = 0.85f), displayColorA.copy(alpha = 0.0f)),
-                                            center = offsetA,
-                                            radius = r * 0.68f
-                                        ),
-                                        radius = r * 0.68f,
-                                        center = offsetA
-                                    )
-                                    drawCircle(
-                                        brush = Brush.radialGradient(
-                                            colors = listOf(displayColorB.copy(alpha = 0.85f), displayColorB.copy(alpha = 0.0f)),
-                                            center = offsetB,
-                                            radius = r * 0.68f
-                                        ),
-                                        radius = r * 0.68f,
-                                        center = offsetB
-                                    )
-                                }
-
-                                // Core blended pigment pool
-                                drawCircle(
-                                    color = displayMixedColor,
-                                    radius = if (targetColorB == null) r * 0.72f else r * 0.56f,
-                                    center = center
-                                )
-                            }
-
-                            // Subtle swirling glossy highlight arc
-                            drawArc(
-                                color = Color.White.copy(alpha = 0.42f),
-                                startAngle = swirlAngleDeg - 40f,
-                                sweepAngle = 85f,
-                                useCenter = false,
-                                topLeft = Offset(center.x - r * 0.44f, center.y - r * 0.44f),
-                                size = Size(r * 0.88f, r * 0.88f),
-                                style = Stroke(width = 5.5f, cap = StrokeCap.Round)
-                            )
-                        }
-
-                        // Center draggable mixed-color bead (isolated from outer ring swirl gesture)
-                        var centerBeadPosInRoot by remember { mutableStateOf(Offset.Zero) }
-                        Box(
-                            modifier = Modifier
-                                .size(centerBeadSize)
-                                .onGloballyPositioned { centerBeadPosInRoot = it.positionInRoot() }
-                                .shadow(6.dp, CircleShape, ambientColor = Color(0x88000000))
-                                .clip(CircleShape)
-                                .background(logicalMixedColor)
-                                .border(2.dp, Color.White.copy(alpha = 0.88f), CircleShape)
-                                .testTag("mixer_center_bead")
-                                .semantics { contentDescription = "拖动中心色球到收藏槽位保存" }
-                                .pointerInput(Unit) {
-                                    detectDragGestures(
-                                        onDragStart = { startOffset ->
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            activeDrag = ActiveBeadDrag(
-                                                argb = currentMixedArgb,
-                                                source = DragBeadSource.MIXED_TO_FAVORITE,
-                                                pointerInRoot = centerBeadPosInRoot + startOffset
-                                            )
-                                        },
-                                        onDragEnd = {
-                                            val drag = activeDrag
-                                            if (drag != null && drag.source == DragBeadSource.MIXED_TO_FAVORITE) {
-                                                val targetSlot = findHoveredPaletteSlot(drag.pointerInRoot)
-                                                if (targetSlot != null) {
-                                                    currentTriggerAssignToSlot(targetSlot, drag.argb)
-                                                } else if (!currentFavoriteBounds.isEmpty &&
-                                                    currentFavoriteBounds.inflate(24f).contains(drag.pointerInRoot)
-                                                ) {
-                                                    currentTriggerSave(drag.argb)
-                                                }
-                                            }
-                                            activeDrag = null
-                                        },
-                                        onDragCancel = {
-                                            activeDrag = null
-                                        }
-                                    ) { change, _ ->
-                                        change.consume()
-                                        activeDrag = activeDrag?.copy(
-                                            pointerInRoot = centerBeadPosInRoot + change.position
+                            .background(logicalMixedColor)
+                            .border(2.dp, Color.White.copy(alpha = 0.88f), CircleShape)
+                            .testTag("mixer_center_bead")
+                            .semantics { contentDescription = "拖动中心色球到收藏槽位保存" }
+                            .pointerInput(Unit) {
+                                detectDragGestures(
+                                    onDragStart = { startOffset ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        activeDrag = ActiveBeadDrag(
+                                            argb = currentMixedArgb,
+                                            source = DragBeadSource.MIXED_TO_FAVORITE,
+                                            pointerInRoot = centerBeadPosInRoot + startOffset
                                         )
+                                    },
+                                    onDragEnd = {
+                                        val drag = activeDrag
+                                        if (drag != null && drag.source == DragBeadSource.MIXED_TO_FAVORITE) {
+                                            val targetSlot = findHoveredPaletteSlot(drag.pointerInRoot)
+                                            if (targetSlot != null) {
+                                                currentTriggerAssignToSlot(targetSlot, drag.argb)
+                                            } else if (!currentFavoriteBounds.isEmpty &&
+                                                currentFavoriteBounds.inflate(24f).contains(drag.pointerInRoot)
+                                            ) {
+                                                currentTriggerSave(drag.argb)
+                                            }
+                                        }
+                                        activeDrag = null
+                                    },
+                                    onDragCancel = {
+                                        activeDrag = null
                                     }
-                                }
-                        ) {
-                            // Subtle ceramic gloss dot
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = listOf(Color.White.copy(alpha = 0.36f), Color.Transparent),
-                                        center = Offset(size.width * 0.34f, size.height * 0.30f),
-                                        radius = size.minDimension * 0.45f
+                                ) { change, _ ->
+                                    change.consume()
+                                    activeDrag = activeDrag?.copy(
+                                        pointerInRoot = centerBeadPosInRoot + change.position
                                     )
-                                )
+                                }
                             }
-                        }
-
-                        // Compact hex & mix readout pill tucked at the lower edge of the basin
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color(0xCC1B1B20),
-                            border = BorderStroke(0.6.dp, Color.White.copy(alpha = 0.20f)),
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = 8.dp)
-                        ) {
-                            Text(
-                                text = "$hexLabel · ${(mixRatio * 100).toInt()}%",
-                                fontSize = 10.sp,
-                                color = Color.White,
-                                modifier = Modifier
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                                    .testTag("mixer_readout_text")
+                    ) {
+                        // Subtle ceramic gloss dot
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(Color.White.copy(alpha = 0.36f), Color.Transparent),
+                                    center = Offset(size.width * 0.34f, size.height * 0.30f),
+                                    radius = size.minDimension * 0.45f
+                                )
                             )
                         }
                     }
-                }
 
-                // Right column: Favorite Color Drop Zone (drag center bead here to save without closing)
-                val dropZoneScale by animateFloatAsState(
-                    targetValue = if (isMixedDragOverFavorite) 1.07f else 1.0f,
-                    animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
-                    label = "favoriteDropZoneScale"
-                )
-                Surface(
-                    onClick = { triggerSaveFavorite(mixedArgb) },
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (isMixedDragOverFavorite) {
-                        MixerSaveGreen.copy(alpha = 0.26f)
-                    } else {
-                        Color(0xFF2D2D35)
-                    },
-                    border = BorderStroke(
-                        width = if (isMixedDragOverFavorite) 1.8.dp else 1.dp,
-                        color = if (isMixedDragOverFavorite) MixerSaveGreen else Color.White.copy(alpha = 0.16f)
-                    ),
-                    modifier = Modifier
-                        .width(sideColumnWidth)
-                        .height(favoriteDropZoneHeight)
-                        .onGloballyPositioned { favoriteDropZoneBoundsInRoot = it.boundsInRoot() }
-                        .graphicsLayer {
-                            scaleX = dropZoneScale
-                            scaleY = dropZoneScale
+                    // Compact hex & mix readout pill tucked at the lower edge of the basin
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xCC1B1B20),
+                        border = BorderStroke(0.6.dp, Color.White.copy(alpha = 0.20f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = if (layoutSpec.isCompactHeight) 4.dp else 8.dp)
+                    ) {
+                        Text(
+                            text = "$hexLabel · ${(mixRatio * 100).toInt()}%",
+                            fontSize = if (layoutSpec.isCompactHeight) 9.sp else 10.sp,
+                            color = Color.White,
+                            modifier = Modifier
+                                .padding(
+                                    horizontal = if (layoutSpec.isCompactHeight) 5.dp else 7.dp,
+                                    vertical = 1.5.dp
+                                )
+                                .testTag("mixer_readout_text")
+                        )
+                    }
+                }
+            }
+        }
+
+        @Composable
+        fun FavoriteDropZone(compactHorizontal: Boolean, modifier: Modifier = Modifier) {
+            Surface(
+                onClick = { triggerSaveFavorite(mixedArgb) },
+                shape = RoundedCornerShape(if (compactHorizontal) 12.dp else 14.dp),
+                color = if (isMixedDragOverFavorite) {
+                    MixerSaveGreen.copy(alpha = 0.26f)
+                } else {
+                    Color(0xFF2D2D35)
+                },
+                border = BorderStroke(
+                    width = if (isMixedDragOverFavorite) 1.8.dp else 1.dp,
+                    color = if (isMixedDragOverFavorite) MixerSaveGreen else Color.White.copy(alpha = 0.16f)
+                ),
+                modifier = modifier
+                    .then(
+                        if (compactHorizontal) {
+                            Modifier.height(34.dp)
+                        } else {
+                            Modifier
+                                .width(sideColumnWidth)
+                                .height(favoriteDropZoneHeight)
                         }
-                        .testTag("mixer_favorite_drop_zone")
-                ) {
+                    )
+                    .onGloballyPositioned { favoriteDropZoneBoundsInRoot = it.boundsInRoot() }
+                    .graphicsLayer {
+                        scaleX = dropZoneScale
+                        scaleY = dropZoneScale
+                    }
+                    .testTag("mixer_favorite_drop_zone")
+            ) {
+                if (compactHorizontal) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdd,
+                            contentDescription = "收藏色卡槽位",
+                            tint = if (isMixedDragOverFavorite) MixerSaveGreen else Color.White.copy(alpha = 0.82f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isMixedDragOverFavorite) "松手收藏" else "拖入收藏",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isMixedDragOverFavorite) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.78f),
+                            maxLines = 1
+                        )
+                    }
+                } else {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -982,27 +1112,10 @@ fun InlineColorMixerPanel(
                     }
                 }
             }
+        }
 
-            // 3. Bottom Scrollable Pigment Bead Strip (favorites first, deduplicated; drag up or tap into bowl)
-            val activeSlotArgb = if (activeSlot == 0) {
-                targetColorA.toArgb().toLong() and 0xFFFFFFFFL
-            } else {
-                targetColorB?.toArgb()?.toLong()?.and(0xFFFFFFFFL)
-            }
-            val stripPulseScale by animateFloatAsState(
-                targetValue = if (highlightSwatchStrip && targetColorB == null) 1.02f else 1.0f,
-                animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
-                label = "swatchStripPulseScale"
-            )
-            val stripBorderColor by animateColorAsState(
-                targetValue = if (highlightSwatchStrip && targetColorB == null) {
-                    Color(0xFFFFD166).copy(alpha = 0.85f)
-                } else {
-                    Color.Transparent
-                },
-                animationSpec = tween(durationMillis = 200),
-                label = "swatchStripBorderColor"
-            )
+        @Composable
+        fun SwatchStripRow() {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1039,8 +1152,15 @@ fun InlineColorMixerPanel(
                     Box(
                         modifier = Modifier
                             .onGloballyPositioned { beadPosInRoot = it.positionInRoot() }
-                            .minimumInteractiveComponentSize()
-                            .size(32.dp)
+                            .then(
+                                if (layoutSpec.isCompactHeight) {
+                                    Modifier.size(34.dp)
+                                } else {
+                                    Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .size(32.dp)
+                                }
+                            )
                             .clip(CircleShape)
                             .then(
                                 if (isSlotColor) {
@@ -1152,13 +1272,12 @@ fun InlineColorMixerPanel(
                     )
                 }
             }
+        }
 
-            // 4. Compact Bottom Palette Slot Strip: drag center mixed bead directly onto a specific slot
-            val resolvedSlotCount = paletteSlotCount.coerceIn(1, 8)
-            val isDraggingMixedBead = activeDrag?.source == DragBeadSource.MIXED_TO_FAVORITE
+        @Composable
+        fun PaletteSlotStripRow(modifier: Modifier = Modifier) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
+                modifier = modifier
                     .clip(RoundedCornerShape(12.dp))
                     .background(
                         if (isDraggingMixedBead) Color(0xFF2E323A) else Color(0xFF26262C)
@@ -1190,7 +1309,7 @@ fun InlineColorMixerPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    val slotSize = if (isCompactWidth) 22.dp else 24.dp
+                    val slotSize = if (layoutSpec.isCompactWidth || layoutSpec.isCompactHeight) 22.dp else 24.dp
                     for (slotIdx in 0 until resolvedSlotCount) {
                         val slotColorArgb = paletteSlotColors.getOrNull(slotIdx)
                         val isHovered = hoveredPaletteSlotIndex == slotIdx
@@ -1261,6 +1380,190 @@ fun InlineColorMixerPanel(
             }
         }
 
+        if (layoutSpec.isDualColumn) {
+            // Landscape compact dual-column layout: left bowl + A/B chips, right header + swatches + slots
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .testTag("inline_color_mixer_dual_column"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(
+                    modifier = Modifier.width(bowlOuterSize + 36.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    MixingBowlContent()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CompactPigmentSlotChip(
+                            label = "底色 A",
+                            color = targetColorA,
+                            selected = activeSlot == 0,
+                            testTag = "mixer_slot_a",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeSlot = 0
+                            }
+                        )
+                        CompactPigmentSlotChip(
+                            label = if (targetColorB == null) "辅色待选" else "混入 B",
+                            color = targetColorB,
+                            selected = activeSlot == 1,
+                            testTag = "mixer_slot_b",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeSlot = 1
+                            }
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HeaderRow(singleLineCompact = true)
+                    SwatchStripRow()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PaletteSlotStripRow(modifier = Modifier.weight(1f))
+                        FavoriteDropZone(compactHorizontal = true)
+                    }
+                }
+            }
+        } else if (layoutSpec.isCompactHeight) {
+            // Narrow & short split-screen fallback: pinned compact header + locally scrollable shrunk single-column body
+            val maxSplitPanelHeight = (effectiveMaxHeight - 108.dp)
+                .coerceAtLeast(160.dp)
+                .coerceAtMost(effectiveMaxHeight)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSplitPanelHeight)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .testTag("inline_color_mixer_compact_scroll_column"),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                HeaderRow(singleLineCompact = true)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                        .testTag("inline_color_mixer_scroll_body"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.width(sideColumnWidth),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalAlignment = Alignment.Start
+                        ) {
+                            CompactPigmentSlotChip(
+                                label = "底色 A",
+                                color = targetColorA,
+                                selected = activeSlot == 0,
+                                testTag = "mixer_slot_a",
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeSlot = 0
+                                }
+                            )
+                            CompactPigmentSlotChip(
+                                label = if (targetColorB == null) "辅色待选" else "混入 B",
+                                color = targetColorB,
+                                selected = activeSlot == 1,
+                                testTag = "mixer_slot_b",
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeSlot = 1
+                                }
+                            )
+                        }
+                        MixingBowlContent()
+                        FavoriteDropZone(compactHorizontal = false)
+                    }
+                    SwatchStripRow()
+                    PaletteSlotStripRow(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        } else {
+            // Portrait / tall screen vertical layout
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                HeaderRow(singleLineCompact = false)
+
+                // 2. Compact Middle Studio Stage: [A/B Pigment Chips] [Mixing Bowl] [Favorite Drop Slot]
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    // Left column: Pigment A & Pigment B status chips
+                    Column(
+                        modifier = Modifier.width(sideColumnWidth),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.Start
+                    ) {
+                        CompactPigmentSlotChip(
+                            label = "底色 A",
+                            color = targetColorA,
+                            selected = activeSlot == 0,
+                            testTag = "mixer_slot_a",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeSlot = 0
+                            }
+                        )
+                        CompactPigmentSlotChip(
+                            label = if (targetColorB == null) "辅色待选" else "混入 B",
+                            color = targetColorB,
+                            selected = activeSlot == 1,
+                            testTag = "mixer_slot_b",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeSlot = 1
+                            }
+                        )
+                    }
+
+                    // Center: Tactile Studio Mixing Wheel (148dp–172dp)
+                    MixingBowlContent()
+
+                    // Right column: Favorite Color Drop Zone (drag center bead here to save without closing)
+                    FavoriteDropZone(compactHorizontal = false)
+                }
+
+                // 3. Bottom Scrollable Pigment Bead Strip (favorites first, deduplicated; drag up or tap into bowl)
+                SwatchStripRow()
+
+                // 4. Compact Bottom Palette Slot Strip: drag center mixed bead directly onto a specific slot
+                PaletteSlotStripRow(modifier = Modifier.fillMaxWidth())
+            }
+        }
+
         // Floating dragged pigment bead overlay rendered cleanly above the entire inline panel
         activeDrag?.let { drag ->
             val beadDiameterPx = with(density) { 36.dp.toPx() }
@@ -1291,6 +1594,7 @@ private fun CompactPigmentSlotChip(
     color: Color?,
     selected: Boolean,
     testTag: String,
+    modifier: Modifier = Modifier.fillMaxWidth(),
     onClick: () -> Unit
 ) {
     val chipScale by animateFloatAsState(
@@ -1306,8 +1610,7 @@ private fun CompactPigmentSlotChip(
             width = if (selected) 1.4.dp else 0.9.dp,
             color = if (selected) MixerAccentBlue else Color.White.copy(alpha = 0.14f)
         ),
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .graphicsLayer {
                 scaleX = chipScale
                 scaleY = chipScale

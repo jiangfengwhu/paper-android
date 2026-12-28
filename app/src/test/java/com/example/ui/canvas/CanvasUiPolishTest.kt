@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.dp
@@ -110,7 +111,15 @@ class CanvasUiPolishTest {
         assertEquals(PaperTemplate.DOT_GRID, appliedTemplate)
 
         // Collapse and reveal tray
-        composeRule.onNodeWithTag("hide_tray_handle").performClick()
+        composeRule.onNodeWithTag("physical_tool_tray_bar").performTouchInput {
+            val start = Offset(centerX, top + 6.dp.toPx())
+            swipeDown(
+                startY = start.y,
+                endY = start.y + 84.dp.toPx(),
+                durationMillis = 180
+            )
+        }
+        composeRule.waitForIdle()
         assertFalse(toolState.trayExpanded)
         composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed().performClick()
         assertTrue(toolState.trayExpanded)

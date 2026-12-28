@@ -1,8 +1,12 @@
 package com.example.ui.canvas
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -14,6 +18,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import com.example.ui.theme.InkPaperTheme
@@ -287,5 +292,171 @@ class ColorMixerBlendTest {
         assertEquals(mixedColor, assignedArgb)
         assertEquals(mixedColor, slots[1])
         assertFalse("Dragging center bead to a palette slot must not close the mixer", closed)
+    }
+
+    @Test
+    fun computeInlineMixerLayoutSpec_adaptsPortraitLandscapeAndSplitScreen() {
+        val portrait = computeInlineMixerLayoutSpec(maxWidth = 360.dp, maxHeight = 800.dp)
+        assertFalse(portrait.isCompactHeight)
+        assertFalse(portrait.isDualColumn)
+        assertEquals(148.dp, portrait.bowlOuterSize)
+
+        val landscape360 = computeInlineMixerLayoutSpec(maxWidth = 760.dp, maxHeight = 330.dp)
+        assertTrue(landscape360.isCompactHeight)
+        assertTrue(landscape360.isDualColumn)
+        assertEquals(108.dp, landscape360.bowlOuterSize)
+
+        val landscape412 = computeInlineMixerLayoutSpec(maxWidth = 760.dp, maxHeight = 412.dp)
+        assertTrue(landscape412.isCompactHeight)
+        assertTrue(landscape412.isDualColumn)
+        assertEquals(124.dp, landscape412.bowlOuterSize)
+
+        val splitScreen = computeInlineMixerLayoutSpec(maxWidth = 360.dp, maxHeight = 360.dp)
+        assertTrue(splitScreen.isCompactHeight)
+        assertFalse(splitScreen.isDualColumn)
+        assertTrue(splitScreen.bowlOuterSize in 108.dp..124.dp)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w800dp-h360dp-xxhdpi")
+    fun inlineColorMixer_landscapeCompactHeight_usesDualColumnWithoutOverflowAndPreservesDrag() {
+        val initialColor = 0xFF0000FFL
+        val yellow = 0xFFFFFF00L
+        val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
+        var slots by mutableStateOf(listOf(0xFFE63946L, 0xFF457B9DL))
+        var assignedSlotIndex: Int? = null
+        var assignedArgb: Long? = null
+        var liveColor = initialColor
+        var closed = false
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.size(width = 800.dp, height = 360.dp),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    InlineColorMixerPanel(
+                        initialColorArgb = initialColor,
+                        favoriteColors = listOf(yellow),
+                        onColorChanged = { liveColor = it },
+                        onSaveFavorite = {},
+                        onClose = { closed = true },
+                        paletteSlotColors = slots,
+                        paletteSlotCount = 6,
+                        onAssignColorToSlot = { idx, argb ->
+                            assignedSlotIndex = idx
+                            assignedArgb = argb
+                            slots = slots.toMutableList().apply {
+                                if (idx < size) this[idx] = argb else add(argb)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("inline_color_mixer_dual_column").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_close_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_save_favorite_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_hint_text").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_swatch_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_palette_slot_strip").assertIsDisplayed()
+
+        val panelBounds = composeRule.onNodeWithTag("inline_color_mixer_panel").getUnclippedBoundsInRoot()
+        val bowlBounds = composeRule.onNodeWithTag("color_mixer_bowl").getUnclippedBoundsInRoot()
+        val closeBounds = composeRule.onNodeWithTag("mixer_close_button").getUnclippedBoundsInRoot()
+
+        assertTrue(
+            "Expected landscape compact bowl diameter in 108dp..124dp, got ${bowlBounds.width}",
+            bowlBounds.width in 106.dp..126.dp
+        )
+        assertTrue(
+            "Expected dual-column mixer panel to stay compact and leave upper canvas visible (top >= 140dp), got top=${panelBounds.top}, height=${panelBounds.height}",
+            panelBounds.top >= 140.dp && panelBounds.bottom <= 362.dp
+        )
+        assertTrue(
+            "Expected close button fully inside 360dp landscape viewport, got top=${closeBounds.top}, bottom=${closeBounds.bottom}",
+            closeBounds.top >= 0.dp && closeBounds.bottom <= 362.dp
+        )
+
+        // Mix blue + yellow, then drag center bead onto palette slot 1 in dual-column layout
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 12
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        val mixedColor = liveColor
+        assertNotEquals(initialColor, mixedColor)
+
+        val beadBounds = composeRule.onNodeWithTag("mixer_center_bead").getUnclippedBoundsInRoot()
+        val slotBounds = composeRule.onNodeWithTag("mixer_palette_slot_1").getUnclippedBoundsInRoot()
+        val dx = with(composeRule.density) {
+            (slotBounds.left + slotBounds.width / 2 - (beadBounds.left + beadBounds.width / 2)).toPx()
+        }
+        val dy = with(composeRule.density) {
+            (slotBounds.top + slotBounds.height / 2 - (beadBounds.top + beadBounds.height / 2)).toPx()
+        }
+        composeRule.onNodeWithTag("mixer_center_bead").performTouchInput {
+            down(center)
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            up()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(1, assignedSlotIndex)
+        assertEquals(mixedColor, assignedArgb)
+        assertFalse(closed)
+
+        composeRule.onNodeWithTag("mixer_close_button").performClick()
+        assertTrue("Expected close button to remain clickable in landscape dual-column mode", closed)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h360dp-xxhdpi")
+    fun inlineColorMixer_narrowShortSplitScreen_fallsBackToScrollableCompactSingleColumn() {
+        var closed = false
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.size(width = 360.dp, height = 360.dp),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    InlineColorMixerPanel(
+                        initialColorArgb = 0xFF2A9D8FL,
+                        favoriteColors = listOf(0xFFE76F51L),
+                        onColorChanged = {},
+                        onSaveFavorite = {},
+                        onClose = { closed = true }
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("inline_color_mixer_compact_scroll_column").assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_color_mixer_scroll_body").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_close_button").assertIsDisplayed()
+
+        val panelBounds = composeRule.onNodeWithTag("inline_color_mixer_panel").getUnclippedBoundsInRoot()
+        val bowlBounds = composeRule.onNodeWithTag("color_mixer_bowl").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Expected split-screen bowl diameter shrunk to 108dp..124dp, got ${bowlBounds.width}",
+            bowlBounds.width in 106.dp..126.dp
+        )
+        assertTrue(
+            "Expected split-screen panel height bounded below 260dp, got ${panelBounds.height}",
+            panelBounds.height <= 260.dp
+        )
+
+        composeRule.onNodeWithTag("mixer_close_button").performClick()
+        assertTrue(closed)
     }
 }
