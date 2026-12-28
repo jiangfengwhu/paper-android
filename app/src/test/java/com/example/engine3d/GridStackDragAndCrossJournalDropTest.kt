@@ -11,6 +11,7 @@ import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.resolveFocusedShelfJournalId
 import com.example.ui.CrossJournalDragDropBridge
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
@@ -105,6 +106,7 @@ class GridStackDragAndCrossJournalDropTest {
     @Test
     fun gridMultiSelectLongPressGathersSelectedStackAndReordersInRelativeOrder() {
         val reorderCalls = mutableListOf<Triple<String, String, Int>>()
+        val atomicOrderCommits = mutableListOf<Pair<String, List<String>>>()
         var hapticTicks = 0
         var latestHud = SceneHudSnapshot()
         val controller = Unified3DSceneController(
@@ -114,7 +116,8 @@ class GridStackDragAndCrossJournalDropTest {
             onCanvasAligned = { _, _ -> },
             onHapticTick = { hapticTicks++ },
             onRequestFrame = {},
-            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) }
+            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) },
+            onGridPagesOrderCommitted = { jId, orderedIds -> atomicOrderCommits.add(jId to orderedIds) }
         )
         controller.setViewport(1080, 1920)
         val initialPages = samplePages("j-0", 5)
@@ -168,24 +171,18 @@ class GridStackDragAndCrossJournalDropTest {
         assertTrue("Displaced unselected page p-0 must have smooth glide offset", abs(ox) + abs(oy) > 0.01f)
         assertTrue("Slot displacement must trigger haptic tick", hapticTicks > ticksBeforeMove)
 
-        // Release stack -> persists new order via sequential move operations
+        // Release stack -> persists final order atomically via single onGridPagesOrderCommitted callback
         controller.onReorderDragEnd()
         assertNull(controller.draggingPageId)
         assertTrue(controller.draggingPageIds.isEmpty())
         assertEquals(listOf("j-0-p-1", "j-0-p-3"), controller.settlingDragPageIds)
-        assertTrue("Must emit persistence callbacks", reorderCalls.isNotEmpty())
-
-        // Applying emitted sequential move operations to initial order yields exact final order
-        val persisted = initialPages.map { it.id }.toMutableList()
-        reorderCalls.forEach { (jId, pId, targetIdx) ->
-            assertEquals("j-0", jId)
-            val cur = persisted.indexOf(pId)
-            val moved = persisted.removeAt(cur)
-            persisted.add(targetIdx, moved)
-        }
+        assertTrue(
+            "Multi-select stack drop must NOT split into sequential onGridPageReordered calls",
+            reorderCalls.isEmpty()
+        )
         assertEquals(
-            listOf("j-0-p-1", "j-0-p-3", "j-0-p-0", "j-0-p-2", "j-0-p-4"),
-            persisted
+            listOf("j-0" to listOf("j-0-p-1", "j-0-p-3", "j-0-p-0", "j-0-p-2", "j-0-p-4")),
+            atomicOrderCommits
         )
     }
 
@@ -531,5 +528,72 @@ class GridStackDragAndCrossJournalDropTest {
         assertEquals(2, composeRule.onAllNodesWithTag("space_drag_stack_count_badge").fetchSemanticsNodes().size.coerceAtLeast(1) + 1)
         assertEquals(listOf("j-0-p-0", "j-0-p-2"), movedBatch?.first?.map { it.id })
         assertEquals("j-1", movedBatch?.second?.id)
+    }
+
+    @Test
+    fun shelfFocusSwitchClearsActiveJournalIdAndPreservesCrossJournalDragBinding() {
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        val journals = sampleJournals(3)
+        val j0Pages = samplePages("j-0", 3)
+        controller.updateData(
+            newJournals = journals,
+            newPages = j0Pages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 3, "j-1" to 2, "j-2" to 4)
+        )
+        // Initial SHELF updateData must not lock activeJournalId
+        assertNull(controller.activeJournalId)
+
+        // Open j-0 -> activeJournalId binds to j-0
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals("j-0", controller.activeJournalId)
+        assertEquals("j-0", resolveFocusedShelfJournalId(latestHud, controller.activeJournalId))
+
+        // Close j-0 back to SHELF -> once bookOpenSpring fully settles, activeJournalId clears to null
+        controller.backToShelf()
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(0f, controller.bookOpenSpring.value, 1e-4f)
+        assertNull("Closing book completely in SHELF must clear activeJournalId", controller.activeJournalId)
+
+        // Stale updateData in SHELF must NOT re-lock activeJournalId to old j-0
+        controller.updateData(
+            newJournals = journals,
+            newPages = j0Pages,
+            currentJournalId = "j-0"
+        )
+        assertNull(controller.activeJournalId)
+
+        // Scroll shelf to j-2 -> focusedJournalId switches cleanly and preload resolver targets j-2
+        controller.scrollToJournalIndex(2)
+        settlePhysics(controller)
+        assertEquals("j-2", latestHud.focusedJournalId)
+        assertEquals("j-2", resolveFocusedShelfJournalId(latestHud, controller.activeJournalId))
+        // Even if activeJournalId is still non-null during closing transition in SHELF, non-drag shelf resolves focusedJournalId
+        assertEquals("j-2", resolveFocusedShelfJournalId(latestHud, activeJournalId = "j-0"))
+
+        // During cross-journal shelf drag, resolver MUST preserve source activeJournalId binding
+        val crossDragSnap = latestHud.copy(
+            mode = SceneMode.SHELF,
+            focusedJournalId = "j-2",
+            isCrossJournalShelfDrag = true,
+            crossJournalSourceJournalId = "j-0"
+        )
+        assertEquals("j-0", resolveFocusedShelfJournalId(crossDragSnap, activeJournalId = "j-0"))
+
+        // In GRID / FAN_SPREAD modes, resolver falls back to activeJournalId
+        val gridSnap = latestHud.copy(mode = SceneMode.GRID, focusedJournalId = "j-2", isCrossJournalShelfDrag = false)
+        assertEquals("j-0", resolveFocusedShelfJournalId(gridSnap, activeJournalId = "j-0"))
     }
 }

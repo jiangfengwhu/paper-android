@@ -795,4 +795,90 @@ class LassoVisibleClipAndTapStampTest {
         assertEquals(0, tapStampCount)
         assertEquals(emptySet<String>(), lastSelection)
     }
+
+    @Test
+    fun undoRedoAfterLassoTransform_clearsStalePolygonWhileTapStampUndoPreservesIt() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val stroke = CanvasStroke(
+            id = "s_move",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 5f,
+            points = listOf(
+                StrokePoint(0.20f, 0.25f, 0.6f, 0f),
+                StrokePoint(0.30f, 0.25f, 0.6f, 0f)
+            )
+        )
+        val photo = com.example.data.model.CollagePhotoItem(
+            id = "ph_move",
+            filePath = "/tmp/test_photo.png",
+            centerX = 0.25f,
+            centerY = 0.30f,
+            widthNorm = 0.12f,
+            aspectRatio = 1.0f,
+            rotationDeg = 0f
+        )
+        val initialEntity = PageEntity(
+            id = "p_lasso_undo",
+            journalId = "j_lasso_clip",
+            pageIndex = 0,
+            title = "Lasso Undo Sync",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(
+                PageContent(strokes = listOf(stroke), photos = listOf(photo))
+            ),
+            updatedAt = 1000L
+        )
+        vm.pageLoader = { initialEntity }
+        vm.openPageCanvas("j_lasso_clip", "p_lasso_undo")
+        advanceUntilIdle()
+
+        // 1. Select stroke + photo with a lasso polygon
+        val lassoPoly = listOf(
+            StrokePoint(0.10f, 0.10f, 1f, 0f),
+            StrokePoint(0.45f, 0.10f, 1f, 0f),
+            StrokePoint(0.45f, 0.45f, 1f, 0f),
+            StrokePoint(0.10f, 0.45f, 1f, 0f)
+        )
+        val selectedIds = vm.selectStrokesByLassoPolygon(lassoPoly, 1000f, 1000f)
+        assertTrue(selectedIds.isNotEmpty())
+        assertTrue(vm.toolState.value.selectedLassoPhotoIds.isNotEmpty())
+        val initialPolygon = vm.toolState.value.selectedLassoPolygon
+        assertTrue("Lasso selection must record outline polygon", initialPolygon.size >= 3)
+
+        // 2. Tap-stamp adds new clones without mutating selected items; undoing it MUST preserve selection & polygon
+        assertTrue(vm.stampSelectedStrokesAt(0.75f, 0.75f))
+        assertTrue(vm.undo())
+        assertEquals(selectedIds, vm.toolState.value.selectedLassoStrokeIds)
+        assertEquals(initialPolygon, vm.toolState.value.selectedLassoPolygon)
+
+        // 3. Transform selected strokes + photo -> polygon moves with selection
+        vm.transformSelectedStrokes(
+            selectedIds = selectedIds,
+            dxNorm = 0.25f,
+            dyNorm = 0.20f,
+            scaleFactor = 1.1f,
+            rotationRad = 0.15f,
+            pivotX = 0.25f,
+            pivotY = 0.25f,
+            aspectRatio = 1f
+        )
+        val transformedPolygon = vm.toolState.value.selectedLassoPolygon
+        assertTrue(transformedPolygon.size >= 3)
+        assertNotEquals(initialPolygon, transformedPolygon)
+
+        // 4. Undo transform -> strokes/photo return to original coordinates AND stale polygon MUST be cleared
+        assertTrue(vm.undo())
+        assertEquals(selectedIds, vm.toolState.value.selectedLassoStrokeIds)
+        assertTrue(
+            "Undoing lasso transform must clear stale selectedLassoPolygon so hit area/outline does not linger in blank space",
+            vm.toolState.value.selectedLassoPolygon.isEmpty()
+        )
+        val restoredStroke = vm.livePageContent.value.strokes.first { it.id in selectedIds }
+        assertEquals(0.20f, restoredStroke.points.first().x, 1e-3f)
+
+        // 5. Redo transform -> polygon stays cleared (never desynced)
+        assertTrue(vm.redo())
+        assertTrue(vm.toolState.value.selectedLassoPolygon.isEmpty())
+    }
 }

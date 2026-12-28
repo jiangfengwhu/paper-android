@@ -202,6 +202,17 @@ internal fun createMainCanvasCustomPaletteBindings(
     }
 )
 
+internal fun resolveFocusedShelfJournalId(
+    snapshot: SceneHudSnapshot,
+    activeJournalId: String?
+): String? {
+    return if (snapshot.mode == SceneMode.SHELF && !snapshot.isCrossJournalShelfDrag) {
+        snapshot.focusedJournalId
+    } else {
+        activeJournalId ?: snapshot.focusedJournalId
+    }
+}
+
 internal class MainCanvasLivePinchExitCoordinator(
     private val invalidatePageTexture: (String) -> Unit,
     private val resume3DRendering: () -> Unit,
@@ -376,7 +387,7 @@ private fun InkPaperAppRoot(
                     if (hudState.snapshot != snap) {
                         hudState.snapshot = snap
                     }
-                    val nextJournalId = controller.activeJournalId ?: snap.focusedJournalId
+                    val nextJournalId = resolveFocusedShelfJournalId(snap, controller.activeJournalId)
                     if (nextJournalId != lastReportedShelfJournalId) {
                         lastReportedShelfJournalId = nextJournalId
                         viewModel.setFocusedShelfJournalId(nextJournalId)
@@ -408,6 +419,9 @@ private fun InkPaperAppRoot(
             },
             onGridPageReordered = { journalId, pageId, targetIndex ->
                 mainHandler.post { viewModel.movePageToIndex(journalId, pageId, targetIndex) }
+            },
+            onGridPagesOrderCommitted = { journalId, orderedPageIds ->
+                mainHandler.post { viewModel.reorderPages(journalId, orderedPageIds) }
             },
             onShelfJournalReordered = { journalId, targetIndex ->
                 mainHandler.post { viewModel.moveJournalToIndex(journalId, targetIndex) }
@@ -456,7 +470,9 @@ private fun InkPaperAppRoot(
     // via indexed journalId query so two-finger pinch-open from Shelf has pages ready on frame 0
     // without loading or filtering unrelated journals.
     val shelfTargetJournalId by remember(sceneController, hudState) {
-        derivedStateOf { sceneController.activeJournalId ?: hudState.snapshot.focusedJournalId }
+        derivedStateOf {
+            resolveFocusedShelfJournalId(hudState.snapshot, sceneController.activeJournalId)
+        }
     }
     LaunchedEffect(shelfTargetJournalId) {
         viewModel.setFocusedShelfJournalId(shelfTargetJournalId)

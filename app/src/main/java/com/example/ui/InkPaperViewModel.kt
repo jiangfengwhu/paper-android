@@ -1404,6 +1404,15 @@ class InkPaperViewModel internal constructor(
         }
     }
 
+    fun reorderPages(journalId: String, orderedPageIds: List<String>) {
+        if (journalId.isBlank() || orderedPageIds.size < 2) return
+        val distinctIds = orderedPageIds.distinct()
+        if (distinctIds.size < 2) return
+        viewModelScope.launch {
+            repository.reorderPages(journalId, distinctIds)
+        }
+    }
+
     fun movePageToIndex(journalId: String, pageId: String, targetIndex: Int) {
         viewModelScope.launch {
             val source = targetJournalPages.value
@@ -2162,18 +2171,23 @@ class InkPaperViewModel internal constructor(
     ) {
         if (to.content != from.content) {
             _livePageContent.value = to.content
-            val existingStrokeIds = to.content.strokes.mapTo(HashSet()) { it.id }
-            val existingPhotoIds = to.content.photos.mapTo(HashSet()) { it.id }
             val currentStrokeSelection = _toolState.value.selectedLassoStrokeIds
             val currentPhotoSelection = _toolState.value.selectedLassoPhotoIds
             if (currentStrokeSelection.isNotEmpty() || currentPhotoSelection.isNotEmpty()) {
-                val validStrokes = currentStrokeSelection.filterTo(LinkedHashSet()) { it in existingStrokeIds }
-                val validPhotos = currentPhotoSelection.filterTo(LinkedHashSet()) { it in existingPhotoIds }
-                val shouldClearPolygon = validStrokes.isEmpty() && validPhotos.isEmpty()
-                if (validStrokes.size != currentStrokeSelection.size ||
-                    validPhotos.size != currentPhotoSelection.size ||
-                    shouldClearPolygon
-                ) {
+                val fromStrokesById = from.content.strokes.associateBy { it.id }
+                val toStrokesById = to.content.strokes.associateBy { it.id }
+                val fromPhotosById = from.content.photos.associateBy { it.id }
+                val toPhotosById = to.content.photos.associateBy { it.id }
+                val validStrokes = currentStrokeSelection.filterTo(LinkedHashSet()) { it in toStrokesById }
+                val validPhotos = currentPhotoSelection.filterTo(LinkedHashSet()) { it in toPhotosById }
+                val selectedContentChanged =
+                    validStrokes.any { id -> fromStrokesById[id] != toStrokesById[id] } ||
+                        validPhotos.any { id -> fromPhotosById[id] != toPhotosById[id] }
+                val shouldClearPolygon = (validStrokes.isEmpty() && validPhotos.isEmpty()) || selectedContentChanged
+                val selectionChanged = validStrokes.size != currentStrokeSelection.size ||
+                    validPhotos.size != currentPhotoSelection.size
+                val polygonNeedsClear = shouldClearPolygon && _toolState.value.selectedLassoPolygon.isNotEmpty()
+                if (selectionChanged || polygonNeedsClear) {
                     _toolState.update {
                         it.copy(
                             selectedLassoStrokeIds = validStrokes,
