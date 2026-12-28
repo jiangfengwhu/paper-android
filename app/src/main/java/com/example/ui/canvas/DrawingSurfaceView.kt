@@ -3160,7 +3160,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val hitsLoupeBezel = loupeHitZone == CanvasZoomMath.LoupeHitZone.BEZEL_DRAG
                     val hitsSelectedLasso = if (!hitsLoupeBezel &&
                         activeTool == BrushTool.CUT_LASSO &&
-                        selectedLassoIds.isNotEmpty()
+                        hasLassoSelection
                     ) {
                         val useLoupeForHit = loupeHitZone == CanvasZoomMath.LoupeHitZone.INSIDE_DRAW
                         val downNorm = toNormalizedPoint(event, downIndex, false, useLoupeForHit)
@@ -4214,6 +4214,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         onPinchExitRequested?.invoke()
                     }
                     return true
+                } else if (action == MotionEvent.ACTION_CANCEL &&
+                    (isLivePinchExiting || viewScale < CanvasZoomMath.IDENTITY_SCALE)
+                ) {
+                    animateViewportBackToIdentity()
                 } else if (CanvasZoomMath.shouldSnapBackToIdentityOnRelease(
                         currentScale = viewScale,
                         offsetX = offsetX,
@@ -4227,8 +4231,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     }
                     animateViewportBackToIdentity()
-                } else if (isLivePinchExiting) {
-                    cancelLivePinchExitIfActive()
+                } else if (isLivePinchExiting || viewScale < CanvasZoomMath.IDENTITY_SCALE) {
+                    animateViewportBackToIdentity()
                 }
 
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
@@ -4312,7 +4316,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isMultiTouchTransforming = false
             onViewportTransformingChanged?.invoke(false)
         }
-        cancelLivePinchExitIfActive()
+        if (viewScale < CanvasZoomMath.IDENTITY_SCALE) {
+            resetViewport()
+        } else {
+            cancelLivePinchExitIfActive()
+        }
         if (isDraggingLasso || isTwoFingerLassoTransforming) {
             resetLassoTransformState()
             dryInkDirty = true
