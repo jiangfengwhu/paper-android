@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.util.LruCache
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
@@ -38,6 +39,12 @@ object CoverBitmapFactory {
     val FALLBACK_CUSTOM_SPINE_COLOR: Int = Color.parseColor("#2C2A29")
     private val FALLBACK_CUSTOM_CLOTH_PRIMARY: Int = Color.parseColor("#3B3836")
     private val FALLBACK_CUSTOM_CLOTH_SECONDARY: Int = Color.parseColor("#2E2C2A")
+    private const val THUMBNAIL_CACHE_MAX_ENTRIES = 24
+    private val builtInThumbnailCache = LruCache<String, Bitmap>(THUMBNAIL_CACHE_MAX_ENTRIES)
+
+    internal fun clearThumbnailCache() {
+        builtInThumbnailCache.evictAll()
+    }
 
     /**
      * Samples the left spine-adjacent edge (weighted higher for visual continuity with the binding)
@@ -319,6 +326,93 @@ object CoverBitmapFactory {
         canvas.drawLine(3.2f, 0f, 3.2f, h, hingeLight)
         canvas.restore()
 
+        return bmp
+    }
+
+    /**
+     * Lightweight cached thumbnail renderer for built-in covers (used by the Cover Studio
+     * built-in grid and procedural cloth swatches). Returns a cached immutable-by-convention
+     * [Bitmap] — callers must NOT recycle the returned instance.
+     */
+    fun renderBuiltInCoverThumbnail(
+        context: Context,
+        builtIn: BuiltInCover,
+        width: Int = 144,
+        height: Int = 196,
+        includeTitle: Boolean = false,
+        title: String = ""
+    ): Bitmap {
+        val safeW = width.coerceAtLeast(16)
+        val safeH = height.coerceAtLeast(16)
+        val normalizedTitle = if (includeTitle) title.trim() else ""
+        val cacheKey = "${builtIn.id}|${builtIn.type.name}|${safeW}x${safeH}|$includeTitle|$normalizedTitle"
+        builtInThumbnailCache.get(cacheKey)?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+
+        val bmp = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val w = safeW.toFloat()
+        val h = safeH.toFloat()
+
+        val spineW = w * 0.105f
+        val panelLeft = spineW
+        val panelW = w - spineW
+
+        // 1. Matte cloth spine with subtle cylindrical sheen
+        val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = builtIn.spineColor.toArgb() }
+        canvas.drawRect(0f, 0f, spineW, h, spinePaint)
+        val spineSheen = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, spineW, 0f,
+                intArrayOf(
+                    Color.argb(34, 0, 0, 0),
+                    Color.argb(24, 255, 255, 255),
+                    Color.TRANSPARENT,
+                    Color.argb(36, 0, 0, 0)
+                ),
+                floatArrayOf(0f, 0.22f, 0.72f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, spineW, h, spineSheen)
+
+        // 2. Main cover panel
+        canvas.save()
+        canvas.translate(panelLeft, 0f)
+        canvas.clipRect(0f, 0f, panelW, h)
+        when {
+            builtIn.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2024_MEADOW -> draw2024Meadow(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h, normalizedTitle)
+            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h, normalizedTitle)
+            builtIn.type == CoverArtType.VIDEO_2021_MINIMAL -> draw2021Minimal(context, canvas, panelW, h)
+            builtIn.type == CoverArtType.DRAWABLE && builtIn.drawableRes != null -> {
+                val resBmp = runCatching { BitmapFactory.decodeResource(context.resources, builtIn.drawableRes) }.getOrNull()
+                if (resBmp != null) {
+                    drawCenterCropBitmap(canvas, resBmp, panelW, h)
+                    resBmp.recycle()
+                } else {
+                    drawProceduralCloth(canvas, builtIn, panelW, h, normalizedTitle, includeTitle)
+                }
+            }
+            else -> drawProceduralCloth(canvas, builtIn, panelW, h, normalizedTitle, includeTitle)
+        }
+
+        // Debossed hinge groove
+        val hingeDark = Paint().apply {
+            color = Color.argb(56, 0, 0, 0)
+            strokeWidth = (w * 0.006f).coerceAtLeast(1.0f)
+        }
+        val hingeLight = Paint().apply {
+            color = Color.argb(68, 255, 255, 255)
+            strokeWidth = (w * 0.005f).coerceAtLeast(1.0f)
+        }
+        canvas.drawLine(0.8f, 0f, 0.8f, h, hingeDark)
+        canvas.drawLine(2.2f, 0f, 2.2f, h, hingeLight)
+        canvas.restore()
+
+        builtInThumbnailCache.put(cacheKey, bmp)
         return bmp
     }
 
@@ -884,10 +978,14 @@ object CoverBitmapFactory {
         builtIn: BuiltInCover,
         w: Float,
         h: Float,
-        title: String
+        title: String,
+        includeTitle: Boolean = true
     ) {
         val primary = builtIn.primaryColor.toArgb()
         val secondary = builtIn.secondaryColor.toArgb()
+        val accent = builtIn.accentColor.toArgb()
+        val isLightBase = shouldUseDarkTitleInk(primary, secondary)
+
         val bg = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, w, h,
@@ -897,13 +995,399 @@ object CoverBitmapFactory {
             )
         }
         canvas.drawRect(0f, 0f, w, h, bg)
-        val linePaint = Paint().apply { color = Color.argb(14, 255, 255, 255); strokeWidth = 1.4f }
-        var y = 0f
-        while (y < h) {
-            canvas.drawLine(0f, y, w, y, linePaint)
-            y += 10f
+
+        when (builtIn.type) {
+            CoverArtType.SOLID_CLOTH -> drawSolidClothTexture(canvas, w, h, isLightBase)
+            CoverArtType.LINEN_STRIPE -> drawLinenStripeTexture(canvas, w, h, accent, isLightBase)
+            CoverArtType.ARCH_MINIMAL -> drawArchMinimalTexture(canvas, w, h, accent, isLightBase)
+            CoverArtType.BOTANICAL_MINIMAL -> drawBotanicalMinimalTexture(canvas, w, h, accent, isLightBase)
+            else -> drawSolidClothTexture(canvas, w, h, isLightBase)
         }
-        drawClothCoverTitle(canvas, title, w, h, primary, secondary)
+
+        if (includeTitle) {
+            drawClothCoverTitle(canvas, title, w, h, primary, secondary)
+        }
+    }
+
+    /**
+     * SOLID_CLOTH: Fine leather/cloth pebble micro-grain with tactile diagonal cross-hatch
+     * and a subtle perimeter blind-embossed edge shadow.
+     */
+    private fun drawSolidClothTexture(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        isLightBase: Boolean
+    ) {
+        val step = (w / 46f).coerceIn(3.5f, 10f)
+        val dotRadius = (step * 0.24f).coerceIn(0.8f, 2.0f)
+        val lightGrain = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(if (isLightBase) 28 else 22, 255, 255, 255)
+        }
+        val darkGrain = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(if (isLightBase) 22 else 34, 0, 0, 0)
+        }
+
+        // Deterministic pebble stipple grain across the leather/cloth surface
+        var row = 0
+        var y = step * 0.5f
+        while (y < h) {
+            var col = 0
+            val offsetX = if (row % 2 == 0) 0f else step * 0.5f
+            var x = offsetX
+            while (x < w) {
+                val hash = ((col * 73856093) xor (row * 19349663)) and 0xFF
+                val jitterX = ((hash and 0x0F) / 15f - 0.5f) * step * 0.45f
+                val jitterY = (((hash shr 4) and 0x0F) / 15f - 0.5f) * step * 0.45f
+                val cx = x + jitterX
+                val cy = y + jitterY
+                if (hash % 3 == 0) {
+                    canvas.drawCircle(cx, cy, dotRadius * 1.15f, darkGrain)
+                } else if (hash % 2 == 0) {
+                    canvas.drawCircle(cx, cy, dotRadius * 0.9f, lightGrain)
+                }
+                x += step
+                col++
+            }
+            y += step
+            row++
+        }
+
+        // Subtle fine woven diagonal sheen
+        val microWeave = Paint().apply {
+            color = Color.argb(if (isLightBase) 14 else 12, 255, 255, 255)
+            strokeWidth = (w * 0.0022f).coerceAtLeast(0.8f)
+        }
+        val diagStep = (w / 24f).coerceIn(6f, 20f)
+        var d = -h
+        while (d < w + h) {
+            canvas.drawLine(d, 0f, d + h * 0.35f, h, microWeave)
+            d += diagStep
+        }
+
+        // Soft perimeter tactile edge vignette
+        val edgeFrame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(if (isLightBase) 26 else 36, 0, 0, 0)
+            strokeWidth = (w * 0.012f).coerceIn(2f, 6f)
+        }
+        val inset = edgeFrame.strokeWidth * 0.5f
+        canvas.drawRect(inset, inset, w - inset, h - inset, edgeFrame)
+    }
+
+    /**
+     * LINEN_STRIPE: Woven warp-and-weft linen threads layered with crisp vertical bookcloth
+     * pinstripes in subtle accent/highlight tones.
+     */
+    private fun drawLinenStripeTexture(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        accentColor: Int,
+        isLightBase: Boolean
+    ) {
+        // 1. Alternating subtle vertical linen bands + fine vertical pinstripes
+        val stripePeriod = (w / 10f).coerceIn(10f, 48f)
+        val bandPaint = Paint().apply {
+            style = Paint.Style.FILL
+            color = Color.argb(if (isLightBase) 18 else 24, 0, 0, 0)
+        }
+        val accentStripePaint = Paint().apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(
+                if (isLightBase) 72 else 82,
+                Color.red(accentColor),
+                Color.green(accentColor),
+                Color.blue(accentColor)
+            )
+            strokeWidth = (w * 0.0055f).coerceIn(1.1f, 2.8f)
+        }
+        val shadowStripePaint = Paint().apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(if (isLightBase) 28 else 42, 0, 0, 0)
+            strokeWidth = (w * 0.004f).coerceIn(0.9f, 2.0f)
+        }
+
+        var sx = stripePeriod * 0.5f
+        var stripeIdx = 0
+        while (sx < w) {
+            if (stripeIdx % 2 == 0) {
+                canvas.drawRect(sx, 0f, (sx + stripePeriod * 0.48f).coerceAtMost(w), h, bandPaint)
+            }
+            canvas.drawLine(sx, 0f, sx, h, accentStripePaint)
+            canvas.drawLine(sx + accentStripePaint.strokeWidth * 1.4f, 0f, sx + accentStripePaint.strokeWidth * 1.4f, h, shadowStripePaint)
+            sx += stripePeriod
+            stripeIdx++
+        }
+
+        // 2. Horizontal weft & fine vertical warp linen slub weave
+        val weaveStep = (w / 48f).coerceIn(3.5f, 9.5f)
+        val weftLight = Paint().apply {
+            color = Color.argb(if (isLightBase) 24 else 22, 255, 255, 255)
+            strokeWidth = (w * 0.0028f).coerceIn(0.8f, 1.5f)
+        }
+        val weftDark = Paint().apply {
+            color = Color.argb(if (isLightBase) 16 else 24, 0, 0, 0)
+            strokeWidth = (w * 0.0024f).coerceIn(0.7f, 1.3f)
+        }
+        var y = 0f
+        var row = 0
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, if (row % 2 == 0) weftLight else weftDark)
+            y += weaveStep
+            row++
+        }
+
+        val warpPaint = Paint().apply {
+            color = Color.argb(if (isLightBase) 18 else 16, 255, 255, 255)
+            strokeWidth = (w * 0.0022f).coerceIn(0.7f, 1.2f)
+        }
+        var x = weaveStep * 0.5f
+        while (x < w) {
+            canvas.drawLine(x, 0f, x, h, warpPaint)
+            x += weaveStep * 1.6f
+        }
+    }
+
+    /**
+     * ARCH_MINIMAL: Blind-debossed architectural arch double-line frame with delicate
+     * hot-foil geometric accents, leaving the upper-middle debossed title zone crisp.
+     */
+    private fun drawArchMinimalTexture(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        accentColor: Int,
+        isLightBase: Boolean
+    ) {
+        // Subtle fine cotton-paper horizontal grain
+        val paperGrain = Paint().apply {
+            color = Color.argb(if (isLightBase) 12 else 14, 255, 255, 255)
+            strokeWidth = (w * 0.0022f).coerceAtLeast(0.7f)
+        }
+        val grainStep = (h / 56f).coerceIn(4f, 12f)
+        var gy = grainStep
+        while (gy < h) {
+            canvas.drawLine(0f, gy, w, gy, paperGrain)
+            gy += grainStep
+        }
+
+        // Architectural arch geometry
+        val marginX = w * 0.11f
+        val archLeft = marginX
+        val archRight = w - marginX
+        val archWidth = archRight - archLeft
+        val archRadius = archWidth * 0.5f
+        val archTop = h * 0.10f
+        val archSpringY = archTop + archRadius
+        val archBottom = h * 0.89f
+
+        fun buildArchPath(inset: Float): Path {
+            val l = archLeft + inset
+            val r = archRight - inset
+            val t = archTop + inset
+            val b = archBottom - inset
+            val rad = ((r - l) * 0.5f).coerceAtLeast(2f)
+            val springY = (t + rad).coerceAtMost(b)
+            return Path().apply {
+                moveTo(l, b)
+                lineTo(l, springY)
+                arcTo(RectF(l, t, r, t + rad * 2f), 180f, 180f, false)
+                lineTo(r, b)
+                close()
+            }
+        }
+
+        val outerArch = buildArchPath(0f)
+        val innerArch = buildArchPath(w * 0.036f)
+        val debossOffset = (w * 0.0045f).coerceIn(1.0f, 2.4f)
+        val mainStrokeW = (w * 0.0075f).coerceIn(1.4f, 3.6f)
+        val innerStrokeW = (w * 0.0042f).coerceIn(0.9f, 2.0f)
+
+        // Subtle interior tonal fill inside arch for recessed depth
+        val archFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(if (isLightBase) 18 else 22, 0, 0, 0)
+        }
+        canvas.drawPath(outerArch, archFill)
+
+        // Debossed highlight + shadow strokes
+        val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(if (isLightBase) 110 else 64, 255, 255, 255)
+            strokeWidth = mainStrokeW
+        }
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(if (isLightBase) 68 else 96, 0, 0, 0)
+            strokeWidth = mainStrokeW
+        }
+        canvas.save()
+        canvas.translate(debossOffset, debossOffset)
+        canvas.drawPath(outerArch, highlightPaint)
+        canvas.restore()
+        canvas.drawPath(outerArch, shadowPaint)
+
+        // Hot-foil accent inner arch line
+        val foilStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(
+                205,
+                Color.red(accentColor),
+                Color.green(accentColor),
+                Color.blue(accentColor)
+            )
+            strokeWidth = innerStrokeW
+        }
+        canvas.drawPath(innerArch, foilStroke)
+
+        // Delicate hot-foil geometric medallion & plinth bar at lower center of arch
+        val cx = w * 0.5f
+        val cy = h * 0.74f
+        val diamondR = (w * 0.048f).coerceIn(5f, 24f)
+        val foilFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(
+                220,
+                Color.red(accentColor),
+                Color.green(accentColor),
+                Color.blue(accentColor)
+            )
+        }
+        val diamond = Path().apply {
+            moveTo(cx, cy - diamondR)
+            lineTo(cx + diamondR * 0.72f, cy)
+            lineTo(cx, cy + diamondR)
+            lineTo(cx - diamondR * 0.72f, cy)
+            close()
+        }
+        canvas.drawPath(diamond, foilFill)
+
+        // Flanking foil hairlines + small dots beside the medallion
+        val barGap = diamondR * 1.45f
+        val barLen = w * 0.14f
+        canvas.drawLine(cx - barGap - barLen, cy, cx - barGap, cy, foilStroke)
+        canvas.drawLine(cx + barGap, cy, cx + barGap + barLen, cy, foilStroke)
+        val dotR = (w * 0.011f).coerceIn(1.5f, 5.0f)
+        canvas.drawCircle(cx, archTop + w * 0.085f, dotR, foilFill)
+
+        // Subtle arch base plinth line
+        val plinthY = archBottom - h * 0.045f
+        if (plinthY > archSpringY) {
+            canvas.drawLine(archLeft + w * 0.08f, plinthY, archRight - w * 0.08f, plinthY, foilStroke)
+        }
+    }
+
+    /**
+     * BOTANICAL_MINIMAL: Low-contrast geometric botanical stem, translucent leaf silhouettes,
+     * and fine inner leaf vein watermarks rising gracefully across the cover.
+     */
+    private fun drawBotanicalMinimalTexture(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        accentColor: Int,
+        isLightBase: Boolean
+    ) {
+        val veinAlpha = if (isLightBase) 72 else 82
+        val leafFillAlpha = if (isLightBase) 28 else 34
+        val shadowAlpha = if (isLightBase) 26 else 38
+
+        val accentR = Color.red(accentColor)
+        val accentG = Color.green(accentColor)
+        val accentB = Color.blue(accentColor)
+
+        val stemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(veinAlpha, accentR, accentG, accentB)
+            strokeWidth = (w * 0.007f).coerceIn(1.2f, 3.4f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        val veinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb((veinAlpha * 0.85f).toInt(), accentR, accentG, accentB)
+            strokeWidth = (w * 0.0042f).coerceIn(0.8f, 2.0f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        val leafFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(leafFillAlpha, accentR, accentG, accentB)
+        }
+        val leafShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(shadowAlpha, 0, 0, 0)
+            strokeWidth = (w * 0.0048f).coerceIn(0.9f, 2.2f)
+        }
+
+        // Main sweeping botanical stem rising from lower-right toward upper-center-right
+        val mainStem = Path().apply {
+            moveTo(w * 0.78f, h * 0.98f)
+            cubicTo(w * 0.62f, h * 0.78f, w * 0.74f, h * 0.56f, w * 0.56f, h * 0.36f)
+        }
+        // Secondary lower-left sprig for balanced composition
+        val leftStem = Path().apply {
+            moveTo(w * 0.16f, h * 0.98f)
+            cubicTo(w * 0.28f, h * 0.84f, w * 0.24f, h * 0.70f, w * 0.38f, h * 0.58f)
+        }
+        canvas.drawPath(mainStem, stemPaint)
+        canvas.drawPath(leftStem, stemPaint)
+
+        fun drawGeometricLeaf(
+            anchorX: Float,
+            anchorY: Float,
+            angleDeg: Float,
+            length: Float,
+            halfWidth: Float
+        ) {
+            canvas.save()
+            canvas.translate(anchorX, anchorY)
+            canvas.rotate(angleDeg)
+            val leafPath = Path().apply {
+                moveTo(0f, 0f)
+                quadTo(length * 0.48f, -halfWidth, length, 0f)
+                quadTo(length * 0.48f, halfWidth, 0f, 0f)
+                close()
+            }
+            canvas.drawPath(leafPath, leafFillPaint)
+            canvas.drawPath(leafPath, leafShadowPaint)
+            canvas.drawPath(leafPath, veinPaint)
+            // Central midrib vein
+            canvas.drawLine(0f, 0f, length * 0.88f, 0f, veinPaint)
+            // Geometric chevron lateral veins
+            for (k in 1..3) {
+                val t = k * 0.22f
+                val vx = length * t
+                val vw = halfWidth * (1f - kotlin.math.abs(t - 0.48f) * 1.35f).coerceAtLeast(0.18f) * 0.68f
+                canvas.drawLine(vx, 0f, vx + length * 0.11f, -vw, veinPaint)
+                canvas.drawLine(vx, 0f, vx + length * 0.11f, vw, veinPaint)
+            }
+            canvas.restore()
+        }
+
+        // Leaves along main stem (lower-right to mid-right)
+        drawGeometricLeaf(w * 0.72f, h * 0.85f, -148f, w * 0.26f, w * 0.088f)
+        drawGeometricLeaf(w * 0.71f, h * 0.82f, -38f, w * 0.22f, w * 0.075f)
+        drawGeometricLeaf(w * 0.68f, h * 0.69f, -155f, w * 0.29f, w * 0.095f)
+        drawGeometricLeaf(w * 0.69f, h * 0.65f, -28f, w * 0.24f, w * 0.082f)
+        drawGeometricLeaf(w * 0.65f, h * 0.53f, -145f, w * 0.25f, w * 0.082f)
+        drawGeometricLeaf(w * 0.65f, h * 0.50f, -34f, w * 0.21f, w * 0.072f)
+        drawGeometricLeaf(w * 0.56f, h * 0.36f, -112f, w * 0.22f, w * 0.070f)
+
+        // Leaves along secondary lower-left sprig
+        drawGeometricLeaf(w * 0.23f, h * 0.86f, -40f, w * 0.22f, w * 0.074f)
+        drawGeometricLeaf(w * 0.25f, h * 0.75f, -135f, w * 0.19f, w * 0.066f)
+        drawGeometricLeaf(w * 0.29f, h * 0.68f, -32f, w * 0.23f, w * 0.078f)
+        drawGeometricLeaf(w * 0.38f, h * 0.58f, -68f, w * 0.18f, w * 0.060f)
+
+        // Subtle geometric botanical corner ring watermark
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb((veinAlpha * 0.45f).toInt(), accentR, accentG, accentB)
+            strokeWidth = (w * 0.0035f).coerceIn(0.8f, 1.8f)
+        }
+        canvas.drawCircle(w * 0.74f, h * 0.74f, w * 0.26f, ringPaint)
     }
 
     internal fun computeRelativeLuminance(colorInt: Int): Float {

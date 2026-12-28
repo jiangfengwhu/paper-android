@@ -14,6 +14,7 @@ import com.example.data.model.PaperTemplate
 import com.example.ui.pages.PageActionDropdown
 import com.example.ui.space.JournalCoverStudioSheet
 import com.example.ui.theme.InkPaperTheme
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -172,5 +173,150 @@ class CoverStudioSheetUiTest {
         composeRule.onNodeWithText("设为笔记本封面").assertIsDisplayed()
         composeRule.onNodeWithTag("page_menu_set_as_cover").performClick()
         assertTrue("Clicking 设为笔记本封面 must invoke onSetAsJournalCover", setAsCoverClicked)
+    }
+
+    @Test
+    fun coverStudioSheet_previewCardOmitsForcedDarkTitleOverlayAndRendersUnifiedBitmap() {
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "京都旅途",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = "cloth_oat",
+                    initialTemplate = PaperTemplate.CREAM_JOURNAL,
+                    isEditing = false,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { _, _, _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cover_studio_preview_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("cover_studio_preview_spine").assertIsDisplayed()
+
+        // Forced bottom black gradient + white title overlay must no longer exist on preview card
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithTag("cover_studio_preview_title").fetchSemanticsNodes().size
+        )
+
+        // Wait for async CoverBitmapFactory.renderJournalCover preview bitmap to appear
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("cover_studio_preview_bitmap").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("cover_studio_preview_bitmap").assertIsDisplayed()
+    }
+
+    @Test
+    fun coverStudioSheet_pagePickerRendersRealThumbnailsAndHandlesLoadingAndFallbackStates() {
+        val pages = listOf(
+            PageEntity(
+                id = "p-thumb-1",
+                journalId = "j-1",
+                pageIndex = 0,
+                title = "京都樱花速写",
+                paperTemplate = PaperTemplate.CREAM_JOURNAL.name,
+                updatedAt = 1001L
+            ),
+            PageEntity(
+                id = "p-thumb-2",
+                journalId = "j-1",
+                pageIndex = 1,
+                title = "手冲咖啡笔记",
+                paperTemplate = PaperTemplate.DOT_GRID.name,
+                updatedAt = 2002L
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "旅途手帐",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = "cloth_espresso",
+                    initialTemplate = PaperTemplate.PURE_WHITE,
+                    isEditing = true,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { _, _, _, _ -> },
+                    journalPages = pages,
+                    onSelectPageAsCover = { _, onSaved -> onSaved("/tmp/mock.png") }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cover_studio_page_picker_row").performScrollTo()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("cover_studio_page_thumb_p-thumb-1", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithTag("cover_studio_page_thumb_p-thumb-2", useUnmergedTree = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("cover_studio_page_thumb_p-thumb-1", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithTag("cover_studio_page_thumb_p-thumb-2", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("第 1 页", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("第 2 页", useUnmergedTree = true).assertExists()
+    }
+
+    @Test
+    fun coverStudioSheet_pagePickerShowsLoadingPlaceholderAndDegradesOnRenderFailure() {
+        val pendingGate = CompletableDeferred<Unit>()
+        val pages = listOf(
+            PageEntity(
+                id = "p-loading",
+                journalId = "j-2",
+                pageIndex = 0,
+                title = "渲染中的画页",
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                updatedAt = 3001L
+            ),
+            PageEntity(
+                id = "p-failed",
+                journalId = "j-2",
+                pageIndex = 1,
+                title = "降级展示画页",
+                paperTemplate = PaperTemplate.CREAM_JOURNAL.name,
+                updatedAt = 3002L
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "异常降级测试",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = "cloth_sage",
+                    initialTemplate = PaperTemplate.PURE_WHITE,
+                    isEditing = true,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { _, _, _, _ -> },
+                    journalPages = pages,
+                    onSelectPageAsCover = { _, onSaved -> onSaved("/tmp/mock.png") },
+                    pageThumbnailRenderer = { _, page ->
+                        if (page.id == "p-loading") {
+                            pendingGate.await()
+                            null
+                        } else {
+                            throw IllegalStateException("Simulated thumbnail render failure")
+                        }
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cover_studio_page_picker_row").performScrollTo()
+        composeRule.onNodeWithTag("cover_studio_page_loading_p-loading", useUnmergedTree = true).assertExists()
+
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("cover_studio_page_fallback_p-failed", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("cover_studio_page_fallback_p-failed", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("降级展示画页", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("第 2 页", useUnmergedTree = true).assertExists()
+
+        pendingGate.complete(Unit)
     }
 }
