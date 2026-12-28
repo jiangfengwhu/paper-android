@@ -1,0 +1,673 @@
+package com.example.ui.canvas
+
+import android.app.Application
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.view.MotionEvent
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.PageEntity
+import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
+import com.example.data.model.EraserSoftness
+import com.example.data.model.PageContent
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
+import com.example.data.model.StylusPreset
+import com.example.engine.RollerPattern
+import com.example.ui.InkPaperViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import kotlin.math.PI
+import kotlin.math.abs
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class LassoVisibleClipAndTapStampTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+    private lateinit var application: Application
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        application = ApplicationProvider.getApplicationContext()
+        CanvasRulerSelection.resetForTest()
+    }
+
+    @After
+    fun tearDown() {
+        CanvasRulerSelection.resetForTest()
+        Dispatchers.resetMain()
+    }
+
+    private fun createViewModel(): InkPaperViewModel {
+        return InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            parseDispatcher = testDispatcher
+        ).apply {
+            pageSaveDebounceMillis = 0L
+            lastLocationSaver = { _, _ -> }
+            pageContentSaver = { _, _ -> }
+        }
+    }
+
+    private fun pageEntity(
+        vm: InkPaperViewModel,
+        pageId: String,
+        strokes: List<CanvasStroke>
+    ): PageEntity = PageEntity(
+        id = pageId,
+        journalId = "j_lasso_clip",
+        pageIndex = 0,
+        title = "Page $pageId",
+        paperTemplate = PaperTemplate.PURE_WHITE.name,
+        contentJson = vm.repository.serializePageContent(PageContent(strokes = strokes)),
+        updatedAt = 1000L
+    )
+
+    private fun createDrawingView(
+        width: Int = 1000,
+        height: Int = 1000,
+        strokes: List<CanvasStroke> = emptyList(),
+        tool: BrushTool = BrushTool.CUT_LASSO,
+        selectedLassoIds: Set<String> = emptySet()
+    ): DrawingSurfaceView {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val view = DrawingSurfaceView(context)
+        view.layout(0, 0, width, height)
+        syncView(view, strokes, tool, selectedLassoIds)
+        return view
+    }
+
+    private fun syncView(
+        view: DrawingSurfaceView,
+        strokes: List<CanvasStroke>,
+        tool: BrushTool = BrushTool.CUT_LASSO,
+        selectedLassoIds: Set<String> = emptySet()
+    ) {
+        view.updateState(
+            strokes = strokes,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = tool,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = selectedLassoIds,
+            eyedropperActive = false,
+            loupeActive = false
+        )
+    }
+
+    private fun singleTouch(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0.5f
+                size = 1f
+            }
+        )
+        return MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+    }
+
+    private fun multiTouch(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        vararg pointers: Triple<Int, Float, Float>
+    ): MotionEvent {
+        val props = Array(pointers.size) { i ->
+            MotionEvent.PointerProperties().apply {
+                id = pointers[i].first
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        }
+        val coords = Array(pointers.size) { i ->
+            MotionEvent.PointerCoords().apply {
+                x = pointers[i].second
+                y = pointers[i].third
+                pressure = 0.5f
+                size = 1f
+            }
+        }
+        return MotionEvent.obtain(downTime, eventTime, action, pointers.size, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+    }
+
+    private fun rectPolygon(left: Float, top: Float, right: Float, bottom: Float): List<StrokePoint> = listOf(
+        StrokePoint(left, top),
+        StrokePoint(right, top),
+        StrokePoint(right, bottom),
+        StrokePoint(left, bottom)
+    )
+
+    // =========================================================================
+    // 1. Visible Stroke Clipping: Erased Segments Never Resurrect
+    // =========================================================================
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun lassoClip_partiallyErasedStroke_neverResurrectsErasedGapOnMoveOrStampAndKeepsOutsideVisible() = runTest(testDispatcher) {
+        for (softEraser in listOf(false, true)) {
+            val vm = createViewModel()
+            // Long horizontal stroke from x=0.10 to x=0.90 at y=0.50
+            val penStroke = CanvasStroke(
+                id = "pen_long",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFFC8262FL,
+                baseSize = 14f,
+                opacity = 1f,
+                points = listOf(
+                    StrokePoint(0.10f, 0.50f, 0.7f, timestamp = 0L),
+                    StrokePoint(0.90f, 0.50f, 0.7f, timestamp = 500L)
+                )
+            )
+            // Vertical eraser cutting cleanly through x=0.50 (width ~ 40px -> radius ~ 0.02 in 1000px canvas)
+            val eraserStroke = CanvasStroke(
+                id = "eraser_mid",
+                tool = BrushTool.ERASER.name,
+                colorArgb = 0x00000000L,
+                baseSize = 48f,
+                opacity = 1f,
+                isSoftEraser = softEraser,
+                points = listOf(
+                    StrokePoint(0.50f, 0.35f, 0.8f, timestamp = 600L),
+                    StrokePoint(0.50f, 0.65f, 0.8f, timestamp = 700L)
+                )
+            )
+            val page = pageEntity(vm, "page_erase_$softEraser", listOf(penStroke, eraserStroke))
+            vm.pageLoader = { if (it == "page_erase_$softEraser") page else null }
+            vm.openPageCanvas("j_lasso_clip", "page_erase_$softEraser")
+            advanceUntilIdle()
+            vm.selectTool(BrushTool.CUT_LASSO)
+
+            // Lasso x in [0.25, 0.75], y in [0.40, 0.60] -> encloses both visible wings AND the erased gap
+            val selectedIds = vm.selectStrokesByLassoPolygon(
+                polygon = rectPolygon(0.25f, 0.40f, 0.75f, 0.60f),
+                canvasWidth = 1000f,
+                canvasHeight = 1000f
+            )
+            assertEquals("Expected 2 visible fragments inside lasso (left & right of erased gap)", 2, selectedIds.size)
+
+            val selectedStrokes = vm.livePageContent.value.strokes.filter { it.id in selectedIds }
+            // No point in any selected fragment should lie inside the erased center band
+            for (s in selectedStrokes) {
+                assertTrue(
+                    "Selected fragment must not contain erased center points (soft=$softEraser)",
+                    s.points.none { it.x in 0.485f..0.515f }
+                )
+            }
+
+            // Remaining outside segments (x < 0.25 and x > 0.75) must stay in place
+            val remainingPenStrokes = vm.livePageContent.value.strokes.filter {
+                it.tool == BrushTool.FOUNTAIN_PEN.name && it.id !in selectedIds
+            }
+            assertEquals("Expected 2 remaining outside visible segments", 2, remainingPenStrokes.size)
+            assertTrue(remainingPenStrokes.any { it.points.all { p -> p.x <= 0.26f } })
+            assertTrue(remainingPenStrokes.any { it.points.all { p -> p.x >= 0.74f } })
+
+            // Move selection down by +0.25 (to y=0.75)
+            vm.transformSelectedStrokes(
+                selectedIds = selectedIds,
+                dxNorm = 0f,
+                dyNorm = 0.25f,
+                scaleFactor = 1f,
+                rotationRad = 0f,
+                pivotX = 0.50f,
+                pivotY = 0.50f,
+                aspectRatio = 1f
+            )
+            // Also tap-stamp at (0.50, 0.20)
+            assertTrue(vm.stampSelectedStrokesAt(0.50f, 0.20f))
+            advanceUntilIdle()
+
+            // Render final canvas and verify pixel-level non-resurrection
+            val view = createDrawingView(
+                width = 1000,
+                height = 1000,
+                strokes = vm.livePageContent.value.strokes,
+                tool = BrushTool.CUT_LASSO,
+                selectedLassoIds = emptySet()
+            )
+            val bmp = Bitmap.createBitmap(1000, 1000, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(bmp))
+
+            // Original outside left/right wings remain inked at y=500
+            assertNotEquals("Outside left wing must stay visible", Color.WHITE, bmp.getPixel(160, 500))
+            assertNotEquals("Outside right wing must stay visible", Color.WHITE, bmp.getPixel(840, 500))
+            // Original lassoed interior at y=500 is cleanly vacated
+            assertEquals("Original moved left wing spot must be clean white", Color.WHITE, bmp.getPixel(350, 500))
+            assertEquals("Original moved right wing spot must be clean white", Color.WHITE, bmp.getPixel(650, 500))
+            // Moved selection at y=750: wings visible, center erased gap NEVER resurrected!
+            assertNotEquals("Moved left wing must be visible at y=750", Color.WHITE, bmp.getPixel(350, 750))
+            assertNotEquals("Moved right wing must be visible at y=750", Color.WHITE, bmp.getPixel(650, 750))
+            assertEquals("Moved erased gap at (500, 750) must stay clean white (soft=$softEraser)", Color.WHITE, bmp.getPixel(500, 750))
+            // Stamped copy at y=200: wings visible, center erased gap NEVER resurrected!
+            assertNotEquals("Stamped left wing must be visible at y=200", Color.WHITE, bmp.getPixel(350, 200))
+            assertNotEquals("Stamped right wing must be visible at y=200", Color.WHITE, bmp.getPixel(650, 200))
+            assertEquals("Stamped erased gap at (500, 200) must stay clean white (soft=$softEraser)", Color.WHITE, bmp.getPixel(500, 200))
+
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun lassoClip_completelyErasedRegion_returnsEmptySelection() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val penStroke = CanvasStroke(
+            id = "pen_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 8f,
+            points = listOf(StrokePoint(0.20f, 0.50f), StrokePoint(0.80f, 0.50f))
+        )
+        val eraserStroke = CanvasStroke(
+            id = "eraser_1",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0x00000000L,
+            baseSize = 60f,
+            isSoftEraser = false,
+            points = listOf(StrokePoint(0.45f, 0.50f), StrokePoint(0.55f, 0.50f))
+        )
+        val page = pageEntity(vm, "page_erased_only", listOf(penStroke, eraserStroke))
+        vm.pageLoader = { if (it == "page_erased_only") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_erased_only")
+        advanceUntilIdle()
+
+        // Lasso strictly inside the erased gap [0.47..0.53]
+        val selected = vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.47f, 0.45f, 0.53f, 0.55f),
+            canvasWidth = 1000f,
+            canvasHeight = 1000f
+        )
+        assertTrue("Lassoing an erased-only region must select nothing", selected.isEmpty())
+    }
+
+    // =========================================================================
+    // 2. Unified Preview & Commit Rendering Parity (Roller, Pencil, Smudge)
+    // =========================================================================
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun lassoTransform_rollerPencilAndSmudge_dragPreviewMatchesCommittedRenderPixelForPixel() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val rollerStroke = CanvasStroke(
+            id = "roller_1",
+            tool = BrushTool.ROLLER.name,
+            colorArgb = 0xFF2B6CB0L,
+            baseSize = 32f,
+            opacity = 1f,
+            patternId = RollerPattern.DIAGONAL_STRIPE.id,
+            points = listOf(
+                StrokePoint(0.28f, 0.36f, 0.6f, timestamp = 0L),
+                StrokePoint(0.42f, 0.36f, 0.6f, timestamp = 120L)
+            )
+        )
+        val pencilStroke = CanvasStroke(
+            id = "pencil_1",
+            tool = BrushTool.PENCIL.name,
+            colorArgb = 0xFF2F2A26L,
+            baseSize = 12f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.30f, 0.44f, 0.7f, tilt = 0.75f, orientation = 0.25f, timestamp = 200L),
+                StrokePoint(0.44f, 0.48f, 0.7f, tilt = 0.75f, orientation = 0.25f, timestamp = 360L)
+            )
+        )
+        val smudgeStroke = CanvasStroke(
+            id = "smudge_1",
+            tool = BrushTool.SMUDGE.name,
+            colorArgb = 0xFF000000L,
+            baseSize = 28f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.32f, 0.36f, 0.7f, timestamp = 400L),
+                StrokePoint(0.40f, 0.42f, 0.7f, timestamp = 520L)
+            )
+        )
+        val allIds = setOf("roller_1", "pencil_1", "smudge_1")
+        val page = pageEntity(vm, "page_parity", listOf(rollerStroke, pencilStroke, smudgeStroke))
+        vm.pageLoader = { if (it == "page_parity") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_parity")
+        advanceUntilIdle()
+        vm.selectTool(BrushTool.CUT_LASSO)
+        vm.setLassoSelection(allIds)
+
+        val view = createDrawingView(
+            width = 600,
+            height = 600,
+            strokes = vm.livePageContent.value.strokes,
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = allIds
+        )
+        view.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspect ->
+            vm.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspect)
+        }
+
+        // Initial draw to warm dryInkBitmap
+        val initBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(initBmp))
+        initBmp.recycle()
+
+        // Perform two-finger translate + scale (1.35x) + rotate (~35 deg)
+        val t0 = 1000L
+        view.onTouchEvent(multiTouch(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 150f, 250f)))
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 16,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 150f, 250f),
+                Triple(1, 250f, 250f)
+            )
+        )
+        // Move focus by (+110, +80), scale 1.35x, rotate ~35 deg
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 60,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 255f, 291f),
+                Triple(1, 365f, 369f)
+            )
+        )
+
+        // Capture drag-preview frame BEFORE finger lift (with dryInk + Layer 3 dragged ink)
+        val previewBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(previewBmp))
+
+        // Lift fingers -> commits transformSelectedStrokes
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 90,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 255f, 291f),
+                Triple(1, 365f, 369f)
+            )
+        )
+        view.onTouchEvent(singleTouch(t0, t0 + 110, MotionEvent.ACTION_UP, 255f, 291f))
+        advanceUntilIdle()
+
+        // Sync committed strokes back to DrawingSurfaceView (clear selection outline on both? No:
+        // compare dry ink by rendering committed view with empty selection vs preview's ink!)
+        syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, selectedLassoIds = emptySet())
+        val committedBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(committedBmp))
+
+        // Also verify PageContent JSON round-trip preserves transformed Roller/Pencil/Smudge cleanly
+        val json = vm.repository.serializePageContent(vm.livePageContent.value)
+        val restored = vm.repository.parsePageContentAsync(json)
+        assertEquals(3, restored.strokes.size)
+        assertEquals(RollerPattern.DIAGONAL_STRIPE.id, restored.strokes[0].patternId)
+        assertTrue(
+            "Tilted pencil orientation should rotate with lasso",
+            abs(restored.strokes[1].points[0].orientation - 0.25f) > 0.3f
+        )
+
+        // Compare pixels between previewBmp and committedBmp inside the transformed ink region.
+        // Note: previewBmp also draws the dashed lasso outline around the bounding box, so we
+        // measure non-outline ink pixel agreement: > 98.5% of pixels across the entire 600x600
+        // canvas must match within tiny antialias tolerance (<= 2 per channel).
+        var matchingPixels = 0
+        var inkedCommittedPixels = 0
+        var inkedMatchedPixels = 0
+        val totalPixels = 600 * 600
+        for (y in 0 until 600) {
+            for (x in 0 until 600) {
+                val p1 = previewBmp.getPixel(x, y)
+                val p2 = committedBmp.getPixel(x, y)
+                val isClose = abs(Color.red(p1) - Color.red(p2)) <= 2 &&
+                    abs(Color.green(p1) - Color.green(p2)) <= 2 &&
+                    abs(Color.blue(p1) - Color.blue(p2)) <= 2
+                if (isClose) matchingPixels++
+                if (p2 != Color.WHITE) {
+                    inkedCommittedPixels++
+                    if (isClose) inkedMatchedPixels++
+                }
+            }
+        }
+        assertTrue("Expected substantial rendered ink after transform, got $inkedCommittedPixels px", inkedCommittedPixels > 500)
+        val inkMatchRatio = inkedMatchedPixels.toFloat() / inkedCommittedPixels.toFloat()
+        assertTrue(
+            "Expected preview and committed ink pixels to match closely without texture/smudge rebound, got ${(inkMatchRatio * 100f)}%",
+            inkMatchRatio > 0.96f
+        )
+        val overallMatchRatio = matchingPixels.toFloat() / totalPixels.toFloat()
+        assertTrue("Expected >98% overall canvas pixel agreement, got ${(overallMatchRatio * 100f)}%", overallMatchRatio > 0.98f)
+
+        previewBmp.recycle()
+        committedBmp.recycle()
+    }
+
+    // =========================================================================
+    // 3. Tap-Anywhere Continuous Stamp + Independent Undo/Redo + Gesture Priority
+    // =========================================================================
+
+    @Test
+    fun floatingLassoSelection_threeConsecutiveTapsAnywhere_createsThreeIndependentCopiesWithStepByStepUndo() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val orig = CanvasStroke(
+            id = "orig_star",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFC85D3EL,
+            baseSize = 8f,
+            points = listOf(
+                StrokePoint(0.15f, 0.15f),
+                StrokePoint(0.25f, 0.25f)
+            )
+        )
+        val page = pageEntity(vm, "page_tap_stamp", listOf(orig))
+        vm.pageLoader = { if (it == "page_tap_stamp") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_tap_stamp")
+        advanceUntilIdle()
+        vm.selectTool(BrushTool.CUT_LASSO)
+        vm.setLassoSelection(setOf("orig_star"))
+
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = vm.livePageContent.value.strokes,
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = vm.toolState.value.selectedLassoStrokeIds
+        )
+        view.onLassoTapStampRequested = { nx, ny ->
+            vm.stampSelectedStrokesAt(nx, ny)
+            syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
+        }
+        view.onLassoPolygonCommitted = { poly, w, h ->
+            vm.selectStrokesByLassoPolygon(poly, w, h)
+            syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
+        }
+
+        val tapTargets = listOf(
+            400f to 300f,
+            750f to 250f,
+            650f to 780f
+        )
+
+        tapTargets.forEachIndexed { idx, (tx, ty) ->
+            val t = 2000L + idx * 500L
+            val down = singleTouch(t, t, MotionEvent.ACTION_DOWN, tx, ty)
+            val microMove = singleTouch(t, t + 20, MotionEvent.ACTION_MOVE, tx + 2f, ty - 1f)
+            val up = singleTouch(t, t + 50, MotionEvent.ACTION_UP, tx + 2f, ty - 1f)
+            view.onTouchEvent(down)
+            view.onTouchEvent(microMove)
+            view.onTouchEvent(up)
+            down.recycle()
+            microMove.recycle()
+            up.recycle()
+        }
+        advanceUntilIdle()
+
+        val strokesAfter3Taps = vm.livePageContent.value.strokes
+        assertEquals("Original + 3 stamped copies = 4 strokes", 4, strokesAfter3Taps.size)
+        assertEquals("All 4 strokes must have unique IDs", 4, strokesAfter3Taps.map { it.id }.toSet().size)
+        // Original floating selection remains active for further consecutive taps
+        assertEquals(setOf("orig_star"), vm.toolState.value.selectedLassoStrokeIds)
+
+        // Verify each copy is centered accurately at its tapped target
+        tapTargets.forEachIndexed { idx, (tx, ty) ->
+            val copy = strokesAfter3Taps[idx + 1]
+            val cx = (copy.points.minOf { it.x } + copy.points.maxOf { it.x }) * 0.5f
+            val cy = (copy.points.minOf { it.y } + copy.points.maxOf { it.y }) * 0.5f
+            assertEquals("Copy $idx center X", (tx + 2f) / 1000f, cx, 0.005f)
+            assertEquals("Copy $idx center Y", (ty - 1f) / 1000f, cy, 0.005f)
+        }
+
+        // Undo 3 times one-by-one: removes 3rd, 2nd, 1st copy while keeping original selection active
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+        assertEquals(3, vm.livePageContent.value.strokes.size)
+        assertEquals(setOf("orig_star"), vm.toolState.value.selectedLassoStrokeIds)
+
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+        assertEquals(2, vm.livePageContent.value.strokes.size)
+
+        assertTrue(vm.undo())
+        advanceUntilIdle()
+        assertEquals(1, vm.livePageContent.value.strokes.size)
+        assertEquals("orig_star", vm.livePageContent.value.strokes.first().id)
+
+        // Redo restores step by step
+        assertTrue(vm.redo())
+        advanceUntilIdle()
+        assertEquals(2, vm.livePageContent.value.strokes.size)
+    }
+
+    @Test
+    fun floatingLassoSelection_multiFingerUndoRedoAndDraggingNewLassoDoNotTriggerTapStamp() {
+        val orig = CanvasStroke(
+            id = "orig_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 6f,
+            points = listOf(StrokePoint(0.20f, 0.20f), StrokePoint(0.30f, 0.30f))
+        )
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = listOf(orig),
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = setOf("orig_1")
+        )
+        var tapStampCount = 0
+        var undoCount = 0
+        var redoCount = 0
+        var lastSelection: Set<String>? = null
+        view.onLassoTapStampRequested = { _, _ -> tapStampCount++ }
+        view.onUndoRequested = { undoCount++ }
+        view.onRedoRequested = { redoCount++ }
+        view.onLassoSelectionChanged = { lastSelection = it }
+
+        // 1. Two-finger quick tap -> Undo, NOT tap-stamp
+        val t1 = 1000L
+        view.onTouchEvent(multiTouch(t1, t1, MotionEvent.ACTION_DOWN, Triple(0, 600f, 600f)))
+        view.onTouchEvent(
+            multiTouch(
+                t1, t1 + 15,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 600f, 600f),
+                Triple(1, 700f, 600f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouch(
+                t1, t1 + 50,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 600f, 600f),
+                Triple(1, 700f, 600f)
+            )
+        )
+        view.onTouchEvent(multiTouch(t1, t1 + 70, MotionEvent.ACTION_UP, Triple(0, 600f, 600f)))
+        assertEquals(1, undoCount)
+        assertEquals(0, tapStampCount)
+
+        // 2. Three-finger quick tap -> Redo, NOT tap-stamp
+        val t2 = 2000L
+        view.onTouchEvent(multiTouch(t2, t2, MotionEvent.ACTION_DOWN, Triple(0, 500f, 500f)))
+        view.onTouchEvent(
+            multiTouch(
+                t2, t2 + 10,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 500f, 500f),
+                Triple(1, 600f, 500f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouch(
+                t2, t2 + 20,
+                MotionEvent.ACTION_POINTER_DOWN or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 500f, 500f),
+                Triple(1, 600f, 500f),
+                Triple(2, 700f, 500f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouch(
+                t2, t2 + 45,
+                MotionEvent.ACTION_POINTER_UP or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 500f, 500f),
+                Triple(1, 600f, 500f),
+                Triple(2, 700f, 500f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouch(
+                t2, t2 + 60,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 500f, 500f),
+                Triple(1, 600f, 500f)
+            )
+        )
+        view.onTouchEvent(multiTouch(t2, t2 + 75, MotionEvent.ACTION_UP, Triple(0, 500f, 500f)))
+        assertEquals(1, redoCount)
+        assertEquals(0, tapStampCount)
+
+        // 3. Dragging a new empty lasso loop in blank space (> tap slop) -> clears selection, NOT tap-stamp
+        val t3 = 3000L
+        view.onTouchEvent(singleTouch(t3, t3, MotionEvent.ACTION_DOWN, 700f, 700f))
+        view.onTouchEvent(singleTouch(t3, t3 + 20, MotionEvent.ACTION_MOVE, 850f, 700f))
+        view.onTouchEvent(singleTouch(t3, t3 + 40, MotionEvent.ACTION_MOVE, 850f, 850f))
+        view.onTouchEvent(singleTouch(t3, t3 + 60, MotionEvent.ACTION_MOVE, 700f, 850f))
+        view.onTouchEvent(singleTouch(t3, t3 + 80, MotionEvent.ACTION_UP, 700f, 850f))
+        assertEquals(0, tapStampCount)
+        assertEquals(emptySet<String>(), lastSelection)
+    }
+}

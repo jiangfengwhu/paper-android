@@ -27,9 +27,11 @@ import com.example.data.model.PageContent
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
 import com.example.engine.ExportEngine
 import com.example.engine.RollerPattern
+import com.example.ui.canvas.LassoStrokeGeometry
 import com.example.ui.canvas.RollerPatternSelection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1376,25 +1378,74 @@ class InkPaperViewModel internal constructor(
         aspectRatio: Float = 1f
     ) {
         if (selectedIds.isEmpty()) return
-        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 1f
-        val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
-        val cosA = kotlin.math.cos(rotationRad)
-        val sinA = kotlin.math.sin(rotationRad)
         val current = _livePageContent.value
-        val updated = current.strokes.map { stroke ->
-            if (stroke.id !in selectedIds) stroke
-            else stroke.copy(
-                baseSize = (stroke.baseSize * safeScale).coerceIn(0.5f, 120f),
-                points = stroke.points.map { p ->
-                    val rx = (p.x - pivotX) * safeAspect * safeScale
-                    val ry = (p.y - pivotY) * safeScale
-                    val nx = (rx * cosA - ry * sinA) / safeAspect + pivotX + dxNorm
-                    val ny = rx * sinA + ry * cosA + pivotY + dyNorm
-                    p.copy(x = nx, y = ny)
+        val lastEraserIndex = current.strokes.indexOfLast { it.tool == BrushTool.ERASER.name }
+        val needsLiftAboveEraser = lastEraserIndex >= 0 && current.strokes.withIndex().any { (idx, s) ->
+            idx < lastEraserIndex && s.id in selectedIds
+        }
+        val updated = if (needsLiftAboveEraser) {
+            val kept = ArrayList<CanvasStroke>(current.strokes.size)
+            val lifted = ArrayList<CanvasStroke>()
+            for (stroke in current.strokes) {
+                if (stroke.id !in selectedIds) {
+                    kept.add(stroke)
+                } else {
+                    lifted.add(
+                        LassoStrokeGeometry.transformStroke(
+                            stroke = stroke,
+                            dxNorm = dxNorm,
+                            dyNorm = dyNorm,
+                            scaleFactor = scaleFactor,
+                            rotationRad = rotationRad,
+                            pivotX = pivotX,
+                            pivotY = pivotY,
+                            aspectRatio = aspectRatio
+                        )
+                    )
                 }
-            )
+            }
+            kept.addAll(lifted)
+            kept
+        } else {
+            current.strokes.map { stroke ->
+                if (stroke.id !in selectedIds) stroke
+                else LassoStrokeGeometry.transformStroke(
+                    stroke = stroke,
+                    dxNorm = dxNorm,
+                    dyNorm = dyNorm,
+                    scaleFactor = scaleFactor,
+                    rotationRad = rotationRad,
+                    pivotX = pivotX,
+                    pivotY = pivotY,
+                    aspectRatio = aspectRatio
+                )
+            }
         }
         commitContentMutation(current.copy(strokes = updated))
+    }
+
+    /**
+     * Selects visible stroke fragments inside [polygon], discarding segments already covered
+     * by chronologically subsequent [BrushTool.ERASER] strokes so erased marks never resurrect
+     * when moved or stamped.
+     */
+    fun selectStrokesByLassoPolygon(
+        polygon: List<StrokePoint>,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Set<String> {
+        val current = _livePageContent.value
+        val clipResult = LassoStrokeGeometry.clipStrokesForLassoPolygon(
+            strokes = current.strokes,
+            lassoPolygon = polygon,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight
+        )
+        if (clipResult.didModifyStrokes) {
+            _livePageContent.value = current.copy(strokes = clipResult.updatedStrokes)
+        }
+        _toolState.update { it.copy(selectedLassoStrokeIds = clipResult.selectedIds) }
+        return clipResult.selectedIds
     }
 
     private fun computeUniformStrokeGroupOffset(
@@ -1470,6 +1521,57 @@ class InkPaperViewModel internal constructor(
             return true
         }
         return false
+    }
+
+    /**
+     * Stamps an independent copy of the active lasso selection centered at
+     * ([targetCenterXNorm], [targetCenterYNorm]) while keeping the original floating
+     * selection active for rapid consecutive tap-stamping. Each stamp pushes its own
+     * history snapshot so stamps can be undone/redone one by one.
+     */
+    fun stampSelectedStrokesAt(
+        targetCenterXNorm: Float,
+        targetCenterYNorm: Float
+    ): Boolean {
+        if (!targetCenterXNorm.isFinite() || !targetCenterYNorm.isFinite()) return false
+        val ids = _toolState.value.selectedLassoStrokeIds
+        if (ids.isEmpty()) return false
+        val current = _livePageContent.value
+        val selected = current.strokes.filter { it.id in ids }
+        if (selected.isEmpty()) return false
+
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (stroke in selected) {
+            for (pt in stroke.points) {
+                if (pt.x < minX) minX = pt.x
+                if (pt.y < minY) minY = pt.y
+                if (pt.x > maxX) maxX = pt.x
+                if (pt.y > maxY) maxY = pt.y
+            }
+        }
+        if (minX > maxX || minY > maxY) return false
+
+        val currentCenterX = (minX + maxX) * 0.5f
+        val currentCenterY = (minY + maxY) * 0.5f
+        val rawDx = targetCenterXNorm.coerceIn(LASSO_BOUNDS_MIN, LASSO_BOUNDS_MAX) - currentCenterX
+        val rawDy = targetCenterYNorm.coerceIn(LASSO_BOUNDS_MIN, LASSO_BOUNDS_MAX) - currentCenterY
+
+        val dx = if (maxX - minX <= (LASSO_BOUNDS_MAX - LASSO_BOUNDS_MIN)) {
+            rawDx.coerceIn(LASSO_BOUNDS_MIN - minX, LASSO_BOUNDS_MAX - maxX)
+        } else {
+            rawDx
+        }
+        val dy = if (maxY - minY <= (LASSO_BOUNDS_MAX - LASSO_BOUNDS_MIN)) {
+            rawDy.coerceIn(LASSO_BOUNDS_MIN - minY, LASSO_BOUNDS_MAX - maxY)
+        } else {
+            rawDy
+        }
+
+        val copies = cloneStrokesWithNewIds(selected, dx, dy)
+        return commitContentMutation(current.copy(strokes = current.strokes + copies))
     }
 
     fun duplicateSelectedStrokes() {

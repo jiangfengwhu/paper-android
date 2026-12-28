@@ -802,6 +802,12 @@ private fun InkPaperAppRoot(
                     onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
                     onRewindDelta = { viewModel.updateRewindIndicator(it) },
                     onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
+                    onLassoPolygonCommitted = { polygon, wF, hF ->
+                        viewModel.selectStrokesByLassoPolygon(polygon, wF, hF)
+                    },
+                    onTapStampLassoAt = { nx, ny ->
+                        viewModel.stampSelectedStrokesAt(nx, ny)
+                    },
                     onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
                         viewModel.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspectRatio)
                     },
