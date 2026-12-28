@@ -469,6 +469,13 @@ class PreferencesRepository(
         return (prefs[Keys.LAST_JOURNAL_ID] ?: "") to (prefs[Keys.LAST_PAGE_ID] ?: "")
     }
 
+    suspend fun clearLastLocation() {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.LAST_JOURNAL_ID)
+            prefs.remove(Keys.LAST_PAGE_ID)
+        }
+    }
+
     suspend fun getJournalLastPageIndices(): Map<String, Int> {
         val prefs = dataStore.data.first()
         return decodeJournalLastPages(prefs[Keys.JOURNAL_LAST_PAGES])

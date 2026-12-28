@@ -300,8 +300,6 @@ class InkPaperRepository(
                 preferences.markShowcaseJournalSeeded()
             }
         }
-
-        pruneOrphanedMediaFiles()
     }
 
     suspend fun duplicateJournal(source: JournalEntity): JournalEntity = withContext(Dispatchers.IO) {
