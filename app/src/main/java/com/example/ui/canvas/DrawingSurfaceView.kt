@@ -15,14 +15,24 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
+import androidx.core.content.res.ResourcesCompat
+import com.example.R
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.EraserSoftness
+import com.example.data.model.NoteBlockStyle
+import com.example.data.model.NoteFontStyle
+import com.example.data.model.PaperNoteFormatter
+import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
@@ -30,6 +40,7 @@ import com.example.engine.CollagePhotoRenderer
 import com.example.engine.PaperRenderer
 import com.example.engine.SmartShapeRecognizer
 import com.example.engine.StrokeRenderer
+import java.util.EnumMap
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -42,6 +53,7 @@ import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -76,6 +88,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
     var onViewportTransformingChanged: ((Boolean) -> Unit)? = null
+    var onLoupeMagnificationChanged: ((Float) -> Unit)? = null
+    var onLoupeClosed: (() -> Unit)? = null
+    var onLoupeGeometryChanged: ((active: Boolean, centerXNorm: Float, centerYNorm: Float, radiusPx: Float) -> Unit)? = null
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
@@ -83,6 +98,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var hasSpotlightStrokes: Boolean = false
     private var spotlightOverlayStrokes: List<CanvasStroke> = emptyList()
     private var photos: List<CollagePhotoItem> = emptyList()
+    private var notes: List<CanvasTextNote> = emptyList()
+    private var editingNoteId: String? = null
+    private var noteTopSafeBottomPx: Float = 0f
+    private var noteBottomSafeLimitPx: Float = 0f
     private var paperTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var paperGrainEnabled: Boolean = true
     private var isSpreadGutter: Boolean = false
@@ -210,6 +229,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private var loupeState = CanvasZoomMath.LoupeState()
     private var isDraggingLoupe = false
+    private var isPinchingLoupe = false
+    private var hasTriggeredLoupeCloseHaptic = false
     private var loupeDragGrabOffsetX = 0f
     private var loupeDragGrabOffsetY = 0f
     private var strokeStartedInLoupe = false
@@ -230,6 +251,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
         private set
     internal var totalLoupeHdCacheRebuildsForTest: Int = 0
         private set
+    internal var lastLoupeRenderedNoteCountForTest: Int = 0
+        private set
+    private val noteTypefaceCache = EnumMap<NoteFontStyle, Typeface>(NoteFontStyle::class.java)
+    private val loupeNoteBgRect = RectF()
+    private val loupeNoteBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val loupeNoteUncheckedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val loupeNoteCheckedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#C85D3E")
+        style = Paint.Style.FILL
+    }
+    private val loupeNoteCheckMarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val loupeNoteBulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
     private val zoomLoupeClipPath = Path()
     private val zoomLoupeRect = RectF()
     private val zoomLoupeShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -556,6 +600,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     fun updateState(
         strokes: List<CanvasStroke>,
         photos: List<CollagePhotoItem> = emptyList(),
+        notes: List<CanvasTextNote> = emptyList(),
+        editingNoteId: String? = null,
+        noteTopSafeBottomPx: Float = 0f,
+        noteBottomSafeLimitPx: Float = 0f,
         template: PaperTemplate,
         grainEnabled: Boolean,
         spreadGutter: Boolean,
@@ -596,6 +644,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             false
         }
+        val notesChanged = if (notes !== this.notes) {
+            val changed = this.notes != notes
+            this.notes = notes
+            changed
+        } else {
+            false
+        }
+        val editingNoteChanged = this.editingNoteId != editingNoteId
+        this.editingNoteId = editingNoteId
+        val safeNoteTop = noteTopSafeBottomPx.coerceAtLeast(0f)
+        val safeNoteBottom = noteBottomSafeLimitPx.coerceAtLeast(0f)
+        val noteInsetsChanged = abs(this.noteTopSafeBottomPx - safeNoteTop) > 0.5f ||
+            abs(this.noteBottomSafeLimitPx - safeNoteBottom) > 0.5f
+        this.noteTopSafeBottomPx = safeNoteTop
+        this.noteBottomSafeLimitPx = safeNoteBottom
         if (photosChanged) {
             syncPhotoBitmapCache()
         }
@@ -649,17 +712,26 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         if (!eyedropperActive && !isQuickEyedropperActive) eyedropperPoint = null
 
-        val loupeChanged = this.loupeState.active != loupeActive ||
+        val loupeActiveChanged = this.loupeState.active != loupeActive
+        val shouldSyncLoupeMagnification = !isPinchingLoupe || !loupeActive || loupeActiveChanged
+        val loupeMagChanged = shouldSyncLoupeMagnification &&
             abs(this.loupeState.magnification - loupeMagnification) > 0.01f
+        val loupeChanged = loupeActiveChanged || loupeMagChanged
         if (loupeChanged) {
             this.loupeState = if (!loupeActive) {
                 isDraggingLoupe = false
+                isPinchingLoupe = false
+                hasTriggeredLoupeCloseHaptic = false
                 strokeStartedInLoupe = false
                 resetLoupeStrokeFollowTracking()
                 clearLoupeHdDryInkCache()
                 this.loupeState.copy(active = false, magnification = loupeMagnification)
             } else {
-                this.loupeState.copy(active = true, magnification = loupeMagnification)
+                val targetMag = if (shouldSyncLoupeMagnification) loupeMagnification else this.loupeState.magnification
+                this.loupeState.copy(active = true, magnification = targetMag)
+            }
+            if (loupeActiveChanged) {
+                notifyLoupeGeometryChanged()
             }
         }
 
@@ -677,6 +749,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val rulerChanged = syncRulerSelectionState(triggerInvalidate = false)
 
         if (dryInkDirty || paperChanged || lassoChanged || photosChanged || loupeChanged || rulerChanged ||
+            (this.loupeState.active && (notesChanged || editingNoteChanged || noteInsetsChanged)) ||
             (eyedropperSafeInsetsChanged && eyedropperPoint != null)
         ) {
             invalidate()
@@ -693,6 +766,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         pinchCanExitBelowOne = true
         hasTriggeredSnapToOneHaptic = false
         isDraggingLoupe = false
+        isPinchingLoupe = false
+        hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
         resetSingleFingerRulerDrag()
@@ -751,6 +826,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             syncPhotoBitmapCache()
         }
         updateRulerGeometryForSize(w, h, oldw, oldh)
+        if (loupeState.active) {
+            notifyLoupeGeometryChanged()
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -832,8 +910,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     internal fun setLoupeStateForTest(state: CanvasZoomMath.LoupeState) {
         loupeState = state
+        notifyLoupeGeometryChanged()
         invalidate()
     }
+
+    internal fun isPinchingLoupeForTest(): Boolean = isPinchingLoupe
+
+    internal fun getNotesForTest(): List<CanvasTextNote> = notes
 
     internal fun getRulerStateForTest(): CanvasRulerState {
         syncRulerSelectionState(triggerInvalidate = false)
@@ -2134,8 +2217,299 @@ class DrawingSurfaceView(context: Context) : View(context) {
         // Layer 4.5: Spotlight dimming & cutout overlay (preserves PR #88 stacking order)
         drawSpotlightOverlayLayer(canvas, wF, hF)
 
+        // Layer 4.8: Text notes rendered as native-resolution vectors inside the loupe optical matrix
+        drawLoupeTextNotesLayer(canvas, wF, hF, loupeViewportBounds, effectiveScale)
+
         // Layer 5: Assistant HUDs
         drawAssistantHudsLayer(canvas, wF, hF)
+    }
+
+    private fun resolveLoupeNoteTypeface(style: NoteFontStyle): Typeface {
+        return noteTypefaceCache.getOrPut(style) {
+            val fontRes = when (style) {
+                NoteFontStyle.HANDWRITING -> R.font.caveat
+                NoteFontStyle.SERIF -> R.font.playfair_display
+                NoteFontStyle.SANS -> R.font.plus_jakarta_sans
+                NoteFontStyle.MONO -> R.font.jetbrains_mono
+            }
+            runCatching { ResourcesCompat.getFont(context, fontRes) }.getOrNull() ?: Typeface.DEFAULT
+        }
+    }
+
+    private fun drawLoupeTextNotesLayer(
+        canvas: Canvas,
+        wF: Float,
+        hF: Float,
+        loupeViewportBounds: CanvasZoomMath.CanvasBounds,
+        effectiveScale: Float
+    ) {
+        if (notes.isEmpty() || wF <= 0f || hF <= 0f) {
+            lastLoupeRenderedNoteCountForTest = 0
+            return
+        }
+        val paperBaseColorArgb = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+        val safeViewScale = viewScale.coerceAtLeast(0.01f)
+        val topSafeOffsetsPx = if (noteTopSafeBottomPx > 0f && noteBottomSafeLimitPx > 0f) {
+            computeCanvasNoteTopSafeOffsetsPx(
+                notes = notes,
+                containerHeightPx = hF,
+                viewScale = viewScale,
+                viewOffsetY = offsetY,
+                topBarSafeBottomPx = noteTopSafeBottomPx,
+                bottomSafeLimitPx = noteBottomSafeLimitPx
+            )
+        } else {
+            emptyMap()
+        }
+        val renderScale = effectiveScale.coerceIn(1f, 6f)
+        val invRenderScale = 1f / renderScale
+        val scaledCanvasWidth = wF * renderScale
+        var renderedCount = 0
+
+        for (note in notes) {
+            if (note.id == editingNoteId) continue
+            val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+            val layoutSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = blockStyle,
+                baseFontSizeSp = note.fontSizeSp,
+                canvasWidthPx = scaledCanvasWidth,
+                anchorNormX = note.x
+            )
+            val boxLeft = note.x * wF
+            val topSafeOffsetCanvasPx = (topSafeOffsetsPx[note.id] ?: 0f) / safeViewScale
+            val boxTop = note.y * hF + topSafeOffsetCanvasPx
+            val maxBoxWidthCanvasPx = layoutSpec.effectiveMaxBoxWidthPx * invRenderScale
+            if (boxLeft > loupeViewportBounds.right ||
+                boxLeft + maxBoxWidthCanvasPx < loupeViewportBounds.left ||
+                boxTop > loupeViewportBounds.bottom
+            ) {
+                continue
+            }
+
+            val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                ?: NoteFontStyle.HANDWRITING
+            val baseTypeface = resolveLoupeNoteTypeface(noteFontStyle)
+            val isBold = PaperNoteFormatter.isBold(blockStyle)
+            val resolvedTypeface = if (isBold) {
+                Typeface.create(baseTypeface, Typeface.BOLD)
+            } else {
+                baseTypeface
+            }
+            val scale = layoutSpec.scale
+            val padX = layoutSpec.padXPx
+            val padY = layoutSpec.padYPx
+            val cornerRadius = layoutSpec.cornerRadiusPx
+            val effectiveSizePx = layoutSpec.effectiveFontSizePx
+
+            canvas.save()
+            canvas.translate(boxLeft, boxTop)
+            canvas.scale(invRenderScale, invRenderScale)
+
+            if (blockStyle == NoteBlockStyle.CHECKLIST) {
+                val items = PaperNoteFormatter.parseChecklistItems(note.text)
+                if (items.isEmpty()) {
+                    canvas.restore()
+                    continue
+                }
+                val circleRadius = layoutSpec.checklistCircleRadiusPx
+                val circleGap = layoutSpec.checklistLeadingWidthPx
+                val maxItemTextW = layoutSpec.maxTextWidthPx
+                val rowSpacing = layoutSpec.checklistRowSpacingPx
+                val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+                    paperBaseColorArgb = paperBaseColorArgb,
+                    noteBackgroundTintArgb = note.backgroundTintArgb
+                )
+                val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+                    inkColorArgb = note.colorArgb,
+                    surfaceBgArgb = effectiveSurfaceBgArgb
+                )
+                val layouts = items.map { item ->
+                    val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                        color = if (item.checked) checkedTextColorArgb else note.colorArgb.toInt()
+                        textSize = effectiveSizePx
+                        typeface = resolvedTypeface
+                        if (item.checked) {
+                            flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
+                        }
+                    }
+                    val layout = StaticLayout.Builder
+                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(
+                            layoutSpec.staticLayoutLineSpacingAddPx,
+                            layoutSpec.staticLayoutLineSpacingMult
+                        )
+                        .build()
+                    item to layout
+                }
+                val maxLineW = layouts.maxOfOrNull { (_, layout) ->
+                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
+                } ?: 0f
+                val contentW = circleGap + maxLineW
+                val totalH = layouts.sumOf { (_, layout) -> layout.height.toDouble() }.toFloat() +
+                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
+                val boxBottomCanvasPx = boxTop + (totalH + padY * 2f) * invRenderScale
+                if (boxBottomCanvasPx < loupeViewportBounds.top) {
+                    canvas.restore()
+                    continue
+                }
+
+                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                    loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
+                    loupeNoteBgRect.set(0f, 0f, contentW + padX * 2f, totalH + padY * 2f)
+                    canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
+                }
+
+                canvas.translate(padX, padY)
+                loupeNoteUncheckedRingPaint.color = Color.argb(
+                    170,
+                    Color.red(note.colorArgb.toInt()),
+                    Color.green(note.colorArgb.toInt()),
+                    Color.blue(note.colorArgb.toInt())
+                )
+                loupeNoteUncheckedRingPaint.strokeWidth = layoutSpec.checklistCircleStrokeWidthPx
+                loupeNoteCheckMarkPaint.strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
+
+                var cursorY = 0f
+                for ((item, layout) in layouts) {
+                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                    } else {
+                        effectiveSizePx * 0.5f
+                    })
+                    val cx = circleRadius + 1f * scale
+                    if (item.checked) {
+                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteCheckedFillPaint)
+                        val r = circleRadius * 0.52f
+                        canvas.drawLine(
+                            cx - r * 0.85f,
+                            firstLineCenterY + r * 0.05f,
+                            cx - r * 0.15f,
+                            firstLineCenterY + r * 0.72f,
+                            loupeNoteCheckMarkPaint
+                        )
+                        canvas.drawLine(
+                            cx - r * 0.15f,
+                            firstLineCenterY + r * 0.72f,
+                            cx + r * 0.90f,
+                            firstLineCenterY - r * 0.58f,
+                            loupeNoteCheckMarkPaint
+                        )
+                    } else {
+                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteUncheckedRingPaint)
+                    }
+                    canvas.save()
+                    canvas.translate(circleGap, cursorY)
+                    layout.draw(canvas)
+                    canvas.restore()
+                    cursorY += layout.height + rowSpacing
+                }
+                renderedCount++
+            } else if (blockStyle == NoteBlockStyle.BULLET) {
+                val items = PaperNoteFormatter.parseBulletItems(note.text)
+                if (items.isEmpty()) {
+                    canvas.restore()
+                    continue
+                }
+                val dotRadius = layoutSpec.bulletDotRadiusPx
+                val dotGap = layoutSpec.bulletLeadingWidthPx
+                val maxItemTextW = layoutSpec.maxTextWidthPx
+                val rowSpacing = layoutSpec.bulletRowSpacingPx
+                val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = note.colorArgb.toInt()
+                    textSize = effectiveSizePx
+                    typeface = resolvedTypeface
+                }
+                val layouts = items.map { item ->
+                    StaticLayout.Builder
+                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(
+                            layoutSpec.staticLayoutLineSpacingAddPx,
+                            layoutSpec.staticLayoutLineSpacingMult
+                        )
+                        .build()
+                }
+                val maxLineW = layouts.maxOfOrNull { layout ->
+                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
+                } ?: 0f
+                val contentW = dotGap + maxLineW
+                val totalH = layouts.sumOf { layout -> layout.height.toDouble() }.toFloat() +
+                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
+                val boxBottomCanvasPx = boxTop + (totalH + padY * 2f) * invRenderScale
+                if (boxBottomCanvasPx < loupeViewportBounds.top) {
+                    canvas.restore()
+                    continue
+                }
+
+                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                    loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
+                    loupeNoteBgRect.set(0f, 0f, contentW + padX * 2f, totalH + padY * 2f)
+                    canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
+                }
+
+                canvas.translate(padX, padY)
+                loupeNoteBulletDotPaint.color = Color.argb(
+                    (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
+                    Color.red(note.colorArgb.toInt()),
+                    Color.green(note.colorArgb.toInt()),
+                    Color.blue(note.colorArgb.toInt())
+                )
+                var cursorY = 0f
+                for (layout in layouts) {
+                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                    } else {
+                        effectiveSizePx * 0.5f
+                    })
+                    val cx = dotRadius + 2f * scale
+                    canvas.drawCircle(cx, firstLineCenterY, dotRadius, loupeNoteBulletDotPaint)
+                    canvas.save()
+                    canvas.translate(dotGap, cursorY)
+                    layout.draw(canvas)
+                    canvas.restore()
+                    cursorY += layout.height + rowSpacing
+                }
+                renderedCount++
+            } else {
+                val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = note.colorArgb.toInt()
+                    textSize = effectiveSizePx
+                    typeface = resolvedTypeface
+                    isFakeBoldText = isBold
+                    if (blockStyle == NoteBlockStyle.HEADING) {
+                        letterSpacing = -0.015f
+                    }
+                }
+                val maxTextW = layoutSpec.maxTextWidthPx
+                val layout = StaticLayout.Builder
+                    .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(
+                        layoutSpec.staticLayoutLineSpacingAddPx,
+                        layoutSpec.staticLayoutLineSpacingMult
+                    )
+                    .build()
+                val boxBottomCanvasPx = boxTop + (layout.height + padY * 2f) * invRenderScale
+                if (boxBottomCanvasPx < loupeViewportBounds.top) {
+                    canvas.restore()
+                    continue
+                }
+                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                    loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
+                    val maxLineW = (0 until layout.lineCount)
+                        .maxOfOrNull { line -> layout.getLineWidth(line) }
+                        ?: layout.width.toFloat()
+                    loupeNoteBgRect.set(0f, 0f, maxLineW + padX * 2f, layout.height + padY * 2f)
+                    canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
+                }
+                canvas.translate(padX, padY)
+                layout.draw(canvas)
+                renderedCount++
+            }
+            canvas.restore()
+        }
+        lastLoupeRenderedNoteCountForTest = renderedCount
     }
 
     private fun drawCircularZoomLoupe(canvas: Canvas, wF: Float, hF: Float) {
@@ -2162,7 +2536,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val safeScale = viewScale.coerceAtLeast(0.01f)
         val focusCanvasX = (loupeCx - offsetX) / safeScale
         val focusCanvasY = (loupeCy - offsetY) / safeScale
-        val effectiveScale = safeScale * loupeState.magnification
+        val effectiveScale = safeScale * loupeState.magnification.coerceAtLeast(1.0f)
+        val loupeViewportBounds = CanvasZoomMath.computeLoupeCanvasBounds(
+            focusCanvasX = focusCanvasX,
+            focusCanvasY = focusCanvasY,
+            loupeRadiusPx = loupeRadius,
+            effectiveScale = effectiveScale
+        )
         val isLiveVectorStroke = isDrawingStroke &&
             activePoints.isNotEmpty() &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
@@ -2170,17 +2550,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val useHdVector = effectiveScale > CanvasZoomMath.LOUPE_HD_VECTOR_MIN_EFFECTIVE_SCALE &&
             (strokes.isNotEmpty() || isLiveVectorStroke)
         lastLoupeRenderUsedHdVectorForTest = useHdVector
+        lastLoupeRenderedNoteCountForTest = 0
 
         canvas.translate(loupeCx, loupeCy)
         canvas.scale(effectiveScale, effectiveScale)
         canvas.translate(-focusCanvasX, -focusCanvasY)
         if (useHdVector) {
-            val loupeViewportBounds = CanvasZoomMath.computeLoupeCanvasBounds(
-                focusCanvasX = focusCanvasX,
-                focusCanvasY = focusCanvasY,
-                loupeRadiusPx = loupeRadius,
-                effectiveScale = effectiveScale
-            )
             drawLoupeHdVectorContent(
                 canvas = canvas,
                 wF = wF,
@@ -2196,6 +2571,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             lastLoupeHdVisibleStrokeCountForTest = 0
             lastLoupeHdUsedCacheBitmapForTest = false
             drawCanvasContent(canvas, wF, hF)
+            drawLoupeTextNotesLayer(canvas, wF, hF, loupeViewportBounds, effectiveScale)
         }
         hoverPoint?.let { hp ->
             val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
@@ -2478,6 +2854,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 isTwoFingerRulerTransforming = false
                 activeStrokeRulerEdge = null
                 isDraggingLoupe = false
+                isPinchingLoupe = false
+                hasTriggeredLoupeCloseHaptic = false
                 strokeStartedInLoupe = false
                 hasTriggeredPinchExitHaptic = false
                 hasTriggeredSnapToOneHaptic = false
@@ -2597,6 +2975,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
 
                 maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
+                val wasDraggingLoupe = isDraggingLoupe
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
                 val wasSingleFingerRulerDragging = isSingleFingerRulerDragging
@@ -2652,6 +3031,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         invalidate()
                         return true
                     }
+                    if (loupeState.active &&
+                        !isEyedropperActive &&
+                        !isQuickEyedropperActive &&
+                        width > 0 &&
+                        height > 0 &&
+                        (wasDraggingLoupe || isTwoFingerGestureHittingCurrentLoupe(event))
+                    ) {
+                        if (isMultiTouchTransforming) {
+                            isMultiTouchTransforming = false
+                            onViewportTransformingChanged?.invoke(false)
+                        }
+                        isPinchingLoupe = true
+                        hasTriggeredLoupeCloseHaptic = CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
+                        prevSpan = getTwoFingerSpan(event)
+                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
+                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
+                        gestureStartSpan = prevSpan
+                        gestureStartFocusX = prevFocusX
+                        gestureStartFocusY = prevFocusY
+                        invalidate()
+                        return true
+                    }
                     isMultiTouchTransforming = true
                     isRewinding = false
                     isViewportZoomPanLocked = false
@@ -2694,7 +3095,76 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         viewHeight = hF
                     )
                     loupeState = loupeState.copy(centerXNorm = clampedX, centerYNorm = clampedY)
+                    notifyLoupeGeometryChanged()
                     gestureMoved = true
+                    invalidate()
+                    return true
+                }
+
+                if (isPinchingLoupe && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus && width > 0 && height > 0) {
+                    val focusX = (event.getX(0) + event.getX(1)) * 0.5f
+                    val focusY = (event.getY(0) + event.getY(1)) * 0.5f
+                    val span = getTwoFingerSpan(event)
+                    val focusDx = focusX - prevFocusX
+                    val focusDy = focusY - prevFocusY
+                    val spanDelta = abs(span - prevSpan)
+                    if (hypot(focusDx, focusDy) > 6f || spanDelta > 6f) {
+                        gestureMoved = true
+                    }
+
+                    var nextMag = loupeState.magnification
+                    if (prevSpan > 10f && span > 10f) {
+                        val scaleFactor = span / prevSpan
+                        val step = CanvasZoomMath.computeLoupePinchStep(
+                            currentMagnification = nextMag,
+                            scaleFactor = scaleFactor,
+                            alreadyTriggeredCloseHaptic = hasTriggeredLoupeCloseHaptic
+                        )
+                        nextMag = step.nextMagnification
+                        if (step.enteredCloseThreshold) {
+                            hasTriggeredLoupeCloseHaptic = true
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        } else if (step.exitedCloseThreshold) {
+                            hasTriggeredLoupeCloseHaptic = false
+                        }
+                    }
+
+                    val wF = width.toFloat().coerceAtLeast(1f)
+                    val hF = height.toFloat().coerceAtLeast(1f)
+                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                    val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+                    val targetCxNorm = loupeState.centerXNorm + focusDx / wF
+                    val targetCyNorm = loupeState.centerYNorm + focusDy / hF
+                    val (clampedX, clampedY) = CanvasZoomMath.clampLoupeCenterNorm(
+                        cxNorm = targetCxNorm,
+                        cyNorm = targetCyNorm,
+                        radiusPx = radiusPx,
+                        viewWidth = wF,
+                        viewHeight = hF
+                    )
+
+                    val magChanged = abs(nextMag - loupeState.magnification) > 0.001f
+                    val posChanged = abs(clampedX - loupeState.centerXNorm) > 0.0001f ||
+                        abs(clampedY - loupeState.centerYNorm) > 0.0001f
+                    if (magChanged || posChanged) {
+                        loupeState = loupeState.copy(
+                            centerXNorm = clampedX,
+                            centerYNorm = clampedY,
+                            magnification = nextMag
+                        )
+                        if (magChanged) {
+                            onLoupeMagnificationChanged?.invoke(
+                                CanvasZoomMath.clampLoupeMagnification(nextMag)
+                            )
+                        }
+                        if (posChanged) {
+                            notifyLoupeGeometryChanged()
+                        }
+                    }
+
+                    prevSpan = span
+                    prevFocusX = focusX
+                    prevFocusY = focusY
                     invalidate()
                     return true
                 }
@@ -3134,6 +3604,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     invalidate()
                     return true
                 }
+                if (isPinchingLoupe) {
+                    if (pointerCount <= 2) {
+                        val closed = finishLoupePinch(allowClose = true)
+                        if (closed || gestureMoved) {
+                            suppressRemainingPointersUntilUp = true
+                        }
+                    } else {
+                        val upIdx = event.actionIndex
+                        val p0 = if (upIdx == 0) 1 else 0
+                        val p1 = if (upIdx <= 1) 2 else 1
+                        prevSpan = hypot(event.getX(p0) - event.getX(p1), event.getY(p0) - event.getY(p1))
+                        prevFocusX = (event.getX(p0) + event.getX(p1)) * 0.5f
+                        prevFocusY = (event.getY(p0) + event.getY(p1)) * 0.5f
+                    }
+                    invalidate()
+                    return true
+                }
                 if (isTwoFingerRulerTransforming) {
                     if (pointerCount <= 2) {
                         isTwoFingerRulerTransforming = false
@@ -3245,6 +3732,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     resetGestureFlags()
                     invalidate()
                     return true
+                }
+
+                if (isPinchingLoupe) {
+                    val closed = finishLoupePinch(allowClose = action == MotionEvent.ACTION_UP)
+                    if (closed || !isQuickMultiFingerTap) {
+                        resetGestureFlags()
+                        invalidate()
+                        return true
+                    }
                 }
 
                 if (isTwoFingerRulerTransforming) {
@@ -3440,6 +3936,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             cancelActiveStroke()
         }
         isDraggingLoupe = false
+        isPinchingLoupe = false
+        hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
         isViewportZoomPanLocked = false
         suppressRemainingPointersUntilUp = false
@@ -3745,6 +4243,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isViewportZoomPanLocked = false
         suppressRemainingPointersUntilUp = false
         isDraggingLoupe = false
+        isPinchingLoupe = false
+        hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
@@ -3858,6 +4358,68 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return CanvasZoomMath.hitTestLoupe(touchX, touchY, loupeCx, loupeCy, radiusPx, density)
     }
 
+    private fun isTwoFingerGestureHittingCurrentLoupe(event: MotionEvent): Boolean {
+        if (!loupeState.active || event.pointerCount < 2 || width <= 0 || height <= 0) return false
+        val wF = width.toFloat().coerceAtLeast(1f)
+        val hF = height.toFloat().coerceAtLeast(1f)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+        val loupeCx = loupeState.centerXNorm * wF
+        val loupeCy = loupeState.centerYNorm * hF
+        return CanvasZoomMath.isTwoFingerGestureHittingLoupe(
+            x0 = event.getX(0),
+            y0 = event.getY(0),
+            x1 = event.getX(1),
+            y1 = event.getY(1),
+            loupeCx = loupeCx,
+            loupeCy = loupeCy,
+            loupeRadius = radiusPx,
+            density = density
+        )
+    }
+
+    private fun finishLoupePinch(allowClose: Boolean): Boolean {
+        isPinchingLoupe = false
+        val shouldClose = allowClose && CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
+        hasTriggeredLoupeCloseHaptic = false
+        if (shouldClose) {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            loupeState = loupeState.copy(
+                active = false,
+                magnification = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
+            )
+            clearLoupeHdDryInkCache()
+            notifyLoupeGeometryChanged()
+            onLoupeClosed?.invoke()
+            return true
+        }
+        val clampedMag = CanvasZoomMath.clampLoupeMagnification(loupeState.magnification)
+        if (abs(clampedMag - loupeState.magnification) > 0.001f) {
+            loupeState = loupeState.copy(magnification = clampedMag)
+            onLoupeMagnificationChanged?.invoke(clampedMag)
+        }
+        return false
+    }
+
+    private fun notifyLoupeGeometryChanged() {
+        val callback = onLoupeGeometryChanged ?: return
+        val radiusPx = if (width > 0 && height > 0) {
+            CanvasZoomMath.computeLoupeRadiusPx(
+                viewWidth = width.toFloat(),
+                viewHeight = height.toFloat(),
+                density = resources.displayMetrics.density.coerceAtLeast(1f)
+            )
+        } else {
+            0f
+        }
+        callback.invoke(
+            loupeState.active,
+            loupeState.centerXNorm,
+            loupeState.centerYNorm,
+            radiusPx
+        )
+    }
+
     private fun resetLoupeStrokeFollowTracking() {
         loupeLastSampledScreenX = 0f
         loupeLastSampledScreenY = 0f
@@ -3884,6 +4446,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             abs(nextCyNorm - loupeState.centerYNorm) > 0.0001f
         ) {
             loupeState = loupeState.copy(centerXNorm = nextCxNorm, centerYNorm = nextCyNorm)
+            notifyLoupeGeometryChanged()
             return true
         }
         return false
