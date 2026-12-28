@@ -110,6 +110,8 @@ import com.example.ui.theme.TerracottaPrimary
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
+import kotlin.math.roundToInt
 
 internal fun formatSafStreamError(throwable: Throwable): String {
     return when (throwable) {
@@ -1201,6 +1203,15 @@ internal fun ExportShareFallbackDialog(
     )
 }
 
+internal fun formatTransferBytes(bytes: Long): String {
+    val safeBytes = bytes.coerceAtLeast(0L)
+    return when {
+        safeBytes < 1024L -> "$safeBytes B"
+        safeBytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safeBytes / 1024.0)
+        else -> String.format(Locale.US, "%.2f MB", safeBytes / (1024.0 * 1024.0))
+    }
+}
+
 @Composable
 internal fun SyncProgressOverlay(
     state: SyncOperationState,
@@ -1213,36 +1224,76 @@ internal fun SyncProgressOverlay(
         }
     }
     Box(
-        modifier = modifier
-            .background(Color.Black.copy(alpha = 0.42f))
-            .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
-                onClick = {}
-            ),
+        modifier = modifier.testTag("sync_progress_overlay"),
         contentAlignment = Alignment.Center
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.42f))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = {}
+                )
+        )
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = InkCharcoal.copy(alpha = 0.94f),
             shadowElevation = 12.dp,
-            modifier = Modifier.widthIn(min = 220.dp, max = 320.dp)
+            modifier = Modifier.widthIn(min = 240.dp, max = 320.dp)
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                CircularProgressIndicator(
-                    color = TerracottaPrimary,
-                    modifier = Modifier.size(36.dp)
-                )
+                val hasDeterminateProgress = state.totalBytes > 0L
+                val fraction = if (hasDeterminateProgress) {
+                    (state.bytesTransferred.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val percent = (fraction * 100f).roundToInt().coerceIn(0, 100)
+
+                if (!hasDeterminateProgress) {
+                    CircularProgressIndicator(
+                        color = TerracottaPrimary,
+                        modifier = Modifier.size(36.dp)
+                    )
+                }
                 Text(
                     text = state.stageMessage,
                     style = MaterialTheme.typography.titleSmall,
                     color = InkIvory,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("sync_progress_stage")
                 )
+                if (hasDeterminateProgress) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        color = TerracottaPrimary,
+                        trackColor = InkWarmSilver.copy(alpha = 0.25f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_progress_bar")
+                    )
+                    Text(
+                        text = "$percent% · ${formatTransferBytes(state.bytesTransferred)} / ${formatTransferBytes(state.totalBytes)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = InkWarmSilver,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("sync_progress_detail")
+                    )
+                } else if (state.bytesTransferred > 0L) {
+                    Text(
+                        text = "已传输 ${formatTransferBytes(state.bytesTransferred)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = InkWarmSilver,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("sync_progress_detail")
+                    )
+                }
                 if (state.cancellable) {
                     OutlinedButton(
                         onClick = onCancel,

@@ -247,4 +247,88 @@ class WebDavAndRestoreViewModelTest {
 
         collector.cancel()
     }
+
+    @Test
+    fun testWebDavConnection_missingParentDir_doesNotPersistCredentialsAndShowsDirectoryHint() = runBlocking {
+        val client = buildClient { req, _ ->
+            when (req.method) {
+                "HEAD" -> responseFor(req, 404)
+                "PROPFIND" -> responseFor(req, 404)
+                else -> responseFor(req, 405)
+            }
+        }
+        val vm = InkPaperViewModel(application, autoSeed = false, httpClient = client)
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collector = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        vm.testWebDavConnection("https://dav.example.com/dav/NonExistentDir", "alice", "secret-dir-pass")
+        pumpUntil { snackbars.isNotEmpty() && vm.syncOperationState.value == null }
+
+        val saved = PreferencesRepository(application).settingsFlow.first()
+        assertEquals("", saved.webDavUrl)
+        assertEquals("", saved.webDavUser)
+        assertEquals("", saved.webDavPass)
+
+        val msg = snackbars.first().message
+        assertTrue("Expected directory-missing error, got: $msg", msg.contains("目录不存在"))
+        assertFalse("Password must be sanitized", msg.contains("secret-dir-pass"))
+
+        collector.cancel()
+    }
+
+    @Test
+    fun syncDownloadWebDav_reportsTransferProgressToSyncOperationState() = runBlocking {
+        val vmForAdapter = InkPaperViewModel(application, autoSeed = false)
+        val payloadJson = vmForAdapter.repository.moshi.adapter(InkPaperBackupPayload::class.java).toJson(
+            InkPaperBackupPayload(
+                formatVersion = 1,
+                exportedAt = 1_700_000_000_000L,
+                journals = listOf(
+                    BackupJournalDto("remote_j_prog", "进度测试", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE.name, 0, 1000L, 2000L)
+                ),
+                pages = emptyList()
+            )
+        )
+        val zipBaos = ByteArrayOutputStream()
+        ZipOutputStream(zipBaos).use { zos ->
+            zos.putNextEntry(ZipEntry("library.json"))
+            zos.write(payloadJson.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        val zipBytes = zipBaos.toByteArray()
+
+        val client = buildClient { req, _ ->
+            responseFor(
+                req,
+                200,
+                headers = mapOf(
+                    "ETag" to "\"remote-etag-prog\"",
+                    "Content-Length" to zipBytes.size.toString()
+                ),
+                bodyBytes = zipBytes
+            )
+        }
+        val vm = InkPaperViewModel(application, autoSeed = false, httpClient = client)
+
+        val observedStates = mutableListOf<SyncOperationState>()
+        val stateCollector = launch(Dispatchers.Unconfined) {
+            vm.syncOperationState.collect { state ->
+                if (state != null) observedStates += state
+            }
+        }
+
+        vm.syncDownloadWebDav("http://192.168.1.20:5005/InkPaper/", "alice", "valid-pass")
+        pumpUntil { vm.pendingRestore.value != null && vm.syncOperationState.value == null }
+
+        assertTrue(
+            "Expected at least one SyncOperationState with totalBytes > 0",
+            observedStates.any { it.totalBytes == zipBytes.size.toLong() && it.bytesTransferred > 0L }
+        )
+
+        vm.cancelPendingRestore()
+        stateCollector.cancel()
+    }
 }

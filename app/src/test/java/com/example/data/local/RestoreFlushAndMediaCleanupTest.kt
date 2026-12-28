@@ -3,6 +3,7 @@ package com.example.data.local
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.net.Uri
 import androidx.room.Room
@@ -31,6 +32,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -299,6 +301,80 @@ class RestoreFlushAndMediaCleanupTest {
         assertEquals(0.5f, result270.second, 0.02f)
 
         assertEquals(2.0f, resultNormal!!.second, 0.02f)
+    }
+
+    @Test
+    fun importPickedImage_downsamplesHighResCollageAndCoverImages_andAppliesExifRotation() = runBlocking {
+        val highResCollage = createJpegWithExifOrientation(
+            name = "highres_collage_rot90.jpg",
+            width = 3000,
+            height = 2000,
+            orientation = ExifInterface.ORIENTATION_ROTATE_90
+        )
+        val collageResult = repo.importPickedImage(Uri.fromFile(highResCollage), "collage")
+        assertNotNull(collageResult)
+        val (collagePath, collageAspect) = collageResult!!
+        val collageBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(collagePath, collageBounds)
+        assertTrue(
+            "Collage long edge must be <= ${InkPaperRepository.COLLAGE_IMAGE_MAX_EDGE_PX}, got ${collageBounds.outWidth}x${collageBounds.outHeight}",
+            maxOf(collageBounds.outWidth, collageBounds.outHeight) <= InkPaperRepository.COLLAGE_IMAGE_MAX_EDGE_PX
+        )
+        assertTrue(
+            "EXIF 90° rotated 3000x2000 image should be persisted upright as portrait",
+            collageBounds.outHeight > collageBounds.outWidth
+        )
+        assertEquals(2000f / 3000f, collageAspect, 0.03f)
+
+        val highResCover = createJpegWithExifOrientation(
+            name = "highres_cover.jpg",
+            width = 2400,
+            height = 1600,
+            orientation = ExifInterface.ORIENTATION_NORMAL
+        )
+        val coverResult = repo.importPickedImage(Uri.fromFile(highResCover), "covers")
+        assertNotNull(coverResult)
+        val (coverPath, coverAspect) = coverResult!!
+        val coverBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(coverPath, coverBounds)
+        assertTrue(
+            "Cover long edge must be <= ${InkPaperRepository.COVER_IMAGE_MAX_EDGE_PX}, got ${coverBounds.outWidth}x${coverBounds.outHeight}",
+            maxOf(coverBounds.outWidth, coverBounds.outHeight) <= InkPaperRepository.COVER_IMAGE_MAX_EDGE_PX
+        )
+        assertEquals(1.5f, coverAspect, 0.03f)
+    }
+
+    @Test
+    fun importPickedImage_rejectsEmptyAndCorruptedFiles_andLeavesNoResidualFiles() = runBlocking {
+        val collageDir = File(context.filesDir, "collage").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val coversDir = File(context.filesDir, "covers").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        val emptyFile = File(context.cacheDir, "empty_photo.jpg").apply {
+            writeBytes(ByteArray(0))
+        }
+        val fakeCorruptFile = File(context.cacheDir, "fake_corrupt.jpg").apply {
+            writeText("not-a-real-jpeg-file-payload")
+        }
+
+        val emptyResult = repo.importPickedImage(Uri.fromFile(emptyFile), "collage")
+        val corruptResult = repo.importPickedImage(Uri.fromFile(fakeCorruptFile), "covers")
+
+        assertNull("0-byte file must be rejected", emptyResult)
+        assertNull("Corrupted/fake image file must be rejected", corruptResult)
+        assertTrue(
+            "No residual files should remain in collage dir",
+            collageDir.listFiles().orEmpty().isEmpty()
+        )
+        assertTrue(
+            "No residual files should remain in covers dir",
+            coversDir.listFiles().orEmpty().isEmpty()
+        )
     }
 
     @Test

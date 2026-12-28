@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import androidx.room.withTransaction
@@ -22,10 +23,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import okio.source
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -34,6 +40,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -41,6 +48,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlin.math.max
 
 @JsonClass(generateAdapter = true)
 data class InkPaperBackupPayload(
@@ -171,21 +179,72 @@ class InkPaperRepository(
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
         internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
+        internal const val WEBDAV_DOWNLOAD_TEMP_PREFIX = "inkpaper_webdav_download_"
         internal const val DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS = 10L * 60L * 1000L
         internal const val DEFAULT_BACKUP_MAX_ENTRY_COUNT = 5_000
         internal const val DEFAULT_BACKUP_MAX_LIBRARY_JSON_BYTES = 16L * 1024L * 1024L
         internal const val DEFAULT_BACKUP_MAX_ASSET_FILE_BYTES = 25L * 1024L * 1024L
         internal const val DEFAULT_BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L
+        internal const val COLLAGE_IMAGE_MAX_EDGE_PX = 2048
+        internal const val COVER_IMAGE_MAX_EDGE_PX = 1280
+        internal const val IMPORTED_IMAGE_JPEG_QUALITY = 85
+        internal const val WEBDAV_CONTROL_CONNECT_TIMEOUT_SECONDS = 15L
+        internal const val WEBDAV_CONTROL_IO_TIMEOUT_SECONDS = 30L
+        internal const val WEBDAV_TRANSFER_CONNECT_TIMEOUT_SECONDS = 15L
+        internal const val WEBDAV_TRANSFER_READ_TIMEOUT_SECONDS = 180L
+        internal const val WEBDAV_TRANSFER_WRITE_TIMEOUT_SECONDS = 180L
+        internal const val PROGRESS_REPORT_MIN_BYTES = 64L * 1024L
+        internal const val PROGRESS_REPORT_MIN_INTERVAL_MS = 100L
         private const val BACKUP_STREAM_BUFFER_SIZE = 8 * 1024
         private const val RESTORE_STAGE_PREFIX = "inkpaper_restore_stage_"
         private val ALLOWED_BACKUP_MEDIA_DIRS = setOf("covers", "collage")
         private val ALLOWED_BACKUP_DIR_ENTRIES = setOf("assets/", "assets/covers/", "assets/collage/")
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(WEBDAV_CONTROL_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(WEBDAV_CONTROL_IO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(WEBDAV_CONTROL_IO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
+
+        fun defaultTransferHttpClient(baseClient: OkHttpClient = defaultHttpClient()): OkHttpClient =
+            baseClient.newBuilder()
+                .connectTimeout(WEBDAV_TRANSFER_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(WEBDAV_TRANSFER_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .writeTimeout(WEBDAV_TRANSFER_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .build()
+
+        internal fun isPrivateLanHost(host: String): Boolean {
+            val normalized = host.trim().trimStart('[').trimEnd(']').lowercase(Locale.ROOT)
+            if (normalized.isEmpty()) return false
+            if (normalized == "localhost" || (normalized.endsWith(".local") && normalized.length > ".local".length)) {
+                return true
+            }
+            if (normalized == "::1" ||
+                normalized == "0:0:0:0:0:0:0:1" ||
+                normalized.startsWith("fc") ||
+                normalized.startsWith("fd") ||
+                normalized.startsWith("fe80:")
+            ) {
+                return true
+            }
+            val parts = normalized.split('.')
+            if (parts.size == 4) {
+                val octets = parts.map { part ->
+                    if (part.isEmpty() || part.length > 3 || !part.all { it.isDigit() }) return false
+                    val value = part.toIntOrNull() ?: return false
+                    if (value !in 0..255) return false
+                    value
+                }
+                val first = octets[0]
+                val second = octets[1]
+                return first == 10 ||
+                    (first == 172 && second in 16..31) ||
+                    (first == 192 && second == 168) ||
+                    first == 127 ||
+                    (first == 169 && second == 254)
+            }
+            return false
+        }
 
         internal fun sanitizeSensitiveText(raw: String?, secret: String = ""): String {
             if (raw.isNullOrBlank()) return ""
@@ -198,6 +257,12 @@ class InkPaperRepository(
             return sanitized
         }
     }
+
+    private val transferHttpClient: OkHttpClient = defaultTransferHttpClient(httpClient)
+
+    internal fun controlHttpClientForTest(): OkHttpClient = httpClient
+
+    internal fun transferHttpClientForTest(): OkHttpClient = transferHttpClient
 
     private suspend fun <T> inTransaction(block: suspend () -> T): T {
         return if (database != null) {
@@ -890,26 +955,35 @@ class InkPaperRepository(
     }
 
     /**
-     * Copies a user-picked photo (from zero-permission Android Photo Picker) into app-private storage
-     * so covers and collage items remain readable forever offline.
+     * Imports a user-picked photo (from zero-permission Android Photo Picker) into app-private storage,
+     * rejecting corrupted/non-image files, applying EXIF orientation correction, and downsampling to
+     * bounded dimensions so covers and collage items stay compact and backup-friendly.
      */
     suspend fun importPickedImage(uri: Uri, folderName: String): Pair<String, Float>? =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val dir = File(context.filesDir, folderName).apply { mkdirs() }
-                val dest = File(dir, "img_${UUID.randomUUID()}.jpg")
+            val dir = File(context.filesDir, folderName).apply { mkdirs() }
+            val tempRaw = File(dir, "img_raw_${UUID.randomUUID()}.tmp")
+            val dest = File(dir, "img_${UUID.randomUUID()}.jpg")
+            var decoded: Bitmap? = null
+            var oriented: Bitmap? = null
+            try {
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output) }
+                    FileOutputStream(tempRaw).use { output -> input.copyTo(output) }
                 } ?: return@withContext null
 
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(dest.absolutePath, opts)
+                if (!tempRaw.exists() || tempRaw.length() <= 0L) {
+                    return@withContext null
+                }
+
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(tempRaw.absolutePath, boundsOpts)
                 val orientation = runCatching {
-                    ExifInterface(dest.absolutePath).getAttributeInt(
+                    ExifInterface(tempRaw.absolutePath).getAttributeInt(
                         ExifInterface.TAG_ORIENTATION,
                         ExifInterface.ORIENTATION_NORMAL
                     )
                 }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
                 val swapDimensions = when (orientation) {
                     ExifInterface.ORIENTATION_ROTATE_90,
                     ExifInterface.ORIENTATION_ROTATE_270,
@@ -917,15 +991,91 @@ class InkPaperRepository(
                     ExifInterface.ORIENTATION_TRANSVERSE -> true
                     else -> false
                 }
-                val effectiveWidth = if (swapDimensions) opts.outHeight else opts.outWidth
-                val effectiveHeight = if (swapDimensions) opts.outWidth else opts.outHeight
-                val aspect = if (effectiveWidth > 0 && effectiveHeight > 0) {
-                    effectiveWidth.toFloat() / effectiveHeight.toFloat()
-                } else {
-                    1f
+                val effectiveWidth = if (swapDimensions) boundsOpts.outHeight else boundsOpts.outWidth
+                val effectiveHeight = if (swapDimensions) boundsOpts.outWidth else boundsOpts.outHeight
+                if (effectiveWidth <= 0 || effectiveHeight <= 0) {
+                    return@withContext null
                 }
+
+                val maxLongEdge = if (folderName == "covers") {
+                    COVER_IMAGE_MAX_EDGE_PX
+                } else {
+                    COLLAGE_IMAGE_MAX_EDGE_PX
+                }
+                val srcLongEdge = max(boundsOpts.outWidth, boundsOpts.outHeight)
+                var sampleSize = 1
+                while (srcLongEdge / (sampleSize * 2) >= maxLongEdge) {
+                    sampleSize *= 2
+                }
+
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                decoded = BitmapFactory.decodeFile(tempRaw.absolutePath, decodeOpts)
+                    ?: return@withContext null
+
+                val matrix = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> {
+                        matrix.postRotate(90f)
+                        matrix.postScale(-1f, 1f)
+                    }
+                    ExifInterface.ORIENTATION_TRANSVERSE -> {
+                        matrix.postRotate(270f)
+                        matrix.postScale(-1f, 1f)
+                    }
+                }
+
+                val postRotateWidth = if (swapDimensions) decoded.height else decoded.width
+                val postRotateHeight = if (swapDimensions) decoded.width else decoded.height
+                val postRotateLongEdge = max(postRotateWidth, postRotateHeight)
+                if (postRotateLongEdge > maxLongEdge) {
+                    val scale = maxLongEdge.toFloat() / postRotateLongEdge.toFloat()
+                    matrix.postScale(scale, scale)
+                }
+
+                oriented = if (!matrix.isIdentity) {
+                    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                } else {
+                    decoded
+                }
+                if (oriented.width <= 0 || oriented.height <= 0) {
+                    return@withContext null
+                }
+
+                val compressed = FileOutputStream(dest).use { out ->
+                    oriented.compress(Bitmap.CompressFormat.JPEG, IMPORTED_IMAGE_JPEG_QUALITY, out)
+                }
+                if (!compressed || !dest.exists() || dest.length() <= 0L) {
+                    dest.delete()
+                    return@withContext null
+                }
+
+                val aspect = oriented.width.toFloat() / oriented.height.toFloat()
                 dest.absolutePath to aspect
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                dest.delete()
+                throw ce
+            } catch (_: Throwable) {
+                dest.delete()
+                null
+            } finally {
+                if (oriented != null && oriented !== decoded && !oriented.isRecycled) {
+                    oriented.recycle()
+                }
+                if (decoded != null && !decoded.isRecycled) {
+                    decoded.recycle()
+                }
+                if (tempRaw.exists()) {
+                    tempRaw.delete()
+                }
+            }
         }
 
     /**
@@ -1579,12 +1729,35 @@ class InkPaperRepository(
         return applyStagedBackup(staged, strategy)
     }
 
-    private fun resolveWebDavTargetUrl(url: String): String {
+    internal fun resolveWebDavTargetUrl(url: String): String {
         val cleanUrl = url.trim().trimEnd('/')
-        require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-            "请输入有效的 WebDAV 地址（需包含 https://）"
+        val parsed = cleanUrl.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("请输入有效的 WebDAV 地址（公网请使用 https://，局域网 NAS 可使用 http://）")
+        if (parsed.scheme.equals("http", ignoreCase = true) && !isPrivateLanHost(parsed.host)) {
+            throw IllegalArgumentException(
+                "公网 WebDAV 地址必须使用 https:// 加密连接以保护账号密码安全；仅局域网 NAS（如 192.168.x.x、10.x.x.x、.local）允许使用 http://"
+            )
         }
-        return if (cleanUrl.endsWith(".inkpaper")) cleanUrl else "$cleanUrl/InkPaper_Backup.inkpaper"
+        return if (cleanUrl.endsWith(".inkpaper", ignoreCase = true)) {
+            cleanUrl
+        } else {
+            "$cleanUrl/InkPaper_Backup.inkpaper"
+        }
+    }
+
+    internal fun resolveWebDavParentDirectoryUrl(targetUrl: String): String {
+        val parsed = targetUrl.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("无法解析 WebDAV 目录地址")
+        val builder = parsed.newBuilder()
+        val segments = parsed.pathSegments
+        if (segments.isNotEmpty()) {
+            builder.removePathSegment(segments.size - 1)
+        }
+        val remaining = builder.build().pathSegments
+        if (remaining.isEmpty() || remaining.last().isNotEmpty()) {
+            builder.addPathSegment("")
+        }
+        return builder.build().toString()
     }
 
     private fun buildWebDavRequestBuilder(
@@ -1604,8 +1777,92 @@ class InkPaperRepository(
             ?: lastModified?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    private class ProgressFileRequestBody(
+        private val file: File,
+        private val mediaType: MediaType,
+        private val clock: () -> Long,
+        private val onProgress: (bytesTransferred: Long, totalBytes: Long) -> Unit
+    ) : RequestBody() {
+        override fun contentType(): MediaType = mediaType
+
+        override fun contentLength(): Long = file.length()
+
+        override fun writeTo(sink: BufferedSink) {
+            val total = file.length()
+            var transferred = 0L
+            var lastReportedBytes = 0L
+            var lastReportedAt = clock()
+            onProgress(0L, total)
+            file.source().use { source ->
+                while (true) {
+                    val read = source.read(sink.buffer, BACKUP_STREAM_BUFFER_SIZE.toLong())
+                    if (read == -1L) break
+                    transferred += read
+                    sink.emitCompleteSegments()
+                    val now = clock()
+                    val reachedEnd = total > 0L && transferred >= total
+                    if (reachedEnd ||
+                        transferred - lastReportedBytes >= PROGRESS_REPORT_MIN_BYTES ||
+                        now - lastReportedAt >= PROGRESS_REPORT_MIN_INTERVAL_MS
+                    ) {
+                        lastReportedBytes = transferred
+                        lastReportedAt = now
+                        onProgress(transferred, total)
+                    }
+                }
+            }
+            if (transferred != lastReportedBytes) {
+                onProgress(transferred, total)
+            }
+        }
+    }
+
+    private fun verifyWebDavParentDirectoryExists(
+        parentDirUrl: String,
+        username: String,
+        password: String,
+        onCallCreated: (Call) -> Unit
+    ): Result<Unit> {
+        fun checkDirectoryResponse(code: Int, allowFallback: Boolean): Result<Unit>? {
+            return when (code) {
+                200, 204, 207 -> Result.success(Unit)
+                401, 403 -> error("WebDAV 认证失败，请检查账号或应用密码 (HTTP $code)")
+                404, 409 -> error("远端目录不存在，请先在网盘或 NAS 中创建该目录后重试 (HTTP $code)")
+                405, 501 -> if (allowFallback) null else error("WebDAV 父目录校验失败 (HTTP $code)")
+                else -> error("WebDAV 父目录校验失败 (HTTP $code)")
+            }
+        }
+
+        val propfindReq = buildWebDavRequestBuilder(parentDirUrl, username, password)
+            .header("Depth", "0")
+            .method("PROPFIND", ByteArray(0).toRequestBody(null))
+            .build()
+        val propfindCall = httpClient.newCall(propfindReq)
+        onCallCreated(propfindCall)
+        propfindCall.execute().use { resp ->
+            checkDirectoryResponse(resp.code, allowFallback = true)?.let { return it }
+        }
+
+        val headReq = buildWebDavRequestBuilder(parentDirUrl, username, password).head().build()
+        val headCall = httpClient.newCall(headReq)
+        onCallCreated(headCall)
+        headCall.execute().use { resp ->
+            checkDirectoryResponse(resp.code, allowFallback = true)?.let { return it }
+        }
+
+        val optionsReq = buildWebDavRequestBuilder(parentDirUrl, username, password)
+            .method("OPTIONS", null)
+            .build()
+        val optionsCall = httpClient.newCall(optionsReq)
+        onCallCreated(optionsCall)
+        optionsCall.execute().use { resp ->
+            return checkDirectoryResponse(resp.code, allowFallback = false)!!
+        }
+    }
+
     /**
-     * Verifies WebDAV reachability and authentication without writing or overwriting remote data.
+     * Verifies WebDAV reachability, authentication, and parent directory existence without writing
+     * or overwriting remote data.
      */
     suspend fun testWebDavConnection(
         url: String,
@@ -1620,7 +1877,16 @@ class InkPaperRepository(
             onCallCreated(call)
             call.execute().use { response ->
                 when {
-                    response.isSuccessful || response.code == 404 -> Result.success(Unit)
+                    response.isSuccessful -> Result.success(Unit)
+                    response.code == 404 -> {
+                        val parentDirUrl = resolveWebDavParentDirectoryUrl(targetUrl)
+                        verifyWebDavParentDirectoryExists(
+                            parentDirUrl = parentDirUrl,
+                            username = username,
+                            password = password,
+                            onCallCreated = onCallCreated
+                        )
+                    }
                     response.code == 401 || response.code == 403 -> {
                         error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${response.code})")
                     }
@@ -1640,7 +1906,8 @@ class InkPaperRepository(
 
     /**
      * Real WebDAV upload of `.inkpaper` backup package via OkHttp PUT (for Jianguoyun / NAS),
-     * guarded by a pre-upload `HEAD` ETag / Last-Modified check and guaranteed `finally` temp cleanup.
+     * guarded by a pre-upload `HEAD` ETag / Last-Modified check, tiered transfer timeouts,
+     * throttled byte progress reporting, and guaranteed `finally` temp cleanup.
      */
     suspend fun uploadBackupToWebDav(
         url: String,
@@ -1648,6 +1915,7 @@ class InkPaperRepository(
         password: String,
         forceOverwrite: Boolean = false,
         onStageChanged: (String) -> Unit = {},
+        onProgress: (bytesTransferred: Long, totalBytes: Long) -> Unit = { _, _ -> },
         onCallCreated: (Call) -> Unit = {}
     ): Result<WebDavUploadOutcome> = withContext(Dispatchers.IO) {
         val tempFile = File(context.cacheDir, WEBDAV_UPLOAD_TEMP_FILE_NAME)
@@ -1696,10 +1964,16 @@ class InkPaperRepository(
 
             coroutineContext.ensureActive()
             onStageChanged("正在上传")
+            val requestBody = ProgressFileRequestBody(
+                file = tempFile,
+                mediaType = "application/octet-stream".toMediaType(),
+                clock = clock,
+                onProgress = onProgress
+            )
             val putReq = buildWebDavRequestBuilder(targetUrl, username, password)
-                .put(tempFile.asRequestBody("application/octet-stream".toMediaType()))
+                .put(requestBody)
                 .build()
-            val putCall = httpClient.newCall(putReq)
+            val putCall = transferHttpClient.newCall(putReq)
             onCallCreated(putCall)
             val newSyncToken = putCall.execute().use { response ->
                 if (!response.isSuccessful) {
@@ -1746,37 +2020,76 @@ class InkPaperRepository(
 
     /**
      * Downloads `.inkpaper` backup from WebDAV into an isolated staging directory for preview &
-     * user confirmation before applying any local DB/filesDir changes.
+     * user confirmation before applying any local DB/filesDir changes, using tiered transfer
+     * timeouts and throttled byte progress reporting.
      */
     suspend fun downloadBackupFromWebDavForStaging(
         url: String,
         username: String,
         password: String,
         onStageChanged: (String) -> Unit = {},
+        onProgress: (bytesTransferred: Long, totalBytes: Long) -> Unit = { _, _ -> },
         onCallCreated: (Call) -> Unit = {}
     ): Result<StagedBackupRestore> = withContext(Dispatchers.IO) {
+        val tempDownloadFile = File(context.cacheDir, "${WEBDAV_DOWNLOAD_TEMP_PREFIX}${UUID.randomUUID()}.inkpaper")
         try {
             val targetUrl = resolveWebDavTargetUrl(url)
             onStageChanged("正在下载")
             val req = buildWebDavRequestBuilder(targetUrl, username, password).get().build()
-            val call = httpClient.newCall(req)
+            val call = transferHttpClient.newCall(req)
             onCallCreated(call)
-            call.execute().use { response ->
+            val remoteToken = call.execute().use { response ->
                 if (!response.isSuccessful) {
                     if (response.code == 401 || response.code == 403) {
                         error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${response.code})")
                     }
                     error("WebDAV 下载失败 (HTTP ${response.code})")
                 }
-                val remoteToken = extractRemoteSyncToken(
+                val token = extractRemoteSyncToken(
                     response.header("ETag"),
                     response.header("Last-Modified")
                 )
-                val stream = response.body?.byteStream() ?: error("空响应内容")
-                coroutineContext.ensureActive()
-                onStageChanged("正在预检")
+                val body = response.body ?: error("空响应内容")
+                val totalBytes = body.contentLength().takeIf { it > 0L }
+                    ?: response.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                    ?: -1L
+                onProgress(0L, totalBytes)
+                var downloaded = 0L
+                var lastReportedBytes = 0L
+                var lastReportedAt = clock()
+                body.byteStream().use { input ->
+                    BufferedOutputStream(FileOutputStream(tempDownloadFile)).use { output ->
+                        val buffer = ByteArray(BACKUP_STREAM_BUFFER_SIZE)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val now = clock()
+                            val reachedEnd = totalBytes > 0L && downloaded >= totalBytes
+                            if (reachedEnd ||
+                                downloaded - lastReportedBytes >= PROGRESS_REPORT_MIN_BYTES ||
+                                now - lastReportedAt >= PROGRESS_REPORT_MIN_INTERVAL_MS
+                            ) {
+                                lastReportedBytes = downloaded
+                                lastReportedAt = now
+                                onProgress(downloaded, totalBytes)
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                if (downloaded != lastReportedBytes) {
+                    onProgress(downloaded, totalBytes)
+                }
+                token
+            }
+            coroutineContext.ensureActive()
+            onStageChanged("正在预检")
+            FileInputStream(tempDownloadFile).use { fileStream ->
                 stageBackupForRestore(
-                    inputStream = stream,
+                    inputStream = fileStream,
                     sourceLabel = "WebDAV 云端备份",
                     remoteTargetUrl = targetUrl,
                     remoteSyncToken = remoteToken
@@ -1790,6 +2103,10 @@ class InkPaperRepository(
                     sanitizeSensitiveText(t.message, password).ifBlank { "WebDAV 下载失败" }
                 )
             )
+        } finally {
+            if (tempDownloadFile.exists()) {
+                tempDownloadFile.delete()
+            }
         }
     }
 
