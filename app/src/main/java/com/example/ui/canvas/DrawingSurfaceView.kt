@@ -76,7 +76,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
-    private var spotlightStrokes: List<CanvasStroke> = emptyList()
+    private var hasSpotlightStrokes: Boolean = false
+    private var spotlightOverlayStrokes: List<CanvasStroke> = emptyList()
     private var photos: List<CollagePhotoItem> = emptyList()
     private var paperTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var paperGrainEnabled: Boolean = true
@@ -485,7 +486,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         updateStateCallCountForTest++
         if (strokes !== this.strokes) {
             this.strokes = strokes
-            this.spotlightStrokes = strokes.filter { it.tool == BrushTool.SPOTLIGHT.name }
+            val hasSpotlight = StrokeRenderer.hasSpotlightStrokes(strokes)
+            this.hasSpotlightStrokes = hasSpotlight
+            this.spotlightOverlayStrokes = if (hasSpotlight) {
+                strokes.filter { it.tool == BrushTool.SPOTLIGHT.name || it.tool == BrushTool.ERASER.name }
+            } else {
+                emptyList()
+            }
             dryInkDirty = true
         }
         val photosChanged = if (photos !== this.photos) {
@@ -1132,27 +1139,36 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val canvasX = (screenX - offsetX) / viewScale
         val canvasY = (screenY - offsetY) / viewScale
-        val underInkColor = if (photos.isNotEmpty() || spotlightStrokes.isNotEmpty()) {
+        val underInkColor = if (photos.isNotEmpty()) {
             samplePaperAndPhotosColorAt(canvasX, canvasY, basePaper)
         } else {
             basePaper
         }
 
-        val bmp = dryInkBitmap ?: return underInkColor
-        if (bmp.isRecycled) return underInkColor
-        val nx = canvasX / width.toFloat()
-        val ny = canvasY / height.toFloat()
-        val px = (nx * bmp.width).toInt().coerceIn(0, bmp.width - 1)
-        val py = (ny * bmp.height).toInt().coerceIn(0, bmp.height - 1)
-        val ink = bmp.getPixel(px, py)
-        val a = Color.alpha(ink) / 255f
-        if (a <= 0.02f) return underInkColor
-        val inv = 1f - a
-        return Color.rgb(
-            (Color.red(ink) * a + Color.red(underInkColor) * inv).toInt().coerceIn(0, 255),
-            (Color.green(ink) * a + Color.green(underInkColor) * inv).toInt().coerceIn(0, 255),
-            (Color.blue(ink) * a + Color.blue(underInkColor) * inv).toInt().coerceIn(0, 255)
-        )
+        val bmp = dryInkBitmap
+        val compositedBeforeSpotlight = if (bmp != null && !bmp.isRecycled) {
+            val nx = canvasX / width.toFloat()
+            val ny = canvasY / height.toFloat()
+            val px = (nx * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+            val py = (ny * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+            val ink = bmp.getPixel(px, py)
+            val a = Color.alpha(ink) / 255f
+            if (a <= 0.02f) {
+                underInkColor
+            } else {
+                val inv = 1f - a
+                Color.rgb(
+                    (Color.red(ink) * a + Color.red(underInkColor) * inv).toInt().coerceIn(0, 255),
+                    (Color.green(ink) * a + Color.green(underInkColor) * inv).toInt().coerceIn(0, 255),
+                    (Color.blue(ink) * a + Color.blue(underInkColor) * inv).toInt().coerceIn(0, 255)
+                )
+            }
+        } else {
+            underInkColor
+        }
+
+        if (!hasSpotlightStrokes) return compositedBeforeSpotlight
+        return applySpotlightOverlayToSampleColor(canvasX, canvasY, compositedBeforeSpotlight)
     }
 
     private fun samplePaperAndPhotosColorAt(canvasX: Float, canvasY: Float, basePaper: Int): Int {
@@ -1181,16 +1197,30 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
             }
         }
-        if (spotlightStrokes.isNotEmpty()) {
-            StrokeRenderer.renderSpotlightOverlay(
-                canvas = sampleCanvas,
-                spotlightStrokes = spotlightStrokes,
-                livePoints = null,
-                liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
-                width = width.toFloat(),
-                height = height.toFloat()
-            )
+        sampleCanvas.restore()
+        return sampleBmp.getPixel(0, 0)
+    }
+
+    private fun applySpotlightOverlayToSampleColor(canvasX: Float, canvasY: Float, baseColor: Int): Int {
+        val sampleBmp = eyedropperSampleBitmap?.takeIf { !it.isRecycled }
+            ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also {
+                eyedropperSampleBitmap = it
+                eyedropperSampleCanvas = Canvas(it)
+            }
+        val sampleCanvas = eyedropperSampleCanvas ?: Canvas(sampleBmp).also {
+            eyedropperSampleCanvas = it
         }
+        sampleCanvas.drawColor(baseColor)
+        sampleCanvas.save()
+        sampleCanvas.translate(-canvasX + 0.5f, -canvasY + 0.5f)
+        StrokeRenderer.renderSpotlightOverlay(
+            canvas = sampleCanvas,
+            spotlightStrokes = spotlightOverlayStrokes,
+            livePoints = null,
+            liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
+            width = width.toFloat(),
+            height = height.toFloat()
+        )
         sampleCanvas.restore()
         return sampleBmp.getPixel(0, 0)
     }
@@ -1318,54 +1348,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
         }
 
-        // Layer 1.75: Spotlight dimming & cutout overlay above photos and underneath ink (zero overhead when absent)
-        val liveSpotlightPoints = if (isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()) {
-            smartShapePoints ?: activePoints
-        } else {
-            null
-        }
-        if (spotlightStrokes.isNotEmpty() || liveSpotlightPoints != null) {
-            val effectiveSpotlightStrokes = if (
-                isDraggingLasso &&
-                selectedLassoIds.isNotEmpty() &&
-                spotlightStrokes.any { it.id in selectedLassoIds }
-            ) {
-                val pivotPxX = lassoPivotX * wF
-                val pivotPxY = lassoPivotY * hF
-                val cosR = cos(lassoRotationRad)
-                val sinR = sin(lassoRotationRad)
-                val dxPx = lassoDragDx * wF
-                val dyPx = lassoDragDy * hF
-                val safeScale = lassoScale.coerceAtLeast(0.1f)
-                spotlightStrokes.map { stroke ->
-                    if (stroke.id !in selectedLassoIds) {
-                        stroke
-                    } else {
-                        stroke.copy(
-                            baseSize = stroke.baseSize * safeScale,
-                            points = stroke.points.map { pt ->
-                                val relX = pt.x * wF - pivotPxX
-                                val relY = pt.y * hF - pivotPxY
-                                val newPx = pivotPxX + dxPx + (relX * cosR - relY * sinR) * safeScale
-                                val newPy = pivotPxY + dyPx + (relX * sinR + relY * cosR) * safeScale
-                                pt.copy(x = newPx / wF, y = newPy / hF)
-                            }
-                        )
-                    }
-                }
-            } else {
-                spotlightStrokes
-            }
-            StrokeRenderer.renderSpotlightOverlay(
-                canvas = canvas,
-                spotlightStrokes = effectiveSpotlightStrokes,
-                livePoints = liveSpotlightPoints,
-                liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
-                width = wF,
-                height = hF
-            )
-        }
-
         // Layer 2: Cached Dry-Ink offscreen bitmap (with live offscreen DST_OUT eraser preview)
         dryInkBitmap?.let { bmp ->
             if (!bmp.isRecycled) {
@@ -1388,14 +1370,122 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
         }
 
-        // Layer 3: Selected Lasso strokes highlight (or live dragged/scaled/rotated transform)
+        // Layer 3: Live dragged/scaled/rotated Lasso ink strokes (under Spotlight so dimming stays consistent)
         // Use an isolated offscreen saveLayer while dragging so any CLEAR/DST_OUT mode can never punch through paper/photos.
-        if (selectedLassoIds.isNotEmpty()) {
-            val saveCount = if (isDraggingLasso) {
-                canvas.saveLayer(0f, 0f, wF, hF, null)
-            } else {
-                canvas.save()
+        if (selectedLassoIds.isNotEmpty() && isDraggingLasso) {
+            val hasDraggedInkStroke = strokes.any {
+                it.id in selectedLassoIds && it.tool != BrushTool.SPOTLIGHT.name
             }
+            if (hasDraggedInkStroke) {
+                val saveCount = canvas.saveLayer(0f, 0f, wF, hF, null)
+                val pivotPxX = lassoPivotX * wF
+                val pivotPxY = lassoPivotY * hF
+                canvas.translate(pivotPxX + lassoDragDx * wF, pivotPxY + lassoDragDy * hF)
+                canvas.rotate(Math.toDegrees(lassoRotationRad.toDouble()).toFloat())
+                canvas.scale(lassoScale, lassoScale)
+                canvas.translate(-pivotPxX, -pivotPxY)
+                for (stroke in strokes) {
+                    if (stroke.id in selectedLassoIds && stroke.tool != BrushTool.SPOTLIGHT.name) {
+                        StrokeRenderer.renderStroke(canvas, stroke, wF, hF, dryInkBitmap)
+                    }
+                }
+                canvas.restoreToCount(saveCount)
+            }
+        }
+
+        // Layer 4: Live Wet-Ink current stroke (under Spotlight so wet-to-dry commit has zero brightness jump)
+        val isLiveInkStroke = isDrawingStroke &&
+            activePoints.isNotEmpty() &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            activeDrawingTool != BrushTool.FILL &&
+            activeDrawingTool != BrushTool.ERASER &&
+            activeDrawingTool != BrushTool.SPOTLIGHT
+        if (isLiveInkStroke) {
+            liveStrokeSession.compositeWetInkAndTail(
+                canvas = canvas,
+                wetBitmap = wetInkBitmap,
+                wetHasContent = wetInkHasContent,
+                rawPoints = activePoints,
+                viewWidth = wF,
+                viewHeight = hF,
+                bitmapPaint = wetInkCompositePaint,
+                destRect = bitmapDestRect,
+                includeTailPreview = !smartShapeApplied,
+                sourceInkBitmap = dryInkBitmap
+            )
+        }
+
+        // Layer 4.5: Spotlight dimming & cutout overlay above paper, photos, dry ink, and live ink
+        // (below assistant HUDs & text notes; zero saveLayer/bitmap overhead when absent).
+        val liveSpotlightPoints = if (isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()) {
+            smartShapePoints ?: activePoints
+        } else {
+            null
+        }
+        val liveEraserPointsForSpotlight = if (
+            hasSpotlightStrokes &&
+            isDrawingStroke &&
+            activeDrawingTool == BrushTool.ERASER &&
+            activePoints.isNotEmpty()
+        ) {
+            smartShapePoints ?: activePoints
+        } else {
+            null
+        }
+        if (hasSpotlightStrokes || liveSpotlightPoints != null) {
+            val effectiveSpotlightStrokes = if (
+                isDraggingLasso &&
+                selectedLassoIds.isNotEmpty() &&
+                spotlightOverlayStrokes.any { it.tool == BrushTool.SPOTLIGHT.name && it.id in selectedLassoIds }
+            ) {
+                val pivotPxX = lassoPivotX * wF
+                val pivotPxY = lassoPivotY * hF
+                val cosR = cos(lassoRotationRad)
+                val sinR = sin(lassoRotationRad)
+                val dxPx = lassoDragDx * wF
+                val dyPx = lassoDragDy * hF
+                val safeScale = lassoScale.coerceAtLeast(0.1f)
+                spotlightOverlayStrokes.map { stroke ->
+                    if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.id !in selectedLassoIds) {
+                        stroke
+                    } else {
+                        stroke.copy(
+                            baseSize = stroke.baseSize * safeScale,
+                            points = stroke.points.map { pt ->
+                                val relX = pt.x * wF - pivotPxX
+                                val relY = pt.y * hF - pivotPxY
+                                val newPx = pivotPxX + dxPx + (relX * cosR - relY * sinR) * safeScale
+                                val newPy = pivotPxY + dyPx + (relX * sinR + relY * cosR) * safeScale
+                                pt.copy(x = newPx / wF, y = newPy / hF)
+                            }
+                        )
+                    }
+                }
+            } else {
+                spotlightOverlayStrokes
+            }
+            val liveOverlayPoints = liveSpotlightPoints ?: liveEraserPointsForSpotlight
+            val liveOverlayTool = if (liveSpotlightPoints != null) BrushTool.SPOTLIGHT else BrushTool.ERASER
+            val liveOverlayBaseSize = if (liveSpotlightPoints != null) {
+                BrushTool.SPOTLIGHT.defaultSize
+            } else {
+                BrushTool.ERASER.defaultSize
+            }
+            StrokeRenderer.renderSpotlightOverlay(
+                canvas = canvas,
+                spotlightStrokes = effectiveSpotlightStrokes,
+                livePoints = liveOverlayPoints,
+                liveBaseSize = liveOverlayBaseSize,
+                width = wF,
+                height = hF,
+                liveTool = liveOverlayTool,
+                liveIsSoftEraser = eraserSoftness == EraserSoftness.SOFT
+            )
+        }
+
+        // Layer 5: Live assistant HUDs (lasso selection outline, cut-lasso/fill previews, tool cursors, snap anchors)
+        if (selectedLassoIds.isNotEmpty()) {
+            val saveCount = canvas.save()
             if (isDraggingLasso) {
                 val pivotPxX = lassoPivotX * wF
                 val pivotPxY = lassoPivotY * hF
@@ -1410,9 +1500,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
             var maxY = -Float.MAX_VALUE
             for (stroke in strokes) {
                 if (stroke.id in selectedLassoIds) {
-                    if (isDraggingLasso) {
-                        StrokeRenderer.renderStroke(canvas, stroke, wF, hF, dryInkBitmap)
-                    }
                     for (p in stroke.points) {
                         val px = p.x * wF
                         val py = p.y * hF
@@ -1432,7 +1519,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.restoreToCount(saveCount)
         }
 
-        // Layer 4: Live Wet-Ink current stroke
         if (isDrawingStroke && activePoints.isNotEmpty()) {
             val renderPts = smartShapePoints ?: activePoints
             when (activeDrawingTool) {
@@ -1469,18 +1555,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
                 }
                 else -> {
-                    liveStrokeSession.compositeWetInkAndTail(
-                        canvas = canvas,
-                        wetBitmap = wetInkBitmap,
-                        wetHasContent = wetInkHasContent,
-                        rawPoints = activePoints,
-                        viewWidth = wF,
-                        viewHeight = hF,
-                        bitmapPaint = wetInkCompositePaint,
-                        destRect = bitmapDestRect,
-                        includeTailPreview = !smartShapeApplied,
-                        sourceInkBitmap = dryInkBitmap
-                    )
                     if (!smartShapeApplied) {
                         if (liveSnapPreviewAnchors.isNotEmpty()) {
                             val density = resources.displayMetrics.density.coerceAtLeast(1f)
