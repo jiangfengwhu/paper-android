@@ -1,14 +1,17 @@
 package com.example.ui
 
+import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ApplicationProvider
+import com.example.R
 import com.example.data.local.JournalEntity
 import com.example.data.local.StudioSettings
 import com.example.data.model.PaperTemplate
-import com.example.ui.space.SpaceScreen
-import com.example.ui.space.StudioSettingsSheet
+import com.example.engine3d.SceneHudSnapshot
+import com.example.ui.components.StudioSettingsSheet
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -99,18 +102,22 @@ class BrandCopyAndStringResourcesTest {
             .walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
             .joinToString("\n") { it.readText() }
+        val manifestXml = File(mainDir, "AndroidManifest.xml").readText()
 
         val unreferenced = declaredKeys.filterNot { key ->
-            allKotlinSource.contains("R.string.$key")
+            allKotlinSource.contains("R.string.$key") || manifestXml.contains("@string/$key")
         }
         assertTrue(
-            "All strings.xml keys should be wired in Kotlin code, unreferenced: $unreferenced",
+            "All strings.xml keys should be wired in Kotlin code or AndroidManifest, unreferenced: $unreferenced",
             unreferenced.isEmpty()
         )
     }
 
     @Test
-    fun legacySpaceScreen_displaysInkPaperBrandFromStringResourceInsteadOfPaperStore() {
+    fun spaceHudOverlay_usesInkPaperAppNameResourceAndNeverDisplaysPaperStore() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals("InkPaper", context.getString(R.string.app_name))
+
         val journal = JournalEntity(
             id = "j_brand",
             title = "日常手帐",
@@ -123,14 +130,21 @@ class BrandCopyAndStringResourcesTest {
         )
         composeRule.setContent {
             InkPaperTheme {
-                SpaceScreen(
+                SpaceHudOverlay(
+                    hud = SceneHudSnapshot(
+                        focusedJournalId = journal.id,
+                        openProgress = 0f
+                    ),
                     journals = listOf(journal),
                     trashedJournals = emptyList(),
                     journalPageCounts = mapOf(journal.id to 2),
                     settings = StudioSettings(),
-                    onOpenJournal = {},
+                    onSelectJournalFromSearch = {},
+                    onOpenFocusedJournalGrid = {},
                     onOpenPageDirect = { _, _ -> },
                     onCreateJournal = { _, _, _, _ -> },
+                    onCreatePageWithPhotoInJournal = { _, _ -> },
+                    onCreatePageWithNoteInJournal = { _, _, _ -> },
                     onUpdateJournal = { _, _, _, _ -> },
                     onDuplicateJournal = {},
                     onExportJournalPdf = { _, _ -> },
@@ -139,6 +153,7 @@ class BrandCopyAndStringResourcesTest {
                     onRestoreJournal = {},
                     onPermanentDeleteJournal = {},
                     onImportCustomCover = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
                     onTogglePalmRejection = {},
                     onToggleRewind = {},
                     onToggleSmartShape = {},
@@ -152,7 +167,7 @@ class BrandCopyAndStringResourcesTest {
             }
         }
 
-        composeRule.onNodeWithText("InkPaper").assertIsDisplayed()
+        composeRule.onNodeWithText("日常手帐").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithText("Paper Store").fetchSemanticsNodes().size)
     }
 

@@ -25,8 +25,8 @@ import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
-import com.example.ui.space.GlobalSearchDialog
-import com.example.ui.space.StudioSettingsSheet
+import com.example.ui.components.GlobalSearchDialog
+import com.example.ui.components.StudioSettingsSheet
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi

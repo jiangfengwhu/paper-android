@@ -11,8 +11,8 @@ import androidx.compose.ui.test.performTextReplacement
 import com.example.data.local.PageEntity
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
-import com.example.ui.pages.PageActionDropdown
-import com.example.ui.space.JournalCoverStudioSheet
+import com.example.ui.components.JournalCoverStudioSheet
+import com.example.ui.components.PageActionDropdown
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals

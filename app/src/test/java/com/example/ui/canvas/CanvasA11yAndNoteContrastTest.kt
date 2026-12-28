@@ -26,7 +26,7 @@ import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperTemplate
 import com.example.ui.CanvasToolState
-import com.example.ui.space.StudioSettingsSheet
+import com.example.ui.components.StudioSettingsSheet
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi

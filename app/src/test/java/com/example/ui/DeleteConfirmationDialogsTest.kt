@@ -18,7 +18,6 @@ import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.engine3d.SceneHudSnapshot
 import com.example.ui.canvas.PhysicalToolTray
-import com.example.ui.pages.PagesOverviewScreen
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -294,26 +293,42 @@ class DeleteConfirmationDialogsTest {
     }
 
     @Test
-    fun pagesOverviewScreen_batchDeleteUsesIdenticalConfirmationCopyAndBehavior() {
+    fun pagesHudOverlay_enteringMultiSelectFromGrid_batchDeleteUsesIdenticalConfirmationCopyAndBehavior() {
         val journal = sampleJournal("j1", "画册")
         val pages = listOf(
             samplePage("p1", "j1", 0),
             samplePage("p2", "j1", 1),
             samplePage("p3", "j1", 2)
         )
+        var hudState by mutableStateOf(
+            SceneHudSnapshot(
+                openProgress = 1f,
+                gridFanBlend = 1f,
+                isMultiSelectMode = false,
+                selectedPageIds = emptySet()
+            )
+        )
         val deletedBatches = mutableListOf<List<PageEntity>>()
 
         composeRule.setContent {
             InkPaperTheme {
-                PagesOverviewScreen(
+                PagesHudOverlay(
+                    hud = hudState,
                     journal = journal,
                     pages = pages,
                     allJournals = listOf(journal),
                     settings = StudioSettings(),
                     parsePageContent = { PageContent() },
-                    onBackToSpace = {},
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = { enabled ->
+                        hudState = hudState.copy(
+                            isMultiSelectMode = enabled,
+                            selectedPageIds = if (enabled) hudState.selectedPageIds else emptySet()
+                        )
+                    },
+                    onScrollToFanPage = {},
                     onOpenJournal = {},
-                    onOpenPage = {},
                     onOpenPageDirect = { _, _ -> },
                     onCreatePageAfter = { _, _ -> },
                     onCreatePageWithPhoto = {},
@@ -330,6 +345,7 @@ class DeleteConfirmationDialogsTest {
                     onSetPageTint = { _, _ -> },
                     onExportPageImage = { _, _, _ -> },
                     onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
                     onTogglePalmRejection = {},
                     onToggleRewind = {},
                     onToggleSmartShape = {},
@@ -343,10 +359,10 @@ class DeleteConfirmationDialogsTest {
             }
         }
 
-        // Enter multi-select mode and select 2 pages
+        // Enter multi-select mode from Grid HUD and select 2 pages
         composeRule.onNodeWithTag("grid_multiselect_button").performClick()
-        composeRule.onNodeWithTag("page_card_p1").performClick()
-        composeRule.onNodeWithTag("page_card_p2").performClick()
+        hudState = hudState.copy(selectedPageIds = setOf("p1", "p2"))
+        composeRule.waitForIdle()
 
         // Tap batch delete -> displays identical confirmation dialog
         composeRule.onNodeWithTag("pages_batch_delete_button").performClick()

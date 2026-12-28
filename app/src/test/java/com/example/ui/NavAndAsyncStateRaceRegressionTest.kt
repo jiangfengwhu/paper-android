@@ -16,7 +16,7 @@ import com.example.data.model.CoverCatalog
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
-import com.example.ui.space.JournalCoverStudioSheet
+import com.example.ui.components.JournalCoverStudioSheet
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers

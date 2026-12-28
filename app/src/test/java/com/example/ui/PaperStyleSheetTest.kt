@@ -18,7 +18,6 @@ import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
-import com.example.ui.pages.PagesOverviewScreen
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -366,8 +365,17 @@ class PaperStyleSheetTest {
     }
 
     @Test
-    fun pagesOverviewScreen_grainSwitchSyncsWithLivePagesAndTemplateAppliesWithScope() {
+    fun pagesHudOverlay_switchingFromGridToFanSpread_syncsGrainAndAppliesTemplateWithScope() {
         val journal = sampleJournal()
+        var hudState by mutableStateOf(
+            SceneHudSnapshot(
+                mode = SceneMode.GRID,
+                focusedJournalId = journal.id,
+                currentPageIndex = 0,
+                openProgress = 1f,
+                gridFanBlend = 1f
+            )
+        )
         var pages by mutableStateOf(
             listOf(
                 samplePage(id = "page-1", index = 0, grainEnabled = true, template = PaperTemplate.PURE_WHITE),
@@ -379,16 +387,23 @@ class PaperStyleSheetTest {
 
         composeRule.setContent {
             InkPaperTheme {
-                PagesOverviewScreen(
+                PagesHudOverlay(
+                    hud = hudState,
                     journal = journal,
                     pages = pages,
                     allJournals = listOf(journal),
                     settings = StudioSettings(),
-                    openProgress = 1f,
                     parsePageContent = { PageContent() },
-                    onBackToSpace = {},
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {
+                        hudState = hudState.copy(
+                            mode = SceneMode.FAN_SPREAD,
+                            gridFanBlend = 0f
+                        )
+                    },
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
                     onOpenJournal = {},
-                    onOpenPage = {},
                     onOpenPageDirect = { _, _ -> },
                     onCreatePageAfter = { _, _ -> },
                     onCreatePageWithPhoto = {},
@@ -412,6 +427,7 @@ class PaperStyleSheetTest {
                     onSetPageTint = { _, _ -> },
                     onExportPageImage = { _, _, _ -> },
                     onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
                     onTogglePalmRejection = {},
                     onToggleRewind = {},
                     onToggleSmartShape = {},
@@ -425,7 +441,7 @@ class PaperStyleSheetTest {
             }
         }
 
-        // Switch from Grid mode to Accordion mode so pages_more_button is shown
+        // Switch from Grid mode to Fan Spread mode so pages_more_button is shown
         composeRule.onNodeWithTag("pages_toggle_spread_button").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("pages_more_button").performClick()

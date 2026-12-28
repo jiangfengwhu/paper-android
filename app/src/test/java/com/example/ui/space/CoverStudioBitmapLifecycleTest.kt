@@ -13,6 +13,7 @@ import androidx.compose.ui.test.performTextReplacement
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
 import com.example.engine3d.CoverBitmapFactory
+import com.example.ui.components.JournalCoverStudioSheet
 import com.example.ui.theme.InkPaperTheme
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.Dispatchers

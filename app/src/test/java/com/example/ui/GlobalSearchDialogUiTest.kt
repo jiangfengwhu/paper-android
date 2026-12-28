@@ -13,7 +13,7 @@ import androidx.compose.ui.test.performTextInput
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageSearchResult
 import com.example.data.model.PaperTemplate
-import com.example.ui.space.GlobalSearchDialog
+import com.example.ui.components.GlobalSearchDialog
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
