@@ -172,6 +172,32 @@ internal fun openExportSaveAsStreamOrNotify(
         }
 }
 
+internal data class MainCanvasCustomPaletteBindings(
+    val onAddColorToCustomPalettePage: (Int, Long) -> Unit,
+    val onReplaceCustomPaletteColor: (Int, Int, Long) -> Unit,
+    val onRemoveCustomPaletteColor: (Int, Int) -> Unit,
+    val onCreateCustomPalettePage: () -> Unit,
+    val onDeleteCustomPalettePage: (Int) -> Unit
+)
+
+internal fun createMainCanvasCustomPaletteBindings(
+    viewModel: InkPaperViewModel
+): MainCanvasCustomPaletteBindings = MainCanvasCustomPaletteBindings(
+    onAddColorToCustomPalettePage = { customPageIdx, argb ->
+        viewModel.addColorToCustomPalettePage(customPageIdx, argb)
+    },
+    onReplaceCustomPaletteColor = { customPageIdx, slotIdx, argb ->
+        viewModel.replaceCustomPaletteColor(customPageIdx, slotIdx, argb)
+    },
+    onRemoveCustomPaletteColor = { customPageIdx, slotIdx ->
+        viewModel.removeCustomPaletteColor(customPageIdx, slotIdx)
+    },
+    onCreateCustomPalettePage = { viewModel.createCustomPalettePage() },
+    onDeleteCustomPalettePage = { customPageIdx ->
+        viewModel.deleteCustomPalettePage(customPageIdx)
+    }
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -272,6 +298,7 @@ private fun InkPaperAppRoot(
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val activePage by viewModel.activePageEntity.collectAsStateWithLifecycle()
     val liveContent by viewModel.livePageContent.collectAsStateWithLifecycle()
+    val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
     val toolState by viewModel.toolState.collectAsStateWithLifecycle()
     val lassoClipboardStrokes by viewModel.lassoClipboardStrokes.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -763,6 +790,9 @@ private fun InkPaperAppRoot(
             if (canvasTier != null) {
                 val currentIdx = currentTargetPages.indexOfFirst { it.id == canvasTier.pageId }.coerceAtLeast(0)
                 val total = currentTargetPages.size.coerceAtLeast(1)
+                val customPaletteBindings = remember(viewModel) {
+                    createMainCanvasCustomPaletteBindings(viewModel)
+                }
                 CanvasScreen(
                     page = activePage,
                     pageIndexLabel = "${currentIdx + 1} / $total",
@@ -771,6 +801,7 @@ private fun InkPaperAppRoot(
                     settings = settings,
                     canUndo = canUndo,
                     canRedo = canRedo,
+                    isPageLoading = isPageLoading,
                     onBackToPages = {
                         // Writeback invalidation: re-bake updated strokes/notes/photos into 3D LOD GPU texture
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
@@ -799,6 +830,11 @@ private fun InkPaperAppRoot(
                     onSetDrawingActive = { viewModel.setDrawingActive(it) },
                     onSetColorMixerVisible = { viewModel.setColorMixerVisible(it) },
                     onSaveFavoriteColor = { viewModel.addFavoriteColor(it) },
+                    onAddColorToCustomPalettePage = customPaletteBindings.onAddColorToCustomPalettePage,
+                    onReplaceCustomPaletteColor = customPaletteBindings.onReplaceCustomPaletteColor,
+                    onRemoveCustomPaletteColor = customPaletteBindings.onRemoveCustomPaletteColor,
+                    onCreateCustomPalettePage = customPaletteBindings.onCreateCustomPalettePage,
+                    onDeleteCustomPalettePage = customPaletteBindings.onDeleteCustomPalettePage,
                     onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
                     onRewindDelta = { viewModel.updateRewindIndicator(it) },
                     onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
