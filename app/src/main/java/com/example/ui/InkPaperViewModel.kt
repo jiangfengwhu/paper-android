@@ -151,9 +151,14 @@ class InkPaperViewModel internal constructor(
     constructor(application: Application) : this(application, autoSeed = true)
 
     private sealed interface PageWriteCommand {
-        data class Save(val pageId: String, val content: PageContent) : PageWriteCommand
+        data class Save(val pageId: String, val content: PageContent, val token: Long) : PageWriteCommand
         data class Flush(val ack: CompletableDeferred<Unit>) : PageWriteCommand
     }
+
+    private data class InFlightPageSave(
+        val token: Long,
+        val content: PageContent
+    )
 
     private data class PageHistorySnapshot(
         val content: PageContent,
@@ -299,6 +304,8 @@ class InkPaperViewModel internal constructor(
     private val pendingSaveLock = Any()
     private val pendingPageSaves = LinkedHashMap<String, PageContent>()
     private val pendingDebounceJobs = LinkedHashMap<String, Job>()
+    private var nextInFlightSaveToken: Long = 0L
+    private val inFlightPageSaves = LinkedHashMap<String, InFlightPageSave>()
 
     internal var pageSaveDebounceMillis: Long = DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS
     internal var pageSaveRetryDelayMillis: Long = DEFAULT_PAGE_SAVE_RETRY_DELAY_MILLIS
@@ -340,6 +347,12 @@ class InkPaperViewModel internal constructor(
     internal var orphanMediaPruner: suspend () -> Int = {
         repository.pruneOrphanedMediaFiles()
     }
+    internal var deletedPagesRestorer: suspend (DeletedPagesSnapshot) -> Unit = { snapshot ->
+        repository.restoreDeletedPages(snapshot)
+    }
+    internal var pageCoverRenderer: suspend (PageEntity) -> File? = { page ->
+        repository.renderPageAsCoverFile(page)
+    }
     internal var enableColdStartRestore: Boolean = autoSeed
     private var coldStartRestoreAttempted: Boolean = false
 
@@ -367,8 +380,10 @@ class InkPaperViewModel internal constructor(
     private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
     val snackbarEvent = _snackbarEvent.asSharedFlow()
 
+    private val deletedPagesSnapshotLock = Any()
     @Volatile
     private var lastDeletedPagesSnapshot: DeletedPagesSnapshot? = null
+    private val restoringDeletedPagesSnapshots = LinkedHashSet<DeletedPagesSnapshot>()
 
     private val _exportEvent = MutableSharedFlow<ExportResultEvent>(extraBufferCapacity = 4)
     val exportEvent = _exportEvent.asSharedFlow()
@@ -502,7 +517,10 @@ class InkPaperViewModel internal constructor(
     override fun onCleared() {
         flushPendingPageSaveOnCleared()
         RollerPatternSelection.clearOnPatternSelectedListener(rollerPatternPersistListener)
-        lastDeletedPagesSnapshot = null
+        synchronized(deletedPagesSnapshotLock) {
+            lastDeletedPagesSnapshot = null
+            restoringDeletedPagesSnapshots.clear()
+        }
         pageLoadJob?.cancel()
         pageLoadJob = null
         lastLocationClearJob?.cancel()
@@ -528,7 +546,15 @@ class InkPaperViewModel internal constructor(
             for (command in pageWriteChannel) {
                 when (command) {
                     is PageWriteCommand.Save -> {
-                        persistPageWithRetry(command.pageId, command.content)
+                        try {
+                            persistPageWithRetry(command.pageId, command.content)
+                        } finally {
+                            synchronized(pendingSaveLock) {
+                                if (inFlightPageSaves[command.pageId]?.token == command.token) {
+                                    inFlightPageSaves.remove(command.pageId)
+                                }
+                            }
+                        }
                     }
                     is PageWriteCommand.Flush -> {
                         command.ack.complete(Unit)
@@ -689,18 +715,38 @@ class InkPaperViewModel internal constructor(
         )
     }
 
+    private fun registerInFlightPageSaveLocked(pageId: String, content: PageContent): PageWriteCommand.Save {
+        val token = ++nextInFlightSaveToken
+        inFlightPageSaves[pageId] = InFlightPageSave(token, content)
+        return PageWriteCommand.Save(pageId, content, token)
+    }
+
+    private fun sendPageWriteCommand(command: PageWriteCommand.Save) {
+        if (!pageWriteChannel.trySend(command).isSuccess) {
+            synchronized(pendingSaveLock) {
+                if (inFlightPageSaves[command.pageId]?.token == command.token) {
+                    inFlightPageSaves.remove(command.pageId)
+                }
+            }
+        }
+    }
+
     private fun enqueuePageSave(pageId: String, content: PageContent) {
-        pageWriteChannel.trySend(PageWriteCommand.Save(pageId, content))
+        val command = synchronized(pendingSaveLock) {
+            registerInFlightPageSaveLocked(pageId, content)
+        }
+        sendPageWriteCommand(command)
     }
 
     private fun scheduleDebouncedPageSave(pageId: String, content: PageContent) {
         val debounceMs = pageSaveDebounceMillis
         if (debounceMs <= 0L) {
-            synchronized(pendingSaveLock) {
+            val command = synchronized(pendingSaveLock) {
                 pendingDebounceJobs.remove(pageId)?.cancel()
                 pendingPageSaves.remove(pageId)
+                registerInFlightPageSaveLocked(pageId, content)
             }
-            enqueuePageSave(pageId, content)
+            sendPageWriteCommand(command)
             return
         }
 
@@ -716,14 +762,15 @@ class InkPaperViewModel internal constructor(
     }
 
     private fun dispatchDebouncedPageSave(pageId: String, expectedJob: Job?) {
-        val contentToSave = synchronized(pendingSaveLock) {
+        val command = synchronized(pendingSaveLock) {
             if (expectedJob != null && pendingDebounceJobs[pageId] !== expectedJob) {
                 return@synchronized null
             }
             pendingDebounceJobs.remove(pageId)
-            pendingPageSaves.remove(pageId)
+            val contentToSave = pendingPageSaves.remove(pageId) ?: return@synchronized null
+            registerInFlightPageSaveLocked(pageId, contentToSave)
         } ?: return
-        enqueuePageSave(pageId, contentToSave)
+        sendPageWriteCommand(command)
     }
 
     private fun drainPendingDebouncedSaves(): List<Pair<String, PageContent>> {
@@ -743,6 +790,7 @@ class InkPaperViewModel internal constructor(
     private fun peekPendingOrLiveContent(pageId: String): PageContent? {
         synchronized(pendingSaveLock) {
             pendingPageSaves[pageId]?.let { return it }
+            inFlightPageSaves[pageId]?.content?.let { return it }
         }
         if (_loadedPageId.value == pageId && _activePageId.value == pageId) {
             return _livePageContent.value
@@ -773,6 +821,9 @@ class InkPaperViewModel internal constructor(
         drainPendingDebouncedSaves().forEach { (pageId, content) ->
             merged[pageId] = content
         }
+        synchronized(pendingSaveLock) {
+            inFlightPageSaves.clear()
+        }
         if (merged.isNotEmpty()) {
             persistDrainedSavesOnFallbackScope(merged.entries.map { it.key to it.value })
         }
@@ -783,14 +834,26 @@ class InkPaperViewModel internal constructor(
      * Cancels active debounce timers and immediately dispatches all pending page saves.
      */
     fun flushPendingPageSave() {
-        val drained = drainPendingDebouncedSaves()
-        if (drained.isEmpty()) return
         if (viewModelScope.isActive) {
-            drained.forEach { (pageId, content) ->
-                enqueuePageSave(pageId, content)
+            val commands = synchronized(pendingSaveLock) {
+                if (pendingPageSaves.isEmpty() && pendingDebounceJobs.isEmpty()) {
+                    emptyList()
+                } else {
+                    pendingDebounceJobs.values.forEach { it.cancel() }
+                    pendingDebounceJobs.clear()
+                    val snapshot = pendingPageSaves.entries.map { (pageId, content) ->
+                        registerInFlightPageSaveLocked(pageId, content)
+                    }
+                    pendingPageSaves.clear()
+                    snapshot
+                }
             }
+            commands.forEach(::sendPageWriteCommand)
         } else {
-            persistDrainedSavesOnFallbackScope(drained)
+            val drained = drainPendingDebouncedSaves()
+            if (drained.isNotEmpty()) {
+                persistDrainedSavesOnFallbackScope(drained)
+            }
         }
     }
 
@@ -810,6 +873,18 @@ class InkPaperViewModel internal constructor(
 
     // region Navigation across the 3 minimalist tiers
 
+    private fun resetTransientCanvasToolState() {
+        _toolState.update {
+            it.copy(
+                selectedLassoStrokeIds = emptySet(),
+                isDrawingActive = false,
+                showColorMixer = false,
+                smartShapeBanner = null,
+                rewindIndicatorDelta = 0
+            )
+        }
+    }
+
     fun openJournalPages(journalId: String) {
         flushPendingPageSave()
         pageLoadJob?.cancel()
@@ -818,6 +893,7 @@ class InkPaperViewModel internal constructor(
         _isPageLoading.value = false
         _activePageId.value = null
         _livePageContent.value = PageContent()
+        resetTransientCanvasToolState()
         _activeJournalId.value = journalId
         _tier.value = AppTier.Pages(journalId)
     }
@@ -833,7 +909,7 @@ class InkPaperViewModel internal constructor(
         _activeJournalId.value = journalId
         _activePageId.value = pageId
         _tier.value = AppTier.Canvas(journalId, pageId)
-        _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
+        resetTransientCanvasToolState()
         lassoClipboardPasteStepOnPage = 0
         _undoStack.value = emptyList()
         _redoStack.value = emptyList()
@@ -875,7 +951,7 @@ class InkPaperViewModel internal constructor(
             _isPageLoading.value = false
             _activePageId.value = null
             _livePageContent.value = PageContent()
-            _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
+            resetTransientCanvasToolState()
             _tier.value = AppTier.Pages(current.journalId)
             clearLastLocationAsync()
         }
@@ -889,6 +965,7 @@ class InkPaperViewModel internal constructor(
         _isPageLoading.value = false
         _activePageId.value = null
         _livePageContent.value = PageContent()
+        resetTransientCanvasToolState()
         _tier.value = AppTier.Space
         clearLastLocationAsync()
     }
@@ -1005,13 +1082,20 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun renderPageAsCover(page: PageEntity, onRendered: (String) -> Unit) {
+    fun renderPageAsCover(page: PageEntity, onRendered: (String?) -> Unit) {
         viewModelScope.launch {
-            val file = repository.renderPageAsCoverFile(page)
+            val file = try {
+                pageCoverRenderer(page)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
             if (file != null) {
                 onRendered(file.absolutePath)
             } else {
                 showSnackbar("画页封面生成失败")
+                onRendered(null)
             }
         }
     }
@@ -1139,6 +1223,7 @@ class InkPaperViewModel internal constructor(
         onCreated: ((PageEntity) -> Unit)? = null
     ) {
         viewModelScope.launch {
+            flushPendingPageSaveAndAwait()
             val created = repository.duplicatePage(page)
             onCreated?.invoke(created)
             showSnackbar("已复制画页")
@@ -1148,6 +1233,7 @@ class InkPaperViewModel internal constructor(
     fun duplicatePages(pages: List<PageEntity>) {
         if (pages.isEmpty()) return
         viewModelScope.launch {
+            flushPendingPageSaveAndAwait()
             repository.duplicatePages(pages)
             showSnackbar("已复制 ${pages.size} 张画页")
         }
@@ -1155,9 +1241,12 @@ class InkPaperViewModel internal constructor(
 
     fun deletePage(page: PageEntity) {
         viewModelScope.launch {
+            flushPendingPageSaveAndAwait()
             val snapshot = repository.deletePagesWithSnapshot(listOf(page))
             if (snapshot.deletedPages.isEmpty()) return@launch
-            lastDeletedPagesSnapshot = snapshot
+            synchronized(deletedPagesSnapshotLock) {
+                lastDeletedPagesSnapshot = snapshot
+            }
             showSnackbar(
                 message = "已删除画页",
                 actionLabel = "撤销",
@@ -1173,9 +1262,12 @@ class InkPaperViewModel internal constructor(
             return
         }
         viewModelScope.launch {
+            flushPendingPageSaveAndAwait()
             val snapshot = repository.deletePagesWithSnapshot(pages)
             if (snapshot.deletedPages.isEmpty()) return@launch
-            lastDeletedPagesSnapshot = snapshot
+            synchronized(deletedPagesSnapshotLock) {
+                lastDeletedPagesSnapshot = snapshot
+            }
             showSnackbar(
                 message = "已删除 ${snapshot.deletedPages.size} 张画页",
                 actionLabel = "撤销",
@@ -1185,8 +1277,14 @@ class InkPaperViewModel internal constructor(
     }
 
     internal fun protectedUndoMediaPaths(): Set<String> {
-        val pendingContents = synchronized(pendingSaveLock) {
-            pendingPageSaves.values.toList()
+        val (pendingContents, inFlightContents) = synchronized(pendingSaveLock) {
+            pendingPageSaves.values.toList() to inFlightPageSaves.values.map { it.content }
+        }
+        val protectedDeletedSnapshots = synchronized(deletedPagesSnapshotLock) {
+            buildList {
+                lastDeletedPagesSnapshot?.let(::add)
+                addAll(restoringDeletedPagesSnapshots)
+            }
         }
         return buildSet {
             fun addPhotoPaths(content: PageContent) {
@@ -1198,23 +1296,40 @@ class InkPaperViewModel internal constructor(
                 }
             }
 
-            lastDeletedPagesSnapshot?.deletedPages?.forEach { page ->
-                addPhotoPaths(repository.parsePageContent(page.contentJson))
+            protectedDeletedSnapshots.forEach { snapshot ->
+                snapshot.deletedPages.forEach { page ->
+                    addPhotoPaths(repository.parsePageContent(page.contentJson))
+                }
             }
             addPhotoPaths(_livePageContent.value)
             pendingContents.forEach(::addPhotoPaths)
+            inFlightContents.forEach(::addPhotoPaths)
             _undoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
             _redoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
         }
     }
 
     private fun restoreLastDeletedPages(snapshot: DeletedPagesSnapshot) {
-        if (lastDeletedPagesSnapshot !== snapshot) return
-        lastDeletedPagesSnapshot = null
+        val shouldRestore = synchronized(deletedPagesSnapshotLock) {
+            if (lastDeletedPagesSnapshot !== snapshot) {
+                false
+            } else {
+                lastDeletedPagesSnapshot = null
+                restoringDeletedPagesSnapshots.add(snapshot)
+                true
+            }
+        }
+        if (!shouldRestore) return
         viewModelScope.launch {
-            repository.restoreDeletedPages(snapshot)
-            val count = snapshot.deletedPages.size
-            showSnackbar(if (count == 1) "已恢复画页" else "已恢复 $count 张画页")
+            try {
+                deletedPagesRestorer(snapshot)
+                val count = snapshot.deletedPages.size
+                showSnackbar(if (count == 1) "已恢复画页" else "已恢复 $count 张画页")
+            } finally {
+                synchronized(deletedPagesSnapshotLock) {
+                    restoringDeletedPagesSnapshots.remove(snapshot)
+                }
+            }
         }
     }
 
@@ -1740,6 +1855,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun clearPageStrokes() {
+        val clearedPageId = _loadedPageId.value ?: return
         val current = _livePageContent.value
         if (current.strokes.isEmpty() && current.photos.isEmpty() && current.notes.isEmpty()) return
         if (commitContentMutation(
@@ -1753,7 +1869,14 @@ class InkPaperViewModel internal constructor(
             showSnackbar(
                 message = "已清空画布",
                 actionLabel = "撤销",
-                onAction = { undo() }
+                onAction = {
+                    if (_activePageId.value == clearedPageId &&
+                        _loadedPageId.value == clearedPageId &&
+                        !_isPageLoading.value
+                    ) {
+                        undo()
+                    }
+                }
             )
         }
     }
@@ -1803,15 +1926,19 @@ class InkPaperViewModel internal constructor(
                         flushPendingPageSaveAndAwait()
                         val page = pageLoader(targetPageId) ?: return@launch
                         val targetContent = repository.parsePageContentAsync(page.contentJson)
-                        val updatedTarget = targetContent.copy(photos = targetContent.photos + item)
-                        enqueuePageSave(targetPageId, updatedTarget)
                         if (_activePageId.value == targetPageId &&
                             _loadedPageId.value == targetPageId &&
                             !_isPageLoading.value
                         ) {
-                            _livePageContent.value = updatedTarget
+                            val current = _livePageContent.value
+                            if (commitContentMutation(current.copy(photos = current.photos + item))) {
+                                showSnackbar("已添加拼贴照片，可双指缩放或拖动")
+                            }
+                        } else {
+                            val updatedTarget = targetContent.copy(photos = targetContent.photos + item)
+                            enqueuePageSave(targetPageId, updatedTarget)
+                            showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                         }
-                        showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                     }
                 } else {
                     showSnackbar("图片导入失败")

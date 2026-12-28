@@ -227,7 +227,7 @@ fun SpaceHudOverlay(
     onUpdateJournalWithTemplate: ((JournalEntity, String, String, String, PaperTemplate) -> Unit)? = null,
     editingJournalPages: List<PageEntity> = emptyList(),
     onRequestJournalPages: (String) -> Unit = {},
-    onRenderPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
+    onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     SpaceHudOverlay(
@@ -312,7 +312,7 @@ fun SpaceHudOverlay(
     onUpdateJournalWithTemplate: ((JournalEntity, String, String, String, PaperTemplate) -> Unit)? = null,
     editingJournalPages: List<PageEntity> = emptyList(),
     onRequestJournalPages: (String) -> Unit = {},
-    onRenderPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
+    onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
