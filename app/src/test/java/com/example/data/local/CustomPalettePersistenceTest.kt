@@ -171,4 +171,89 @@ class CustomPalettePersistenceTest {
         collectJob.cancel()
         settingsJob.cancel()
     }
+
+    @Test
+    fun legacyV1CustomPalettePages_migratesLosslesslyToFixed8SlotPages() = runBlocking {
+        val page0 = listOf(0xFFE63946L, 0xFF457B9DL, 0xFF2A9D8FL)
+        val page1 = listOf(0xFFF4A261L, 0xFFE9C46AL)
+        val rawV1 = listOf(page0, page1).joinToString(";") { colors ->
+            colors.joinToString(",") { it.toString(16) }
+        }
+
+        prefs.writeLegacyV1CustomPalettePagesForTest(rawV1)
+
+        val settings = prefs.settingsFlow.first()
+        assertEquals(2, settings.customPaletteSlotPages.size)
+        assertEquals(8, settings.customPaletteSlotPages[0].size)
+        assertEquals(8, settings.customPaletteSlotPages[1].size)
+        assertEquals(listOf(0xFFE63946L, 0xFF457B9DL, 0xFF2A9D8FL, null, null, null, null, null), settings.customPaletteSlotPages[0])
+        assertEquals(listOf(0xFFF4A261L, 0xFFE9C46AL, null, null, null, null, null, null), settings.customPaletteSlotPages[1])
+        assertEquals(page0, settings.customPalettePages[0])
+        assertEquals(page1, settings.customPalettePages[1])
+    }
+
+    @Test
+    fun assignCustomPaletteSlot_writesExactSlotPreservingEmptySlotsAndSurvivesRestart() = runBlocking {
+        prefs.writeLegacyFavoriteColorsForTest("")
+        val page1Idx = prefs.createCustomPalettePage()
+        assertEquals(1, page1Idx)
+
+        val targetColor = 0xFF3A86FFL
+        val writeResult = prefs.assignCustomPaletteSlot(pageIndex = 1, slotIndex = 4, argb = targetColor)
+        assertEquals(CustomPaletteWriteResult.SavedToSlot(1, 4, targetColor), writeResult)
+
+        // Simulate app restart with a fresh PreferencesRepository instance backed by the same DataStore
+        val restartedPrefs = PreferencesRepository(context)
+        val settings = restartedPrefs.settingsFlow.first()
+        assertEquals(2, settings.customPaletteSlotPages.size)
+        assertEquals(listOf(null, null, null, null, targetColor, null, null, null), settings.customPaletteSlotPages[1])
+        assertEquals(listOf(targetColor), settings.customPalettePages[1])
+
+        // Duplicate color on the same page must return DuplicateInPage without mutating slot 2
+        val dupResult = restartedPrefs.assignCustomPaletteSlot(pageIndex = 1, slotIndex = 2, argb = targetColor)
+        assertEquals(CustomPaletteWriteResult.DuplicateInPage(1, 4, targetColor), dupResult)
+        val afterDup = restartedPrefs.settingsFlow.first()
+        assertEquals(listOf(null, null, null, null, targetColor, null, null, null), afterDup.customPaletteSlotPages[1])
+
+        // Replacing slot 4 with a new color returns ReplacedSlot
+        val replacement = 0xFFFF006EL
+        val replaceResult = restartedPrefs.assignCustomPaletteSlot(pageIndex = 1, slotIndex = 4, argb = replacement)
+        assertEquals(CustomPaletteWriteResult.ReplacedSlot(1, 4, replacement, targetColor), replaceResult)
+        assertEquals(replacement, restartedPrefs.settingsFlow.first().customPaletteSlotPages[1][4])
+    }
+
+    @Test
+    fun reorderAndRemoveCustomPaletteSlot_swapsSlotsAndPreservesNullPositions() = runBlocking {
+        prefs.writeLegacyFavoriteColorsForTest("")
+        val red = 0xFFE63946L
+        val blue = 0xFF457B9DL
+        val green = 0xFF2A9D8FL
+
+        prefs.assignCustomPaletteSlot(0, 0, red)
+        prefs.assignCustomPaletteSlot(0, 3, blue)
+        prefs.assignCustomPaletteSlot(0, 6, green)
+
+        // Swap slot 0 (red) with slot 3 (blue)
+        assertTrue(prefs.reorderCustomPaletteColor(0, 0, 3))
+        var slots = prefs.settingsFlow.first().customPaletteSlotPages[0]
+        assertEquals(blue, slots[0])
+        assertEquals(null, slots[1])
+        assertEquals(red, slots[3])
+        assertEquals(green, slots[6])
+
+        // Move slot 3 (red) into empty slot 1
+        assertTrue(prefs.reorderCustomPaletteColor(0, 3, 1))
+        slots = prefs.settingsFlow.first().customPaletteSlotPages[0]
+        assertEquals(blue, slots[0])
+        assertEquals(red, slots[1])
+        assertEquals(null, slots[3])
+        assertEquals(green, slots[6])
+
+        // Remove slot 0 (blue) -> slot 0 becomes null without shifting slot 1 (red) or slot 6 (green)
+        prefs.removeCustomPaletteColor(0, 0)
+        slots = prefs.settingsFlow.first().customPaletteSlotPages[0]
+        assertEquals(null, slots[0])
+        assertEquals(red, slots[1])
+        assertEquals(green, slots[6])
+    }
 }

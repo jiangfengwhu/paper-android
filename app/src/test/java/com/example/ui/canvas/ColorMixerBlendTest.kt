@@ -21,6 +21,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import com.example.data.local.CustomPaletteWriteResult
+import com.example.data.local.applyCustomPaletteSlotAssignment
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -458,5 +460,96 @@ class ColorMixerBlendTest {
 
         composeRule.onNodeWithTag("mixer_close_button").performClick()
         assertTrue(closed)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h800dp-xxhdpi")
+    fun inlineColorMixer_multiPageSwitcherAssignsExactSlotAndShowsRealDuplicateFeedback() {
+        val initialColor = 0xFF3A86FFL
+        val existingOnPage1 = 0xFFE63946L
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(
+                listOf(existingOnPage1, null, null, null, null, null, null, null),
+                List(8) { null }
+            )
+        )
+        var selectedPage by mutableStateOf(0)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineColorMixerPanel(
+                    initialColorArgb = initialColor,
+                    favoriteColors = listOf(existingOnPage1),
+                    onColorChanged = {},
+                    onSaveFavorite = {},
+                    onClose = {},
+                    customPaletteSlotPages = slotPages,
+                    selectedCustomPageIndex = selectedPage,
+                    onSelectCustomPageIndex = { selectedPage = it },
+                    onSaveFavoriteWithResult = { pageIdx, argb ->
+                        val page = slotPages[pageIdx]
+                        val dupIdx = page.indexOfFirst { it == argb }
+                        if (dupIdx >= 0) {
+                            CustomPaletteWriteResult.DuplicateInPage(pageIdx, dupIdx, argb)
+                        } else {
+                            val emptyIdx = page.indexOfFirst { it == null }.takeIf { it >= 0 } ?: 0
+                            val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, emptyIdx, argb)
+                            slotPages = updated
+                            result
+                        }
+                    },
+                    onAssignColorToSlotWithResult = { pageIdx, slotIdx, argb ->
+                        val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, slotIdx, argb)
+                        slotPages = updated
+                        result
+                    }
+                )
+            }
+        }
+
+        // Verify multi-page switcher is visible on 360dp narrow width and all 8 slots remain unsqueezed
+        composeRule.onNodeWithTag("mixer_palette_page_switcher").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_palette_page_indicator").assertTextContains("1/2")
+        val slot0Bounds = composeRule.onNodeWithTag("mixer_palette_slot_0").getUnclippedBoundsInRoot()
+        val slot7Bounds = composeRule.onNodeWithTag("mixer_palette_slot_7").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Expected 8 slots to remain comfortably sized on 360dp narrow width, got slot0=${slot0Bounds.width}, slot7=${slot7Bounds.width}",
+            slot0Bounds.width >= 20.dp && slot7Bounds.width >= 20.dp
+        )
+
+        // Switch to page 2 and drag center bead directly to empty slot 4
+        composeRule.onNodeWithTag("mixer_palette_next_page_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, selectedPage)
+        composeRule.onNodeWithTag("mixer_palette_page_indicator").assertTextContains("2/2")
+
+        val beadBounds = composeRule.onNodeWithTag("mixer_center_bead").getUnclippedBoundsInRoot()
+        val slot4Bounds = composeRule.onNodeWithTag("mixer_palette_slot_4").getUnclippedBoundsInRoot()
+        val dx = with(composeRule.density) {
+            (slot4Bounds.left + slot4Bounds.width / 2 - (beadBounds.left + beadBounds.width / 2)).toPx()
+        }
+        val dy = with(composeRule.density) {
+            (slot4Bounds.top + slot4Bounds.height / 2 - (beadBounds.top + beadBounds.height / 2)).toPx()
+        }
+        composeRule.onNodeWithTag("mixer_center_bead").performTouchInput {
+            down(center)
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            up()
+        }
+        composeRule.waitForIdle()
+
+        // Verify exact slot 4 on page 2 was written without filling slots 0..3, and green saved badge appears
+        assertEquals(listOf(null, null, null, null, initialColor, null, null, null), slotPages[1])
+        composeRule.onNodeWithTag("mixer_saved_feedback_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_duplicate_feedback_badge").assertDoesNotExist()
+
+        // Clicking save again with the same color on page 2 must NOT show green saved badge; must show duplicate feedback and highlight slot 4
+        composeRule.onNodeWithTag("mixer_save_favorite_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_saved_feedback_badge").assertDoesNotExist()
+        composeRule.onNodeWithTag("mixer_duplicate_feedback_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_palette_slot_duplicate_marker_4", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(listOf(null, null, null, null, initialColor, null, null, null), slotPages[1])
     }
 }

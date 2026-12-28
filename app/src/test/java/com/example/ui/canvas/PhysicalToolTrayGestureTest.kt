@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
@@ -13,10 +14,19 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import com.example.data.local.CustomPaletteWriteResult
+import com.example.data.local.applyCustomPaletteSlotAssignment
+import com.example.data.local.applyCustomPaletteSlotRemove
+import com.example.data.local.applyCustomPaletteSlotSwap
 import com.example.data.model.BrushTool
+import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.InkPaperTheme
@@ -388,5 +398,219 @@ class PhysicalToolTrayGestureTest {
             "Expected Cut Scissors brush to center within visible brush viewport (left=${scissorsBounds.left}, right=${scissorsBounds.right})",
             scissorsBounds.left >= 0.dp && scissorsBounds.right <= colorWellBounds.left + 8.dp
         )
+    }
+
+    @Test
+    fun swatchDragDeleteThreshold_detectsOutsideStripBoundsCleanly() {
+        assertEquals(44.dp, SWATCH_DRAG_DELETE_VERTICAL_THRESHOLD_DP)
+        val stripBounds = Rect(left = 0f, top = 400f, right = 800f, bottom = 460f)
+        val threshold = 88f
+
+        // Inside strip or within threshold -> NOT in delete zone
+        assertFalse(isSwatchDragInDeleteZone(430f, stripBounds, threshold))
+        assertFalse(isSwatchDragInDeleteZone(stripBounds.top - threshold, stripBounds, threshold))
+        assertFalse(isSwatchDragInDeleteZone(stripBounds.bottom + threshold, stripBounds, threshold))
+
+        // Beyond threshold above or below strip -> IN delete zone
+        assertTrue(isSwatchDragInDeleteZone(stripBounds.top - threshold - 1f, stripBounds, threshold))
+        assertTrue(isSwatchDragInDeleteZone(stripBounds.bottom + threshold + 1f, stripBounds, threshold))
+    }
+
+    @Test
+    fun customSwatchLongPressDrag_reordersSwatchesAndDragsOutToDeleteWithoutModalDialog() {
+        val red = 0xFFE63946L
+        val blue = 0xFF457B9DL
+        val green = 0xFF2A9D8FL
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = red,
+                activePaletteIndex = PaletteCatalog.curatedGroups.size,
+                trayExpanded = true
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(listOf(red, blue, green, null, null, null, null, null))
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = slotPages.flatten().filterNotNull(),
+                    customPalettePages = slotPages.map { it.filterNotNull() },
+                    customPaletteSlotPages = slotPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onAssignCustomPaletteSlot = { pageIdx, slotIdx, argb ->
+                        val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, slotIdx, argb)
+                        slotPages = updated
+                        result
+                    },
+                    onReorderCustomPaletteSlot = { pageIdx, fromIdx, toIdx ->
+                        val (updated, changed) = applyCustomPaletteSlotSwap(slotPages, pageIdx, fromIdx, toIdx)
+                        slotPages = updated
+                        changed
+                    },
+                    onRemoveCustomPaletteColor = { pageIdx, slotIdx ->
+                        val (updated, _) = applyCustomPaletteSlotRemove(slotPages, pageIdx, slotIdx)
+                        slotPages = updated
+                    },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // Open color drawer directly onto custom palette page
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_palette_swatch_0_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("custom_palette_swatch_0_2").assertIsDisplayed()
+
+        // 1. Long-press slot 0 (red) and drag horizontally onto slot 2 (green) -> swaps slots 0 & 2
+        val slot0Bounds = composeRule.onNodeWithTag("custom_palette_swatch_0_0").getUnclippedBoundsInRoot()
+        val slot2Bounds = composeRule.onNodeWithTag("custom_palette_swatch_0_2").getUnclippedBoundsInRoot()
+        val dxToSlot2 = with(composeRule.density) {
+            (slot2Bounds.left + slot2Bounds.width / 2 - (slot0Bounds.left + slot0Bounds.width / 2)).toPx()
+        }
+        composeRule.onNodeWithTag("custom_palette_swatch_0_0").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(dxToSlot2 * 0.5f, 0f))
+            moveBy(Offset(dxToSlot2 * 0.5f, 0f))
+            up()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_swatch_action_dialog").assertDoesNotExist()
+        assertEquals(green, slotPages[0][0])
+        assertEquals(blue, slotPages[0][1])
+        assertEquals(red, slotPages[0][2])
+
+        // 2. Long-press slot 1 (blue) and drag vertically above strip delete threshold -> shows delete zone and removes slot 1
+        val dragUpPx = with(composeRule.density) { 88.dp.toPx() }
+        composeRule.onNodeWithTag("custom_palette_swatch_0_1").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(0f, -dragUpPx))
+            up()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_swatch_action_dialog").assertDoesNotExist()
+        assertEquals(green, slotPages[0][0])
+        assertEquals(null, slotPages[0][1])
+        assertEquals(red, slotPages[0][2])
+    }
+
+    @Test
+    fun colorWellDragToCustomSlot_assignsColorAndNormalTapStillTogglesDrawer() {
+        val activeInk = 0xFFFF006EL
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = activeInk,
+                activePaletteIndex = PaletteCatalog.curatedGroups.size,
+                trayExpanded = true
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(listOf(0xFF1D3557L, null, null, null, null, null, null, null))
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = slotPages.flatten().filterNotNull(),
+                    customPalettePages = slotPages.map { it.filterNotNull() },
+                    customPaletteSlotPages = slotPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onAssignCustomPaletteSlot = { pageIdx, slotIdx, argb ->
+                        val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, slotIdx, argb)
+                        slotPages = updated
+                        result
+                    },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // Normal tap opens color drawer
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0_3").assertIsDisplayed()
+
+        // Drag from circular color well directly onto empty slot 3
+        val wellBounds = composeRule.onNodeWithTag("color_mixer_button").getUnclippedBoundsInRoot()
+        val slot3Bounds = composeRule.onNodeWithTag("custom_palette_empty_slot_0_3").getUnclippedBoundsInRoot()
+        val dx = with(composeRule.density) {
+            (slot3Bounds.left + slot3Bounds.width / 2 - (wellBounds.left + wellBounds.width / 2)).toPx()
+        }
+        val dy = with(composeRule.density) {
+            (slot3Bounds.top + slot3Bounds.height / 2 - (wellBounds.top + wellBounds.height / 2)).toPx()
+        }
+        composeRule.onNodeWithTag("color_mixer_button").performTouchInput {
+            down(center)
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            up()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(activeInk, slotPages[0][3])
+        assertEquals(null, slotPages[0][1])
+        composeRule.onNodeWithTag("palette_drawer_saved_feedback").assertIsDisplayed()
+
+        // Normal swipe right on custom palette page still pages HorizontalPager cleanly
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        assertEquals(PaletteCatalog.curatedGroups.size - 1, toolState.activePaletteIndex)
+
+        // Normal tap on color_mixer_button still closes the drawer
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("palette_horizontal_pager").assertDoesNotExist()
     }
 }

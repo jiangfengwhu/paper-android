@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -750,29 +751,34 @@ class CanvasUiPolishTest {
         assertEquals(listOf(activeBrushColor), customPages[0])
         composeRule.onNodeWithTag("custom_palette_swatch_0_0").assertIsDisplayed()
 
-        // Change active brush color and tap empty '+' slot -> appends second color
+        // Change active brush color and tap empty '+' slot 1 -> fills slot 1
         val secondColor = 0xFFFF006EL
         toolState = toolState.copy(activeColorArgb = secondColor)
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("custom_palette_empty_slot_0").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0_1").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         assertEquals(listOf(activeBrushColor, secondColor), customPages[0])
 
-        // Change active color again, long-press slot 0 -> replace with active color
+        // Long-press must NOT open legacy modal AlertDialog; accessibility actions replace/remove cleanly
         val replacementColor = 0xFF8338ECL
         toolState = toolState.copy(activeColorArgb = replacementColor)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("custom_palette_swatch_0_0").performTouchInput { longClick() }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("custom_swatch_action_dialog").assertIsDisplayed()
-        composeRule.onNodeWithTag("custom_swatch_replace_button").performClick()
+        composeRule.onNodeWithTag("custom_swatch_action_dialog").assertDoesNotExist()
+
+        val slot0Actions = composeRule.onNodeWithTag("custom_palette_swatch_0_0")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val replaceAction = slot0Actions.first { it.label == "替换为当前颜色" }
+        composeRule.runOnUiThread { replaceAction.action.invoke() }
         composeRule.waitForIdle()
         assertEquals(listOf(replacementColor, secondColor), customPages[0])
 
-        // Long-press slot 1 -> remove color
-        composeRule.onNodeWithTag("custom_palette_swatch_0_1").performTouchInput { longClick() }
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("custom_swatch_delete_button").performClick()
+        // Accessibility remove action on slot 1 -> removes color without modal dialog
+        val slot1Actions = composeRule.onNodeWithTag("custom_palette_swatch_0_1")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val removeAction = slot1Actions.first { it.label == "移出自定义色卡" }
+        composeRule.runOnUiThread { removeAction.action.invoke() }
         composeRule.waitForIdle()
         assertEquals(listOf(replacementColor), customPages[0])
     }

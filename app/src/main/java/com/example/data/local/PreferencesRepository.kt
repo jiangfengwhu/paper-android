@@ -36,6 +36,34 @@ private fun getStudioDataStore(context: Context): DataStore<Preferences> {
 }
 
 const val CUSTOM_PALETTE_SLOTS_PER_PAGE = 8
+private const val EMPTY_SLOT_TOKEN = "_"
+
+sealed class CustomPaletteWriteResult {
+    data class SavedToSlot(
+        val pageIndex: Int,
+        val slotIndex: Int,
+        val argb: Long
+    ) : CustomPaletteWriteResult()
+
+    data class ReplacedSlot(
+        val pageIndex: Int,
+        val slotIndex: Int,
+        val argb: Long,
+        val previousArgb: Long
+    ) : CustomPaletteWriteResult()
+
+    data class DuplicateInPage(
+        val pageIndex: Int,
+        val existingSlotIndex: Int,
+        val argb: Long
+    ) : CustomPaletteWriteResult()
+
+    data class InvalidSlot(
+        val pageIndex: Int,
+        val slotIndex: Int,
+        val reason: String
+    ) : CustomPaletteWriteResult()
+}
 
 internal val DEFAULT_FAVORITE_COLORS: List<Long> = listOf(
     0xFFC85D3EL,
@@ -48,6 +76,175 @@ internal val DEFAULT_FAVORITE_COLORS: List<Long> = listOf(
 internal fun defaultCustomPalettePages(colors: List<Long>): List<List<Long>> {
     if (colors.isEmpty()) return listOf(emptyList())
     return colors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+}
+
+internal fun emptyCustomPaletteSlotPage(): List<Long?> = List(CUSTOM_PALETTE_SLOTS_PER_PAGE) { null }
+
+internal fun normalizeCustomPaletteSlotPage(slots: List<Long?>): List<Long?> {
+    return List(CUSTOM_PALETTE_SLOTS_PER_PAGE) { idx -> slots.getOrNull(idx) }
+}
+
+internal fun defaultCustomPaletteSlotPages(pages: List<List<Long>>): List<List<Long?>> {
+    val safePages = pages.ifEmpty { listOf(emptyList()) }
+    return safePages.map { page ->
+        List(CUSTOM_PALETTE_SLOTS_PER_PAGE) { idx -> page.getOrNull(idx) }
+    }
+}
+
+internal fun applyCustomPaletteSlotAssignment(
+    pages: List<List<Long?>>,
+    pageIndex: Int,
+    slotIndex: Int,
+    argb: Long
+): Pair<List<List<Long?>>, CustomPaletteWriteResult> {
+    val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+        .map { normalizeCustomPaletteSlotPage(it).toMutableList() }
+        .toMutableList()
+    if (pageIndex !in normalized.indices) {
+        return normalized.map { it.toList() } to CustomPaletteWriteResult.InvalidSlot(
+            pageIndex = pageIndex,
+            slotIndex = slotIndex,
+            reason = "页码越界"
+        )
+    }
+    if (slotIndex !in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE) {
+        return normalized.map { it.toList() } to CustomPaletteWriteResult.InvalidSlot(
+            pageIndex = pageIndex,
+            slotIndex = slotIndex,
+            reason = "槽位越界"
+        )
+    }
+    val targetPage = normalized[pageIndex]
+    val existingSlotIndex = targetPage.indexOfFirst { it == argb }
+    if (existingSlotIndex >= 0) {
+        return normalized.map { it.toList() } to CustomPaletteWriteResult.DuplicateInPage(
+            pageIndex = pageIndex,
+            existingSlotIndex = existingSlotIndex,
+            argb = argb
+        )
+    }
+    val previous = targetPage[slotIndex]
+    targetPage[slotIndex] = argb
+    val result = if (previous == null) {
+        CustomPaletteWriteResult.SavedToSlot(
+            pageIndex = pageIndex,
+            slotIndex = slotIndex,
+            argb = argb
+        )
+    } else {
+        CustomPaletteWriteResult.ReplacedSlot(
+            pageIndex = pageIndex,
+            slotIndex = slotIndex,
+            argb = argb,
+            previousArgb = previous
+        )
+    }
+    return normalized.map { it.toList() } to result
+}
+
+internal fun applyCustomPaletteFavoriteAdd(
+    pages: List<List<Long?>>,
+    pageIndex: Int?,
+    argb: Long
+): Pair<List<List<Long?>>, CustomPaletteWriteResult> {
+    val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+        .map { normalizeCustomPaletteSlotPage(it).toMutableList() }
+        .toMutableList()
+    if (pageIndex != null) {
+        val safePageIdx = pageIndex.coerceIn(0, normalized.lastIndex)
+        val targetPage = normalized[safePageIdx]
+        val existingSlot = targetPage.indexOfFirst { it == argb }
+        if (existingSlot >= 0) {
+            return normalized.map { it.toList() } to CustomPaletteWriteResult.DuplicateInPage(
+                pageIndex = safePageIdx,
+                existingSlotIndex = existingSlot,
+                argb = argb
+            )
+        }
+        val emptySlot = targetPage.indexOfFirst { it == null }
+        if (emptySlot >= 0) {
+            targetPage[emptySlot] = argb
+            return normalized.map { it.toList() } to CustomPaletteWriteResult.SavedToSlot(
+                pageIndex = safePageIdx,
+                slotIndex = emptySlot,
+                argb = argb
+            )
+        }
+        val newPage = MutableList<Long?>(CUSTOM_PALETTE_SLOTS_PER_PAGE) { null }
+        newPage[0] = argb
+        normalized.add(newPage)
+        return normalized.map { it.toList() } to CustomPaletteWriteResult.SavedToSlot(
+            pageIndex = normalized.lastIndex,
+            slotIndex = 0,
+            argb = argb
+        )
+    } else {
+        normalized.forEachIndexed { idx, page ->
+            val existingSlot = page.indexOfFirst { it == argb }
+            if (existingSlot >= 0) {
+                return normalized.map { it.toList() } to CustomPaletteWriteResult.DuplicateInPage(
+                    pageIndex = idx,
+                    existingSlotIndex = existingSlot,
+                    argb = argb
+                )
+            }
+        }
+        val targetPageIdx = normalized.indexOfFirst { page -> page.any { it == null } }
+        if (targetPageIdx >= 0) {
+            val emptySlot = normalized[targetPageIdx].indexOfFirst { it == null }
+            normalized[targetPageIdx][emptySlot] = argb
+            return normalized.map { it.toList() } to CustomPaletteWriteResult.SavedToSlot(
+                pageIndex = targetPageIdx,
+                slotIndex = emptySlot,
+                argb = argb
+            )
+        }
+        val newPage = MutableList<Long?>(CUSTOM_PALETTE_SLOTS_PER_PAGE) { null }
+        newPage[0] = argb
+        normalized.add(newPage)
+        return normalized.map { it.toList() } to CustomPaletteWriteResult.SavedToSlot(
+            pageIndex = normalized.lastIndex,
+            slotIndex = 0,
+            argb = argb
+        )
+    }
+}
+
+internal fun applyCustomPaletteSlotSwap(
+    pages: List<List<Long?>>,
+    pageIndex: Int,
+    fromSlotIndex: Int,
+    toSlotIndex: Int
+): Pair<List<List<Long?>>, Boolean> {
+    val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+        .map { normalizeCustomPaletteSlotPage(it).toMutableList() }
+        .toMutableList()
+    if (pageIndex !in normalized.indices) return normalized.map { it.toList() } to false
+    if (fromSlotIndex !in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE) return normalized.map { it.toList() } to false
+    if (toSlotIndex !in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE) return normalized.map { it.toList() } to false
+    if (fromSlotIndex == toSlotIndex) return normalized.map { it.toList() } to false
+    val targetPage = normalized[pageIndex]
+    val fromColor = targetPage[fromSlotIndex] ?: return normalized.map { it.toList() } to false
+    val toColor = targetPage[toSlotIndex]
+    targetPage[toSlotIndex] = fromColor
+    targetPage[fromSlotIndex] = toColor
+    return normalized.map { it.toList() } to true
+}
+
+internal fun applyCustomPaletteSlotRemove(
+    pages: List<List<Long?>>,
+    pageIndex: Int,
+    slotIndex: Int
+): Pair<List<List<Long?>>, Boolean> {
+    val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+        .map { normalizeCustomPaletteSlotPage(it).toMutableList() }
+        .toMutableList()
+    if (pageIndex !in normalized.indices) return normalized.map { it.toList() } to false
+    if (slotIndex !in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE) return normalized.map { it.toList() } to false
+    val targetPage = normalized[pageIndex]
+    if (targetPage[slotIndex] == null) return normalized.map { it.toList() } to false
+    targetPage[slotIndex] = null
+    return normalized.map { it.toList() } to true
 }
 
 internal val DEFAULT_ACTIVE_COLOR_ARGB: Long = PaletteCatalog.curatedGroups[0].colors[0]
@@ -100,6 +297,7 @@ data class StudioSettings(
     val stylusPreset: StylusPreset = StylusPreset.STANDARD,
     val favoriteColors: List<Long> = DEFAULT_FAVORITE_COLORS,
     val customPalettePages: List<List<Long>> = defaultCustomPalettePages(favoriteColors),
+    val customPaletteSlotPages: List<List<Long?>> = defaultCustomPaletteSlotPages(customPalettePages),
     val webDavUrl: String = "",
     val webDavUser: String = "",
     val webDavPass: String = "",
@@ -126,6 +324,7 @@ class PreferencesRepository(
         val STYLUS_PRESET = stringPreferencesKey("stylus_preset")
         val FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
         val CUSTOM_PALETTE_PAGES = stringPreferencesKey("custom_palette_pages_v1")
+        val CUSTOM_PALETTE_SLOT_PAGES = stringPreferencesKey("custom_palette_pages_v2")
         val WEBDAV_URL = stringPreferencesKey("webdav_url")
         val WEBDAV_USER = stringPreferencesKey("webdav_user")
         val LEGACY_WEBDAV_PASS = stringPreferencesKey("webdav_pass")
@@ -147,46 +346,94 @@ class PreferencesRepository(
         val HINT_TRAY_SWIPE_SEEN = booleanPreferencesKey("hint_tray_swipe_seen")
     }
 
-    private fun decodeCustomPalettePages(raw: String): List<List<Long>> {
+    private fun decodeCustomPaletteSlotPagesV2(raw: String): List<List<Long?>> {
         val pages = raw.split(";").map { pageRaw ->
             if (pageRaw.isBlank()) {
-                emptyList()
+                emptyCustomPaletteSlotPage()
             } else {
-                pageRaw.split(",")
-                    .mapNotNull { it.trim().toLongOrNull(16) }
-                    .take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+                val tokens = pageRaw.split(",")
+                List(CUSTOM_PALETTE_SLOTS_PER_PAGE) { idx ->
+                    val token = tokens.getOrNull(idx)?.trim().orEmpty()
+                    if (token.isEmpty() || token == EMPTY_SLOT_TOKEN) {
+                        null
+                    } else {
+                        token.toLongOrNull(16)
+                    }
+                }
             }
         }
-        return pages.ifEmpty { listOf(emptyList()) }
+        return pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
     }
 
-    private fun encodeCustomPalettePages(pages: List<List<Long>>): String {
-        val normalized = pages.ifEmpty { listOf(emptyList()) }
+    private fun decodeLegacyCustomPalettePagesV1(raw: String): List<List<Long?>> {
+        val pages = raw.split(";").map { pageRaw ->
+            if (pageRaw.isBlank()) {
+                emptyCustomPaletteSlotPage()
+            } else {
+                val colors = pageRaw.split(",")
+                    .mapNotNull { it.trim().toLongOrNull(16) }
+                    .take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+                List(CUSTOM_PALETTE_SLOTS_PER_PAGE) { idx -> colors.getOrNull(idx) }
+            }
+        }
+        return pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+    }
+
+    private fun encodeCustomPaletteSlotPagesV2(pages: List<List<Long?>>): String {
+        val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
         return normalized.joinToString(";") { page ->
-            page.take(CUSTOM_PALETTE_SLOTS_PER_PAGE).joinToString(",") { it.toString(16) }
+            normalizeCustomPaletteSlotPage(page).joinToString(",") { slot ->
+                slot?.toString(16) ?: EMPTY_SLOT_TOKEN
+            }
         }
     }
 
-    private fun resolveCustomPalettePages(prefs: Preferences): List<List<Long>> {
+    private fun encodeCustomPalettePagesV1(pages: List<List<Long?>>): String {
+        val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+        return normalized.joinToString(";") { page ->
+            page.filterNotNull()
+                .take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+                .joinToString(",") { it.toString(16) }
+        }
+    }
+
+    private fun resolveCustomPaletteSlotPages(prefs: Preferences): List<List<Long?>> {
+        val slotPagesRaw = prefs[Keys.CUSTOM_PALETTE_SLOT_PAGES]
+        if (slotPagesRaw != null) {
+            return decodeCustomPaletteSlotPagesV2(slotPagesRaw)
+        }
         val multiPageRaw = prefs[Keys.CUSTOM_PALETTE_PAGES]
         if (multiPageRaw != null) {
-            return decodeCustomPalettePages(multiPageRaw)
+            return decodeLegacyCustomPalettePagesV1(multiPageRaw)
         }
         val legacyRaw = prefs[Keys.FAVORITE_COLORS]
         if (legacyRaw != null) {
             val legacyColors = legacyRaw
                 .split(",")
                 .mapNotNull { it.trim().toLongOrNull(16) }
-            return if (legacyColors.isEmpty()) listOf(emptyList()) else legacyColors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+            return if (legacyColors.isEmpty()) {
+                listOf(emptyCustomPaletteSlotPage())
+            } else {
+                defaultCustomPaletteSlotPages(legacyColors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE))
+            }
         }
-        return defaultCustomPalettePages(DEFAULT_FAVORITE_COLORS)
+        return defaultCustomPaletteSlotPages(defaultCustomPalettePages(DEFAULT_FAVORITE_COLORS))
     }
 
-    private fun writeCustomPalettePages(prefs: androidx.datastore.preferences.core.MutablePreferences, pages: List<List<Long>>) {
-        val normalized = pages.ifEmpty { listOf(emptyList()) }
-        prefs[Keys.CUSTOM_PALETTE_PAGES] = encodeCustomPalettePages(normalized)
-        prefs[Keys.FAVORITE_COLORS] = normalized.flatten().joinToString(",") { it.toString(16) }
+    private fun writeCustomPaletteSlotPages(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        pages: List<List<Long?>>
+    ) {
+        val normalized = pages.ifEmpty { listOf(emptyCustomPaletteSlotPage()) }
+            .map { normalizeCustomPaletteSlotPage(it) }
+        prefs[Keys.CUSTOM_PALETTE_SLOT_PAGES] = encodeCustomPaletteSlotPagesV2(normalized)
+        prefs[Keys.CUSTOM_PALETTE_PAGES] = encodeCustomPalettePagesV1(normalized)
+        prefs[Keys.FAVORITE_COLORS] = normalized.flatten().filterNotNull().joinToString(",") { it.toString(16) }
     }
+
+    val customPaletteSlotPagesFlow: Flow<List<List<Long?>>> = dataStore.data
+        .map { prefs -> resolveCustomPaletteSlotPages(prefs) }
+        .distinctUntilChanged()
 
     val settingsFlow: Flow<StudioSettings> = combine(
         dataStore.data,
@@ -197,7 +444,8 @@ class PreferencesRepository(
             migrateLegacyWebDavPassword(legacyPass)
         }
 
-        val customPages = resolveCustomPalettePages(prefs)
+        val customSlotPages = resolveCustomPaletteSlotPages(prefs)
+        val customPages = customSlotPages.map { it.filterNotNull() }
         val favs = customPages.flatten()
 
         val preset = prefs[Keys.STYLUS_PRESET]?.let { name ->
@@ -213,6 +461,7 @@ class PreferencesRepository(
             stylusPreset = preset,
             favoriteColors = favs,
             customPalettePages = customPages,
+            customPaletteSlotPages = customSlotPages,
             webDavUrl = prefs[Keys.WEBDAV_URL] ?: "",
             webDavUser = prefs[Keys.WEBDAV_USER] ?: "",
             webDavPass = credentialStore.readPassword(),
@@ -276,70 +525,114 @@ class PreferencesRepository(
         dataStore.edit { it[Keys.STYLUS_PRESET] = preset.name }
     }
 
-    suspend fun addFavoriteColor(argb: Long) {
+    suspend fun addFavoriteColor(argb: Long): CustomPaletteWriteResult {
+        var result: CustomPaletteWriteResult = CustomPaletteWriteResult.InvalidSlot(0, 0, "未写入")
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
-            if (pages.any { argb in it }) {
-                writeCustomPalettePages(prefs, pages)
-                return@edit
-            }
-            val targetPageIdx = pages.indexOfFirst { it.size < CUSTOM_PALETTE_SLOTS_PER_PAGE }
-            if (targetPageIdx >= 0) {
-                pages[targetPageIdx].add(argb)
-            } else {
-                pages.add(mutableListOf(argb))
-            }
-            writeCustomPalettePages(prefs, pages)
+            val pages = resolveCustomPaletteSlotPages(prefs)
+            val (updated, writeResult) = applyCustomPaletteFavoriteAdd(
+                pages = pages,
+                pageIndex = null,
+                argb = argb
+            )
+            result = writeResult
+            writeCustomPaletteSlotPages(prefs, updated)
         }
+        return result
     }
 
-    suspend fun addColorToCustomPalettePage(pageIndex: Int, argb: Long) {
+    suspend fun addColorToCustomPalettePage(pageIndex: Int, argb: Long): CustomPaletteWriteResult {
+        var result: CustomPaletteWriteResult = CustomPaletteWriteResult.InvalidSlot(pageIndex, 0, "未写入")
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
-            val safePageIdx = pageIndex.coerceIn(0, pages.lastIndex)
-            val targetPage = pages[safePageIdx]
-            if (argb in targetPage) {
-                writeCustomPalettePages(prefs, pages)
-                return@edit
-            }
-            if (targetPage.size < CUSTOM_PALETTE_SLOTS_PER_PAGE) {
-                targetPage.add(argb)
-            } else {
-                pages.add(mutableListOf(argb))
-            }
-            writeCustomPalettePages(prefs, pages)
+            val pages = resolveCustomPaletteSlotPages(prefs)
+            val (updated, writeResult) = applyCustomPaletteFavoriteAdd(
+                pages = pages,
+                pageIndex = pageIndex,
+                argb = argb
+            )
+            result = writeResult
+            writeCustomPaletteSlotPages(prefs, updated)
         }
+        return result
     }
 
-    suspend fun replaceCustomPaletteColor(pageIndex: Int, slotIndex: Int, argb: Long) {
+    suspend fun assignCustomPaletteSlot(
+        pageIndex: Int,
+        slotIndex: Int,
+        argb: Long
+    ): CustomPaletteWriteResult {
+        var result: CustomPaletteWriteResult = CustomPaletteWriteResult.InvalidSlot(pageIndex, slotIndex, "未写入")
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
-            if (pageIndex !in pages.indices) return@edit
-            val targetPage = pages[pageIndex]
-            if (slotIndex !in targetPage.indices) return@edit
-            targetPage[slotIndex] = argb
-            writeCustomPalettePages(prefs, pages)
+            val pages = resolveCustomPaletteSlotPages(prefs)
+            val (updated, writeResult) = applyCustomPaletteSlotAssignment(
+                pages = pages,
+                pageIndex = pageIndex,
+                slotIndex = slotIndex,
+                argb = argb
+            )
+            result = writeResult
+            if (writeResult is CustomPaletteWriteResult.SavedToSlot ||
+                writeResult is CustomPaletteWriteResult.ReplacedSlot
+            ) {
+                writeCustomPaletteSlotPages(prefs, updated)
+            }
         }
+        return result
     }
 
-    suspend fun removeCustomPaletteColor(pageIndex: Int, slotIndex: Int) {
+    suspend fun replaceCustomPaletteColor(
+        pageIndex: Int,
+        slotIndex: Int,
+        argb: Long
+    ): CustomPaletteWriteResult {
+        return assignCustomPaletteSlot(pageIndex, slotIndex, argb)
+    }
+
+    suspend fun reorderCustomPaletteColor(
+        pageIndex: Int,
+        fromSlotIndex: Int,
+        toSlotIndex: Int
+    ): Boolean {
+        var moved = false
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
-            if (pageIndex !in pages.indices) return@edit
-            val targetPage = pages[pageIndex]
-            if (slotIndex !in targetPage.indices) return@edit
-            targetPage.removeAt(slotIndex)
-            writeCustomPalettePages(prefs, pages)
+            val pages = resolveCustomPaletteSlotPages(prefs)
+            val (updated, didSwap) = applyCustomPaletteSlotSwap(
+                pages = pages,
+                pageIndex = pageIndex,
+                fromSlotIndex = fromSlotIndex,
+                toSlotIndex = toSlotIndex
+            )
+            moved = didSwap
+            if (didSwap) {
+                writeCustomPaletteSlotPages(prefs, updated)
+            }
         }
+        return moved
+    }
+
+    suspend fun removeCustomPaletteColor(pageIndex: Int, slotIndex: Int): Boolean {
+        var removed = false
+        dataStore.edit { prefs ->
+            val pages = resolveCustomPaletteSlotPages(prefs)
+            val (updated, didRemove) = applyCustomPaletteSlotRemove(
+                pages = pages,
+                pageIndex = pageIndex,
+                slotIndex = slotIndex
+            )
+            removed = didRemove
+            if (didRemove) {
+                writeCustomPaletteSlotPages(prefs, updated)
+            }
+        }
+        return removed
     }
 
     suspend fun createCustomPalettePage(): Int {
         var newIndex = 0
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
-            pages.add(mutableListOf())
+            val pages = resolveCustomPaletteSlotPages(prefs).toMutableList()
+            pages.add(emptyCustomPaletteSlotPage())
             newIndex = pages.lastIndex
-            writeCustomPalettePages(prefs, pages)
+            writeCustomPaletteSlotPages(prefs, pages)
         }
         return newIndex
     }
@@ -347,38 +640,47 @@ class PreferencesRepository(
     suspend fun deleteCustomPalettePage(pageIndex: Int): Int {
         var remainingCount = 1
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { it.toMutableList() }.toMutableList()
+            val pages = resolveCustomPaletteSlotPages(prefs).toMutableList()
             if (pageIndex in pages.indices) {
                 if (pages.size > 1) {
                     pages.removeAt(pageIndex)
                 } else {
-                    pages[0].clear()
+                    pages[0] = emptyCustomPaletteSlotPage()
                 }
             }
             remainingCount = pages.size.coerceAtLeast(1)
-            writeCustomPalettePages(prefs, pages)
+            writeCustomPaletteSlotPages(prefs, pages)
         }
         return remainingCount
     }
 
     suspend fun removeFavoriteColor(argb: Long) {
         dataStore.edit { prefs ->
-            val pages = resolveCustomPalettePages(prefs).map { page ->
-                page.filterNot { it == argb }
+            val pages = resolveCustomPaletteSlotPages(prefs).map { page ->
+                page.map { slot -> if (slot == argb) null else slot }
             }
-            writeCustomPalettePages(prefs, pages)
+            writeCustomPaletteSlotPages(prefs, pages)
         }
     }
 
     internal suspend fun writeLegacyFavoriteColorsForTest(raw: String) {
         dataStore.edit { prefs ->
+            prefs.remove(Keys.CUSTOM_PALETTE_SLOT_PAGES)
             prefs.remove(Keys.CUSTOM_PALETTE_PAGES)
             prefs[Keys.FAVORITE_COLORS] = raw
         }
     }
 
+    internal suspend fun writeLegacyV1CustomPalettePagesForTest(raw: String) {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.CUSTOM_PALETTE_SLOT_PAGES)
+            prefs[Keys.CUSTOM_PALETTE_PAGES] = raw
+        }
+    }
+
     internal suspend fun clearFavoriteColorsForTest() {
         dataStore.edit { prefs ->
+            prefs.remove(Keys.CUSTOM_PALETTE_SLOT_PAGES)
             prefs.remove(Keys.CUSTOM_PALETTE_PAGES)
             prefs.remove(Keys.FAVORITE_COLORS)
         }
@@ -526,7 +828,7 @@ class PreferencesRepository(
             BrushTool.entries.firstOrNull { it.name == raw }
         } ?: BrushTool.FOUNTAIN_PEN
         val colorArgb = sanitizePersistedColorArgb(prefs[Keys.ACTIVE_COLOR_ARGB])
-        val customPageCount = maxOf(1, resolveCustomPalettePages(prefs).size)
+        val customPageCount = maxOf(1, resolveCustomPaletteSlotPages(prefs).size)
         val maxPaletteIndex = PaletteCatalog.curatedGroups.size + customPageCount - 1
         val paletteIndex = (prefs[Keys.ACTIVE_PALETTE_INDEX] ?: 0).coerceIn(0, maxPaletteIndex)
         val eraserSoftness = prefs[Keys.ERASER_SOFTNESS]?.let { raw ->
@@ -555,7 +857,7 @@ class PreferencesRepository(
 
     suspend fun setActivePaletteIndex(index: Int) {
         dataStore.edit { prefs ->
-            val customPageCount = maxOf(1, resolveCustomPalettePages(prefs).size)
+            val customPageCount = maxOf(1, resolveCustomPaletteSlotPages(prefs).size)
             val maxPaletteIndex = PaletteCatalog.curatedGroups.size + customPageCount - 1
             prefs[Keys.ACTIVE_PALETTE_INDEX] = index.coerceIn(0, maxPaletteIndex)
         }
