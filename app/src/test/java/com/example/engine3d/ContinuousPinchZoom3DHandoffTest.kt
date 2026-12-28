@@ -1,0 +1,476 @@
+package com.example.engine3d
+
+import android.content.Context
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import androidx.test.core.app.ApplicationProvider
+import com.example.MainCanvasLivePinchExitCoordinator
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.ui.canvas.CanvasZoomMath
+import com.example.ui.canvas.DrawingSurfaceView
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ContinuousPinchZoom3DHandoffTest {
+
+    private fun sampleJournals(count: Int = 3): List<JournalEntity> =
+        (0 until count).map { idx ->
+            JournalEntity(
+                id = "j-$idx",
+                title = "Journal $idx",
+                coverType = "BUILTIN",
+                coverValue = "emerald",
+                defaultTemplate = "BLANK",
+                sortOrder = idx,
+                createdAt = 1_000L + idx,
+                updatedAt = 2_000L + idx
+            )
+        }
+
+    private fun samplePages(journalId: String, count: Int = 4): List<PageEntity> =
+        (0 until count).map { idx ->
+            PageEntity(
+                id = "$journalId-p-$idx",
+                journalId = journalId,
+                pageIndex = idx,
+                title = "Page ${idx + 1}",
+                paperTemplate = "BLANK",
+                updatedAt = 3_000L + idx
+            )
+        }
+
+    private fun settlePhysics(controller: Unified3DSceneController, maxSteps: Int = 240) {
+        repeat(maxSteps) {
+            controller.stepPhysics(1f / 60f)
+        }
+        controller.updateRaycastObbTables()
+    }
+
+    private fun createController(
+        onOpened: (String) -> Unit = {},
+        onReturned: () -> Unit = {},
+        onCanvasAligned: (String, String) -> Unit = { _, _ -> }
+    ): Unified3DSceneController {
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = onOpened,
+            onReturnedToShelf = onReturned,
+            onCanvasAligned = onCanvasAligned,
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 1)
+        )
+        settlePhysics(controller, 60)
+        return controller
+    }
+
+    private fun createSurfaceView(): DrawingSurfaceView {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        return DrawingSurfaceView(ctx).apply {
+            layout(0, 0, 1080, 1920)
+        }
+    }
+
+    private fun obtainTwoFingerEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        toolType0: Int = MotionEvent.TOOL_TYPE_FINGER,
+        toolType1: Int = MotionEvent.TOOL_TYPE_FINGER
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = toolType0
+            },
+            MotionEvent.PointerProperties().apply {
+                id = 1
+                toolType = toolType1
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                x = x0
+                y = y0
+                pressure = 1f
+                size = 1f
+            },
+            MotionEvent.PointerCoords().apply {
+                x = x1
+                y = y1
+                pressure = 1f
+                size = 1f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime, eventTime, action, 2, props, coords,
+            0, 0, 1f, 1f, 0, 0, 0, 0
+        )
+    }
+
+    private fun obtainSingleFingerEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+        toolType: Int = MotionEvent.TOOL_TYPE_FINGER
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                this.toolType = toolType
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 1f
+                size = 1f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime, eventTime, action, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, 0, 0
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. 3D Continuous 4-Level Pinch Axis
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `fan spread continuous inward pinch traverses grid straight to shelf in one gesture`() {
+        var returnedCount = 0
+        val controller = createController(onReturned = { returnedCount++ })
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.value, 0.01f)
+        assertEquals(1f, controller.bookOpenSpring.value, 0.01f)
+
+        controller.onPinchBegin(540f, 960f)
+
+        // Stage 1: moderate inward pinch drives gridFanSpring toward 1f while bookOpenSpring stays 1f
+        controller.onPinchScale(0.60f) // delta = -0.40 -> gridFan ~= 0.66
+        assertTrue("Stage 1 must advance gridFanSpring > 0.38f", controller.gridFanSpring.value > 0.38f)
+        assertTrue("Stage 1 must not yet finish gridFanSpring", controller.gridFanSpring.value < 1f)
+        assertEquals("Stage 1 must keep bookOpenSpring at 1f", 1f, controller.bookOpenSpring.value, 1e-4f)
+
+        // Stage 2: continuing inward pinch past gridFanSpring == 1f seamlessly closes bookOpenSpring toward 0f
+        controller.onPinchScale(0.30f) // accum = 0.18 -> delta = -0.82
+        assertEquals("Stage 2 must clamp gridFanSpring at 1f", 1f, controller.gridFanSpring.value, 1e-4f)
+        assertTrue(
+            "Stage 2 must drive bookOpenSpring below 0.66f threshold (got ${controller.bookOpenSpring.value})",
+            controller.bookOpenSpring.value < 0.66f
+        )
+
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals("Releasing after deep FAN_SPREAD pinch-in must land in SHELF", SceneMode.SHELF, controller.mode)
+        assertEquals(0f, controller.bookOpenSpring.value, 0.01f)
+        assertEquals(1, returnedCount)
+    }
+
+    @Test
+    fun `grid outward pinch transitions first to fan spread then continues into canvas handoff`() {
+        var alignedPageId: String? = null
+        val controller = createController(onCanvasAligned = { _, pageId -> alignedPageId = pageId })
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals(1f, controller.gridFanSpring.value, 0.01f)
+
+        // Part A: Moderate outward pinch from GRID settles cleanly into FAN_SPREAD (does NOT skip to Canvas)
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(1.45f) // delta = +0.45 -> gridFan = 1 - 0.7425 = 0.2575 (< 0.62f)
+        assertTrue("Moderate GRID pinch-out must bring gridFanSpring below 0.62f", controller.gridFanSpring.value < 0.62f)
+        assertEquals("Moderate GRID pinch-out must keep canvasZoomSpring at 0f", 0f, controller.canvasZoomSpring.value, 1e-4f)
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals("Moderate GRID pinch-out must settle in FAN_SPREAD", SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.value, 0.01f)
+        assertEquals(null, alignedPageId)
+
+        // Part B: Return to GRID, then perform deep continuous outward pinch -> passes FAN_SPREAD into CANVAS_HANDOFF
+        controller.toggleGridAndFanMode()
+        settlePhysics(controller)
+        assertEquals(SceneMode.GRID, controller.mode)
+
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(1.30f) // Stage 1: gridFanSpring drops, canvasZoomSpring stays 0f
+        assertTrue(controller.gridFanSpring.value in 0.1f..0.9f)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+
+        controller.onPinchScale(1.75f) // accum = 2.275 -> delta = +1.275 -> Stage 2 drives canvasZoomSpring > 0.34f
+        assertEquals(0f, controller.gridFanSpring.value, 1e-4f)
+        assertTrue("Deep GRID pinch-out must advance canvasZoomSpring > 0.34f", controller.canvasZoomSpring.value > 0.34f)
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertTrue("Canvas alignment callback must fire after deep GRID pinch-out", alignedPageId != null)
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Real-Time 2D -> 3D Canvas Pinch Exit Protocol & Zero Replay
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `live canvas pinch below 1x wakes 3D scene tracks progress and commits without snapTo 1f replay`() {
+        val controller = createController()
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.syncToCanvasSession("j-0", "j-0-p-1")
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertEquals(1f, controller.canvasZoomSpring.value, 1e-4f)
+
+        var invalidatedPageId: String? = null
+        var resumeCount = 0
+        var pauseCount = 0
+        var skipExitFade = false
+        var backToPagesCount = 0
+
+        val coordinator = MainCanvasLivePinchExitCoordinator(
+            invalidatePageTexture = { invalidatedPageId = it },
+            resume3DRendering = { resumeCount++ },
+            pause3DRendering = { pauseCount++ },
+            sceneController = controller,
+            onSkipExitFadeChanged = { skipExitFade = it },
+            onBackToPages = { backToPagesCount++ }
+        )
+
+        val surface = createSurfaceView()
+        surface.onPinchExitStart = { coordinator.onStart("j-0", "j-0-p-1") }
+        surface.onPinchExitUpdate = { sc, _, _ -> coordinator.onUpdate(sc) }
+        surface.onPinchExitEnd = { committed, _, vel -> coordinator.onEnd(committed, vel) }
+
+        val t0 = SystemClock.uptimeMillis()
+        // Finger 0 down, Finger 1 down (span = 600px)
+        surface.onTouchEvent(obtainSingleFingerEvent(t0, t0, MotionEvent.ACTION_DOWN, 240f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t0, t0 + 16,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                240f, 960f, 840f, 960f
+            )
+        )
+
+        // Pinch inward to span = 480px (scale = 0.80f < 1.0f) -> wakes 3D immediately
+        surface.onTouchEvent(obtainTwoFingerEvent(t0, t0 + 32, MotionEvent.ACTION_MOVE, 300f, 960f, 780f, 960f))
+        assertEquals("j-0-p-1", invalidatedPageId)
+        assertEquals("3D rendering must wake immediately when pinching below 1.0x", 1, resumeCount)
+        assertEquals(0, pauseCount)
+        assertTrue("Controller must be in live pinch-exit mode", controller.isLiveCanvasPinchExiting)
+        val expectedMidZoom = CanvasZoomMath.mapPinchScaleToCanvasZoomProgress(0.80f)
+        assertEquals(expectedMidZoom, controller.canvasZoomSpring.value, 0.03f)
+
+        // Continue pinching inward past PINCH_EXIT_THRESHOLD (0.72f) to span = 390px (scale = 0.65f)
+        surface.onTouchEvent(obtainTwoFingerEvent(t0, t0 + 48, MotionEvent.ACTION_MOVE, 345f, 960f, 735f, 960f))
+        val liveZoomBeforeRelease = controller.canvasZoomSpring.value
+        assertTrue(
+            "canvasZoomSpring must track live pinch below 0.40f before release (got $liveZoomBeforeRelease)",
+            liveZoomBeforeRelease < 0.40f
+        )
+
+        // Release fingers -> commits immediately with skipExitFade=true and NO snapTo(1f) replay
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t0, t0 + 64,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                345f, 960f, 735f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainSingleFingerEvent(t0, t0 + 80, MotionEvent.ACTION_UP, 345f, 960f))
+
+        assertTrue("Committed pinch-exit must skip 110ms fade-out", skipExitFade)
+        assertEquals(1, backToPagesCount)
+        assertFalse(controller.isLiveCanvasPinchExiting)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(
+            "Committed pinch-exit must NOT replay from 1.0f — must keep live value",
+            liveZoomBeforeRelease,
+            controller.canvasZoomSpring.value,
+            0.01f
+        )
+        assertEquals(0f, controller.canvasZoomSpring.target, 1e-4f)
+        assertTrue(
+            "shouldSkipOpenJournalForPages must be true so MainActivity won't interrupt spring",
+            controller.shouldSkipOpenJournalForPages("j-0")
+        )
+        assertEquals(0, pauseCount)
+
+        // Physics settles smoothly from liveZoomBeforeRelease -> 0f
+        settlePhysics(controller)
+        assertEquals(0f, controller.canvasZoomSpring.value, 0.01f)
+    }
+
+    @Test
+    fun `live canvas pinch reversal back above 1x and sub-threshold release re-pause 3D rendering`() {
+        val controller = createController()
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.syncToCanvasSession("j-0", "j-0-p-0")
+
+        var resumeCount = 0
+        var pauseCount = 0
+        var backToPagesCount = 0
+        val coordinator = MainCanvasLivePinchExitCoordinator(
+            invalidatePageTexture = {},
+            resume3DRendering = { resumeCount++ },
+            pause3DRendering = { pauseCount++ },
+            sceneController = controller,
+            onSkipExitFadeChanged = {},
+            onBackToPages = { backToPagesCount++ }
+        )
+
+        val surface = createSurfaceView()
+        surface.onPinchExitStart = { coordinator.onStart("j-0", "j-0-p-0") }
+        surface.onPinchExitUpdate = { sc, _, _ -> coordinator.onUpdate(sc) }
+        surface.onPinchExitEnd = { committed, _, vel -> coordinator.onEnd(committed, vel) }
+
+        // Case 1: Pinch below 1.0x then reverse back above 1.0x without lifting -> re-pauses 3D immediately
+        val t0 = SystemClock.uptimeMillis()
+        surface.onTouchEvent(obtainSingleFingerEvent(t0, t0, MotionEvent.ACTION_DOWN, 240f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t0, t0 + 16,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                240f, 960f, 840f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainTwoFingerEvent(t0, t0 + 32, MotionEvent.ACTION_MOVE, 290f, 960f, 790f, 960f))
+        assertEquals(1, resumeCount)
+        assertEquals(0, pauseCount)
+
+        // Reverse outward back above 1.0x (span = 660px -> scale = 1.10x)
+        surface.onTouchEvent(obtainTwoFingerEvent(t0, t0 + 48, MotionEvent.ACTION_MOVE, 210f, 960f, 870f, 960f))
+        assertEquals("Reversing back >= 1.0x must immediately re-pause 3D rendering", 1, pauseCount)
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertEquals(1f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals(0, backToPagesCount)
+
+        // Release fingers (clean up gesture)
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t0, t0 + 64,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                210f, 960f, 870f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainSingleFingerEvent(t0, t0 + 80, MotionEvent.ACTION_UP, 210f, 960f))
+        surface.resetViewport()
+
+        // Case 2: Pinch below 1.0x (0.85f, above 0.72f exit threshold) and release -> rebounds to 1.0x and re-pauses 3D
+        val t1 = t0 + 500
+        surface.onTouchEvent(obtainSingleFingerEvent(t1, t1, MotionEvent.ACTION_DOWN, 240f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t1, t1 + 16,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                240f, 960f, 840f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainTwoFingerEvent(t1, t1 + 32, MotionEvent.ACTION_MOVE, 285f, 960f, 795f, 960f))
+        assertEquals(2, resumeCount)
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t1, t1 + 48,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                285f, 960f, 795f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainSingleFingerEvent(t1, t1 + 64, MotionEvent.ACTION_UP, 285f, 960f))
+
+        // Advance Robolectric looper past 240ms springBackAnimator duration
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(350, TimeUnit.MILLISECONDS)
+        assertEquals("Sub-threshold release must re-pause 3D after spring-back", 2, pauseCount)
+        assertEquals(0, backToPagesCount)
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertEquals(1f, controller.canvasZoomSpring.value, 1e-4f)
+    }
+
+    @Test
+    fun `zoomed-in canvas pinch inward hits 1x magnetic floor and never wakes 3D live exit`() {
+        var liveStartCount = 0
+        var liveEndCount = 0
+        val surface = createSurfaceView()
+        surface.onPinchExitStart = { liveStartCount++ }
+        surface.onPinchExitEnd = { _, _, _ -> liveEndCount++ }
+
+        // First gesture: zoom in to ~1.8x
+        val t0 = SystemClock.uptimeMillis()
+        surface.onTouchEvent(obtainSingleFingerEvent(t0, t0, MotionEvent.ACTION_DOWN, 390f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t0, t0 + 16,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                390f, 960f, 690f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainTwoFingerEvent(t0, t0 + 32, MotionEvent.ACTION_MOVE, 270f, 960f, 810f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t0, t0 + 48,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                270f, 960f, 810f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainSingleFingerEvent(t0, t0 + 64, MotionEvent.ACTION_UP, 270f, 960f))
+
+        // Second gesture starting > 1.02x: aggressive pinch inward must stop at 1.0x magnetic floor
+        val t1 = t0 + 300
+        surface.onTouchEvent(obtainSingleFingerEvent(t1, t1, MotionEvent.ACTION_DOWN, 140f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t1, t1 + 16,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                140f, 960f, 940f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainTwoFingerEvent(t1, t1 + 32, MotionEvent.ACTION_MOVE, 460f, 960f, 620f, 960f))
+        surface.onTouchEvent(
+            obtainTwoFingerEvent(
+                t1, t1 + 48,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                460f, 960f, 620f, 960f
+            )
+        )
+        surface.onTouchEvent(obtainSingleFingerEvent(t1, t1 + 64, MotionEvent.ACTION_UP, 460f, 960f))
+
+        assertEquals("Zoomed-in pinch inward must never start live 3D exit", 0, liveStartCount)
+        assertEquals("Zoomed-in pinch inward must never trigger live 3D exit end", 0, liveEndCount)
+    }
+
+    @Test
+    fun `core invariants remain intact - cover tap opens fan spread and fan boards disabled`() {
+        val controller = createController()
+        controller.onSingleTap(540f, 960f)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertFalse(Paper3DTextureView.shouldDrawFanHardcoverBoards())
+        assertEquals(0f, Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.CANVAS_HANDOFF, 1f, 0.18f), 1e-4f)
+        assertEquals(0f, Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.FAN_SPREAD, 0.5f, 0.18f), 1e-4f)
+    }
+}

@@ -244,6 +244,8 @@ class Unified3DSceneController(
     private var bookOpenAnimElapsed = 0f
     private var bookOpenAnimDuration = BOOK_OPEN_DURATION_SEC
     private var isPinching = false
+    internal var isLiveCanvasPinchExiting: Boolean = false
+        private set
     private var pinchStartMode: SceneMode = SceneMode.SHELF
     private var pinchStartOpen = 0f
     private var pinchStartGridFan = 1f
@@ -580,6 +582,7 @@ class Unified3DSceneController(
         clearPageDragStateLocked(restoreInitialOrder = true)
         zoomingPageId = null
         canvasAlignedNotified = false
+        isLiveCanvasPinchExiting = false
         accordionFlipActive = false
         accordionFlipInitSlope = 0f
         boundaryThresholdHapticFired = false
@@ -740,6 +743,7 @@ class Unified3DSceneController(
             selectedPageIds = emptySet()
             zoomingPageId = pageId
             canvasAlignedNotified = false
+            isLiveCanvasPinchExiting = false
             val pIdx = pages.indexOfFirst { it.id == pageId }
             if (pIdx >= 0) {
                 recordRememberedPageIndexLocked(jId, pIdx, pageChangesToNotify)
@@ -775,6 +779,7 @@ class Unified3DSceneController(
             }
             zoomingPageId = pageId
             canvasAlignedNotified = true
+            isLiveCanvasPinchExiting = false
             bookOpenAnimActive = false
             bookOpenSpring.snapTo(1f)
             canvasZoomSpring.snapTo(1f)
@@ -863,6 +868,7 @@ class Unified3DSceneController(
                 }
             }
             canvasAlignedNotified = false
+            isLiveCanvasPinchExiting = false
             mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
             bookOpenAnimActive = false
             bookOpenSpring.snapTo(1f)
@@ -872,6 +878,101 @@ class Unified3DSceneController(
         }
         pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
         onRequestFrame()
+    }
+
+    /**
+     * Wakes the 3D scene the instant the user starts pinching below `1.0x` inside the 2D Canvas,
+     * aligning the target page and locking `canvasZoomSpring` under live 2D gesture control.
+     */
+    fun beginLiveCanvasPinchExit(journalId: String?, pageId: String?) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        synchronized(lock) {
+            if (journalId != null) {
+                activeJournalId = journalId
+                val jIdx = journals.indexOfFirst { it.id == journalId }
+                if (jIdx >= 0) {
+                    shelfScroll.snapTo(jIdx.toFloat())
+                }
+            }
+            if (pageId != null) {
+                zoomingPageId = pageId
+                val pIdx = pages.indexOfFirst { it.id == pageId }
+                if (pIdx >= 0) {
+                    accordionFlipActive = false
+                    fanPageSpring.snapTo(pIdx.toFloat())
+                    gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(pIdx))
+                    lastHapticPageIndex = pIdx
+                    recordRememberedPageIndexLocked(journalId ?: activeJournalId, pIdx, pageChangesToNotify)
+                    pendingReturnPageId = null
+                } else {
+                    pendingReturnPageId = pageId
+                }
+            }
+            isLiveCanvasPinchExiting = true
+            canvasAlignedNotified = true
+            mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
+            bookOpenAnimActive = false
+            bookOpenSpring.snapTo(1f)
+            canvasZoomSpring.snapTo(1f)
+            emitHudIfChanged(force = false)
+        }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        onRequestFrame()
+    }
+
+    /**
+     * Continuously drives `canvasZoomSpring` in `[0f..1f]` in lockstep with the 2D Canvas pinch scale.
+     */
+    fun updateLiveCanvasPinchExit(canvasZoomProgress: Float) {
+        val updated = synchronized(lock) {
+            if (!isLiveCanvasPinchExiting) {
+                false
+            } else {
+                canvasZoomSpring.snapTo(canvasZoomProgress.coerceIn(0f, 1f))
+                emitHudIfChanged(force = false)
+                true
+            }
+        }
+        if (updated) {
+            onRequestFrame()
+        }
+    }
+
+    /**
+     * Settles an active live 2D -> 3D Canvas pinch-exit handoff:
+     * - When [committed] is true: keeps the CURRENT `canvasZoomSpring.value` (NO `snapTo(1f)` replay),
+     *   injects the release velocity, and springs smoothly down to `0f` in the target 3D view.
+     * - When [committed] is false: restores `CANVAS_HANDOFF` at `canvasZoomSpring = 1f` so the caller
+     *   can re-pause 3D rendering with zero GPU overhead.
+     */
+    fun finishLiveCanvasPinchExit(committed: Boolean, releaseZoomVelocity: Float = 0f) {
+        synchronized(lock) {
+            isLiveCanvasPinchExiting = false
+            if (committed) {
+                canvasAlignedNotified = false
+                mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
+                bookOpenAnimActive = false
+                bookOpenSpring.snapTo(1f)
+                val safeVel = if (releaseZoomVelocity.isFinite()) {
+                    releaseZoomVelocity.coerceIn(-8f, 0f)
+                } else {
+                    0f
+                }
+                canvasZoomSpring.velocity = safeVel
+                canvasZoomSpring.target = 0f
+                emitHudIfChanged(force = true)
+            } else {
+                mode = SceneMode.CANVAS_HANDOFF
+                canvasAlignedNotified = true
+                bookOpenAnimActive = false
+                bookOpenSpring.snapTo(1f)
+                canvasZoomSpring.snapTo(1f)
+                emitHudIfChanged(force = false)
+            }
+        }
+        if (committed) {
+            onRequestFrame()
+        }
     }
 
     // endregion
@@ -918,7 +1019,9 @@ class Unified3DSceneController(
                     keepAnimating = fanPageSpring.step(dtSec) or keepAnimating
                 }
                 keepAnimating = gridScrollSpring.step(dtSec) or keepAnimating
-                keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
+                if (!isLiveCanvasPinchExiting) {
+                    keepAnimating = canvasZoomSpring.step(dtSec) or keepAnimating
+                }
                 keepAnimating = touchCurlBiasY.step(dtSec) or keepAnimating
             } else {
                 // While pinching/dragging, still smoothly run non-driven springs and VSYNC-aligned fan tracking
@@ -1050,7 +1153,7 @@ class Unified3DSceneController(
             }
 
             // Check 1:1 pixel alignment convergence for 3D -> 2D Canvas handoff (crisp, zero frozen tail)
-            if (mode == SceneMode.CANVAS_HANDOFF && !canvasAlignedNotified && !isPinching) {
+            if (mode == SceneMode.CANVAS_HANDOFF && !canvasAlignedNotified && !isPinching && !isLiveCanvasPinchExiting) {
                 val remaining = abs(1f - canvasZoomSpring.value)
                 val speed = abs(canvasZoomSpring.velocity)
                 if (remaining < 0.012f && speed < 0.25f) {
@@ -3167,8 +3270,10 @@ class Unified3DSceneController(
     fun onPinchScale(scaleFactor: Float) {
         synchronized(lock) {
             if (!isPinching) return
-            pinchAccumScale = (pinchAccumScale * scaleFactor).coerceIn(0.35f, 2.8f)
+            pinchAccumScale = (pinchAccumScale * scaleFactor).coerceIn(0.10f, 3.2f)
             val delta = pinchAccumScale - 1f
+            val gridFanGain = 1.65f
+            val fanToShelfBookCloseGain = 2.2f
 
             when (pinchStartMode) {
                 SceneMode.SHELF -> {
@@ -3188,30 +3293,64 @@ class Unified3DSceneController(
                 SceneMode.GRID -> {
                     if (isMultiSelectMode) return
                     if (delta < 0f) {
-                        // Pinch in -> continuously fold grid back to Shelf; zero conflicting canvas zoom spring
+                        // Pinch in -> keep grid layout and fold book back to Shelf; zero conflicting canvas zoom spring
                         canvasZoomSpring.snapTo(0f)
                         zoomingPageId = null
+                        gridFanSpring.snapTo(pinchStartGridFan.coerceIn(0f, 1f))
                         val p = (pinchStartOpen + delta * 1.4f).coerceIn(0f, 1f)
                         bookOpenSpring.snapTo(p)
                     } else if (delta > 0f) {
-                        // Pinch out -> keep book fully open and continuously zoom target 3D card into 1:1 Canvas
+                        // Pinch out -> Stage 1: drive gridFanSpring 1f -> 0f into FAN_SPREAD;
+                        // Stage 2: once gridFanSpring reaches 0f, continue outward delta into canvasZoomSpring 0f -> 1f.
                         bookOpenSpring.snapTo(1f)
-                        if (pinchTargetPageId != null) {
-                            zoomingPageId = pinchTargetPageId
-                            val z = (pinchStartZoom + delta * 1.15f).coerceIn(0f, 1f)
-                            canvasZoomSpring.snapTo(z)
+                        val targetPageIdx = pinchTargetPageId?.let { targetId ->
+                            pages.indexOfFirst { it.id == targetId }.takeIf { it >= 0 }
+                        }
+                        if (targetPageIdx != null) {
+                            accordionFlipActive = false
+                            fanPageSpring.snapTo(targetPageIdx.toFloat())
+                        }
+                        val rawGridFan = pinchStartGridFan - delta * gridFanGain
+                        if (rawGridFan > 0f) {
+                            gridFanSpring.snapTo(rawGridFan.coerceIn(0f, 1f))
+                            canvasZoomSpring.snapTo(0f)
+                            zoomingPageId = null
+                        } else {
+                            gridFanSpring.snapTo(0f)
+                            val deltaToReachFan = pinchStartGridFan.coerceIn(0f, 1f) / gridFanGain
+                            val remainingPosDelta = (delta - deltaToReachFan).coerceAtLeast(0f)
+                            if (pinchTargetPageId != null) {
+                                zoomingPageId = pinchTargetPageId
+                                val z = (pinchStartZoom + remainingPosDelta * 1.15f).coerceIn(0f, 1f)
+                                canvasZoomSpring.snapTo(z)
+                            } else {
+                                canvasZoomSpring.snapTo(0f)
+                                zoomingPageId = null
+                            }
                         }
                     }
                 }
                 SceneMode.FAN_SPREAD -> {
                     if (delta < 0f) {
-                        // Pinch in -> continuously scatter Fan Spread into 3D Plane Grid; zero conflicting canvas zoom spring
+                        // Pinch in -> Stage 1: scatter Fan Spread into 3D Grid (gridFanSpring 0f -> 1f);
+                        // Stage 2: once gridFanSpring reaches 1f, seamlessly continue remaining negative delta
+                        // into bookOpenSpring (1f -> 0f) toward SHELF.
                         canvasZoomSpring.snapTo(0f)
                         zoomingPageId = null
-                        val gf = (pinchStartGridFan - delta * 1.5f).coerceIn(0f, 1f)
-                        gridFanSpring.snapTo(gf)
+                        val rawGridFan = pinchStartGridFan - delta * gridFanGain
+                        if (rawGridFan <= 1f) {
+                            gridFanSpring.snapTo(rawGridFan.coerceIn(0f, 1f))
+                            bookOpenSpring.snapTo(pinchStartOpen.coerceIn(0f, 1f))
+                        } else {
+                            gridFanSpring.snapTo(1f)
+                            val deltaToReachGrid = (1f - pinchStartGridFan).coerceIn(0f, 1f) / gridFanGain
+                            val remainingNegDelta = ((-delta) - deltaToReachGrid).coerceAtLeast(0f)
+                            val p = (pinchStartOpen - remainingNegDelta * fanToShelfBookCloseGain).coerceIn(0f, 1f)
+                            bookOpenSpring.snapTo(p)
+                        }
                     } else if (delta > 0f) {
-                        // Pinch out -> zero conflicting grid fan spring and zoom into Canvas
+                        // Pinch out -> restore fully open Fan Spread and zoom into Canvas
+                        bookOpenSpring.snapTo(1f)
                         gridFanSpring.snapTo(0f)
                         if (pinchTargetPageId != null) {
                             zoomingPageId = pinchTargetPageId
@@ -3249,6 +3388,7 @@ class Unified3DSceneController(
                 SceneMode.GRID -> {
                     if (isMultiSelectMode) {
                         launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
+                        gridFanSpring.target = 1f
                         canvasZoomSpring.target = 0f
                         zoomingPageId = null
                     } else {
@@ -3257,10 +3397,28 @@ class Unified3DSceneController(
                                 shouldBackToShelf = true
                             }
                             canvasZoomSpring.value > 0.34f && zoomingPageId != null -> {
+                                gridFanSpring.target = 0f
                                 pendingZoomPageId = zoomingPageId
+                            }
+                            gridFanSpring.value < 0.62f -> {
+                                mode = SceneMode.FAN_SPREAD
+                                launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
+                                gridFanSpring.target = 0f
+                                canvasZoomSpring.target = 0f
+                                zoomingPageId = null
+                                if (pages.isNotEmpty()) {
+                                    val targetIdx = pinchTargetPageId?.let { targetId ->
+                                        pages.indexOfFirst { it.id == targetId }.takeIf { it >= 0 }
+                                    } ?: computeGridVisibleCenterPageIndexLocked()
+                                    accordionFlipActive = false
+                                    fanPageSpring.snapTo(targetIdx.toFloat())
+                                    lastHapticPageIndex = targetIdx
+                                    recordRememberedPageIndexLocked(activeJournalId, targetIdx, pageChangesToNotify)
+                                }
                             }
                             else -> {
                                 launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
+                                gridFanSpring.target = 1f
                                 canvasZoomSpring.target = 0f
                                 zoomingPageId = null
                             }
@@ -3269,8 +3427,12 @@ class Unified3DSceneController(
                 }
                 SceneMode.FAN_SPREAD -> {
                     when {
+                        bookOpenSpring.value < 0.66f -> {
+                            shouldBackToShelf = true
+                        }
                         gridFanSpring.value > 0.38f -> {
                             mode = SceneMode.GRID
+                            launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
                             gridFanSpring.target = 1f
                             canvasZoomSpring.target = 0f
                             zoomingPageId = null
@@ -3284,9 +3446,11 @@ class Unified3DSceneController(
                             }
                         }
                         canvasZoomSpring.value > 0.34f && zoomingPageId != null -> {
+                            gridFanSpring.target = 0f
                             pendingZoomPageId = zoomingPageId
                         }
                         else -> {
+                            launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
                             gridFanSpring.target = 0f
                             canvasZoomSpring.target = 0f
                             zoomingPageId = null

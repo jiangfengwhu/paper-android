@@ -165,6 +165,18 @@ object CanvasZoomMath {
     }
 
     /**
+     * Maps a live 2D pinch-out viewport scale in [MIN_PINCH_EXIT_SCALE..IDENTITY_SCALE]
+     * continuously onto the 3D `canvasZoomSpring` progress in [0f..1f]:
+     * - `scale >= IDENTITY_SCALE (1.0f)` -> `1.0f` (1:1 pixel-aligned full-screen canvas)
+     * - `scale <= MIN_PINCH_EXIT_SCALE (0.55f)` -> `0.0f` (settled in Fan Spread / Grid)
+     */
+    fun mapPinchScaleToCanvasZoomProgress(scale: Float): Float {
+        if (!scale.isFinite()) return 1f
+        val span = (IDENTITY_SCALE - MIN_PINCH_EXIT_SCALE).coerceAtLeast(0.01f)
+        return ((scale - MIN_PINCH_EXIT_SCALE) / span).coerceIn(0f, 1f)
+    }
+
+    /**
      * Returns true if releasing fingers should smoothly animate back to exact 1.0x centered.
      */
     fun shouldSnapBackToIdentityOnRelease(

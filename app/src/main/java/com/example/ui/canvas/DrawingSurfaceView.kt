@@ -1,5 +1,7 @@
 package com.example.ui.canvas
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
@@ -81,6 +83,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onUndoRequested: (() -> Boolean)? = null
     var onRedoRequested: (() -> Boolean)? = null
     var onPinchExitRequested: (() -> Unit)? = null
+    var onPinchExitStart: (() -> Unit)? = null
+    var onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
+    var onPinchExitEnd: ((committed: Boolean, finalScale: Float, releaseZoomVelocity: Float) -> Unit)? = null
     var onDrawingActiveChanged: ((Boolean) -> Unit)? = null
     var onSmartShapeRecognized: ((String?) -> Unit)? = null
     var onRewindDeltaChanged: ((Int) -> Unit)? = null
@@ -217,6 +222,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var hasTriggeredPinchExitHaptic = false
     private var pinchCanExitBelowOne = true
     private var hasTriggeredSnapToOneHaptic = false
+    private var isLivePinchExiting = false
+    private var prevPinchExitEventTime = 0L
+    private var smoothedPinchExitZoomVelocity = 0f
     private val sheetClipPath = Path()
     private val sheetRect = RectF()
     private val shadowRect = RectF()
@@ -807,6 +815,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hasTriggeredPinchExitHaptic = false
         pinchCanExitBelowOne = true
         hasTriggeredSnapToOneHaptic = false
+        cancelLivePinchExitIfActive()
         isDraggingLoupe = false
         isPinchingLoupe = false
         hasTriggeredLoupeCloseHaptic = false
@@ -824,6 +833,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val startScale = viewScale
         val startOffsetX = offsetX
         val startOffsetY = offsetY
+        val reboundLivePinchExit = isLivePinchExiting
         springBackAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 240L
             interpolator = DecelerateInterpolator(2.0f)
@@ -833,10 +843,41 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 offsetX = startOffsetX + (0f - startOffsetX) * t
                 offsetY = startOffsetY + (0f - startOffsetY) * t
                 onViewportChanged?.invoke(viewScale, offsetX, offsetY)
+                if (reboundLivePinchExit && isLivePinchExiting) {
+                    onPinchExitUpdate?.invoke(viewScale, offsetX, offsetY)
+                }
                 invalidate()
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (reboundLivePinchExit && isLivePinchExiting) {
+                        isLivePinchExiting = false
+                        prevPinchExitEventTime = 0L
+                        smoothedPinchExitZoomVelocity = 0f
+                        onPinchExitUpdate?.invoke(CanvasZoomMath.IDENTITY_SCALE, offsetX, offsetY)
+                        onPinchExitEnd?.invoke(false, CanvasZoomMath.IDENTITY_SCALE, 0f)
+                    }
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    if (reboundLivePinchExit && isLivePinchExiting) {
+                        isLivePinchExiting = false
+                        prevPinchExitEventTime = 0L
+                        smoothedPinchExitZoomVelocity = 0f
+                        onPinchExitEnd?.invoke(false, viewScale, 0f)
+                    }
+                }
+            })
             start()
         }
+    }
+
+    private fun cancelLivePinchExitIfActive() {
+        if (!isLivePinchExiting) return
+        isLivePinchExiting = false
+        prevPinchExitEventTime = 0L
+        smoothedPinchExitZoomVelocity = 0f
+        onPinchExitEnd?.invoke(false, CanvasZoomMath.IDENTITY_SCALE, 0f)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -1541,9 +1582,27 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val wF = width.toFloat()
         val hF = height.toFloat()
         val isPinchingOut = viewScale < 0.995f
+        val isLive3DHandoffActive = isLivePinchExiting && onPinchExitStart != null
         val pinchProgress = if (isPinchingOut) {
             ((1f - viewScale) / 0.38f).coerceIn(0f, 1f)
         } else 0f
+
+        if (isLive3DHandoffActive) {
+            // The live 3D Paper3DTextureView underneath renders the real shrinking 3D page card & studio desk;
+            // cross-fade the 2D sheet quickly across [0.97f..1.0f] so there is zero dark backdrop or double-card ghosting.
+            val sheetAlpha = ((viewScale - 0.97f) / 0.03f).coerceIn(0f, 1f)
+            if (sheetAlpha <= 0.01f) {
+                return
+            }
+            val layerId = canvas.saveLayerAlpha(0f, 0f, wF, hF, (sheetAlpha * 255f).roundToInt().coerceIn(0, 255))
+            canvas.save()
+            canvas.translate(offsetX, offsetY)
+            canvas.scale(viewScale, viewScale)
+            drawCanvasContent(canvas, wF, hF)
+            canvas.restore()
+            canvas.restoreToCount(layerId)
+            return
+        }
 
         if (isPinchingOut) {
             // Subtle dark studio backdrop behind the shrinking paper sheet
@@ -3502,6 +3561,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                     (orbitConsistentSegments >= 2 && orbitConsistentTurnAngle > 0.16f)
                                 )
                         if (!isPotentialRewindArming && prevSpan > 10f && span > 10f) {
+                            val prevScale = viewScale
                             val scaleFactor = span / prevSpan
                             val step = CanvasZoomMath.computePinchZoomStep(
                                 currentScale = viewScale,
@@ -3528,6 +3588,30 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             } else if (step.exitedExitThreshold) {
                                 hasTriggeredPinchExitHaptic = false
+                            }
+                            if (pinchCanExitBelowOne && viewScale < CanvasZoomMath.IDENTITY_SCALE - 0.0005f) {
+                                if (!isLivePinchExiting) {
+                                    isLivePinchExiting = true
+                                    prevPinchExitEventTime = event.eventTime
+                                    smoothedPinchExitZoomVelocity = 0f
+                                    onPinchExitStart?.invoke()
+                                } else {
+                                    val dtSec = ((event.eventTime - prevPinchExitEventTime) / 1000f)
+                                        .coerceIn(0.004f, 0.05f)
+                                    val prevZoom = CanvasZoomMath.mapPinchScaleToCanvasZoomProgress(prevScale)
+                                    val nextZoom = CanvasZoomMath.mapPinchScaleToCanvasZoomProgress(viewScale)
+                                    val instVel = ((nextZoom - prevZoom) / dtSec).coerceIn(-10f, 10f)
+                                    smoothedPinchExitZoomVelocity =
+                                        (smoothedPinchExitZoomVelocity * 0.55f + instVel * 0.45f).coerceIn(-8f, 4f)
+                                    prevPinchExitEventTime = event.eventTime
+                                }
+                                onPinchExitUpdate?.invoke(viewScale, offsetX, offsetY)
+                            } else if (isLivePinchExiting) {
+                                isLivePinchExiting = false
+                                prevPinchExitEventTime = 0L
+                                smoothedPinchExitZoomVelocity = 0f
+                                onPinchExitUpdate?.invoke(CanvasZoomMath.IDENTITY_SCALE, offsetX, offsetY)
+                                onPinchExitEnd?.invoke(false, viewScale, 0f)
                             }
                             onViewportChanged?.invoke(viewScale, offsetX, offsetY)
                             invalidate()
@@ -3952,14 +4036,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
-                if (CanvasZoomMath.shouldTriggerPinchExitOnRelease(
+                if (action == MotionEvent.ACTION_UP && CanvasZoomMath.shouldTriggerPinchExitOnRelease(
                         isMultiTouchTransforming = isMultiTouchTransforming,
                         canExitBelowOne = pinchCanExitBelowOne,
                         currentScale = viewScale
                     )
                 ) {
+                    val finalScale = viewScale
+                    val finalVel = smoothedPinchExitZoomVelocity
+                    val wasLive = isLivePinchExiting
+                    isLivePinchExiting = false
+                    prevPinchExitEventTime = 0L
+                    smoothedPinchExitZoomVelocity = 0f
                     resetGestureFlags()
-                    onPinchExitRequested?.invoke()
+                    if (onPinchExitEnd != null) {
+                        if (!wasLive) {
+                            onPinchExitStart?.invoke()
+                            onPinchExitUpdate?.invoke(finalScale, offsetX, offsetY)
+                        }
+                        onPinchExitEnd?.invoke(true, finalScale, finalVel)
+                    } else {
+                        onPinchExitRequested?.invoke()
+                    }
                     return true
                 } else if (CanvasZoomMath.shouldSnapBackToIdentityOnRelease(
                         currentScale = viewScale,
@@ -3974,6 +4072,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     }
                     animateViewportBackToIdentity()
+                } else if (isLivePinchExiting) {
+                    cancelLivePinchExitIfActive()
                 }
 
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
@@ -4057,6 +4157,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isMultiTouchTransforming = false
             onViewportTransformingChanged?.invoke(false)
         }
+        cancelLivePinchExitIfActive()
         if (isDraggingLasso || isTwoFingerLassoTransforming) {
             resetLassoTransformState()
             dryInkDirty = true
