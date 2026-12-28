@@ -1798,6 +1798,7 @@ object StrokeRenderer {
         private val wcTailEdgePath = Path()
         private val wcTailCorePath = Path()
         private val wcTailGrainPath = Path()
+        private val wcTailCapClipPath = Path()
         private val wcStrokeBounds = RectF()
         private val wcPrevDirtyRect = RectF()
         private var wcHasBounds: Boolean = false
@@ -2442,14 +2443,11 @@ object StrokeRenderer {
                     val r0 = w0 * 0.5f
                     val r1 = w1 * 0.5f
 
-                    wcTailHaloPath.reset()
-                    wcTailEdgePath.reset()
-                    wcTailCorePath.reset()
-                    wcTailGrainPath.reset()
-                    appendVariableWidthCapsule(wcTailHaloPath, bx0, by0, r0 * 1.30f, bx1, by1, r1 * 1.30f, includeStartCap = true)
-                    appendVariableWidthCapsule(wcTailEdgePath, bx0, by0, r0 * 1.04f, bx1, by1, r1 * 1.04f, includeStartCap = true)
-                    appendVariableWidthCapsule(wcTailCorePath, bx0, by0, r0 * 0.74f, bx1, by1, r1 * 0.74f, includeStartCap = true)
-                    appendVariableWidthCapsule(wcTailGrainPath, bx0, by0, r0 * 0.94f, bx1, by1, r1 * 0.94f, includeStartCap = true)
+                    val includeStartCap = !initialDotDrawn
+                    buildWatercolorTailPassPath(wcTailHaloPath, bx0, by0, r0 * 1.30f, bx1, by1, r1 * 1.30f, includeStartCap)
+                    buildWatercolorTailPassPath(wcTailEdgePath, bx0, by0, r0 * 1.04f, bx1, by1, r1 * 1.04f, includeStartCap)
+                    buildWatercolorTailPassPath(wcTailCorePath, bx0, by0, r0 * 0.74f, bx1, by1, r1 * 0.74f, includeStartCap)
+                    buildWatercolorTailPassPath(wcTailGrainPath, bx0, by0, r0 * 0.94f, bx1, by1, r1 * 0.94f, includeStartCap)
 
                     val pad = max(w0, w1) * 2.4f
                     dirtyRect.set(
@@ -2956,6 +2954,26 @@ object StrokeRenderer {
                 if (y < wcStrokeBounds.top) wcStrokeBounds.top = y
                 if (x > wcStrokeBounds.right) wcStrokeBounds.right = x
                 if (y > wcStrokeBounds.bottom) wcStrokeBounds.bottom = y
+            }
+        }
+
+        private fun buildWatercolorTailPassPath(
+            outPath: Path,
+            x0: Float,
+            y0: Float,
+            r0: Float,
+            x1: Float,
+            y1: Float,
+            r1: Float,
+            includeStartCap: Boolean
+        ) {
+            outPath.reset()
+            appendVariableWidthCapsule(outPath, x0, y0, r0, x1, y1, r1, includeStartCap = includeStartCap)
+            if (!includeStartCap) {
+                val safeR0 = if (r0.isFinite()) r0.coerceAtLeast(0.5f) else 1f
+                wcTailCapClipPath.reset()
+                wcTailCapClipPath.addCircle(x0, y0, safeR0, Path.Direction.CW)
+                outPath.op(wcTailCapClipPath, Path.Op.DIFFERENCE)
             }
         }
 
