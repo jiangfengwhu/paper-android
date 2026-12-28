@@ -7,7 +7,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.JournalEntity
+import com.example.data.model.BuiltInCover
+import com.example.data.model.CoverArtType
+import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
+import org.junit.Assert.assertSame
+import kotlin.math.abs
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -18,12 +23,14 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class CoverStudioAndSpineColorTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
@@ -247,6 +254,155 @@ class CoverStudioAndSpineColorTest {
             decoded.recycle()
         } finally {
             largeFile.delete()
+        }
+    }
+
+    private fun computePanelPixelDiffRatio(a: Bitmap, b: Bitmap, threshold: Int = 8): Double {
+        assertEquals(a.width, b.width)
+        assertEquals(a.height, b.height)
+        val startX = (a.width * 0.14f).toInt().coerceAtLeast(1)
+        var diffCount = 0
+        var total = 0
+        for (y in 0 until a.height step 2) {
+            for (x in startX until a.width step 2) {
+                val pa = a.getPixel(x, y)
+                val pb = b.getPixel(x, y)
+                val delta = abs(Color.red(pa) - Color.red(pb)) +
+                    abs(Color.green(pa) - Color.green(pb)) +
+                    abs(Color.blue(pa) - Color.blue(pb))
+                if (delta >= threshold) {
+                    diffCount++
+                }
+                total++
+            }
+        }
+        return if (total == 0) 0.0 else diffCount.toDouble() / total.toDouble()
+    }
+
+    @Test
+    fun proceduralClothTypes_renderSignificantlyDistinctPixelPatterns() {
+        CoverBitmapFactory.clearThumbnailCache()
+        val clothTypes = listOf(
+            CoverArtType.SOLID_CLOTH,
+            CoverArtType.LINEN_STRIPE,
+            CoverArtType.ARCH_MINIMAL,
+            CoverArtType.BOTANICAL_MINIMAL
+        )
+        val sharedPrimary = androidx.compose.ui.graphics.Color(0xFF5D7267)
+        val sharedSecondary = androidx.compose.ui.graphics.Color(0xFF495D52)
+        val sharedAccent = androidx.compose.ui.graphics.Color(0xFFE8D5A3)
+        val sharedSpine = androidx.compose.ui.graphics.Color(0xFFECE7DF)
+
+        val rendered = clothTypes.associateWith { type ->
+            val cover = BuiltInCover(
+                id = "test_cloth_${type.name}",
+                title = type.name,
+                type = type,
+                primaryColor = sharedPrimary,
+                secondaryColor = sharedSecondary,
+                accentColor = sharedAccent,
+                spineColor = sharedSpine,
+                lightText = true
+            )
+            CoverBitmapFactory.renderBuiltInCoverThumbnail(
+                context = context,
+                builtIn = cover,
+                width = 256,
+                height = 350,
+                includeTitle = false
+            )
+        }
+
+        for (i in clothTypes.indices) {
+            for (j in (i + 1) until clothTypes.size) {
+                val typeA = clothTypes[i]
+                val typeB = clothTypes[j]
+                val diffRatio = computePanelPixelDiffRatio(rendered.getValue(typeA), rendered.getValue(typeB))
+                assertTrue(
+                    "Expected significant pixel difference between $typeA and $typeB, but diffRatio was $diffRatio",
+                    diffRatio >= 0.06
+                )
+            }
+        }
+        CoverBitmapFactory.clearThumbnailCache()
+    }
+
+    @Test
+    fun renderBuiltInCoverThumbnail_cachesByKeyAndRendersAllEightClothCovers() {
+        CoverBitmapFactory.clearThumbnailCache()
+        val clothCovers = CoverCatalog.builtInCovers.filter { it.drawableRes == null }
+        assertEquals("Expected 8 built-in cloth covers in CoverCatalog", 8, clothCovers.size)
+
+        clothCovers.forEach { cover ->
+            val first = CoverBitmapFactory.renderBuiltInCoverThumbnail(
+                context = context,
+                builtIn = cover,
+                width = 128,
+                height = 176,
+                includeTitle = false
+            )
+            val second = CoverBitmapFactory.renderBuiltInCoverThumbnail(
+                context = context,
+                builtIn = cover,
+                width = 128,
+                height = 176,
+                includeTitle = false
+            )
+            assertEquals(128, first.width)
+            assertEquals(176, first.height)
+            assertSame("Repeated thumbnail request should return cached bitmap for ${cover.id}", first, second)
+        }
+
+        val sampleCloth = clothCovers.first()
+        val withoutTitle = CoverBitmapFactory.renderBuiltInCoverThumbnail(
+            context = context,
+            builtIn = sampleCloth,
+            width = 220,
+            height = 300,
+            includeTitle = false
+        )
+        val withTitle = CoverBitmapFactory.renderBuiltInCoverThumbnail(
+            context = context,
+            builtIn = sampleCloth,
+            width = 220,
+            height = 300,
+            includeTitle = true,
+            title = "京都手帐"
+        )
+        assertTrue(
+            "Cloth cover with title should differ from titleless thumbnail",
+            computePanelPixelDiffRatio(withoutTitle, withTitle, threshold = 10) > 0.005
+        )
+        CoverBitmapFactory.clearThumbnailCache()
+    }
+
+    @Test
+    fun renderJournalCover_clothCoverRetainsDebossedTitleLayout() {
+        val baseJournal = JournalEntity(
+            id = "j-cloth-title",
+            title = "",
+            coverType = "BUILTIN",
+            coverValue = "cloth_oat",
+            defaultTemplate = PaperTemplate.PURE_WHITE.name,
+            sortOrder = 0,
+            createdAt = 1000L,
+            updatedAt = 1000L
+        )
+        val blankTitleBmp = CoverBitmapFactory.renderJournalCover(context, baseJournal, width = 256, height = 350)
+        val titledBmp = CoverBitmapFactory.renderJournalCover(
+            context,
+            baseJournal.copy(title = "2026 建筑速写"),
+            width = 256,
+            height = 350
+        )
+        try {
+            assertTrue(
+                "Debossed cloth cover title should visibly alter cover pixels",
+                computePanelPixelDiffRatio(blankTitleBmp, titledBmp, threshold = 10) > 0.005
+            )
+        } finally {
+            blankTitleBmp.recycle()
+            titledBmp.recycle()
         }
     }
 }

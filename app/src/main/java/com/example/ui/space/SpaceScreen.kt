@@ -3,7 +3,10 @@ package com.example.ui.space
 import androidx.compose.ui.res.stringResource
 import com.example.R
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
+import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,6 +48,8 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items as lazyItems
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -116,10 +122,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -144,9 +152,13 @@ import com.example.data.local.PageSearchResult
 import com.example.data.local.SeedContentFactory
 import com.example.data.local.StudioSettings
 import com.example.data.model.CoverCatalog
+import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
+import com.example.engine.ExportEngine
 import com.example.engine3d.CoverBitmapFactory
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkMuted
 import com.example.ui.theme.PaperDockIconCharcoal
@@ -161,7 +173,10 @@ import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.absoluteValue
@@ -1143,6 +1158,187 @@ internal fun GlobalSearchDialog(
     )
 }
 
+private val coverStudioPageContentAdapter by lazy {
+    Moshi.Builder()
+        .addLast(KotlinJsonAdapterFactory())
+        .build()
+        .adapter(PageContent::class.java)
+}
+
+private const val PAGE_PICKER_THUMBNAIL_CACHE_SIZE = 24
+private const val PAGE_PICKER_THUMBNAIL_WIDTH = 160
+private const val PAGE_PICKER_THUMBNAIL_HEIGHT = 220
+
+private val coverStudioPageThumbnailCache = LruCache<String, Bitmap>(PAGE_PICKER_THUMBNAIL_CACHE_SIZE)
+
+private fun pagePickerThumbnailCacheKey(page: PageEntity): String = "${page.id}_${page.updatedAt}"
+
+private fun paperFallbackBackgroundColor(templateName: String): Color {
+    return when (PaperTemplate.fromNameOrDefault(templateName)) {
+        PaperTemplate.CREAM_JOURNAL -> Color(0xFFFAF5EA)
+        else -> Color(0xFFFCFBFA)
+    }
+}
+
+private suspend fun defaultRenderCoverStudioPageThumbnail(
+    context: Context,
+    page: PageEntity
+): Bitmap? {
+    val cacheKey = pagePickerThumbnailCacheKey(page)
+    coverStudioPageThumbnailCache.get(cacheKey)?.let { cached ->
+        if (!cached.isRecycled) return cached
+    }
+    return withContext(Dispatchers.Default) {
+        runCatching {
+            val content = runCatching {
+                coverStudioPageContentAdapter.fromJson(page.contentJson)
+            }.getOrNull() ?: PageContent()
+            val template = PaperTemplate.fromNameOrDefault(page.paperTemplate)
+            val rendered = ExportEngine.renderPageToBitmap(
+                context = context,
+                content = content,
+                template = template,
+                grainEnabled = page.paperGrainEnabled,
+                transparentBackground = false,
+                width = PAGE_PICKER_THUMBNAIL_WIDTH,
+                height = PAGE_PICKER_THUMBNAIL_HEIGHT
+            )
+            coverStudioPageThumbnailCache.put(cacheKey, rendered)
+            rendered
+        }.getOrNull()
+    }
+}
+
+private enum class PageThumbnailLoadState {
+    LOADING,
+    READY,
+    FAILED
+}
+
+@Composable
+private fun CoverStudioPagePickerCard(
+    page: PageEntity,
+    isSelectingAsCover: Boolean,
+    onClick: () -> Unit,
+    pageThumbnailRenderer: suspend (Context, PageEntity) -> Bitmap?
+) {
+    val context = LocalContext.current
+    val cacheKey = remember(page.id, page.updatedAt) { pagePickerThumbnailCacheKey(page) }
+    var thumbnailBitmap by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
+    var loadState by remember(cacheKey) { mutableStateOf(PageThumbnailLoadState.LOADING) }
+
+    LaunchedEffect(cacheKey, pageThumbnailRenderer) {
+        loadState = PageThumbnailLoadState.LOADING
+        val bmp = try {
+            pageThumbnailRenderer(context, page)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        if (bmp != null && !bmp.isRecycled) {
+            thumbnailBitmap = bmp
+            loadState = PageThumbnailLoadState.READY
+        } else {
+            thumbnailBitmap = null
+            loadState = PageThumbnailLoadState.FAILED
+        }
+    }
+
+    val paperBg = remember(page.paperTemplate) { paperFallbackBackgroundColor(page.paperTemplate) }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = paperBg,
+        border = BorderStroke(1.dp, StudioTrayBorder),
+        modifier = Modifier
+            .width(80.dp)
+            .height(104.dp)
+            .testTag("cover_studio_page_item_${page.id}")
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            val readyBmp = thumbnailBitmap
+            when {
+                loadState == PageThumbnailLoadState.READY && readyBmp != null && !readyBmp.isRecycled -> {
+                    Image(
+                        bitmap = readyBmp.asImageBitmap(),
+                        contentDescription = page.title.ifBlank { "第 ${page.pageIndex + 1} 页" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("cover_studio_page_thumb_${page.id}")
+                    )
+                }
+                loadState == PageThumbnailLoadState.LOADING -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(paperBg)
+                            .testTag("cover_studio_page_loading_${page.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = TerracottaPrimary.copy(alpha = 0.7f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                else -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(paperBg)
+                            .padding(horizontal = 6.dp, vertical = 8.dp)
+                            .testTag("cover_studio_page_fallback_${page.id}"),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = page.title.ifBlank { "画页 ${page.pageIndex + 1}" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InkCharcoal,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Compact bottom page number badge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.46f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "第 ${page.pageIndex + 1} 页",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (isSelectingAsCover) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = TerracottaPrimary,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(14.dp)
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun JournalCoverStudioSheet(
@@ -1155,8 +1351,12 @@ internal fun JournalCoverStudioSheet(
     onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
     onConfirm: (String, String, String, PaperTemplate) -> Unit,
     journalPages: List<PageEntity> = emptyList(),
-    onSelectPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null
+    onSelectPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null,
+    pageThumbnailRenderer: suspend (Context, PageEntity) -> Bitmap? = { ctx, page ->
+        defaultRenderCoverStudioPageThumbnail(ctx, page)
+    }
 ) {
+    val context = LocalContext.current
     var title by remember(initialTitle) { mutableStateOf(initialTitle) }
     var coverType by remember(initialCoverType) { mutableStateOf(initialCoverType) }
     var coverValue by remember(initialCoverValue) { mutableStateOf(initialCoverValue) }
@@ -1165,12 +1365,55 @@ internal fun JournalCoverStudioSheet(
     var resolvedSpineColor by remember {
         mutableStateOf(Color(CoverBitmapFactory.FALLBACK_CUSTOM_SPINE_COLOR))
     }
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var lastRenderedCoverKey by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(coverType, coverValue) {
         val spineArgb = withContext(Dispatchers.IO) {
             CoverBitmapFactory.resolveSpineColorForCover(coverType, coverValue)
         }
         resolvedSpineColor = Color(spineArgb)
+    }
+
+    // Render WYSIWYG 3D-consistent cover preview bitmap asynchronously with title-input debounce
+    LaunchedEffect(coverType, coverValue, title) {
+        val currentCoverKey = coverType to coverValue
+        if (lastRenderedCoverKey == currentCoverKey && previewBitmap != null) {
+            delay(120L)
+        }
+        val rendered = withContext(Dispatchers.IO) {
+            val previewJournal = JournalEntity(
+                id = "cover_studio_preview",
+                title = title.ifBlank { "未命名手帐" },
+                coverType = coverType,
+                coverValue = coverValue,
+                defaultTemplate = template.name,
+                sortOrder = 0,
+                createdAt = 0L,
+                updatedAt = 0L
+            )
+            CoverBitmapFactory.renderJournalCover(
+                context = context,
+                journal = previewJournal,
+                width = 256,
+                height = 350
+            )
+        }
+        if (isActive) {
+            lastRenderedCoverKey = currentCoverKey
+            previewBitmap = rendered
+        } else if (!rendered.isRecycled) {
+            rendered.recycle()
+        }
+    }
+
+    DisposableEffect(previewBitmap) {
+        val currentBmp = previewBitmap
+        onDispose {
+            if (currentBmp != null && !currentBmp.isRecycled) {
+                currentBmp.recycle()
+            }
+        }
     }
 
     val coverPicker = rememberLauncherForActivityResult(
@@ -1238,72 +1481,74 @@ internal fun JournalCoverStudioSheet(
                         .height(142.dp)
                         .testTag("cover_studio_preview_card")
                 ) {
-                    Row(modifier = Modifier.fillMaxSize()) {
-                        // Left coordinated matte cloth spine strip
-                        Box(
-                            modifier = Modifier
-                                .width(16.dp)
-                                .fillMaxHeight()
-                                .background(resolvedSpineColor)
-                                .testTag("cover_studio_preview_spine")
-                        )
-                        // Subtle binding crease
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .fillMaxHeight()
-                                .background(Color.Black.copy(alpha = 0.22f))
-                        )
-                        // Cover artwork panel
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .background(
-                                    if (isCustomCover) Color(0xFF3E3B39) else builtInCover.primaryColor
-                                )
-                        ) {
-                            when {
-                                isCustomCover && customCoverFile != null -> {
-                                    AsyncImage(
-                                        model = customCoverFile,
-                                        contentDescription = "自定义封面预览",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                                !isCustomCover && builtInCover.drawableRes != null -> {
-                                    AsyncImage(
-                                        model = builtInCover.drawableRes,
-                                        contentDescription = builtInCover.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                            }
+                    val activePreviewBmp = previewBitmap
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                if (isCustomCover) Color(0xFF3E3B39) else builtInCover.primaryColor
+                            )
+                    ) {
+                        if (activePreviewBmp != null && !activePreviewBmp.isRecycled) {
+                            Image(
+                                bitmap = activePreviewBmp.asImageBitmap(),
+                                contentDescription = if (isCustomCover) "自定义封面预览" else builtInCover.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("cover_studio_preview_bitmap")
+                            )
+                            // Preserve spine semantics overlay aligned with CoverBitmapFactory spine width (~9.5%)
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .fillMaxWidth()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(
-                                                Color.Transparent,
-                                                Color.Black.copy(alpha = 0.62f)
-                                            )
-                                        )
-                                    )
-                                    .padding(horizontal = 7.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = title.ifBlank { "未命名手帐" },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.testTag("cover_studio_preview_title")
+                                    .align(Alignment.CenterStart)
+                                    .width(10.dp)
+                                    .fillMaxHeight()
+                                    .testTag("cover_studio_preview_spine")
+                            )
+                        } else {
+                            // Lightweight instant placeholder before first async render completes
+                            Row(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(10.dp)
+                                        .fillMaxHeight()
+                                        .background(resolvedSpineColor)
+                                        .testTag("cover_studio_preview_spine")
                                 )
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.dp)
+                                        .fillMaxHeight()
+                                        .background(Color.Black.copy(alpha = 0.22f))
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .background(
+                                            if (isCustomCover) Color(0xFF3E3B39) else builtInCover.primaryColor
+                                        )
+                                ) {
+                                    when {
+                                        isCustomCover && customCoverFile != null -> {
+                                            AsyncImage(
+                                                model = customCoverFile,
+                                                contentDescription = "自定义封面预览",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                        !isCustomCover && builtInCover.drawableRes != null -> {
+                                            AsyncImage(
+                                                model = builtInCover.drawableRes,
+                                                contentDescription = builtInCover.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1486,13 +1731,37 @@ internal fun JournalCoverStudioSheet(
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
-                            // Subtle accent strip preview for cloth / video covers
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .width(8.dp)
-                                    .background(cover.spineColor)
-                            )
+                            var clothThumb by remember(cover.id) { mutableStateOf<Bitmap?>(null) }
+                            LaunchedEffect(cover.id) {
+                                clothThumb = withContext(Dispatchers.Default) {
+                                    CoverBitmapFactory.renderBuiltInCoverThumbnail(
+                                        context = context,
+                                        builtIn = cover,
+                                        width = 144,
+                                        height = 196,
+                                        includeTitle = false
+                                    )
+                                }
+                            }
+                            val readyClothThumb = clothThumb
+                            if (readyClothThumb != null && !readyClothThumb.isRecycled) {
+                                Image(
+                                    bitmap = readyClothThumb.asImageBitmap(),
+                                    contentDescription = cover.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag("cover_studio_builtin_cloth_thumb_${cover.id}")
+                                )
+                            } else {
+                                // Instant fallback strip while procedural cloth thumbnail renders
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .width(8.dp)
+                                        .background(cover.spineColor)
+                                )
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -1517,16 +1786,20 @@ internal fun JournalCoverStudioSheet(
                 Spacer(modifier = Modifier.height(14.dp))
                 Text("从画页选择", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(
+                LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .testTag("cover_studio_page_picker_row"),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    journalPages.forEach { page ->
+                    lazyItems(
+                        items = journalPages,
+                        key = { "${it.id}_${it.updatedAt}" }
+                    ) { page ->
                         val isRendering = renderingPageCoverId == page.id
-                        Surface(
+                        CoverStudioPagePickerCard(
+                            page = page,
+                            isSelectingAsCover = isRendering,
                             onClick = {
                                 if (renderingPageCoverId == null) {
                                     renderingPageCoverId = page.id
@@ -1537,48 +1810,8 @@ internal fun JournalCoverStudioSheet(
                                     }
                                 }
                             },
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.White,
-                            border = BorderStroke(1.dp, StudioTrayBorder),
-                            modifier = Modifier
-                                .width(88.dp)
-                                .height(68.dp)
-                                .testTag("cover_studio_page_item_${page.id}")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(8.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.align(Alignment.CenterStart),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = "第 ${page.pageIndex + 1} 页",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TerracottaPrimary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = page.title.ifBlank { "画页 ${page.pageIndex + 1}" },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = InkCharcoal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (isRendering) {
-                                    CircularProgressIndicator(
-                                        strokeWidth = 2.dp,
-                                        color = TerracottaPrimary,
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .size(14.dp)
-                                    )
-                                }
-                            }
-                        }
+                            pageThumbnailRenderer = pageThumbnailRenderer
+                        )
                     }
                 }
             }
