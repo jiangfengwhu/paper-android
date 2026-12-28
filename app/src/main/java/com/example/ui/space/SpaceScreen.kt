@@ -1354,6 +1354,16 @@ internal fun JournalCoverStudioSheet(
     onSelectPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null,
     pageThumbnailRenderer: suspend (Context, PageEntity) -> Bitmap? = { ctx, page ->
         defaultRenderCoverStudioPageThumbnail(ctx, page)
+    },
+    coverPreviewRenderer: suspend (Context, JournalEntity) -> Bitmap = { ctx, journal ->
+        withContext(Dispatchers.IO) {
+            CoverBitmapFactory.renderJournalCover(
+                context = ctx,
+                journal = journal,
+                width = 256,
+                height = 350
+            )
+        }
     }
 ) {
     val context = LocalContext.current
@@ -1375,44 +1385,31 @@ internal fun JournalCoverStudioSheet(
         resolvedSpineColor = Color(spineArgb)
     }
 
-    // Render WYSIWYG 3D-consistent cover preview bitmap asynchronously with title-input debounce
+    // Render WYSIWYG 3D-consistent cover preview bitmap asynchronously with title-input debounce.
+    // Do NOT synchronously recycle bitmaps already bound to Compose state (previewBitmap):
+    // RenderThread draws ImageBitmap asynchronously, and Android 8+ NativeAllocationRegistry
+    // safely reclaims pixel memory via GC once RenderThread releases its reference.
     LaunchedEffect(coverType, coverValue, title) {
         val currentCoverKey = coverType to coverValue
         if (lastRenderedCoverKey == currentCoverKey && previewBitmap != null) {
             delay(120L)
         }
-        val rendered = withContext(Dispatchers.IO) {
-            val previewJournal = JournalEntity(
-                id = "cover_studio_preview",
-                title = title.ifBlank { "未命名手帐" },
-                coverType = coverType,
-                coverValue = coverValue,
-                defaultTemplate = template.name,
-                sortOrder = 0,
-                createdAt = 0L,
-                updatedAt = 0L
-            )
-            CoverBitmapFactory.renderJournalCover(
-                context = context,
-                journal = previewJournal,
-                width = 256,
-                height = 350
-            )
-        }
+        val previewJournal = JournalEntity(
+            id = "cover_studio_preview",
+            title = title.ifBlank { "未命名手帐" },
+            coverType = coverType,
+            coverValue = coverValue,
+            defaultTemplate = template.name,
+            sortOrder = 0,
+            createdAt = 0L,
+            updatedAt = 0L
+        )
+        val rendered = coverPreviewRenderer(context, previewJournal)
         if (isActive) {
             lastRenderedCoverKey = currentCoverKey
             previewBitmap = rendered
         } else if (!rendered.isRecycled) {
             rendered.recycle()
-        }
-    }
-
-    DisposableEffect(previewBitmap) {
-        val currentBmp = previewBitmap
-        onDispose {
-            if (currentBmp != null && !currentBmp.isRecycled) {
-                currentBmp.recycle()
-            }
         }
     }
 
