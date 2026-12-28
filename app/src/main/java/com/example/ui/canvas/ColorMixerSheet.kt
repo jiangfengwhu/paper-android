@@ -40,6 +40,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -313,6 +316,85 @@ internal fun blendPigments(colorA: Color, colorB: Color?, mixRatio: Float): Colo
     )
 }
 
+internal const val MAX_MIXER_HISTORY_STEPS = 20
+
+internal data class SubtractiveSwirlAnchors(
+    val color00: Color,
+    val color25: Color,
+    val color50: Color,
+    val color75: Color,
+    val color100: Color
+)
+
+internal fun computeSubtractiveSwirlAnchors(
+    colorA: Color,
+    colorB: Color?
+): SubtractiveSwirlAnchors {
+    val safeA = colorA.copy(alpha = 1f)
+    if (colorB == null) {
+        return SubtractiveSwirlAnchors(
+            color00 = safeA,
+            color25 = safeA,
+            color50 = safeA,
+            color75 = safeA,
+            color100 = safeA
+        )
+    }
+    val safeB = colorB.copy(alpha = 1f)
+    return SubtractiveSwirlAnchors(
+        color00 = safeA,
+        color25 = blendPigments(safeA, safeB, 0.25f),
+        color50 = blendPigments(safeA, safeB, 0.50f),
+        color75 = blendPigments(safeA, safeB, 0.75f),
+        color100 = safeB
+    )
+}
+
+private fun lerpRgbColor(start: Color, stop: Color, fraction: Float): Color {
+    val f = fraction.coerceIn(0f, 1f)
+    return Color(
+        red = (start.red + (stop.red - start.red) * f).coerceIn(0f, 1f),
+        green = (start.green + (stop.green - start.green) * f).coerceIn(0f, 1f),
+        blue = (start.blue + (stop.blue - start.blue) * f).coerceIn(0f, 1f),
+        alpha = 1f
+    )
+}
+
+internal fun sampleSubtractiveSwirlColor(anchors: SubtractiveSwirlAnchors, t: Float): Color {
+    val tc = t.coerceIn(0f, 1f)
+    return when {
+        tc <= 0.25f -> lerpRgbColor(anchors.color00, anchors.color25, tc * 4f)
+        tc <= 0.50f -> lerpRgbColor(anchors.color25, anchors.color50, (tc - 0.25f) * 4f)
+        tc <= 0.75f -> lerpRgbColor(anchors.color50, anchors.color75, (tc - 0.50f) * 4f)
+        else -> lerpRgbColor(anchors.color75, anchors.color100, (tc - 0.75f) * 4f)
+    }
+}
+
+internal data class MixerBowlSnapshot(
+    val colorA: Color,
+    val colorB: Color?,
+    val mixRatio: Float,
+    val activeSlot: Int
+)
+
+internal fun MixerBowlSnapshot.isEquivalentTo(other: MixerBowlSnapshot): Boolean {
+    return colorA.toArgb() == other.colorA.toArgb() &&
+        colorB?.toArgb() == other.colorB?.toArgb() &&
+        abs(mixRatio - other.mixRatio) < 1e-4f &&
+        activeSlot == other.activeSlot
+}
+
+internal fun MutableList<MixerBowlSnapshot>.pushBoundedSnapshot(
+    snapshot: MixerBowlSnapshot,
+    maxSteps: Int = MAX_MIXER_HISTORY_STEPS
+) {
+    if (lastOrNull()?.isEquivalentTo(snapshot) == true) return
+    while (size >= maxSteps) {
+        removeAt(0)
+    }
+    add(snapshot)
+}
+
 /**
  * Non-modal Physical Color Mixing Bowl embedded inline inside the bottom color drawer:
  * - Starts from pure [initialColorArgb] with mixRatio = 0f (no secondary color contamination).
@@ -342,11 +424,14 @@ fun InlineColorMixerPanel(
     val density = LocalDensity.current
 
     // Authoritative logical pigment state (exact, no animation lag)
+    val sessionInitialColorArgb = remember { initialColorArgb }
+    val sessionInitialColor = remember(sessionInitialColorArgb) { Color(sessionInitialColorArgb) }
     var targetColorA by remember { mutableStateOf(Color(initialColorArgb)) }
     var targetColorB by remember { mutableStateOf<Color?>(null) }
     var activeSlot by remember { mutableIntStateOf(1) } // 0 = A, 1 = B
     var mixRatio by remember { mutableFloatStateOf(0f) } // 0 = pure A, 1 = pure B
     var swirlAngleDeg by remember { mutableFloatStateOf(0f) }
+    val mixerHistory = remember { mutableStateListOf<MixerBowlSnapshot>() }
     var lastEmittedArgb by remember { mutableStateOf(initialColorArgb) }
     val pendingEmittedArgbs = remember { ArrayDeque<Long>() }
     var savedFeedbackPulse by remember { mutableIntStateOf(0) }
@@ -452,6 +537,12 @@ fun InlineColorMixerPanel(
     val displayMixedColor = remember(displayColorA, displayColorB, targetColorB, mixRatio) {
         blendPigments(displayColorA, if (targetColorB == null) null else displayColorB, mixRatio)
     }
+    val swirlAnchors = remember(displayColorA, displayColorB, targetColorB) {
+        computeSubtractiveSwirlAnchors(
+            colorA = displayColorA,
+            colorB = if (targetColorB == null) null else displayColorB
+        )
+    }
 
     val mixedArgb = (logicalMixedColor.toArgb().toLong() and 0xFFFFFFFFL)
     val hexLabel = String.format("#%06X", (mixedArgb and 0xFFFFFFL))
@@ -543,19 +634,62 @@ fun InlineColorMixerPanel(
         }
     }
 
+    fun currentBowlSnapshot(): MixerBowlSnapshot = MixerBowlSnapshot(
+        colorA = targetColorA,
+        colorB = targetColorB,
+        mixRatio = mixRatio,
+        activeSlot = activeSlot
+    )
+
+    val canUndo = mixerHistory.isNotEmpty()
+    val canReset = mixerHistory.isNotEmpty() ||
+        targetColorA.toArgb() != sessionInitialColor.toArgb() ||
+        targetColorB != null ||
+        mixRatio > 1e-4f
+
+    fun undoMixerStep() {
+        if (mixerHistory.isEmpty()) return
+        val previous = mixerHistory.removeAt(mixerHistory.lastIndex)
+        targetColorA = previous.colorA
+        targetColorB = previous.colorB
+        mixRatio = previous.mixRatio
+        activeSlot = previous.activeSlot
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    fun resetMixerBowl() {
+        if (!canReset) return
+        mixerHistory.clear()
+        targetColorA = sessionInitialColor
+        targetColorB = null
+        mixRatio = 0f
+        activeSlot = 1
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
     // Continuous multi-round chaining when dropping a pigment bead into the bowl
     fun dropColorIntoBowl(incomingArgb: Long) {
         val incoming = Color(incomingArgb)
         val currentB = targetColorB
-        if (currentB != null && mixRatio > 0f) {
+        val before = currentBowlSnapshot()
+        val nextA = if (currentB != null && mixRatio > 0f) {
             // Solidify current mixed pigment as new base A, set incoming as B, reset mixRatio to 0f
-            targetColorA = blendPigments(targetColorA, currentB, mixRatio)
-            targetColorB = incoming
-            mixRatio = 0f
+            blendPigments(targetColorA, currentB, mixRatio)
         } else {
-            targetColorB = incoming
-            mixRatio = 0f
+            targetColorA
         }
+        val after = MixerBowlSnapshot(
+            colorA = nextA,
+            colorB = incoming,
+            mixRatio = 0f,
+            activeSlot = 1
+        )
+        if (!before.isEquivalentTo(after)) {
+            mixerHistory.pushBoundedSnapshot(before)
+        }
+        targetColorA = nextA
+        targetColorB = incoming
+        mixRatio = 0f
         activeSlot = 1
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
@@ -564,6 +698,16 @@ fun InlineColorMixerPanel(
     fun tapSwatchColor(incomingArgb: Long) {
         val incoming = Color(incomingArgb)
         if (activeSlot == 0) {
+            val before = currentBowlSnapshot()
+            val after = MixerBowlSnapshot(
+                colorA = incoming,
+                colorB = targetColorB,
+                mixRatio = 0f,
+                activeSlot = 1
+            )
+            if (!before.isEquivalentTo(after)) {
+                mixerHistory.pushBoundedSnapshot(before)
+            }
             targetColorA = incoming
             mixRatio = 0f
             activeSlot = 1
@@ -792,7 +936,8 @@ fun InlineColorMixerPanel(
 
         @Composable
         fun HeaderRow(singleLineCompact: Boolean) {
-            val buttonSize = if (singleLineCompact) 32.dp else 36.dp
+            val buttonSize = if (singleLineCompact) 28.dp else 34.dp
+            val actionIconSize = if (singleLineCompact) 17.dp else 18.dp
             val isSuccessFeedbackVisible = showSavedBadge && savedFeedbackTone == MixerFeedbackTone.SUCCESS
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -849,7 +994,38 @@ fun InlineColorMixerPanel(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (singleLineCompact) 2.dp else 0.dp)
+                ) {
+                    IconButton(
+                        onClick = { undoMixerStep() },
+                        enabled = canUndo,
+                        modifier = Modifier
+                            .size(buttonSize)
+                            .testTag("mixer_undo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Undo,
+                            contentDescription = "撤销上一步混色",
+                            tint = if (canUndo) Color.White.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.28f),
+                            modifier = Modifier.size(actionIconSize)
+                        )
+                    }
+                    IconButton(
+                        onClick = { resetMixerBowl() },
+                        enabled = canReset,
+                        modifier = Modifier
+                            .size(buttonSize)
+                            .testTag("mixer_reset_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = "重置调色碗",
+                            tint = if (canReset) Color.White.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.28f),
+                            modifier = Modifier.size(actionIconSize)
+                        )
+                    }
                     IconButton(
                         onClick = { triggerSaveFavorite(mixedArgb) },
                         modifier = Modifier
@@ -860,7 +1036,7 @@ fun InlineColorMixerPanel(
                             imageVector = if (isSuccessFeedbackVisible) Icons.Rounded.Check else Icons.Rounded.BookmarkAdd,
                             contentDescription = "收藏当前混色",
                             tint = if (isSuccessFeedbackVisible) MixerSaveGreen else Color.White.copy(alpha = 0.88f),
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(if (singleLineCompact) 17.dp else 19.dp)
                         )
                     }
                     IconButton(
@@ -876,7 +1052,7 @@ fun InlineColorMixerPanel(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
                             contentDescription = "收起调色碗",
                             tint = Color.White.copy(alpha = 0.82f),
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(if (singleLineCompact) 20.dp else 22.dp)
                         )
                     }
                 }
@@ -910,14 +1086,36 @@ fun InlineColorMixerPanel(
                         var prevAngle: Float? = null
                         var tickAccum = 0f
                         var missingBAccum = 0f
+                        var dragStartSnapshot: MixerBowlSnapshot? = null
+                        var dragSnapshotPushed = false
+                        fun finishSwirlDrag() {
+                            if (dragSnapshotPushed) {
+                                val startSnap = dragStartSnapshot
+                                if (startSnap != null &&
+                                    startSnap.isEquivalentTo(currentBowlSnapshot()) &&
+                                    mixerHistory.lastOrNull()?.isEquivalentTo(startSnap) == true
+                                ) {
+                                    mixerHistory.removeAt(mixerHistory.lastIndex)
+                                }
+                            }
+                            prevAngle = null
+                            missingBAccum = 0f
+                            dragStartSnapshot = null
+                            dragSnapshotPushed = false
+                        }
                         detectDragGestures(
-                            onDragEnd = {
+                            onDragStart = {
                                 prevAngle = null
+                                tickAccum = 0f
                                 missingBAccum = 0f
+                                dragStartSnapshot = if (targetColorB != null) currentBowlSnapshot() else null
+                                dragSnapshotPushed = false
+                            },
+                            onDragEnd = {
+                                finishSwirlDrag()
                             },
                             onDragCancel = {
-                                prevAngle = null
-                                missingBAccum = 0f
+                                finishSwirlDrag()
                             }
                         ) { change, _ ->
                             change.consume()
@@ -934,7 +1132,14 @@ fun InlineColorMixerPanel(
                                 if (delta < -PI) delta += (2.0 * PI).toFloat()
                                 swirlAngleDeg += Math.toDegrees(delta.toDouble()).toFloat()
                                 if (targetColorB != null) {
-                                    mixRatio = (mixRatio + delta * 0.14f).coerceIn(0f, 1f)
+                                    val nextRatio = (mixRatio + delta * 0.14f).coerceIn(0f, 1f)
+                                    if (abs(nextRatio - mixRatio) > 1e-4f) {
+                                        if (!dragSnapshotPushed) {
+                                            dragStartSnapshot?.let { mixerHistory.pushBoundedSnapshot(it) }
+                                            dragSnapshotPushed = true
+                                        }
+                                        mixRatio = nextRatio
+                                    }
                                     tickAccum += abs(delta)
                                     if (tickAccum > 0.55f) {
                                         tickAccum = 0f
@@ -1016,12 +1221,13 @@ fun InlineColorMixerPanel(
                     Canvas(modifier = Modifier.size(bowlCanvasSize)) {
                         val r = size.minDimension * 0.5f
                         val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                        val shaderColorB = if (targetColorB == null) displayColorA else displayColorB
-
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU && agslShader != null) {
                             agslShader.setFloatUniform("uResolution", size.width, size.height)
-                            agslShader.setFloatUniform("uColorA", displayColorA.red, displayColorA.green, displayColorA.blue)
-                            agslShader.setFloatUniform("uColorB", shaderColorB.red, shaderColorB.green, shaderColorB.blue)
+                            agslShader.setFloatUniform("uColorA", swirlAnchors.color00.red, swirlAnchors.color00.green, swirlAnchors.color00.blue)
+                            agslShader.setFloatUniform("uMix25", swirlAnchors.color25.red, swirlAnchors.color25.green, swirlAnchors.color25.blue)
+                            agslShader.setFloatUniform("uMix50", swirlAnchors.color50.red, swirlAnchors.color50.green, swirlAnchors.color50.blue)
+                            agslShader.setFloatUniform("uMix75", swirlAnchors.color75.red, swirlAnchors.color75.green, swirlAnchors.color75.blue)
+                            agslShader.setFloatUniform("uColorB", swirlAnchors.color100.red, swirlAnchors.color100.green, swirlAnchors.color100.blue)
                             agslShader.setFloatUniform("uMixed", displayMixedColor.red, displayMixedColor.green, displayMixedColor.blue)
                             agslShader.setFloatUniform("uSwirlRad", Math.toRadians(swirlAngleDeg.toDouble()).toFloat())
                             agslShader.setFloatUniform("uMixRatio", if (targetColorB == null) 0f else mixRatio)
@@ -1897,13 +2103,29 @@ private fun CompactPigmentSlotChip(
     }
 }
 
-private const val AGSL_PIGMENT_SWIRL_SHADER = """
+internal const val AGSL_PIGMENT_SWIRL_SHADER = """
     uniform float2 uResolution;
     uniform float3 uColorA;
+    uniform float3 uMix25;
+    uniform float3 uMix50;
+    uniform float3 uMix75;
     uniform float3 uColorB;
     uniform float3 uMixed;
     uniform float uSwirlRad;
     uniform float uMixRatio;
+
+    float3 sampleSubtractiveRamp(float t) {
+        float tc = clamp(t, 0.0, 1.0);
+        if (tc <= 0.25) {
+            return mix(uColorA, uMix25, tc * 4.0);
+        } else if (tc <= 0.50) {
+            return mix(uMix25, uMix50, (tc - 0.25) * 4.0);
+        } else if (tc <= 0.75) {
+            return mix(uMix50, uMix75, (tc - 0.50) * 4.0);
+        } else {
+            return mix(uMix75, uColorB, (tc - 0.75) * 4.0);
+        }
+    }
 
     half4 main(float2 fragCoord) {
         float2 uv = (fragCoord - 0.5 * uResolution) / (0.5 * min(uResolution.x, uResolution.y));
@@ -1919,7 +2141,7 @@ private const val AGSL_PIGMENT_SWIRL_SHADER = """
         float2 rot = float2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
 
         float ribbon = 0.5 + 0.5 * sin(rot.x * 4.5 + sin(rot.y * 3.5) * 1.4);
-        float3 swirled = mix(uColorA, uColorB, clamp(mix(ribbon, uMixRatio, 0.45), 0.0, 1.0));
+        float3 swirled = sampleSubtractiveRamp(clamp(mix(ribbon, uMixRatio, 0.45), 0.0, 1.0));
 
         // Core blended puddle smoothly merges swirling ribbons into exact mixed pigment
         float coreMask = 1.0 - smoothstep(0.28, 0.72, dist);
