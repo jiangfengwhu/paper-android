@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -128,6 +129,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
@@ -163,6 +165,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -674,8 +677,11 @@ fun CanvasScreen(
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val containerHeightPx = with(density) { maxHeight.toPx() }
         var measuredEyedropperBannerBottomPx by remember { mutableFloatStateOf(0f) }
+        var measuredTopBarBottomPx by remember { mutableFloatStateOf(0f) }
         val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
         val navigationBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
+        val defaultTopBarBottomPx = statusBarTopPx + with(density) { 64.dp.toPx() }
+        val noteTopSafeBottomPx = maxOf(defaultTopBarBottomPx, measuredTopBarBottomPx) + with(density) { 8.dp.toPx() }
         val defaultEyedropperTopSafePx = statusBarTopPx + with(density) { 96.dp.toPx() }
         val eyedropperTopSafeInsetPx = maxOf(
             defaultEyedropperTopSafePx,
@@ -815,6 +821,15 @@ fun CanvasScreen(
         // Floating Editorial Note Text Layer (rendered below active Photo Edit Overlay so handles/capsules are never occluded)
         if (content.notes.isNotEmpty()) {
             val noteLayerDensity = LocalDensity.current
+            val noteTopSafeOffsetsPx = computeCanvasNoteTopSafeOffsetsPx(
+                notes = content.notes,
+                containerHeightPx = containerHeightPx,
+                viewScale = viewportState.scale,
+                viewOffsetY = viewportState.offsetY,
+                topBarSafeBottomPx = noteTopSafeBottomPx,
+                bottomSafeLimitPx = (containerHeightPx - eyedropperBottomSafeInsetPx - with(density) { 48.dp.toPx() })
+                    .coerceAtLeast(noteTopSafeBottomPx)
+            )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -854,6 +869,7 @@ fun CanvasScreen(
                             containerHeightPx = containerHeightPx,
                             viewportState = viewportState,
                             paperBaseColorInt = basePaperInt,
+                            topSafeOffsetPx = noteTopSafeOffsetsPx[note.id] ?: 0f,
                             onEdit = {
                                 exitPhotoEditMode()
                                 showNewNoteDialog = false
@@ -994,6 +1010,7 @@ fun CanvasScreen(
         // Left: `×` Close | Center: adaptive Zoom Reset Pill & Loupe Controls | Right: Loupe + `↶ ↷` Undo/Redo
         CanvasTopBar(
             isDrawingActive = toolState.isDrawingActive,
+            isNoteEditing = showNewNoteDialog || editingNote != null,
             viewportState = viewportState,
             hasPhotos = content.photos.isNotEmpty(),
             isPhotoEditMode = isPhotoEditMode,
@@ -1029,7 +1046,13 @@ fun CanvasScreen(
                 isLoupeActive = !isLoupeActive
             },
             onUndo = onUndo,
-            onRedo = onRedo
+            onRedo = onRedo,
+            modifier = Modifier.onGloballyPositioned { coords ->
+                val bottomPx = coords.positionInParent().y + coords.size.height
+                if (bottomPx > 0f && abs(measuredTopBarBottomPx - bottomPx) > 0.5f) {
+                    measuredTopBarBottomPx = bottomPx
+                }
+            }
         )
 
         // Unified Top-Center Floating Mode Arbitration (strictly at most one banner at top = 56.dp)
@@ -1716,6 +1739,7 @@ internal fun CanvasExportSheet(
 @Composable
 private fun CanvasTopBar(
     isDrawingActive: Boolean,
+    isNoteEditing: Boolean = false,
     viewportState: CanvasViewportState,
     hasPhotos: Boolean,
     isPhotoEditMode: Boolean,
@@ -1736,12 +1760,13 @@ private fun CanvasTopBar(
     onCloseLoupe: () -> Unit,
     onToggleLoupe: () -> Unit,
     onUndo: () -> Unit,
-    onRedo: () -> Unit
+    onRedo: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val isPinchedOut by remember(viewportState) {
         derivedStateOf { viewportState.scale < 0.98f }
     }
-    val shouldHideChrome = isDrawingActive || viewportState.isTransforming || isPinchedOut
+    val shouldHideChrome = isDrawingActive || isNoteEditing || viewportState.isTransforming || isPinchedOut
     val topBarAlphaState = animateFloatAsState(
         targetValue = if (shouldHideChrome) 0f else 1f,
         animationSpec = tween(durationMillis = if (shouldHideChrome) 140 else 220),
@@ -1749,7 +1774,7 @@ private fun CanvasTopBar(
     )
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
             .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -2774,6 +2799,98 @@ internal fun computeFloatingNoteClampedScale(viewScale: Float): Float {
     return viewScale.coerceIn(CanvasZoomMath.MIN_PINCH_EXIT_SCALE, CanvasZoomMath.MAX_ZOOM_SCALE)
 }
 
+/**
+ * Computes per-note vertical display offsets (in px) so top-of-page notes cleanly clear the floating
+ * CanvasTopBar (`×` + `编辑照片` pills) in normal 100% display mode while preserving relative spacing
+ * within stacked top header groups (e.g., tag + title + subtitle) and leaving bottom notes and
+ * zoomed/panned/exported coordinates completely untouched.
+ */
+internal fun computeCanvasNoteTopSafeOffsetsPx(
+    notes: List<CanvasTextNote>,
+    containerHeightPx: Float,
+    viewScale: Float,
+    viewOffsetY: Float,
+    topBarSafeBottomPx: Float,
+    bottomSafeLimitPx: Float
+): Map<String, Float> {
+    if (notes.isEmpty() || containerHeightPx <= 0f || topBarSafeBottomPx <= 0f) {
+        return emptyMap()
+    }
+    val scaleFactor = (1f - abs(viewScale - 1f) / 0.08f).coerceIn(0f, 1f)
+    val panFactor = (1f - abs(viewOffsetY) / 40f).coerceIn(0f, 1f)
+    val displayModeFactor = scaleFactor * panFactor
+    if (displayModeFactor <= 0.001f) {
+        return emptyMap()
+    }
+
+    val sorted = notes.sortedBy { it.y }
+    val firstRawY = sorted.first().y * containerHeightPx * viewScale + viewOffsetY
+    if (firstRawY >= topBarSafeBottomPx) {
+        return emptyMap()
+    }
+
+    val clusterMaxGapPx = containerHeightPx * 0.25f
+    val result = HashMap<String, Float>(notes.size)
+    var activeClusterShiftPx = 0f
+    var prevRawY = Float.NEGATIVE_INFINITY
+
+    for (note in sorted) {
+        val rawY = note.y * containerHeightPx * viewScale + viewOffsetY
+        val neededShiftPx = when {
+            rawY < topBarSafeBottomPx -> maxOf(topBarSafeBottomPx - rawY, activeClusterShiftPx)
+            activeClusterShiftPx > 0f && (rawY - prevRawY) <= clusterMaxGapPx -> activeClusterShiftPx
+            else -> 0f
+        }
+        val clampedShiftPx = if (neededShiftPx > 0f) {
+            val maxAllowedShift = (bottomSafeLimitPx - rawY).coerceAtLeast(0f)
+            minOf(neededShiftPx, maxAllowedShift) * displayModeFactor
+        } else {
+            0f
+        }
+        if (clampedShiftPx > 0.5f) {
+            result[note.id] = clampedShiftPx
+            activeClusterShiftPx = neededShiftPx
+        } else {
+            activeClusterShiftPx = 0f
+        }
+        prevRawY = rawY
+    }
+    return result
+}
+
+internal fun isCompactLandscapeNoteEditing(
+    maxWidthDp: Dp,
+    maxHeightDp: Dp,
+    containerWidthPx: Float,
+    containerHeightPx: Float
+): Boolean {
+    val isLandscapeContainer = containerWidthPx > 0f && containerHeightPx > 0f && containerWidthPx > containerHeightPx
+    return maxHeightDp < 480.dp || (isLandscapeContainer && maxHeightDp < 540.dp) || (maxWidthDp > maxHeightDp && maxHeightDp < 540.dp)
+}
+
+internal fun resolveInlineNoteFocusSurfaceColor(
+    bgTintArgb: Long,
+    inkColorArgb: Long,
+    isCompactFocused: Boolean
+): Color {
+    if (!isCompactFocused) {
+        return Color(bgTintArgb)
+    }
+    val bgAlpha = ((bgTintArgb ushr 24) and 0xFFL).toInt()
+    if (bgAlpha >= 0xB0) {
+        return Color(bgTintArgb).copy(alpha = 0.96f)
+    }
+    val r = ((inkColorArgb ushr 16) and 0xFFL).toInt()
+    val g = ((inkColorArgb ushr 8) and 0xFFL).toInt()
+    val b = (inkColorArgb and 0xFFL).toInt()
+    val inkLuma = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+    return if (inkLuma >= 0.58f) {
+        Color(0xF21E2026)
+    } else {
+        Color(0xF7FAF8F5)
+    }
+}
+
 @Composable
 internal fun FloatingTextNoteItem(
     note: CanvasTextNote,
@@ -2781,6 +2898,7 @@ internal fun FloatingTextNoteItem(
     containerHeightPx: Float,
     viewportState: CanvasViewportState,
     paperBaseColorInt: Int = 0xFFFAF8F5.toInt(),
+    topSafeOffsetPx: Float = 0f,
     onEdit: () -> Unit,
     onMove: (Float, Float) -> Unit,
     onToggleChecklistItem: (Int) -> Unit,
@@ -2834,7 +2952,7 @@ internal fun FloatingTextNoteItem(
     val maxBoxWidthDp = with(density) { layoutSpec.effectiveMaxBoxWidthPx.toDp() }
     val maxTextWidthDp = with(density) { layoutSpec.maxTextWidthPx.toDp() }
     val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
-    val yPx = (ny * containerHeightPx * viewScale + viewOffsetY).roundToInt()
+    val yPx = (ny * containerHeightPx * viewScale + viewOffsetY + topSafeOffsetPx).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
     val inkColor = Color(note.colorArgb)
     val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
@@ -3356,10 +3474,21 @@ internal fun InlineCanvasTextNoteEditor(
     ) {
         val availableWidthPx = with(density) { maxWidth.toPx() }.let { if (it > 0f) it else containerWidthPx }
         val availableHeightPx = with(density) { maxHeight.toPx() }.let { if (it > 0f) it else containerHeightPx }
+        val isCompactFocused = isCompactLandscapeNoteEditing(
+            maxWidthDp = maxWidth,
+            maxHeightDp = maxHeight,
+            containerWidthPx = containerWidthPx,
+            containerHeightPx = containerHeightPx
+        )
+        val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
         val toolbarReserveDp = if (activeTraySection != InlineNoteTraySection.NONE) 116.dp else 64.dp
         val toolbarReservePx = with(density) { toolbarReserveDp.toPx() }
         val minX = with(density) { 16.dp.toPx() }
-        val minY = with(density) { if (maxHeight < 480.dp) 12.dp.toPx() else 76.dp.toPx() }
+        val minY = if (isCompactFocused) {
+            statusBarTopPx + with(density) { 10.dp.toPx() }
+        } else {
+            maxOf(statusBarTopPx + with(density) { 64.dp.toPx() }, with(density) { 76.dp.toPx() })
+        }
         val anchor = computeInlineNoteEditorAnchor(
             anchorNormX = anchorNormX,
             anchorNormY = anchorNormY,
@@ -3385,11 +3514,23 @@ internal fun InlineCanvasTextNoteEditor(
         val minEditorWidthDp = minOf(140.dp, maxEditorWidthDp)
         val maxEditorHeightDp = (maxHeight - with(density) { clampedYPx.toDp() } - toolbarReserveDp - 12.dp)
             .coerceAtLeast(48.dp)
+        val editorSurfaceColor = resolveInlineNoteFocusSurfaceColor(
+            bgTintArgb = bgTintArgb,
+            inkColorArgb = colorArgb,
+            isCompactFocused = isCompactFocused
+        )
 
-        // Transparent blank-canvas backdrop: tap anywhere outside to auto-save & exit
+        // Backdrop: subtle dim scrim in compact/landscape IME mode to prevent overlapping text with underlying notes & chrome; tap anywhere outside to auto-save & exit
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .then(
+                    if (isCompactFocused) {
+                        Modifier.background(Color(0xAD14161A))
+                    } else {
+                        Modifier
+                    }
+                )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -3458,15 +3599,22 @@ internal fun InlineCanvasTextNoteEditor(
                 }
             }
 
-            // Frameless in-place editor positioned right on the canvas with unified layout spec & no horizontal swipe hijack
+            // Frameless in-place editor positioned right on the canvas with unified layout spec & focused card surface in compact/landscape IME mode
             Box(
                 modifier = Modifier
                     .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp)
                     .heightIn(max = (maxEditorHeightDp - 28.dp).coerceAtLeast(48.dp))
-                    .background(Color(bgTintArgb), RoundedCornerShape(boxCornerRadius))
+                    .then(
+                        if (isCompactFocused) {
+                            Modifier.shadow(8.dp, RoundedCornerShape(boxCornerRadius))
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .background(editorSurfaceColor, RoundedCornerShape(boxCornerRadius))
                     .border(
                         width = 1.dp,
-                        color = inkColor.copy(alpha = 0.22f),
+                        color = inkColor.copy(alpha = if (isCompactFocused) 0.30f else 0.22f),
                         shape = RoundedCornerShape(boxCornerRadius)
                     )
                     .verticalScroll(rememberScrollState())
@@ -3715,13 +3863,13 @@ internal fun InlineCanvasTextNoteEditor(
                 ) {
                     when (activeTraySection) {
                         InlineNoteTraySection.FONT -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            HorizontalFadeScrollRow(
+                                fadeColor = StudioCardSurface.copy(alpha = 0.97f),
+                                horizontalSpacing = 6.dp,
+                                startPadding = 12.dp,
+                                endPadding = 24.dp,
+                                verticalPadding = 8.dp,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 NoteFontStyle.entries.forEach { option ->
                                     val selected = option == fontStyle
@@ -3772,13 +3920,13 @@ internal fun InlineCanvasTextNoteEditor(
                         }
 
                         InlineNoteTraySection.COLOR -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            HorizontalFadeScrollRow(
+                                fadeColor = StudioCardSurface.copy(alpha = 0.97f),
+                                horizontalSpacing = 8.dp,
+                                startPadding = 12.dp,
+                                endPadding = 24.dp,
+                                verticalPadding = 8.dp,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 colorOptions.forEach { argb ->
                                     val isColorSelected = argb == colorArgb
@@ -3805,13 +3953,13 @@ internal fun InlineCanvasTextNoteEditor(
                         }
 
                         InlineNoteTraySection.BACKGROUND -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            HorizontalFadeScrollRow(
+                                fadeColor = StudioCardSurface.copy(alpha = 0.97f),
+                                horizontalSpacing = 6.dp,
+                                startPadding = 12.dp,
+                                endPadding = 24.dp,
+                                verticalPadding = 8.dp,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 bgOptions.forEach { (tint, label) ->
                                     val selected = tint == bgTintArgb
@@ -3856,12 +4004,16 @@ internal fun InlineCanvasTextNoteEditor(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    HorizontalFadeScrollRow(
+                        fadeColor = StudioCardSurface.copy(alpha = 0.98f),
+                        horizontalSpacing = 4.dp,
+                        startPadding = 2.dp,
+                        endPadding = 20.dp,
+                        verticalPadding = 0.dp,
+                        fadeWidth = 22.dp,
+                        startFadeTestTag = "inline_note_toolbar_scroll_fade_start",
+                        endFadeTestTag = "inline_note_toolbar_scroll_fade_end",
+                        modifier = Modifier.weight(1f)
                     ) {
                         // 4-state block style chips
                         NoteBlockStyle.entries.forEach { option ->
@@ -4002,6 +4154,74 @@ internal fun InlineCanvasTextNoteEditor(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HorizontalFadeScrollRow(
+    fadeColor: Color,
+    horizontalSpacing: Dp,
+    startPadding: Dp,
+    endPadding: Dp,
+    verticalPadding: Dp,
+    modifier: Modifier = Modifier,
+    fadeWidth: Dp = 18.dp,
+    startFadeTestTag: String? = null,
+    endFadeTestTag: String? = null,
+    content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit
+) {
+    val scrollState = rememberScrollState()
+    Box(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(scrollState)
+                .padding(
+                    start = startPadding,
+                    end = endPadding,
+                    top = verticalPadding,
+                    bottom = verticalPadding
+                ),
+            horizontalArrangement = Arrangement.spacedBy(horizontalSpacing),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content
+        )
+        if (scrollState.canScrollBackward) {
+            Box(
+                modifier = Modifier.matchParentSize(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(fadeWidth)
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(fadeColor, Color.Transparent)
+                            )
+                        )
+                        .then(if (startFadeTestTag != null) Modifier.testTag(startFadeTestTag) else Modifier)
+                )
+            }
+        }
+        if (scrollState.canScrollForward) {
+            Box(
+                modifier = Modifier.matchParentSize(),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(fadeWidth)
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, fadeColor)
+                            )
+                        )
+                        .then(if (endFadeTestTag != null) Modifier.testTag(endFadeTestTag) else Modifier)
+                )
             }
         }
     }
