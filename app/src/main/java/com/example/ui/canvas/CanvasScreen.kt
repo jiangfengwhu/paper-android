@@ -519,6 +519,7 @@ fun CanvasScreen(
     onPinchExitStart: (() -> Unit)? = null,
     onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
     onPinchExitEnd: ((committed: Boolean, finalScale: Float, releaseZoomVelocity: Float) -> Unit)? = null,
+    onCanvasAspectRatioChanged: ((Float) -> Unit)? = null,
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null
 ) {
@@ -533,6 +534,7 @@ fun CanvasScreen(
     val latestOnPinchExitStart by rememberUpdatedState(onPinchExitStart)
     val latestOnPinchExitUpdate by rememberUpdatedState(onPinchExitUpdate)
     val latestOnPinchExitEnd by rememberUpdatedState(onPinchExitEnd)
+    val latestOnCanvasAspectRatioChanged by rememberUpdatedState(onCanvasAspectRatioChanged)
     val template = remember(page?.paperTemplate) {
         PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
@@ -920,6 +922,9 @@ fun CanvasScreen(
                     }
                     this.onLoupeGeometryChanged = { _, cxNorm, cyNorm, radiusPx ->
                         loupeOverlayState.update(cxNorm, cyNorm, radiusPx)
+                    }
+                    this.onCanvasAspectRatioChanged = { ratio ->
+                        latestOnCanvasAspectRatioChanged?.invoke(ratio)
                     }
                 }
             },

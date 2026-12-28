@@ -18,6 +18,7 @@ import com.example.data.local.StagedBackupRestore
 import com.example.data.local.StudioSettings
 import com.example.data.local.WebDavUploadOutcome
 import com.example.data.model.BrushTool
+import com.example.data.model.CanvasAspectRatioSpec
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
@@ -276,6 +277,14 @@ class InkPaperViewModel internal constructor(
     // In-memory live PageContent for zero-latency drawing & lossless 60-step Undo/Redo
     private val _livePageContent = MutableStateFlow(PageContent())
     val livePageContent: StateFlow<PageContent> = _livePageContent.asStateFlow()
+
+    @Volatile
+    private var currentCanvasAspectRatio: Float? = null
+
+    fun updateActiveCanvasAspectRatio(aspectRatio: Float) {
+        val sanitized = CanvasAspectRatioSpec.sanitizeOrNull(aspectRatio) ?: return
+        currentCanvasAspectRatio = sanitized
+    }
 
     private val _loadedPageId = MutableStateFlow<String?>(null)
     internal val loadedPageId: StateFlow<String?> = _loadedPageId.asStateFlow()
@@ -1547,19 +1556,48 @@ class InkPaperViewModel internal constructor(
         updateUndoRedoFlags()
     }
 
+    internal fun resolveCanvasAspectRatioForMutation(
+        previous: PageContent,
+        mutated: PageContent,
+        activeCanvasAspectRatio: Float? = currentCanvasAspectRatio
+    ): Float? {
+        val previousValid = CanvasAspectRatioSpec.sanitizeOrNull(previous.canvasAspectRatio)
+        if (previous.hasVisualContent && previousValid != null) {
+            return previousValid
+        }
+        val activeValid = CanvasAspectRatioSpec.sanitizeOrNull(activeCanvasAspectRatio)
+        val mutatedValid = CanvasAspectRatioSpec.sanitizeOrNull(mutated.canvasAspectRatio)
+        return if (mutated.hasVisualContent) {
+            activeValid ?: mutatedValid ?: previousValid
+        } else {
+            mutatedValid
+        }
+    }
+
     private fun commitContentMutation(newContent: PageContent): Boolean {
         val pageId = _loadedPageId.value
         if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
 
+        val current = _livePageContent.value
+        val resolvedAspectRatio = resolveCanvasAspectRatioForMutation(
+            previous = current,
+            mutated = newContent
+        )
+        val contentToCommit = if (newContent.canvasAspectRatio == resolvedAspectRatio) {
+            newContent
+        } else {
+            newContent.copy(canvasAspectRatio = resolvedAspectRatio)
+        }
+
         val previous = PageHistorySnapshot(
-            content = _livePageContent.value,
+            content = current,
             paperTemplate = currentPageTemplate,
             paperGrainEnabled = currentPageGrainEnabled
         )
         pushPageHistorySnapshot(previous)
-        _livePageContent.value = newContent
+        _livePageContent.value = contentToCommit
 
-        scheduleDebouncedPageSave(pageId, newContent)
+        scheduleDebouncedPageSave(pageId, contentToCommit)
         return true
     }
 
@@ -2039,7 +2077,13 @@ class InkPaperViewModel internal constructor(
                                 showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                             }
                         } else {
-                            val updatedTarget = targetContent.copy(photos = targetContent.photos + item)
+                            val mutatedTarget = targetContent.copy(photos = targetContent.photos + item)
+                            val updatedTarget = mutatedTarget.copy(
+                                canvasAspectRatio = resolveCanvasAspectRatioForMutation(
+                                    previous = targetContent,
+                                    mutated = mutatedTarget
+                                )
+                            )
                             enqueuePageSave(targetPageId, updatedTarget)
                             showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                         }
