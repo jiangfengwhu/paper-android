@@ -4,6 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.RectF
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.BrushTool
@@ -392,21 +395,445 @@ class RollerAndSpotlightRendererTest {
         assertTrue("Exported spotlight center must be illuminated (>=240), got R=${Color.red(expCenter)}", Color.red(expCenter) >= 240)
         assertTrue("Canvas spotlight center must be illuminated (>=240), got R=${Color.red(cvsCenter)}", Color.red(cvsCenter) >= 240)
 
-        // 3. Roller stroke drawn above spotlight overlay must show vivid red-tinted pixels in both
-        var expRedCount = 0
-        var cvsRedCount = 0
+        // 3. Roller stroke outside spotlight must be dimmed (~55% black) consistently in both ExportEngine and DrawingSurfaceView
+        // Original red color is 0xFFD63E2F (R=214, B=47). After ~55% dimming -> R~96, B~21, R-B~75.
+        var expDimmedRedCount = 0
+        var cvsDimmedRedCount = 0
+        var matchingRedPixels = 0
         for (y in 80..96) {
             for (x in 80..220) {
                 val ep = exportedBmp.getPixel(x, y)
                 val cp = canvasBmp.getPixel(x, y)
-                if (Color.red(ep) - Color.blue(ep) > 80) expRedCount++
-                if (Color.red(cp) - Color.blue(cp) > 80) cvsRedCount++
+                val expIsDimmedRed = Color.red(ep) - Color.blue(ep) > 35 && Color.red(ep) < 160
+                val cvsIsDimmedRed = Color.red(cp) - Color.blue(cp) > 35 && Color.red(cp) < 160
+                if (expIsDimmedRed) expDimmedRedCount++
+                if (cvsIsDimmedRed) cvsDimmedRedCount++
+                if (expIsDimmedRed && cvsIsDimmedRed &&
+                    abs(Color.red(ep) - Color.red(cp)) <= 8 &&
+                    abs(Color.green(ep) - Color.green(cp)) <= 8 &&
+                    abs(Color.blue(ep) - Color.blue(cp)) <= 8
+                ) {
+                    matchingRedPixels++
+                }
             }
         }
-        assertTrue("Expected Roller red stripe pixels in ExportEngine, got $expRedCount", expRedCount > 150)
-        assertTrue("Expected Roller red stripe pixels in DrawingSurfaceView, got $cvsRedCount", cvsRedCount > 150)
+        assertTrue("Expected dimmed Roller red pixels in ExportEngine, got $expDimmedRedCount", expDimmedRedCount > 150)
+        assertTrue("Expected dimmed Roller red pixels in DrawingSurfaceView, got $cvsDimmedRedCount", cvsDimmedRedCount > 150)
+        assertTrue("Expected ExportEngine and DrawingSurfaceView dimmed Roller pixels to match, got $matchingRedPixels", matchingRedPixels > 140)
 
         exportedBmp.recycle()
         canvasBmp.recycle()
+    }
+
+    @Test
+    fun spotlightOverlay_dimsExistingDryInkOutsideCutoutAndPreservesInside_matchingExportAndCanvas() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val w = 320
+        val h = 320
+
+        // Bright red filled/thick ink strokes: one outside spotlight (y=0.20), one inside spotlight (y=0.72)
+        val outsideInk = CanvasStroke(
+            id = "ink_outside",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFFF2020L,
+            baseSize = 36f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.20f, 0.20f, 0.9f, 0f, 0f, 100L),
+                StrokePoint(0.50f, 0.20f, 0.9f, 0f, 0f, 150L),
+                StrokePoint(0.80f, 0.20f, 0.9f, 0f, 0f, 200L)
+            )
+        )
+        val insideInk = CanvasStroke(
+            id = "ink_inside",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFFF2020L,
+            baseSize = 36f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.20f, 0.72f, 0.9f, 0f, 0f, 210L),
+                StrokePoint(0.50f, 0.72f, 0.9f, 0f, 0f, 260L),
+                StrokePoint(0.80f, 0.72f, 0.9f, 0f, 0f, 310L)
+            )
+        )
+        val spotlightStroke = CanvasStroke(
+            id = "spot_over_inside",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 110f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.20f, 0.72f, 0.7f, 0f, 0f, 400L),
+                StrokePoint(0.50f, 0.72f, 0.7f, 0f, 0f, 450L),
+                StrokePoint(0.80f, 0.72f, 0.7f, 0f, 0f, 500L)
+            )
+        )
+        val content = PageContent(
+            strokes = listOf(outsideInk, insideInk, spotlightStroke),
+            pageBackgroundArgb = 0xFFFFFFFFL
+        )
+
+        val exportedBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = content,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = w,
+            height = h
+        )
+        val surfaceView = createMeasuredSurfaceView(context, w, h, content.strokes)
+        val canvasBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        surfaceView.draw(Canvas(canvasBmp))
+
+        val outX = (0.50f * w).toInt()
+        val outY = (0.20f * h).toInt()
+        val inX = (0.50f * w).toInt()
+        val inY = (0.72f * h).toInt()
+
+        val expOut = exportedBmp.getPixel(outX, outY)
+        val cvsOut = canvasBmp.getPixel(outX, outY)
+        val expIn = exportedBmp.getPixel(inX, inY)
+        val cvsIn = canvasBmp.getPixel(inX, inY)
+
+        // Outside ink (R=255) dimmed by 55% black -> expected R ~ 115
+        assertTrue("Exported ink outside spotlight must be dimmed (~115), got R=${Color.red(expOut)}", Color.red(expOut) in 95..140)
+        assertTrue("Canvas ink outside spotlight must be dimmed (~115), got R=${Color.red(cvsOut)}", Color.red(cvsOut) in 95..140)
+        assertTrue(
+            "Export and canvas dimmed ink must match closely (exp=${Color.red(expOut)}, cvs=${Color.red(cvsOut)})",
+            abs(Color.red(expOut) - Color.red(cvsOut)) <= 4
+        )
+
+        // Inside ink must retain vivid red (R >= 230)
+        assertTrue("Exported ink inside spotlight must keep vivid red (>=230), got R=${Color.red(expIn)}", Color.red(expIn) >= 230)
+        assertTrue("Canvas ink inside spotlight must keep vivid red (>=230), got R=${Color.red(cvsIn)}", Color.red(cvsIn) >= 230)
+
+        // Eyedropper sampling must also see dimmed ink outside and vivid ink inside
+        val sampledOut = surfaceView.sampleCompositedColorAt(outX.toFloat(), outY.toFloat())
+        val sampledIn = surfaceView.sampleCompositedColorAt(inX.toFloat(), inY.toFloat())
+        assertTrue("Eyedropper outside spotlight must sample dimmed ink (~115), got R=${Color.red(sampledOut)}", Color.red(sampledOut) in 95..140)
+        assertTrue("Eyedropper inside spotlight must sample vivid ink (>=230), got R=${Color.red(sampledIn)}", Color.red(sampledIn) >= 230)
+
+        exportedBmp.recycle()
+        canvasBmp.recycle()
+    }
+
+    @Test
+    fun spotlightOverlay_chronologicalEraserRestoresDimMask_supportsUndoAndNoDoubleDarkening() {
+        val w = 300
+        val h = 300
+
+        // Wide horizontal spotlight across middle (y=0.50)
+        val spotlight1 = CanvasStroke(
+            id = "spot_1",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 110f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.15f, 0.50f, 0.6f, 0f, 0f, 100L),
+                StrokePoint(0.50f, 0.50f, 0.6f, 0f, 0f, 150L),
+                StrokePoint(0.85f, 0.50f, 0.6f, 0f, 0f, 200L)
+            )
+        )
+        // Vertical hard eraser cutting through spotlight at x=0.50 AND extending into already-dimmed exterior (y=0.10..0.90)
+        val hardEraser = CanvasStroke(
+            id = "eraser_hard",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 48f,
+            opacity = 1f,
+            isSoftEraser = false,
+            points = listOf(
+                StrokePoint(0.50f, 0.10f, 0.8f, 0f, 0f, 300L),
+                StrokePoint(0.50f, 0.50f, 0.8f, 0f, 0f, 350L),
+                StrokePoint(0.50f, 0.90f, 0.8f, 0f, 0f, 400L)
+            )
+        )
+        // Soft eraser cutting through spotlight at x=0.70
+        val softEraser = CanvasStroke(
+            id = "eraser_soft",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 48f,
+            opacity = 1f,
+            isSoftEraser = true,
+            points = listOf(
+                StrokePoint(0.70f, 0.30f, 0.8f, 0f, 0f, 450L),
+                StrokePoint(0.70f, 0.70f, 0.8f, 0f, 0f, 500L)
+            )
+        )
+
+        // 1. Render [spotlight1, hardEraser, softEraser]
+        val erasedBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(erasedBmp).apply {
+            drawColor(Color.WHITE)
+            StrokeRenderer.renderSpotlightOverlay(
+                canvas = this,
+                spotlightStrokes = listOf(spotlight1, hardEraser, softEraser),
+                width = w.toFloat(),
+                height = h.toFloat()
+            )
+        }
+
+        // Untouched spotlight region at (0.28, 0.50) remains bright
+        val untouchedSpot = erasedBmp.getPixel((0.28f * w).toInt(), (0.50f * h).toInt())
+        assertTrue("Untouched spotlight must stay illuminated (>=240), got R=${Color.red(untouchedSpot)}", Color.red(untouchedSpot) >= 240)
+
+        // Hard-erased center at (0.50, 0.50) must be restored to ~55% dimmed (~115)
+        val hardErasedCenter = erasedBmp.getPixel((0.50f * w).toInt(), (0.50f * h).toInt())
+        assertTrue("Hard eraser must restore 55% dim mask (~115), got R=${Color.red(hardErasedCenter)}", Color.red(hardErasedCenter) in 95..135)
+
+        // Soft-erased center at (0.70, 0.50) must also be restored to ~55% dimmed (~115)
+        val softErasedCenter = erasedBmp.getPixel((0.70f * w).toInt(), (0.50f * h).toInt())
+        assertTrue("Soft eraser center must restore 55% dim mask (~115), got R=${Color.red(softErasedCenter)}", Color.red(softErasedCenter) in 95..135)
+
+        // Eraser overlapping ALREADY-dimmed exterior at (0.50, 0.15) must NOT double-darken (must stay ~115, not ~52)
+        val exteriorOverlap = erasedBmp.getPixel((0.50f * w).toInt(), (0.15f * h).toInt())
+        val untouchedCorner = erasedBmp.getPixel(15, 15)
+        assertTrue(
+            "Eraser over already-dimmed exterior must match baseline dim (~${Color.red(untouchedCorner)}), got R=${Color.red(exteriorOverlap)}",
+            abs(Color.red(exteriorOverlap) - Color.red(untouchedCorner)) <= 4
+        )
+        erasedBmp.recycle()
+
+        // 2. Undo eraser (remove eraser strokes) -> spotlight center (0.50, 0.50) is fully illuminated again
+        val undoneBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(undoneBmp).apply {
+            drawColor(Color.WHITE)
+            StrokeRenderer.renderSpotlightOverlay(
+                canvas = this,
+                spotlightStrokes = listOf(spotlight1),
+                width = w.toFloat(),
+                height = h.toFloat()
+            )
+        }
+        val restoredSpot = undoneBmp.getPixel((0.50f * w).toInt(), (0.50f * h).toInt())
+        assertTrue("Undoing eraser must fully restore spotlight illumination (>=240), got R=${Color.red(restoredSpot)}", Color.red(restoredSpot) >= 240)
+        undoneBmp.recycle()
+
+        // 3. Subsequent spotlight drawn AFTER eraser re-illuminates the erased spot
+        val spotlight2 = CanvasStroke(
+            id = "spot_2",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 70f,
+            opacity = 1f,
+            points = listOf(StrokePoint(0.50f, 0.50f, 0.7f, 0f, 0f, 600L))
+        )
+        val reLitBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(reLitBmp).apply {
+            drawColor(Color.WHITE)
+            StrokeRenderer.renderSpotlightOverlay(
+                canvas = this,
+                spotlightStrokes = listOf(spotlight1, hardEraser, spotlight2),
+                width = w.toFloat(),
+                height = h.toFloat()
+            )
+        }
+        val reLitCenter = reLitBmp.getPixel((0.50f * w).toInt(), (0.50f * h).toInt())
+        assertTrue("Subsequent spotlight after eraser must re-illuminate (>=240), got R=${Color.red(reLitCenter)}", Color.red(reLitCenter) >= 240)
+        reLitBmp.recycle()
+    }
+
+    @Test
+    fun drawingSurfaceView_liveEraserPreviewOnSpotlight_matchesCommittedResultWithoutJump() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val w = 320
+        val h = 320
+
+        val spotlightStroke = CanvasStroke(
+            id = "spot_live_eraser",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 130f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.20f, 0.50f, 0.7f, 0f, 0f, 100L),
+                StrokePoint(0.50f, 0.50f, 0.7f, 0f, 0f, 150L),
+                StrokePoint(0.80f, 0.50f, 0.7f, 0f, 0f, 200L)
+            )
+        )
+        val initialStrokes = listOf(spotlightStroke)
+        val surfaceView = createMeasuredSurfaceView(
+            context = context,
+            w = w,
+            h = h,
+            strokes = initialStrokes,
+            tool = BrushTool.ERASER,
+            eraserSoftness = EraserSoftness.HARD
+        )
+
+        var committedEraser: CanvasStroke? = null
+        surfaceView.onStrokeCompleted = { committedEraser = it }
+
+        val t0 = SystemClock.uptimeMillis()
+        val e0 = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 0.50f * w, 0.25f * h, 0)
+        val e1 = MotionEvent.obtain(t0, t0 + 16, MotionEvent.ACTION_MOVE, 0.50f * w, 0.50f * h, 0)
+        val e2 = MotionEvent.obtain(t0, t0 + 32, MotionEvent.ACTION_MOVE, 0.50f * w, 0.75f * h, 0)
+        surfaceView.onTouchEvent(e0)
+        surfaceView.onTouchEvent(e1)
+        surfaceView.onTouchEvent(e2)
+
+        // Capture live preview while pen is still down
+        val liveBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        surfaceView.draw(Canvas(liveBmp))
+
+        // Lift pen to commit the eraser stroke
+        val e3 = MotionEvent.obtain(t0, t0 + 48, MotionEvent.ACTION_UP, 0.50f * w, 0.75f * h, 0)
+        surfaceView.onTouchEvent(e3)
+        listOf(e0, e1, e2, e3).forEach { it.recycle() }
+
+        assertNotNull("Expected eraser stroke to be committed", committedEraser)
+        assertEquals(BrushTool.ERASER.name, committedEraser!!.tool)
+
+        val finalStrokes = initialStrokes + committedEraser!!
+        surfaceView.updateState(
+            strokes = finalStrokes,
+            photos = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.ERASER,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+
+        val committedBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        surfaceView.draw(Canvas(committedBmp))
+        val exportedBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = PageContent(strokes = finalStrokes, pageBackgroundArgb = 0xFFFFFFFFL),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = w,
+            height = h
+        )
+
+        val centerX = (0.50f * w).toInt()
+        val centerY = (0.50f * h).toInt()
+        val liveCenter = liveBmp.getPixel(centerX, centerY)
+        val committedCenter = committedBmp.getPixel(centerX, centerY)
+        val exportedCenter = exportedBmp.getPixel(centerX, centerY)
+
+        assertTrue("Live eraser preview must restore dim mask (~115), got R=${Color.red(liveCenter)}", Color.red(liveCenter) in 95..135)
+        assertTrue("Committed eraser must keep dim mask (~115), got R=${Color.red(committedCenter)}", Color.red(committedCenter) in 95..135)
+        assertTrue(
+            "Live preview and committed result must match with zero jump (live=${Color.red(liveCenter)}, committed=${Color.red(committedCenter)})",
+            abs(Color.red(liveCenter) - Color.red(committedCenter)) <= 4
+        )
+        assertTrue(
+            "Committed canvas and ExportEngine must match pixel-for-pixel (committed=${Color.red(committedCenter)}, exported=${Color.red(exportedCenter)})",
+            abs(Color.red(committedCenter) - Color.red(exportedCenter)) <= 4
+        )
+
+        liveBmp.recycle()
+        committedBmp.recycle()
+        exportedBmp.recycle()
+    }
+
+    @Test
+    fun spotlightOverlay_zeroSaveLayerOverheadWhenNoSpotlightStrokesExist() {
+        val w = 200
+        val h = 200
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        var saveLayerCalls = 0
+        val trackingCanvas = object : Canvas(bmp) {
+            override fun saveLayer(left: Float, top: Float, right: Float, bottom: Float, paint: android.graphics.Paint?): Int {
+                saveLayerCalls++
+                return super.saveLayer(left, top, right, bottom, paint)
+            }
+
+            override fun saveLayer(bounds: RectF?, paint: android.graphics.Paint?): Int {
+                saveLayerCalls++
+                return super.saveLayer(bounds, paint)
+            }
+        }
+
+        val penStroke = CanvasStroke(
+            id = "pen_only",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 6f,
+            opacity = 1f,
+            points = listOf(StrokePoint(0.2f, 0.2f, 0.5f, 0f, 0f, 100L), StrokePoint(0.8f, 0.8f, 0.5f, 0f, 0f, 200L))
+        )
+        val eraserStroke = CanvasStroke(
+            id = "eraser_only",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 24f,
+            opacity = 1f,
+            points = listOf(StrokePoint(0.3f, 0.3f, 0.5f, 0f, 0f, 300L), StrokePoint(0.7f, 0.7f, 0.5f, 0f, 0f, 400L))
+        )
+
+        // No spotlight strokes + no live points -> zero saveLayer
+        StrokeRenderer.renderSpotlightOverlay(
+            canvas = trackingCanvas,
+            spotlightStrokes = listOf(penStroke, eraserStroke),
+            livePoints = null,
+            width = w.toFloat(),
+            height = h.toFloat()
+        )
+        assertEquals("Expected zero saveLayer calls without spotlight strokes", 0, saveLayerCalls)
+
+        // No spotlight strokes + live ERASER points -> still zero saveLayer
+        StrokeRenderer.renderSpotlightOverlay(
+            canvas = trackingCanvas,
+            spotlightStrokes = listOf(penStroke, eraserStroke),
+            livePoints = listOf(StrokePoint(0.4f, 0.4f, 0.6f, 0f, 0f, 500L), StrokePoint(0.6f, 0.6f, 0.6f, 0f, 0f, 550L)),
+            liveBaseSize = BrushTool.ERASER.defaultSize,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            liveTool = BrushTool.ERASER,
+            liveIsSoftEraser = true
+        )
+        assertEquals("Expected zero saveLayer calls for live eraser when page has no spotlight", 0, saveLayerCalls)
+
+        bmp.recycle()
+    }
+
+    private fun createMeasuredSurfaceView(
+        context: Context,
+        w: Int,
+        h: Int,
+        strokes: List<CanvasStroke>,
+        tool: BrushTool = BrushTool.FOUNTAIN_PEN,
+        eraserSoftness: EraserSoftness = EraserSoftness.SOFT
+    ): DrawingSurfaceView {
+        val surfaceView = DrawingSurfaceView(context)
+        surfaceView.measure(
+            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+        )
+        surfaceView.layout(0, 0, w, h)
+        surfaceView.updateState(
+            strokes = strokes,
+            photos = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = tool,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = eraserSoftness,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        return surfaceView
     }
 }

@@ -216,17 +216,6 @@ object ExportEngine {
             // 1. Collage photos underneath ink (with realistic paper shadow & explicit load reporting)
             val photoReport = drawCollagePhotos(canvas, content.photos, wF, hF)
 
-            // 1.5. Spotlight dimming & cutout overlay above photos and underneath ink (zero overhead when absent)
-            val spotlightStrokes = content.strokes.filter { it.tool == BrushTool.SPOTLIGHT.name }
-            if (spotlightStrokes.isNotEmpty()) {
-                StrokeRenderer.renderSpotlightOverlay(
-                    canvas = canvas,
-                    spotlightStrokes = spotlightStrokes,
-                    width = wF,
-                    height = hF
-                )
-            }
-
             // 2. Ink layer rendered onto dedicated transparent bitmap so Eraser CLEAR preserves paper & photos!
             val inkBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             try {
@@ -239,6 +228,16 @@ object ExportEngine {
                 if (!inkBitmap.isRecycled) {
                     inkBitmap.recycle()
                 }
+            }
+
+            // 2.5. Spotlight dimming & cutout overlay above paper, photos, and ink (zero overhead when absent)
+            if (StrokeRenderer.hasSpotlightStrokes(content.strokes)) {
+                StrokeRenderer.renderSpotlightOverlay(
+                    canvas = canvas,
+                    spotlightStrokes = content.strokes,
+                    width = wF,
+                    height = hF
+                )
             }
 
             // 3. Text note boxes on top
