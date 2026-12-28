@@ -395,4 +395,273 @@ class StrokeRendererExpressiveParityTest {
         assertEquals("Fast fountain pen flick must have zero beading gaps along centerline", 0, gaps)
         bmp.recycle()
     }
+
+    @Test
+    fun fountainPen_wetAndDryStartAndExitTaper_matchPixelForPixelWithoutJump() {
+        val w = 320
+        val h = 160
+
+        fun countDifferingPixels(a: Bitmap, b: Bitmap): Int {
+            val pa = IntArray(w * h)
+            val pb = IntArray(w * h)
+            a.getPixels(pa, 0, w, 0, 0, w, h)
+            b.getPixels(pb, 0, w, 0, 0, w, h)
+            var diff = 0
+            for (i in pa.indices) {
+                if (pa[i] != pb[i]) diff++
+            }
+            return diff
+        }
+
+        // 1. Single-point tap: wet (includeTail=true) vs dry must match pixel-for-pixel
+        val singleTap = listOf(StrokePoint(0.5f, 0.5f, pressure = 0.75f, timestamp = 100L))
+        val wetSingle = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val drySingle = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(BrushTool.FOUNTAIN_PEN, 0xFF1F1C19L, 10f, 1f, false, w.toFloat(), h.toFloat())
+        session.appendPoints(Canvas(wetSingle), singleTap, includeTail = true)
+        StrokeRenderer.renderStroke(
+            Canvas(drySingle),
+            CanvasStroke("fp_single", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 10f, points = singleTap),
+            w.toFloat(),
+            h.toFloat()
+        )
+        assertEquals("Single-point fountain pen wet and dry must match pixel-for-pixel", 0, countDifferingPixels(wetSingle, drySingle))
+        wetSingle.recycle()
+        drySingle.recycle()
+
+        // 2. Multi-point stroke: wet incremental + lift-up (includeTail=true) vs dry must match pixel-for-pixel
+        val multiPts = List(28) { i ->
+            val t = i / 27f
+            StrokePoint(
+                x = 0.12f + t * 0.76f,
+                y = 0.50f + kotlin.math.sin(t * 4f) * 0.12f,
+                pressure = 0.45f + 0.45f * t,
+                timestamp = 1000L + i * 14L
+            )
+        }
+        val wetMulti = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetMulti)
+        val dryMulti = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        session.begin(BrushTool.FOUNTAIN_PEN, 0xFF1F1C19L, 12f, 1f, false, w.toFloat(), h.toFloat())
+        val active = ArrayList<StrokePoint>(multiPts.size)
+        for (i in multiPts.indices) {
+            active.add(multiPts[i])
+            session.appendPoints(wetCanvas, active, includeTail = (i == multiPts.lastIndex))
+        }
+        StrokeRenderer.renderStroke(
+            Canvas(dryMulti),
+            CanvasStroke("fp_multi", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 12f, points = multiPts),
+            w.toFloat(),
+            h.toFloat()
+        )
+        assertEquals(
+            "Multi-point fountain pen wet end-frame and dry replay must match pixel-for-pixel (no start/exit jump)",
+            0,
+            countDifferingPixels(wetMulti, dryMulti)
+        )
+        wetMulti.recycle()
+        dryMulti.recycle()
+    }
+
+    @Test
+    fun watercolorAndMarker_compositeWetInkAndTail_eliminatesDoubleAlphaGhostSeam() {
+        val w = 256
+        val h = 128
+        val pts = List(12) { i ->
+            StrokePoint(0.12f + i * 0.065f, 0.5f, pressure = 0.65f, timestamp = 1000L + i * 16L)
+        }
+
+        for (tool in listOf(BrushTool.WATERCOLOR, BrushTool.MARKER)) {
+            val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val wetCanvas = Canvas(wetBmp)
+            val screenBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val screenCanvas = Canvas(screenBmp)
+            val session = StrokeRenderer.LiveStrokeSession()
+            session.begin(tool, 0xFF1F4E79L, tool.defaultSize, 1f, false, w.toFloat(), h.toFloat())
+
+            // Feed points without finalizing tail (simulating active mid-drag frame)
+            val active = ArrayList<StrokePoint>(pts.size)
+            for (pt in pts) {
+                active.add(pt)
+                session.appendPoints(wetCanvas, active, includeTail = false)
+            }
+
+            assertTrue("Expected $tool to use unified translucent composite", session.usesUnifiedTranslucentComposite())
+            session.compositeWetInkAndTail(
+                canvas = screenCanvas,
+                wetBitmap = wetBmp,
+                wetHasContent = true,
+                rawPoints = active,
+                viewWidth = w.toFloat(),
+                viewHeight = h.toFloat(),
+                bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+                destRect = android.graphics.RectF(),
+                includeTailPreview = true
+            )
+
+            val pixels = IntArray(w * h)
+            screenBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            var maxAlpha = 0
+            for (px in pixels) {
+                val a = Color.alpha(px)
+                if (a > maxAlpha) maxAlpha = a
+            }
+            assertTrue("Expected visible composited pixels for $tool", maxAlpha > 20)
+            assertTrue(
+                "Expected max alpha ($maxAlpha) at wet/tail junction for $tool to stay <= compositeAlpha (${session.compositeAlpha}) with zero double-alpha ghosting",
+                maxAlpha <= session.compositeAlpha
+            )
+
+            wetBmp.recycle()
+            screenBmp.recycle()
+        }
+    }
+
+    @Test
+    fun watercolor_dynamicPerSegmentWidth_respondsToPressureAndSpeed() {
+        val slowHeavy = StrokeRenderer.computeWatercolorSegmentWidthPx(34f, 1f, speed = 0.1f, pressure = 0.95f)
+        val fastLight = StrokeRenderer.computeWatercolorSegmentWidthPx(34f, 1f, speed = 3.0f, pressure = 0.15f)
+        assertTrue(
+            "Expected slow heavy watercolor ($slowHeavy px) to be significantly wider than fast light ($fastLight px)",
+            slowHeavy > fastLight * 1.6f
+        )
+
+        // Single stroke transitioning from fast+light (left) to slow+heavy (right)
+        val w = 400
+        val h = 200
+        val pts = ArrayList<StrokePoint>()
+        var ts = 1000L
+        for (i in 0 until 20) {
+            val isHeavyHalf = i >= 10
+            val dt = if (isHeavyHalf) 60L else 4L
+            ts += dt
+            pts.add(
+                StrokePoint(
+                    x = 0.08f + i * (0.84f / 19f),
+                    y = 0.5f,
+                    pressure = if (isHeavyHalf) 0.95f else 0.12f,
+                    timestamp = ts
+                )
+            )
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        StrokeRenderer.renderStroke(
+            Canvas(bmp),
+            CanvasStroke("wc_dynamic", BrushTool.WATERCOLOR.name, 0xFF2B5B84L, 34f, points = pts),
+            w.toFloat(),
+            h.toFloat()
+        )
+
+        fun measureVerticalBandHeight(x: Int): Int {
+            var count = 0
+            for (y in 0 until h) {
+                if (Color.alpha(bmp.getPixel(x, y)) > 12) count++
+            }
+            return count
+        }
+
+        val lightBandH = measureVerticalBandHeight((w * 0.24f).toInt())
+        val heavyBandH = measureVerticalBandHeight((w * 0.78f).toInt())
+        assertTrue("Expected positive light watercolor band ($lightBandH)", lightBandH > 4)
+        assertTrue(
+            "Expected heavy/slow watercolor segment ($heavyBandH px) to render measurably wider than light/fast segment ($lightBandH px)",
+            heavyBandH > lightBandH + 6
+        )
+        bmp.recycle()
+    }
+
+    @Test
+    fun watercolor_paperGrainShader_scalesProportionallyWithCanvasScale() {
+        val scales = listOf(0.5f, 1.0f, 2.5f)
+        val values = FloatArray(9)
+        for (s in scales) {
+            val shader = StrokeRenderer.createScaledPaperGrainShader(s)
+            val m = android.graphics.Matrix()
+            assertTrue("Expected local matrix to be set on watercolor grainShader at scale=$s", shader.getLocalMatrix(m))
+            m.getValues(values)
+            val expected = StrokeRenderer.computePaperGrainScale(s)
+            assertEquals("MSCALE_X mismatch at scale=$s", expected, values[android.graphics.Matrix.MSCALE_X], 1e-4f)
+            assertEquals("MSCALE_Y mismatch at scale=$s", expected, values[android.graphics.Matrix.MSCALE_Y], 1e-4f)
+        }
+
+        // Verify drawWatercolor actually attaches a scaled BitmapShader to its grain paint
+        val recordedScaleX = ArrayList<Float>()
+        val recordingCanvas = object : Canvas(Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)) {
+            override fun drawPath(path: android.graphics.Path, paint: Paint) {
+                val sh = paint.shader
+                if (sh is android.graphics.BitmapShader) {
+                    val m = android.graphics.Matrix()
+                    if (sh.getLocalMatrix(m)) {
+                        val v = FloatArray(9)
+                        m.getValues(v)
+                        recordedScaleX.add(v[android.graphics.Matrix.MSCALE_X])
+                    }
+                }
+                super.drawPath(path, paint)
+            }
+        }
+        val stroke = CanvasStroke(
+            id = "wc_grain_scale",
+            tool = BrushTool.WATERCOLOR.name,
+            colorArgb = 0xFF2B5B84L,
+            baseSize = 34f,
+            points = listOf(
+                StrokePoint(0.2f, 0.5f, 0.6f, timestamp = 100L),
+                StrokePoint(0.8f, 0.5f, 0.6f, timestamp = 140L)
+            )
+        )
+        StrokeRenderer.renderStroke(recordingCanvas, stroke, 2500f, 2500f)
+        assertTrue("Expected watercolor grain shader matrix to be recorded", recordedScaleX.isNotEmpty())
+        assertEquals(StrokeRenderer.computePaperGrainScale(2.5f), recordedScaleX.last(), 1e-4f)
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun watercolor_api24To27HardwareCanvas_guardsBlurMaskFilterAndRendersFallback() {
+        val backing = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+        var attachedBlurCount = 0
+        var drawPathCount = 0
+        val hwCanvas = object : Canvas(backing) {
+            override fun isHardwareAccelerated(): Boolean = true
+            override fun drawPath(path: android.graphics.Path, paint: Paint) {
+                drawPathCount++
+                if (paint.maskFilter is android.graphics.BlurMaskFilter) {
+                    attachedBlurCount++
+                }
+                super.drawPath(path, paint)
+            }
+        }
+
+        assertEquals(false, StrokeRenderer.isBlurMaskFilterSupported(hwCanvas, sdkInt = 24))
+        assertEquals(false, StrokeRenderer.isBlurMaskFilterSupported(hwCanvas, sdkInt = 27))
+        assertEquals(true, StrokeRenderer.isBlurMaskFilterSupported(hwCanvas, sdkInt = 28))
+
+        val pts = listOf(
+            StrokePoint(0.2f, 0.5f, 0.6f, timestamp = 100L),
+            StrokePoint(0.5f, 0.5f, 0.7f, timestamp = 120L),
+            StrokePoint(0.8f, 0.5f, 0.8f, timestamp = 140L)
+        )
+        StrokeRenderer.renderStroke(
+            hwCanvas,
+            CanvasStroke("wc_hw26", BrushTool.WATERCOLOR.name, 0xFF2B5B84L, 34f, points = pts),
+            128f,
+            128f
+        )
+        assertEquals("Dry watercolor must not attach BlurMaskFilter on API 26 hardware canvas", 0, attachedBlurCount)
+        assertTrue("Expected soft multi-layer fallback drawPath calls on API 26 hardware canvas", drawPathCount >= 8)
+
+        // Also verify live tail preview onto hardware-accelerated API 26 canvas
+        val wetBmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(BrushTool.WATERCOLOR, 0xFF2B5B84L, 34f, 1f, false, 128f, 128f)
+        session.appendPoints(Canvas(wetBmp), pts.take(2))
+        val beforeTailDraws = drawPathCount
+        session.drawLiveTailPreview(hwCanvas, pts, 128f, 128f)
+        assertEquals("Live watercolor tail must not attach BlurMaskFilter on API 26 hardware canvas", 0, attachedBlurCount)
+        assertTrue("Expected live watercolor tail fallback drawPath calls", drawPathCount > beforeTailDraws)
+
+        wetBmp.recycle()
+        backing.recycle()
+    }
 }

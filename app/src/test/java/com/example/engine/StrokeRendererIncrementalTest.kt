@@ -416,4 +416,73 @@ class StrokeRendererIncrementalTest {
         dryBmp.recycle()
         sourceInk.recycle()
     }
+
+    @Test
+    fun dynamicWatercolor_incrementalWetInk_matchesDryInkWidthEnvelope() {
+        val w = 320
+        val h = 160
+        val pts = ArrayList<StrokePoint>()
+        var ts = 1000L
+        for (i in 0 until 20) {
+            val heavy = i >= 10
+            ts += if (heavy) 50L else 5L
+            pts.add(
+                StrokePoint(
+                    x = 0.08f + i * (0.84f / 19f),
+                    y = 0.5f,
+                    pressure = if (heavy) 0.92f else 0.16f,
+                    timestamp = ts
+                )
+            )
+        }
+
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(BrushTool.WATERCOLOR, 0xFF2B5B84L, 32f, 1f, false, w.toFloat(), h.toFloat())
+        val active = ArrayList<StrokePoint>(pts.size)
+        for (i in pts.indices) {
+            active.add(pts[i])
+            session.appendPoints(wetCanvas, active, includeTail = (i == pts.lastIndex))
+        }
+
+        val liveScreen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(liveScreen).drawBitmap(
+            wetBmp,
+            0f,
+            0f,
+            android.graphics.Paint().apply { alpha = session.compositeAlpha }
+        )
+
+        val dryScreen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        StrokeRenderer.renderStroke(
+            Canvas(dryScreen),
+            CanvasStroke("wc_inc_parity", BrushTool.WATERCOLOR.name, 0xFF2B5B84L, 32f, points = pts),
+            w.toFloat(),
+            h.toFloat()
+        )
+
+        fun bandHeight(bmp: Bitmap, x: Int): Int {
+            var count = 0
+            for (y in 0 until h) {
+                if (Color.alpha(bmp.getPixel(x, y)) > 12) count++
+            }
+            return count
+        }
+
+        val xLight = (w * 0.25f).toInt()
+        val xHeavy = (w * 0.78f).toInt()
+        val liveLight = bandHeight(liveScreen, xLight)
+        val dryLight = bandHeight(dryScreen, xLight)
+        val liveHeavy = bandHeight(liveScreen, xHeavy)
+        val dryHeavy = bandHeight(dryScreen, xHeavy)
+
+        assertTrue("Expected live heavy ($liveHeavy) > live light ($liveLight)", liveHeavy > liveLight + 4)
+        assertTrue("Expected live light ($liveLight) close to dry light ($dryLight)", kotlin.math.abs(liveLight - dryLight) <= 4)
+        assertTrue("Expected live heavy ($liveHeavy) close to dry heavy ($dryHeavy)", kotlin.math.abs(liveHeavy - dryHeavy) <= 4)
+
+        wetBmp.recycle()
+        liveScreen.recycle()
+        dryScreen.recycle()
+    }
 }
