@@ -241,7 +241,12 @@ object ExportEngine {
             }
 
             // 3. Text note boxes on top
-            drawTextNotes(context, canvas, content.notes, wF, hF)
+            val paperBaseColorArgb = if (transparentBackground) {
+                PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
+            } else {
+                PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
+            }
+            drawTextNotes(context, canvas, content.notes, wF, hF, paperBaseColorArgb)
 
             return RenderedPageBitmap(bitmap = result, report = photoReport)
         } catch (t: Throwable) {
@@ -295,7 +300,8 @@ object ExportEngine {
         canvas: Canvas,
         notes: List<CanvasTextNote>,
         width: Float,
-        height: Float
+        height: Float,
+        paperBaseColorArgb: Int
     ) {
         for (note in notes) {
             val metrics = computeNoteBoxMetrics(note, width, height)
@@ -335,10 +341,19 @@ object ExportEngine {
                 val maxItemTextW = layoutSpec.maxTextWidthPx
                 val rowSpacing = layoutSpec.checklistRowSpacingPx
 
+                val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+                    paperBaseColorArgb = paperBaseColorArgb,
+                    noteBackgroundTintArgb = note.backgroundTintArgb
+                )
+                val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+                    inkColorArgb = note.colorArgb,
+                    surfaceBgArgb = effectiveSurfaceBgArgb
+                )
+
                 val layouts = items.map { item ->
                     val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = if (item.checked) {
-                            CHECKED_TEXT_COLOR_ARGB
+                            checkedTextColorArgb
                         } else {
                             note.colorArgb.toInt()
                         }
