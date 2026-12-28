@@ -374,8 +374,18 @@ fun InlineColorMixerPanel(
     var currentCustomPageIndex by remember {
         mutableIntStateOf(selectedCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex))
     }
+    var pendingAutoSelectPageIndex by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(selectedCustomPageIndex, resolvedSlotPages.size) {
-        currentCustomPageIndex = selectedCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex)
+        val pending = pendingAutoSelectPageIndex
+        if (pending != null && pending in resolvedSlotPages.indices) {
+            pendingAutoSelectPageIndex = null
+            currentCustomPageIndex = pending
+            if (selectedCustomPageIndex != pending) {
+                onSelectCustomPageIndex?.invoke(pending)
+            }
+        } else if (pending == null) {
+            currentCustomPageIndex = selectedCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex)
+        }
     }
     val safeCustomPageIndex = currentCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex)
     val activePageSlots: List<Long?> = resolvedSlotPages[safeCustomPageIndex]
@@ -524,6 +534,7 @@ fun InlineColorMixerPanel(
         val pages = currentResolvedSlotPages
         if (pages.isEmpty()) return
         val clamped = nextIndex.coerceIn(0, pages.lastIndex)
+        pendingAutoSelectPageIndex = null
         if (clamped != currentCustomPageIndex) {
             currentCustomPageIndex = clamped
             duplicateHighlightSlotIndex = null
@@ -567,7 +578,21 @@ fun InlineColorMixerPanel(
             is CustomPaletteWriteResult.SavedToSlot -> {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 savedFeedbackTone = MixerFeedbackTone.SUCCESS
-                savedFeedbackLabel = "已存入槽位 ${result.slotIndex + 1}"
+                val switchedToOtherPage = result.pageIndex != currentSafeCustomPageIndex
+                savedFeedbackLabel = if (switchedToOtherPage) {
+                    "已存入第 ${result.pageIndex + 1} 页 · 槽位 ${result.slotIndex + 1}"
+                } else {
+                    "已存入槽位 ${result.slotIndex + 1}"
+                }
+                if (result.pageIndex >= 0 && result.pageIndex != currentCustomPageIndex) {
+                    currentCustomPageIndex = result.pageIndex
+                    pendingAutoSelectPageIndex = if (result.pageIndex > currentResolvedSlotPages.lastIndex) {
+                        result.pageIndex
+                    } else {
+                        null
+                    }
+                    currentOnSelectCustomPageIndex?.invoke(result.pageIndex)
+                }
                 duplicateHighlightSlotIndex = null
                 savedFeedbackPulse += 1
             }
