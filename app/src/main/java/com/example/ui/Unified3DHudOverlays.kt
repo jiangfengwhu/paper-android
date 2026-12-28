@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -1375,7 +1376,8 @@ fun PagesHudOverlay(
             totalPages = pages.size
         )
 
-        // TOP CHROME: SINGLE COMPACT LINE IN LANDSCAPE/ACCORDION; CLEAN STACKED HEADER IN PORTRAIT GRID
+        // TOP CHROME: SINGLE COMPACT LINE IN LANDSCAPE; CENTERED 2-LINE HEADER IN PORTRAIT ACCORDION; CLEAN STACKED HEADER IN PORTRAIT GRID
+        val isPortraitAccordion = !isLandscape && !isGridMode && maxWidth < 600.dp
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -1392,17 +1394,23 @@ fun PagesHudOverlay(
                 modifier = Modifier
                     .widthIn(max = 1120.dp)
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = if (isCompactHeader) 4.dp else 8.dp),
+                    .padding(
+                        horizontal = if (isPortraitAccordion) 4.dp else 12.dp,
+                        vertical = if (isCompactHeader) 4.dp else 8.dp
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (isPortraitAccordion) 0.dp else 2.dp)
                 ) {
                     IconButton(
                         onClick = onBackToShelf,
-                        modifier = Modifier.testTag("pages_back_to_space_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("pages_back_to_space_button")
                     ) {
                         FrostedTopCircle(
                             icon = Icons.AutoMirrored.Outlined.LibraryBooks,
@@ -1411,7 +1419,10 @@ fun PagesHudOverlay(
                     }
                     IconButton(
                         onClick = onToggleGridAndFan,
-                        modifier = Modifier.testTag("pages_toggle_spread_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("pages_toggle_spread_button")
                     ) {
                         FrostedTopCircle(
                             icon = if (isGridMode) Icons.Outlined.AutoStories else Icons.Outlined.GridView,
@@ -1421,64 +1432,120 @@ fun PagesHudOverlay(
                     }
                 }
 
-                // Single-line centered Title · ✓ N 页 in Landscape or Accordion Dual-Page Mode
+                // Centered header in Landscape or Accordion mode:
+                // - Portrait Accordion: 2-line compact Column (Title on top, ✓ page counter below) so title gets full center width (~200dp+) without colliding with counter or expanding bar height beyond 48dp.
+                // - Landscape / Wide Accordion: sleek single-line Title · ✓ page counter.
                 if (isCompactHeader) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Text(
-                            text = journal?.title ?: "笔记本",
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            letterSpacing = 0.2.sp,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Text(
-                            text = "  ·  ",
-                            fontFamily = PlusJakartaSansFont,
-                            fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.52f)
-                        )
-                        Icon(
-                            imageVector = Icons.Outlined.CheckCircle,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.86f),
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.size(4.dp))
-                        Text(
-                            text = pageCounterLabel,
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.88f),
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            maxLines = 1
-                        )
+                    if (isPortraitAccordion) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = journal?.title ?: "笔记本",
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                lineHeight = 19.sp,
+                                letterSpacing = 0.15.sp,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("pages_header_title")
+                            )
+                            Spacer(modifier = Modifier.height(1.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CheckCircle,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.84f),
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = pageCounterLabel,
+                                    fontFamily = PlusJakartaSansFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 12.sp,
+                                    lineHeight = 15.sp,
+                                    color = Color.White.copy(alpha = 0.86f),
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = journal?.title ?: "笔记本",
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp,
+                                letterSpacing = 0.2.sp,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .testTag("pages_header_title")
+                            )
+                            Text(
+                                text = "  ·  ",
+                                fontFamily = PlusJakartaSansFont,
+                                fontSize = 13.sp,
+                                color = Color.White.copy(alpha = 0.52f)
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.CheckCircle,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.86f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = pageCounterLabel,
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = Color.White.copy(alpha = 0.88f),
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (isPortraitAccordion) 0.dp else 2.dp)
                 ) {
                     IconButton(
                         onClick = { showSearchDialog = true },
-                        modifier = Modifier.testTag("pages_search_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("pages_search_button")
                     ) {
                         FrostedTopCircle(icon = Icons.Rounded.Search, contentDescription = "搜索笔记本与画页")
                     }
                     IconButton(
                         onClick = { showSettingsSheet = true },
-                        modifier = Modifier.testTag("pages_settings_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("pages_settings_button")
                     ) {
                         FrostedTopCircle(icon = Icons.Outlined.Settings, contentDescription = "手写笔与备份设置")
                     }

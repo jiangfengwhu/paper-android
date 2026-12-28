@@ -91,6 +91,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -244,6 +245,7 @@ internal val TRAY_EXPAND_DRAG_THRESHOLD_DP = 24.dp
 internal val TRAY_EXPAND_DRAG_MAX_OFFSET_DP = 48.dp
 internal val TRAY_COLLAPSE_DRAG_THRESHOLD_DP = 44.dp
 internal val TRAY_COLLAPSE_DRAG_MAX_OFFSET_DP = 96.dp
+internal val TRAY_BOTTOM_BREATHING_PADDING_DP = 10.dp
 
 internal fun clampCollapsedDragOffset(offsetY: Float, maxUpwardPx: Float): Float {
     val safeMax = maxUpwardPx.coerceAtLeast(0f)
@@ -2065,7 +2067,8 @@ fun PhysicalToolTray(
                             )
                         }
                         .testTag("physical_tool_tray_bar")
-                        .navigationBarsPadding(),
+                        .navigationBarsPadding()
+                        .padding(bottom = TRAY_BOTTOM_BREATHING_PADDING_DP),
                     contentAlignment = Alignment.BottomCenter
                 ) {
                     // Subtle matte top rim highlight + recessed inner well shadow
@@ -2134,6 +2137,7 @@ fun PhysicalToolTray(
                             modifier = Modifier
                                 .weight(1f, fill = false)
                                 .fillMaxHeight()
+                                .clipToBounds()
                                 .onSizeChanged { size ->
                                     if (brushViewportWidthPx != size.width) {
                                         brushViewportWidthPx = size.width
