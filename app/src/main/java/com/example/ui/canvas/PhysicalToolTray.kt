@@ -149,6 +149,7 @@ import com.example.engine.RollerPattern
 import com.example.ui.CanvasToolState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 private enum class TrayDrawer {
@@ -612,16 +613,26 @@ fun PhysicalToolTray(
     } ?: false
 
     // Bidirectional sync: ViewModel/state activePaletteIndex -> HorizontalPager (with bounds safety)
+    var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
+    var programmaticSyncToken by remember { mutableIntStateOf(0) }
     LaunchedEffect(palettePages.size, toolState.activePaletteIndex, isColorDrawerActive, toolState.showColorMixer) {
         val clamped = toolState.activePaletteIndex.coerceIn(0, palettePages.lastIndex)
         if (clamped != toolState.activePaletteIndex) {
             onSelectPaletteIndex(clamped)
         }
-        if (palettePagerState.currentPage != clamped) {
-            if (isColorDrawerActive && !toolState.showColorMixer) {
-                palettePagerState.animateScrollToPage(clamped)
-            } else {
-                palettePagerState.scrollToPage(clamped)
+        if (palettePagerState.currentPage != clamped || palettePagerState.settledPage != clamped) {
+            val token = ++programmaticSyncToken
+            programmaticTargetPage = clamped
+            try {
+                if (isColorDrawerActive && !toolState.showColorMixer) {
+                    palettePagerState.animateScrollToPage(clamped)
+                } else {
+                    palettePagerState.scrollToPage(clamped)
+                }
+            } finally {
+                if (programmaticSyncToken == token) {
+                    programmaticTargetPage = null
+                }
             }
         }
     }
@@ -629,11 +640,18 @@ fun PhysicalToolTray(
     // Bidirectional sync: HorizontalPager user swipe -> activePaletteIndex
     val latestActivePaletteIndex by rememberUpdatedState(toolState.activePaletteIndex)
     val latestOnSelectPaletteIndex by rememberUpdatedState(onSelectPaletteIndex)
-    LaunchedEffect(palettePagerState, palettePages.size) {
+    val latestPaletteLastIndex by rememberUpdatedState(palettePages.lastIndex)
+    LaunchedEffect(palettePagerState) {
         snapshotFlow { palettePagerState.settledPage }
             .distinctUntilChanged()
+            .drop(1)
             .collect { settled ->
-                val clamped = settled.coerceIn(0, palettePages.lastIndex)
+                val maxIndex = latestPaletteLastIndex.coerceAtLeast(0)
+                val clamped = settled.coerceIn(0, maxIndex)
+                val pendingTarget = programmaticTargetPage
+                if (pendingTarget != null && clamped != pendingTarget) {
+                    return@collect
+                }
                 if (clamped != latestActivePaletteIndex) {
                     latestOnSelectPaletteIndex(clamped)
                 }
