@@ -112,6 +112,20 @@ object CanvasRulerMath {
     }
 
     /**
+     * Returns true if (x, y) lies strictly inside the physical ruler body
+     * (`abs(along) <= halfLengthPx` and `abs(across) <= halfThicknessPx`).
+     */
+    fun isPointInsideRulerBody(
+        x: Float,
+        y: Float,
+        state: CanvasRulerState
+    ): Boolean {
+        if (!state.active || state.halfLengthPx <= 0f || state.halfThicknessPx <= 0f) return false
+        val (along, across) = toLocalCoords(x, y, state)
+        return abs(along) <= state.halfLengthPx && abs(across) <= state.halfThicknessPx
+    }
+
+    /**
      * Returns true if (x, y) lies inside the ruler's oriented bounding box expanded by [paddingPx].
      */
     fun isPointOnRuler(
@@ -168,8 +182,9 @@ object CanvasRulerMath {
     }
 
     /**
-     * Returns the closest long edge if (x, y) is strictly within [maxDistancePx] of either
-     * long edge (and within the ruler's longitudinal span + [maxDistancePx]); otherwise null.
+     * Returns the closest long edge if (x, y) lies in the exterior snap band strictly outside
+     * the ruler body (`halfThicknessPx < abs(across) < halfThicknessPx + maxDistancePx`) and
+     * within the ruler's longitudinal span + [maxDistancePx]; otherwise null.
      */
     fun findNearestLockEdge(
         x: Float,
@@ -184,18 +199,20 @@ object CanvasRulerMath {
         if (abs(along) > state.halfLengthPx + maxDistancePx) {
             return null
         }
-        val distPos = abs(across - state.halfThicknessPx)
-        val distNeg = abs(across + state.halfThicknessPx)
-        return when {
-            distPos <= distNeg && distPos < maxDistancePx -> RulerEdge.POSITIVE
-            distNeg < distPos && distNeg < maxDistancePx -> RulerEdge.NEGATIVE
-            else -> null
+        if (abs(across) <= state.halfThicknessPx) {
+            return null
         }
+        val outsideDist = abs(across) - state.halfThicknessPx
+        if (outsideDist >= maxDistancePx) {
+            return null
+        }
+        return if (across > 0f) RulerEdge.POSITIVE else RulerEdge.NEGATIVE
     }
 
     /**
-     * Orthogonally projects (x, y) onto the specified ruler long edge line, allowing strokes
-     * to extend freely along the straightedge direction.
+     * Orthogonally projects (x, y) onto the specified ruler long edge segment, clamping the
+     * longitudinal coordinate to `[-state.halfLengthPx, state.halfLengthPx]` so strokes never
+     * extend past the visible ruler ends.
      */
     fun projectPointToEdge(
         x: Float,
@@ -210,7 +227,12 @@ object CanvasRulerMath {
         val ny = ux
         val dx = x - state.centerX
         val dy = y - state.centerY
-        val along = dx * ux + dy * uy
+        val rawAlong = dx * ux + dy * uy
+        val along = if (state.halfLengthPx > 0f) {
+            rawAlong.coerceIn(-state.halfLengthPx, state.halfLengthPx)
+        } else {
+            rawAlong
+        }
         val edgeOffset = edge.normalSign * state.halfThicknessPx
         val projX = state.centerX + along * ux + edgeOffset * nx
         val projY = state.centerY + along * uy + edgeOffset * ny

@@ -220,6 +220,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     // Physical translucent ruler overlay & edge-guided stroke projection state
     private var rulerState = CanvasRulerState()
     private var rulerInitializedForView = false
+    private var isSingleFingerRulerDragging = false
+    private var rulerDragPointerId = MotionEvent.INVALID_POINTER_ID
+    private var rulerDragLastX = 0f
+    private var rulerDragLastY = 0f
     private var isTwoFingerRulerTransforming = false
     private var rawRulerAngleDeg = 0f
     private var lastRulerSnapTargetDeg: Float? = null
@@ -344,8 +348,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             activeDrawingTool == BrushTool.SMUDGE ||
             selectedLassoIds.isNotEmpty()
         ) return@Runnable
-        if (maxPointersInGesture != 1 || isMultiTouchTransforming || isTwoFingerRulerTransforming ||
-            isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe
+        if (maxPointersInGesture != 1 || isMultiTouchTransforming || isSingleFingerRulerDragging ||
+            isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe
         ) {
             return@Runnable
         }
@@ -560,6 +564,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hasTriggeredSnapToOneHaptic = false
         isDraggingLoupe = false
         strokeStartedInLoupe = false
+        resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
         activeStrokeRulerEdge = null
         onViewportChanged?.invoke(viewScale, offsetX, offsetY)
@@ -704,6 +709,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         CanvasRulerSelection.setActive(state.active)
         invalidate()
     }
+
+    internal fun isSingleFingerRulerDraggingForTest(): Boolean = isSingleFingerRulerDragging
 
     internal fun isTwoFingerRulerTransformingForTest(): Boolean = isTwoFingerRulerTransforming
 
@@ -1603,14 +1610,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (rulerState.active != desiredActive) {
             rulerState = rulerState.copy(active = desiredActive)
             if (!desiredActive) {
+                resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
                 activeStrokeRulerEdge = null
             }
             changed = true
         }
         if ((CanvasRulerSelection.currentPhotoEditMode || loupeState.active || isQuickEyedropperActive) &&
-            (isTwoFingerRulerTransforming || activeStrokeRulerEdge != null)
+            (isSingleFingerRulerDragging || isTwoFingerRulerTransforming || activeStrokeRulerEdge != null)
         ) {
+            resetSingleFingerRulerDrag()
             isTwoFingerRulerTransforming = false
             activeStrokeRulerEdge = null
             changed = true
@@ -1796,6 +1805,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
                 isMultiTouchTransforming = false
                 isTwoFingerLassoTransforming = false
+                resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
                 activeStrokeRulerEdge = null
                 isDraggingLoupe = false
@@ -1845,7 +1855,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     } else {
                         false
                     }
-                    if (!hitsLoupeBezel && !hitsSelectedLasso) {
+                    val hitsRulerBody = !hitsLoupeBezel &&
+                        !hitsSelectedLasso &&
+                        isRulerEffective() &&
+                        activeTool != BrushTool.CUT_LASSO &&
+                        CanvasRulerMath.isPointInsideRulerBody(downX, downY, rulerState)
+                    if (!hitsLoupeBezel && !hitsSelectedLasso && !hitsRulerBody) {
                         isMultiTouchTransforming = true
                         prevFocusX = downX
                         prevFocusY = downY
@@ -1908,6 +1923,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
+                val wasSingleFingerRulerDragging = isSingleFingerRulerDragging
+                resetSingleFingerRulerDrag()
                 if (isDrawingStroke) {
                     cancelActiveStroke()
                 }
@@ -1937,15 +1954,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     if (isRulerEffective() &&
                         activeTool != BrushTool.CUT_LASSO &&
-                        CanvasRulerMath.isTwoFingerGestureHittingRuler(
-                            x0 = event.getX(0),
-                            y0 = event.getY(0),
-                            x1 = event.getX(1),
-                            y1 = event.getY(1),
-                            state = rulerState,
-                            paddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
-                                resources.displayMetrics.density.coerceAtLeast(1f)
-                        )
+                        (wasSingleFingerRulerDragging ||
+                            CanvasRulerMath.isTwoFingerGestureHittingRuler(
+                                x0 = event.getX(0),
+                                y0 = event.getY(0),
+                                x1 = event.getX(1),
+                                y1 = event.getY(1),
+                                state = rulerState,
+                                paddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
+                                    resources.displayMetrics.density.coerceAtLeast(1f)
+                            ))
                     ) {
                         isMultiTouchTransforming = false
                         isTwoFingerRulerTransforming = true
@@ -2001,6 +2019,34 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     )
                     loupeState = loupeState.copy(centerXNorm = clampedX, centerYNorm = clampedY)
                     gestureMoved = true
+                    invalidate()
+                    return true
+                }
+
+                if (isSingleFingerRulerDragging && pointerCount == 1 && !isActiveStrokeStylus && allNonStylus) {
+                    val dragIdx = if (rulerDragPointerId != MotionEvent.INVALID_POINTER_ID) {
+                        event.findPointerIndex(rulerDragPointerId)
+                    } else {
+                        0
+                    }
+                    if (dragIdx !in 0 until pointerCount) return true
+                    val curX = event.getX(dragIdx)
+                    val curY = event.getY(dragIdx)
+                    val dx = curX - rulerDragLastX
+                    val dy = curY - rulerDragLastY
+                    if (hypot(dx, dy) > 6f) {
+                        gestureMoved = true
+                    }
+                    val wF = width.toFloat().coerceAtLeast(1f)
+                    val hF = height.toFloat().coerceAtLeast(1f)
+                    val nextCx = (rulerState.centerX + dx).coerceIn(0f, wF)
+                    val nextCy = (rulerState.centerY + dy).coerceIn(0f, hF)
+                    rulerState = rulerState.copy(
+                        centerX = nextCx,
+                        centerY = nextCy
+                    )
+                    rulerDragLastX = curX
+                    rulerDragLastY = curY
                     invalidate()
                     return true
                 }
@@ -2345,6 +2391,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     return true
                 }
+                if (isSingleFingerRulerDragging) {
+                    val upPointerId = getActionPointerId(event)
+                    if (rulerDragPointerId == MotionEvent.INVALID_POINTER_ID || upPointerId == rulerDragPointerId) {
+                        resetSingleFingerRulerDrag()
+                        suppressRemainingPointersUntilUp = true
+                    }
+                    invalidate()
+                    return true
+                }
                 if (isTwoFingerRulerTransforming) {
                     if (pointerCount <= 2) {
                         isTwoFingerRulerTransforming = false
@@ -2448,6 +2503,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     !gestureMoved &&
                     gestureDuration < 320L
                 val isQuickMultiFingerTap = canTriggerMultiFingerTap && maxPointersInGesture >= 2
+
+                if (isSingleFingerRulerDragging) {
+                    resetSingleFingerRulerDrag()
+                    resetGestureFlags()
+                    invalidate()
+                    return true
+                }
 
                 if (isTwoFingerRulerTransforming) {
                     isTwoFingerRulerTransforming = false
@@ -2608,6 +2670,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             resetLassoTransformState()
             dryInkDirty = true
         }
+        resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
         activeStrokeRulerEdge = null
         if (isDrawingStroke) {
@@ -2683,6 +2746,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
             RollerPatternSelection.current.id
         } else {
             null
+        }
+        if (isRulerEffective() &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            CanvasRulerMath.isPointInsideRulerBody(px, py, rulerState)
+        ) {
+            cancelPendingQuickEyedropper()
+            activeStrokeRulerEdge = null
+            if (!isStylus && event.pointerCount == 1) {
+                isSingleFingerRulerDragging = true
+                rulerDragPointerId = event.getPointerId(pointerIndex)
+                rulerDragLastX = px
+                rulerDragLastY = py
+            }
+            invalidate()
+            return
         }
         val lockedRulerEdge = if (
             isRulerEffective() &&
@@ -2827,12 +2905,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
+    private fun resetSingleFingerRulerDrag() {
+        isSingleFingerRulerDragging = false
+        rulerDragPointerId = MotionEvent.INVALID_POINTER_ID
+        rulerDragLastX = 0f
+        rulerDragLastY = 0f
+    }
+
     private fun resetGestureFlags() {
         if (isMultiTouchTransforming) {
             onViewportTransformingChanged?.invoke(false)
         }
         notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
         isMultiTouchTransforming = false
+        resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
         activeStrokeRulerEdge = null
         isRewinding = false

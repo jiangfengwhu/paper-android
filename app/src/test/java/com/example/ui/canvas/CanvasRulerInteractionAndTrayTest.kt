@@ -479,4 +479,334 @@ class CanvasRulerInteractionAndTrayTest {
         assertEquals(0, dryInk!!.getPixel(dryInk.width / 2, dryInk.height / 2))
         outBmp.recycle()
     }
+
+    @Test
+    fun singleFingerDragInsideRulerBody_translatesAndClampsWithoutStrokeOrViewportChange() {
+        val view = createMeasuredView(800, 1000)
+        var committedStrokeCount = 0
+        var viewportChangedCount = 0
+        view.onStrokeCompleted = { committedStrokeCount++ }
+        view.onViewportChanged = { _, _, _ -> viewportChangedCount++ }
+
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 52f
+            )
+        )
+
+        val t0 = SystemClock.uptimeMillis()
+        // Touch down directly on the ruler midline
+        val down = buildPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(400f to 500f))
+        val move1 = buildPointerEvent(t0, t0 + 16, MotionEvent.ACTION_MOVE, listOf(480f to 560f))
+        val moveClamp = buildPointerEvent(t0, t0 + 32, MotionEvent.ACTION_MOVE, listOf(2000f to -1000f))
+        val up = buildPointerEvent(t0, t0 + 48, MotionEvent.ACTION_UP, listOf(2000f to -1000f))
+
+        view.onTouchEvent(down)
+        assertTrue("Single finger inside ruler body should start ruler drag", view.isSingleFingerRulerDraggingForTest())
+        assertFalse("Single finger on ruler body must not start drawing stroke", view.isDrawingStrokeForTest())
+        assertFalse("Quick eyedropper must not be armed on ruler body", view.isQuickEyedropperPendingForTest())
+
+        view.onTouchEvent(move1)
+        val afterMove1 = view.getRulerStateForTest()
+        assertEquals(480f, afterMove1.centerX, 0.5f)
+        assertEquals(560f, afterMove1.centerY, 0.5f)
+        assertEquals(0f, afterMove1.angleDeg, 0.01f)
+
+        view.onTouchEvent(moveClamp)
+        val clamped = view.getRulerStateForTest()
+        assertEquals("centerX must clamp to canvas width", 800f, clamped.centerX, 0.01f)
+        assertEquals("centerY must clamp to canvas top 0", 0f, clamped.centerY, 0.01f)
+
+        view.onTouchEvent(up)
+        assertFalse(view.isSingleFingerRulerDraggingForTest())
+        assertEquals("No stroke should be committed when dragging ruler", 0, committedStrokeCount)
+        assertEquals("Viewport should not move when dragging ruler", 0, viewportChangedCount)
+        down.recycle(); move1.recycle(); moveClamp.recycle(); up.recycle()
+
+        // Verify ACTION_CANCEL also cleanly resets single-finger drag without committing ink
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 52f
+            )
+        )
+        val t1 = t0 + 200
+        val downCancel = buildPointerEvent(t1, t1, MotionEvent.ACTION_DOWN, listOf(400f to 500f))
+        val cancel = buildPointerEvent(t1, t1 + 16, MotionEvent.ACTION_CANCEL, listOf(420f to 520f))
+        view.onTouchEvent(downCancel)
+        assertTrue(view.isSingleFingerRulerDraggingForTest())
+        view.onTouchEvent(cancel)
+        assertFalse(view.isSingleFingerRulerDraggingForTest())
+        assertEquals(0, committedStrokeCount)
+        downCancel.recycle(); cancel.recycle()
+    }
+
+    @Test
+    fun singleFingerDrag_transitionsSeamlesslyToTwoFingerRotateWithoutInkOnLift() {
+        val view = createMeasuredView(800, 1000)
+        var committedStrokeCount = 0
+        var viewportChangedCount = 0
+        view.onStrokeCompleted = { committedStrokeCount++ }
+        view.onViewportChanged = { _, _, _ -> viewportChangedCount++ }
+
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 360f,
+                halfThicknessPx = 40f
+            )
+        )
+
+        val t0 = SystemClock.uptimeMillis()
+        // Start single-finger drag at (300, 500) and translate by (+20, +10)
+        val down0 = buildPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(300f to 500f))
+        val drag0 = buildPointerEvent(t0, t0 + 16, MotionEvent.ACTION_MOVE, listOf(320f to 510f))
+        // Second finger lands at (520, 510) -> seamless transition to two-finger transform
+        val down1 = buildPointerEvent(
+            t0,
+            t0 + 24,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(320f to 510f, 520f to 510f)
+        )
+        // Rotate ~44° (snaps to 45°) and translate focus by (+20, +20)
+        val move2 = buildPointerEvent(
+            t0,
+            t0 + 44,
+            MotionEvent.ACTION_MOVE,
+            listOf(368f to 461f, 512f to 599f)
+        )
+        // Lift second finger, then move remaining finger slightly and lift
+        val up1 = buildPointerEvent(
+            t0,
+            t0 + 60,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(368f to 461f, 512f to 599f)
+        )
+        val moveAfterUp1 = buildPointerEvent(t0, t0 + 70, MotionEvent.ACTION_MOVE, listOf(380f to 470f))
+        val up0 = buildPointerEvent(t0, t0 + 80, MotionEvent.ACTION_UP, listOf(380f to 470f))
+
+        view.onTouchEvent(down0)
+        assertTrue(view.isSingleFingerRulerDraggingForTest())
+        view.onTouchEvent(drag0)
+        assertEquals(420f, view.getRulerStateForTest().centerX, 0.5f)
+        assertEquals(510f, view.getRulerStateForTest().centerY, 0.5f)
+
+        view.onTouchEvent(down1)
+        assertFalse(view.isSingleFingerRulerDraggingForTest())
+        assertTrue(view.isTwoFingerRulerTransformingForTest())
+
+        view.onTouchEvent(move2)
+        view.onTouchEvent(up1)
+        view.onTouchEvent(moveAfterUp1)
+        view.onTouchEvent(up0)
+
+        down0.recycle(); drag0.recycle(); down1.recycle(); move2.recycle()
+        up1.recycle(); moveAfterUp1.recycle(); up0.recycle()
+
+        val finalState = view.getRulerStateForTest()
+        assertEquals("Angle should snap to 45° after two-finger handoff", 45f, finalState.angleDeg, 0.01f)
+        assertFalse(view.isSingleFingerRulerDraggingForTest())
+        assertFalse(view.isTwoFingerRulerTransformingForTest())
+        assertEquals("Lifting a finger after handoff must not commit a stroke", 0, committedStrokeCount)
+        assertEquals("Viewport must not zoom or pan during handoff", 0, viewportChangedCount)
+    }
+
+    @Test
+    fun stylusAndFillInsideRulerBody_blockedWithoutBleedThroughInk() {
+        val view = createMeasuredView(800, 1000)
+        var committedStrokeCount = 0
+        view.onStrokeCompleted = { committedStrokeCount++ }
+
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 52f
+            )
+        )
+
+        val t0 = SystemClock.uptimeMillis()
+        // 1. Stylus landing on ruler midline must NOT produce ink and must NOT drag ruler
+        val sDown = buildPointerEvent(
+            t0, t0, MotionEvent.ACTION_DOWN,
+            listOf(400f to 500f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val sMove = buildPointerEvent(
+            t0, t0 + 16, MotionEvent.ACTION_MOVE,
+            listOf(460f to 510f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val sUp = buildPointerEvent(
+            t0, t0 + 32, MotionEvent.ACTION_UP,
+            listOf(460f to 510f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+
+        view.onTouchEvent(sDown)
+        assertFalse("Stylus on ruler body must not start stroke", view.isDrawingStrokeForTest())
+        assertFalse("Stylus on ruler body must not start finger ruler drag", view.isSingleFingerRulerDraggingForTest())
+        view.onTouchEvent(sMove)
+        view.onTouchEvent(sUp)
+        sDown.recycle(); sMove.recycle(); sUp.recycle()
+
+        assertEquals(0, committedStrokeCount)
+        assertEquals(400f, view.getRulerStateForTest().centerX, 0.01f)
+        assertEquals(500f, view.getRulerStateForTest().centerY, 0.01f)
+
+        // 2. FILL tool with stylus inside ruler body must also be blocked without ink
+        view.updateState(
+            strokes = emptyList(),
+            photos = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FILL,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        val t1 = t0 + 100
+        val fillDown = buildPointerEvent(
+            t1, t1, MotionEvent.ACTION_DOWN,
+            listOf(420f to 520f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val fillUp = buildPointerEvent(
+            t1, t1 + 20, MotionEvent.ACTION_UP,
+            listOf(420f to 520f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        view.onTouchEvent(fillDown)
+        assertFalse(view.isDrawingStrokeForTest())
+        view.onTouchEvent(fillUp)
+        fillDown.recycle(); fillUp.recycle()
+        assertEquals(0, committedStrokeCount)
+    }
+
+    @Test
+    fun palmRejectionEnabled_fingerDragsRulerAndStylusLocksExteriorEdgeWithClampedEnds() {
+        val view = createMeasuredView(800, 1000)
+        var committed: CanvasStroke? = null
+        var viewportChangedCount = 0
+        view.onStrokeCompleted = { committed = it }
+        view.onViewportChanged = { _, _, _ -> viewportChangedCount++ }
+
+        view.updateState(
+            strokes = emptyList(),
+            photos = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = true,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+
+        // Ruler centered at (400, 500), halfLength=200 (x in [200, 600]), halfThickness=40 (POSITIVE edge y=540)
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 200f,
+                halfThicknessPx = 40f
+            )
+        )
+
+        val t0 = SystemClock.uptimeMillis()
+        // 1. Finger inside ruler body under palm rejection translates ruler instead of panning canvas
+        val fDown = buildPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(400f to 500f))
+        val fMove = buildPointerEvent(t0, t0 + 16, MotionEvent.ACTION_MOVE, listOf(440f to 520f))
+        val fUp = buildPointerEvent(t0, t0 + 32, MotionEvent.ACTION_UP, listOf(440f to 520f))
+        view.onTouchEvent(fDown)
+        assertTrue("Finger on ruler body should drag ruler even when palm rejection is enabled", view.isSingleFingerRulerDraggingForTest())
+        view.onTouchEvent(fMove)
+        view.onTouchEvent(fUp)
+        fDown.recycle(); fMove.recycle(); fUp.recycle()
+
+        assertEquals(440f, view.getRulerStateForTest().centerX, 0.5f)
+        assertEquals(520f, view.getRulerStateForTest().centerY, 0.5f)
+        assertEquals(0, viewportChangedCount)
+        assertNull(committed)
+
+        // 2. While finger drags ruler, stylus lands on POSITIVE exterior edge (y = 560 + 15 = 575)
+        //    -> cancels single-finger drag, locks to POSITIVE edge, and clamps stroke X to [240, 640]
+        val t1 = t0 + 100
+        val fDown2 = buildPointerEvent(t1, t1, MotionEvent.ACTION_DOWN, listOf(440f to 520f))
+        val sDown = buildPointerEvent(
+            t1,
+            t1 + 10,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(440f to 520f, 300f to 575f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        // Move stylus way past right end of ruler (x = 780 > 640)
+        val sMove = buildPointerEvent(
+            t1,
+            t1 + 26,
+            MotionEvent.ACTION_MOVE,
+            listOf(440f to 520f, 780f to 580f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val sUp = buildPointerEvent(
+            t1,
+            t1 + 40,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(440f to 520f, 780f to 580f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val fUp2 = buildPointerEvent(t1, t1 + 50, MotionEvent.ACTION_UP, listOf(440f to 520f))
+
+        view.onTouchEvent(fDown2)
+        assertTrue(view.isSingleFingerRulerDraggingForTest())
+        view.onTouchEvent(sDown)
+        assertFalse("Stylus landing under palm rejection must cancel single-finger ruler drag", view.isSingleFingerRulerDraggingForTest())
+        assertEquals(CanvasRulerMath.RulerEdge.POSITIVE, view.getActiveStrokeRulerEdgeForTest())
+        view.onTouchEvent(sMove)
+        view.onTouchEvent(sUp)
+        view.onTouchEvent(fUp2)
+        fDown2.recycle(); sDown.recycle(); sMove.recycle(); sUp.recycle(); fUp2.recycle()
+
+        assertNotNull("Stylus stroke along exterior edge should commit", committed)
+        val stroke = committed!!
+        // Ruler centerX=440, halfLength=200 -> max X is 640 / 800 = 0.80f; POSITIVE edge Y is (520 + 40) / 1000 = 0.56f
+        for (pt in stroke.points) {
+            assertEquals(0.56f, pt.y, 0.002f)
+            assertTrue("Projected X must not exceed visible ruler right end 0.80", pt.x <= 0.802f)
+            assertTrue("Projected X must not precede visible ruler left end 0.30", pt.x >= 0.298f)
+        }
+        assertEquals("Last point should clamp to visible right end 0.80", 0.80f, stroke.points.last().x, 0.002f)
+    }
 }
