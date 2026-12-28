@@ -294,10 +294,16 @@ class WebDavSyncAndCredentialTest {
         assertEquals(15_000, control.connectTimeoutMillis)
         assertEquals(30_000, control.readTimeoutMillis)
         assertEquals(30_000, control.writeTimeoutMillis)
+        assertFalse("Control client must disable HTTPS->HTTP downgrade redirects", control.followSslRedirects)
 
         assertEquals(15_000, transfer.connectTimeoutMillis)
         assertEquals(180_000, transfer.readTimeoutMillis)
         assertEquals(180_000, transfer.writeTimeoutMillis)
+        assertFalse("Transfer client must disable HTTPS->HTTP downgrade redirects", transfer.followSslRedirects)
+        assertFalse(
+            "defaultHttpClient() must disable HTTPS->HTTP downgrade redirects",
+            InkPaperRepository.defaultHttpClient().followSslRedirects
+        )
     }
 
     @Test
@@ -310,7 +316,7 @@ class WebDavSyncAndCredentialTest {
             repo.resolveWebDavTargetUrl("https://dav.jianguoyun.com/dav/InkPaper/")
         )
 
-        // LAN HTTP allowed (RFC1918, localhost, .local)
+        // LAN HTTP allowed (RFC1918, localhost, .local, IPv6 loopback / ULA / Link-Local)
         assertEquals(
             "http://192.168.1.10:5005/InkPaper/InkPaper_Backup.inkpaper",
             repo.resolveWebDavTargetUrl("http://192.168.1.10:5005/InkPaper/")
@@ -335,15 +341,40 @@ class WebDavSyncAndCredentialTest {
             "http://my-nas.local:5005/InkPaper/InkPaper_Backup.inkpaper",
             repo.resolveWebDavTargetUrl("http://my-nas.local:5005/InkPaper")
         )
+        assertEquals(
+            "http://[fd12:3456::1]/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://[fd12:3456::1]/dav")
+        )
+        assertEquals(
+            "http://[fc00::1]/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://[fc00::1]/dav")
+        )
+        assertEquals(
+            "http://[fe80::1]/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://[fe80::1]/dav")
+        )
+        assertEquals(
+            "http://[febf::1]/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://[febf::1]/dav")
+        )
+        assertEquals(
+            "http://[::1]/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://[::1]/dav")
+        )
 
-        // Public HTTP must be rejected
+        // Public HTTP must be rejected (including domains starting with fc/fd/fe80 and non-LAN IPv6)
         val blockedUrls = listOf(
             "http://dav.jianguoyun.com/dav/InkPaper/",
             "http://example.com/webdav",
+            "http://fcloud.example.com",
+            "http://fdrive.org",
+            "http://fe80.example.com",
             "http://8.8.8.8/dav",
             "http://172.15.0.1/dav",
             "http://172.32.0.1/dav",
-            "http://192.169.1.1/dav"
+            "http://192.169.1.1/dav",
+            "http://[2001:db8::1]/dav",
+            "http://[fec0::1]/dav"
         )
         blockedUrls.forEach { badUrl ->
             val err = runCatching { repo.resolveWebDavTargetUrl(badUrl) }.exceptionOrNull()
