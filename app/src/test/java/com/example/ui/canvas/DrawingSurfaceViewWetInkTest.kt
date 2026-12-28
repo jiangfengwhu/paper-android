@@ -850,4 +850,213 @@ class DrawingSurfaceViewWetInkTest {
         up.recycle()
         screenBmp.recycle()
     }
+
+    @Test
+    fun fillLivePreview_rendersOpaqueSmoothWetInkWithoutOrangeOutlineAndMatchesPostCommitDryInk() {
+        val paperBg = 0xFFFAF6EEL
+        val fillColorInt = 0xFF1F4E79L.toInt()
+        val view = createView(
+            tool = BrushTool.FILL,
+            width = 600,
+            height = 600,
+            smartShape = false,
+            pageBackgroundArgb = paperBg
+        )
+        var committedStroke: CanvasStroke? = null
+        view.onStrokeCompleted = { committedStroke = it }
+
+        val downTime = SystemClock.uptimeMillis()
+        val coords = List(20) { i ->
+            val angle = (i.toDouble() / 20.0) * (2.0 * Math.PI)
+            val r = 150f + sin(i * 0.8f) * 20f
+            val x = 300f + kotlin.math.cos(angle).toFloat() * r
+            val y = 300f + sin(angle).toFloat() * r
+            x to y
+        }
+
+        val wetBmp = view.getWetInkBitmapForTest()!!
+        // Point 1 (ACTION_DOWN) and Point 2 (first ACTION_MOVE): < 3 points must safely produce 0 wet-ink pixels
+        val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, coords[0].first, coords[0].second)
+        view.onTouchEvent(down)
+        down.recycle()
+        assertEquals("Expected 0 wet-ink pixels for 1-point fill", 0, countNonTransparentPixels(wetBmp))
+
+        val move1 = obtainTouch(downTime, downTime + 10L, MotionEvent.ACTION_MOVE, coords[1].first, coords[1].second)
+        view.onTouchEvent(move1)
+        move1.recycle()
+        assertEquals("Expected 0 wet-ink pixels for 2-point fill", 0, countNonTransparentPixels(wetBmp))
+
+        // Continue drawing remaining points
+        for (i in 2 until coords.size) {
+            val move = obtainTouch(downTime, downTime + i * 10L, MotionEvent.ACTION_MOVE, coords[i].first, coords[i].second)
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        assertTrue("Expected opaque wet-ink fill pixels during drag", countNonTransparentPixels(wetBmp) > 5000)
+
+        val liveScreenBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        val liveCanvas = Canvas(liveScreenBmp)
+        view.draw(liveCanvas)
+
+        // Center of filled loop must be 100% opaque fill color (not semi-transparent alpha=145)
+        assertEquals(
+            "Live fill preview interior must be 100% opaque fill color",
+            fillColorInt,
+            liveScreenBmp.getPixel(300, 300)
+        )
+
+        // Verify zero orange lasso outline pixels (#C85D3E -> rgb(200, 93, 62)) appear on live screen
+        val livePixels = IntArray(600 * 600)
+        liveScreenBmp.getPixels(livePixels, 0, 600, 0, 0, 600, 600)
+        val hasOrangeOutline = livePixels.any { px ->
+            Color.red(px) > 170 && Color.green(px) in 70..130 && Color.blue(px) in 40..100
+        }
+        assertFalse("Fill live preview must not render orange dashed lasso outline", hasOrangeOutline)
+
+        // Lift pen at last point and verify wet ink clears and stroke commits
+        val lastCoord = coords.last()
+        val up = obtainTouch(downTime, downTime + coords.size * 10L, MotionEvent.ACTION_UP, lastCoord.first, lastCoord.second)
+        view.onTouchEvent(up)
+        up.recycle()
+
+        assertNotNull("Expected fill stroke to commit on ACTION_UP", committedStroke)
+        assertEquals(BrushTool.FILL.name, committedStroke!!.tool)
+        assertFalse("Live session should reset on ACTION_UP", view.getLiveStrokeSessionForTest().isActive)
+        assertEquals("wetInkBitmap should clear on ACTION_UP", 0, countNonTransparentPixels(wetBmp))
+
+        // Render committed dry stroke and assert 1:1 pixel parity with live preview (zero lift-off jump)
+        view.updateState(
+            strokes = listOf(committedStroke!!),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = paperBg,
+            tool = BrushTool.FILL,
+            colorArgb = 0xFF1F4E79L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        val committedScreenBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(committedScreenBmp))
+
+        val committedPixels = IntArray(600 * 600)
+        committedScreenBmp.getPixels(committedPixels, 0, 600, 0, 0, 600, 600)
+        for (idx in livePixels.indices) {
+            assertEquals(
+                "Live fill preview and committed dry fill must match 1:1 at (${idx % 600}, ${idx / 600})",
+                committedPixels[idx],
+                livePixels[idx]
+            )
+        }
+
+        liveScreenBmp.recycle()
+        committedScreenBmp.recycle()
+    }
+
+    @Test
+    fun fillLivePreview_closedSmartShapeSnapAndCancelOrPointerDown_rebuildsAndClearsWetInkCleanly() {
+        val paperBg = 0xFFFAF6EEL
+        val fillColorInt = 0xFF1F4E79L.toInt()
+        for (usePointerDown in listOf(false, true)) {
+            val view = createView(
+                tool = BrushTool.FILL,
+                width = 600,
+                height = 600,
+                smartShape = true,
+                pageBackgroundArgb = paperBg
+            )
+            var recognizedLabel: String? = null
+            view.onSmartShapeRecognized = { recognizedLabel = it }
+
+            val downTime = SystemClock.uptimeMillis()
+            val steps = 36
+            val startX = 300f + 140f
+            val startY = 300f
+            val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY)
+            view.onTouchEvent(down)
+            down.recycle()
+
+            for (i in 1..steps) {
+                val angle = (i.toDouble() / steps.toDouble()) * (2.0 * Math.PI)
+                val x = 300f + kotlin.math.cos(angle).toFloat() * 140f
+                val y = 300f + sin(angle).toFloat() * 140f
+                val move = obtainTouch(downTime, downTime + i * 8L, MotionEvent.ACTION_MOVE, x, y)
+                view.onTouchEvent(move)
+                move.recycle()
+            }
+
+            val wetBmp = view.getWetInkBitmapForTest()!!
+            assertTrue("Expected wet-ink pixels before smart shape snap", countNonTransparentPixels(wetBmp) > 0)
+
+            // Hold 450ms to trigger closed-shape SmartShape snap
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(450, TimeUnit.MILLISECONDS)
+            assertNotNull("Expected closed smart shape to be recognized for BrushTool.FILL", recognizedLabel)
+            assertTrue("Expected smartShapeApplied to be true after snap", view.isSmartShapeAppliedForTest())
+            assertEquals(
+                "Snapped smart shape wet ink should be opaque fill color at center",
+                fillColorInt,
+                wetBmp.getPixel(300, 300)
+            )
+            // Pixels well outside the snapped circle must remain transparent (no ghosting)
+            assertEquals(0, Color.alpha(wetBmp.getPixel(40, 40)))
+
+            // Cancel or multi-pointer interruption (e.g. undo/pinch gesture) must clear wet ink completely
+            if (usePointerDown) {
+                val ptrDown = obtainTwoPointerDown(downTime, downTime + 500L, startX, startY, 120f, 120f)
+                view.onTouchEvent(ptrDown)
+                ptrDown.recycle()
+            } else {
+                val cancel = obtainTouch(downTime, downTime + 500L, MotionEvent.ACTION_CANCEL, startX, startY)
+                view.onTouchEvent(cancel)
+                cancel.recycle()
+            }
+
+            assertFalse("Live session should reset after cancel/pointer-down", view.getLiveStrokeSessionForTest().isActive)
+            assertEquals(
+                "wetInkBitmap must be completely cleared after ${if (usePointerDown) "ACTION_POINTER_DOWN" else "ACTION_CANCEL"}",
+                0,
+                countNonTransparentPixels(wetBmp)
+            )
+        }
+    }
+
+    @Test
+    fun cutLassoPreview_retainsOrangeDashedOutlineUnchanged() {
+        val paperBg = 0xFFFAF6EEL
+        val view = createView(
+            tool = BrushTool.CUT_LASSO,
+            width = 600,
+            height = 600,
+            smartShape = false,
+            pageBackgroundArgb = paperBg
+        )
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 120f, 300f)
+        view.onTouchEvent(down)
+        down.recycle()
+        for (i in 1..15) {
+            val move = obtainTouch(downTime, downTime + i * 10L, MotionEvent.ACTION_MOVE, 120f + i * 24f, 300f)
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        val screenBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(screenBmp))
+
+        val pixels = IntArray(600 * 600)
+        screenBmp.getPixels(pixels, 0, 600, 0, 0, 600, 600)
+        val hasOrangeOutline = pixels.any { px ->
+            Color.red(px) > 170 && Color.green(px) in 70..130 && Color.blue(px) in 40..100
+        }
+        assertTrue("CUT_LASSO must still draw orange dashed outline", hasOrangeOutline)
+        screenBmp.recycle()
+    }
 }
