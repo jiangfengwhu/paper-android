@@ -668,8 +668,8 @@ class CanvasZoomSnapAndLoupeTest {
                     onBackToPages = {},
                     onFlipPage = {},
                     onStrokeCompleted = {},
-                    onUndo = {},
-                    onRedo = {},
+                    onUndo = { true },
+                    onRedo = { true },
                     onClearCanvas = {},
                     onSelectTool = {},
                     onToggleEraserSoftness = {},
@@ -754,8 +754,8 @@ class CanvasZoomSnapAndLoupeTest {
                     onBackToPages = {},
                     onFlipPage = {},
                     onStrokeCompleted = {},
-                    onUndo = {},
-                    onRedo = {},
+                    onUndo = { true },
+                    onRedo = { true },
                     onClearCanvas = {},
                     onSelectTool = {},
                     onToggleEraserSoftness = {},
@@ -944,7 +944,7 @@ class CanvasZoomSnapAndLoupeTest {
     fun drawingSurfaceView_twoFingerOutsideLoupe_zoomsViewportAndTriggersRewindWithoutAlteringLoupe() {
         val surface = createLaidOutSurfaceView(1000, 2000)
         var undoCount = 0
-        surface.onUndoRequested = { undoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
         // Place loupe near top-left so bottom-right is cleanly outside loupe + tolerance band
         surface.setLoupeStateForTest(
             CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.25f, centerYNorm = 0.20f, magnification = 2.5f)
@@ -1304,8 +1304,8 @@ class CanvasZoomSnapAndLoupeTest {
                     onBackToPages = {},
                     onFlipPage = {},
                     onStrokeCompleted = {},
-                    onUndo = {},
-                    onRedo = {},
+                    onUndo = { true },
+                    onRedo = { true },
                     onClearCanvas = {},
                     onSelectTool = {},
                     onToggleEraserSoftness = {},

@@ -1,6 +1,7 @@
 package com.example.ui.canvas
 
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -55,8 +56,8 @@ class DrawingSurfaceViewRewindGestureTest {
             var redoCount = 0
             val activeEvents = mutableListOf<Pair<Boolean, Boolean>>()
             val dialAngles = mutableListOf<Float>()
-            surface.onUndoRequested = { undoCount++ }
-            surface.onRedoRequested = { redoCount++ }
+            surface.onUndoRequested = { undoCount++; true }
+            surface.onRedoRequested = { redoCount++; true }
             surface.onRewindActiveChanged = { active, isBack -> activeEvents.add(active to isBack) }
             surface.onRewindAngleChanged = { deg -> dialAngles.add(deg) }
 
@@ -101,8 +102,8 @@ class DrawingSurfaceViewRewindGestureTest {
         var redoCount = 0
         val activeEvents = mutableListOf<Pair<Boolean, Boolean>>()
         val dialAngles = mutableListOf<Float>()
-        surface.onUndoRequested = { undoCount++ }
-        surface.onRedoRequested = { redoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
         surface.onRewindActiveChanged = { active, isBack -> activeEvents.add(active to isBack) }
         surface.onRewindAngleChanged = { deg -> dialAngles.add(deg) }
 
@@ -143,8 +144,8 @@ class DrawingSurfaceViewRewindGestureTest {
         var undoCount = 0
         var redoCount = 0
         val dialAngles = mutableListOf<Float>()
-        surface.onUndoRequested = { undoCount++ }
-        surface.onRedoRequested = { redoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
         surface.onRewindAngleChanged = { deg -> dialAngles.add(deg) }
 
         val cx = 500f
@@ -181,7 +182,7 @@ class DrawingSurfaceViewRewindGestureTest {
         var viewportChangedAfterLift = false
         val activeEvents = mutableListOf<Pair<Boolean, Boolean>>()
         val deltaEvents = mutableListOf<Int>()
-        surface.onUndoRequested = { undoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
         surface.onStrokeCompleted = { strokeCount++ }
         surface.onRewindActiveChanged = { active, isBack -> activeEvents.add(active to isBack) }
         surface.onRewindDeltaChanged = { delta -> deltaEvents.add(delta) }
@@ -271,7 +272,7 @@ class DrawingSurfaceViewRewindGestureTest {
         val surface = createLaidOutSurfaceView(1000, 2000)
         var undoCount = 0
         var rewindActivated = false
-        surface.onUndoRequested = { undoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
         surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
 
         val cx = 500f
@@ -308,7 +309,7 @@ class DrawingSurfaceViewRewindGestureTest {
         configureSurface(surface, palmRejection = false, rewindEnabled = false)
         var undoCount = 0
         var rewindActivated = false
-        surface.onUndoRequested = { undoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
         surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
 
         val cx = 500f
@@ -340,8 +341,8 @@ class DrawingSurfaceViewRewindGestureTest {
         val surface = createLaidOutSurfaceView(1000, 2000)
         var undoCount = 0
         var redoCount = 0
-        surface.onUndoRequested = { undoCount++ }
-        surface.onRedoRequested = { redoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
 
         // Two-finger quick tap -> Undo
         val t0 = SystemClock.uptimeMillis()
@@ -371,7 +372,7 @@ class DrawingSurfaceViewRewindGestureTest {
         surface.onStrokeCompleted = { committedStrokes.add(it) }
         surface.onDrawingActiveChanged = { drawingActiveEvents.add(it) }
         surface.onViewportTransformingChanged = { if (it) viewportTransforming = true }
-        surface.onUndoRequested = { undoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
 
         val downTime = SystemClock.uptimeMillis()
 
@@ -543,8 +544,8 @@ class DrawingSurfaceViewRewindGestureTest {
         var undoCount = 0
         var redoCount = 0
         var rewindActivated = false
-        surface.onUndoRequested = { undoCount++ }
-        surface.onRedoRequested = { redoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
         surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
 
         val t0 = SystemClock.uptimeMillis()
@@ -616,8 +617,8 @@ class DrawingSurfaceViewRewindGestureTest {
                     onBackToPages = {},
                     onFlipPage = {},
                     onStrokeCompleted = {},
-                    onUndo = {},
-                    onRedo = {},
+                    onUndo = { true },
+                    onRedo = { true },
                     onClearCanvas = {},
                     onSelectTool = {},
                     onToggleEraserSoftness = {},
@@ -752,6 +753,420 @@ class DrawingSurfaceViewRewindGestureTest {
     }
 
     // -------------------------------------------------------------------------
+    // 4. Two-Finger Midpoint Orbit Rewind, Soft Arbitration & Boundary Stop Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun twoFingerOrbitRewind_closeFingersCcwAndCwHalfCircle_entersRewindWithoutViewportDrift() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var undoCount = 0
+        var redoCount = 0
+        val activeEvents = mutableListOf<Pair<Boolean, Boolean>>()
+        val dialAngles = mutableListOf<Float>()
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
+        surface.onRewindActiveChanged = { active, isBack -> activeEvents.add(active to isBack) }
+        surface.onRewindAngleChanged = { deg -> dialAngles.add(deg) }
+
+        val t0 = SystemClock.uptimeMillis()
+        // 1. Two fingers close together (span = 140px ~= 47dp on xxhdpi), parallel orientation (angleDelta == 0)
+        // Orbit CCW by half a circle (PI rad) around (500, 1000) with orbitRadius = 110px
+        dispatchTwoFingerOrbit(
+            view = surface,
+            orbitCx = 500f,
+            orbitCy = 1000f,
+            orbitRadius = 110f,
+            fingerHalfSpan = 70f,
+            startOrbitAngle = 0f,
+            sweepOrbitAngles = List(45) { -(PI.toFloat() / 45f) },
+            downTime = t0,
+            frameIntervalMs = 8L,
+            liftAtEnd = true
+        )
+
+        assertTrue("CCW midpoint orbit must activate Rewind (isBack=true)", activeEvents.any { it.first && it.second })
+        assertEquals("Rewind must deactivate on lift", false, activeEvents.last().first)
+        assertTrue("Half-circle CCW orbit must trigger multiple undo steps, got $undoCount", undoCount >= 5)
+        assertEquals("CCW orbit must not trigger redo", 0, redoCount)
+        assertTrue("Dial angles must update continuously during orbit", dialAngles.size >= 10)
+        assertEquals(1.0f, getPrivateFloat(surface, "viewScale"), 0.001f)
+        assertEquals(0f, getPrivateFloat(surface, "offsetX"), 0.01f)
+        assertEquals(0f, getPrivateFloat(surface, "offsetY"), 0.01f)
+
+        // 2. Orbit CW by half a circle -> triggers multiple redo steps without viewport drift
+        activeEvents.clear()
+        dispatchTwoFingerOrbit(
+            view = surface,
+            orbitCx = 500f,
+            orbitCy = 1000f,
+            orbitRadius = 110f,
+            fingerHalfSpan = 70f,
+            startOrbitAngle = 0f,
+            sweepOrbitAngles = List(45) { +(PI.toFloat() / 45f) },
+            downTime = t0 + 1000L,
+            frameIntervalMs = 8L,
+            liftAtEnd = true
+        )
+
+        assertTrue("CW midpoint orbit must activate Rewind forward (isBack=false)", activeEvents.any { it.first && !it.second })
+        assertTrue("Half-circle CW orbit must trigger multiple redo steps, got $redoCount", redoCount >= 5)
+        assertEquals(1.0f, getPrivateFloat(surface, "viewScale"), 0.001f)
+        assertEquals(0f, getPrivateFloat(surface, "offsetX"), 0.01f)
+        assertEquals(0f, getPrivateFloat(surface, "offsetY"), 0.01f)
+    }
+
+    @Test
+    fun zoomedInViewport_twoFingerOrbitEntersRewindWithZeroViewportShift_whileStraightPanAndPinchDoNotFalseTrigger() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        // Put viewport into zoomed-in state (2.0x, panned to (-260, -420))
+        setPrivateFloat(surface, "viewScale", 2.0f)
+        setPrivateFloat(surface, "offsetX", -260f)
+        setPrivateFloat(surface, "offsetY", -420f)
+
+        var undoCount = 0
+        var redoCount = 0
+        var rewindActivated = false
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
+        surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
+
+        val t0 = SystemClock.uptimeMillis()
+
+        // 1. Straight two-finger pan (240px right, 120px down) -> must pan smoothly and NEVER trigger Rewind
+        dispatchTwoFingerLinearPan(
+            view = surface,
+            startCx = 350f,
+            startCy = 900f,
+            dx = 240f,
+            dy = 120f,
+            fingerHalfSpan = 75f,
+            steps = 24,
+            downTime = t0,
+            frameIntervalMs = 16L
+        )
+        assertFalse("Straight two-finger pan while zoomed in must not trigger Rewind", rewindActivated)
+        assertEquals(0, undoCount)
+        assertEquals(0, redoCount)
+        assertTrue(
+            "Straight two-finger pan must smoothly shift offsetX, got ${getPrivateFloat(surface, "offsetX")}",
+            getPrivateFloat(surface, "offsetX") > -80f
+        )
+
+        // 2. Deliberate pinch zoom while zoomed in -> must zoom smoothly and NEVER trigger Rewind
+        val scaleBeforePinch = getPrivateFloat(surface, "viewScale")
+        dispatchTwoFingerRotation(
+            view = surface,
+            cx = 500f,
+            cy = 1000f,
+            startAngle = 0f,
+            radius = 90f,
+            stepRadii = List(10) { i -> 90f + (i + 1) * 10f },
+            stepAngles = List(10) { 0f },
+            downTime = t0 + 800L,
+            frameIntervalMs = 16L,
+            liftAtEnd = true
+        )
+        assertFalse("Pinch zoom while zoomed in must not trigger Rewind", rewindActivated)
+        assertTrue(
+            "Pinch zoom must increase viewScale",
+            getPrivateFloat(surface, "viewScale") > scaleBeforePinch + 0.3f
+        )
+
+        // 3. Now perform a two-finger CCW circular orbit while zoomed in -> enters Rewind and rolls back any arbitration shift!
+        val scaleBeforeOrbit = getPrivateFloat(surface, "viewScale")
+        val offsetXBeforeOrbit = getPrivateFloat(surface, "offsetX")
+        val offsetYBeforeOrbit = getPrivateFloat(surface, "offsetY")
+
+        dispatchTwoFingerOrbit(
+            view = surface,
+            orbitCx = 500f,
+            orbitCy = 1000f,
+            orbitRadius = 110f,
+            fingerHalfSpan = 70f,
+            startOrbitAngle = 0f,
+            sweepOrbitAngles = List(40) { -(PI.toFloat() / 40f) },
+            downTime = t0 + 1600L,
+            frameIntervalMs = 8L,
+            liftAtEnd = true
+        )
+
+        assertTrue("Two-finger orbit while zoomed in must activate Rewind", rewindActivated)
+        assertTrue("Expected undo steps from zoomed-in orbit, got $undoCount", undoCount >= 4)
+        assertEquals("Viewport scale must remain unchanged after orbit Rewind", scaleBeforeOrbit, getPrivateFloat(surface, "viewScale"), 0.001f)
+        assertEquals("Viewport offsetX must remain unchanged after orbit Rewind", offsetXBeforeOrbit, getPrivateFloat(surface, "offsetX"), 0.01f)
+        assertEquals("Viewport offsetY must remain unchanged after orbit Rewind", offsetYBeforeOrbit, getPrivateFloat(surface, "offsetY"), 0.01f)
+    }
+
+    @Test
+    fun rewindBoundaryStop_earliestAndLatest_stopsClockTickAppliesDampingAndRecoversWithoutDeadZone() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var historyIndex = 2 // 2 undos available (2 -> 1 -> 0), 0 redos available initially
+        val maxHistoryIndex = 2
+        val haptics = mutableListOf<Int>()
+        val boundaryEvents = mutableListOf<RewindBoundaryState>()
+        val dialAngles = mutableListOf<Float>()
+
+        surface.hapticObserverForTest = { haptics.add(it) }
+        surface.onRewindBoundaryChanged = { boundaryEvents.add(it) }
+        surface.onRewindAngleChanged = { dialAngles.add(it) }
+        surface.onUndoRequested = {
+            if (historyIndex > 0) {
+                historyIndex--
+                configureSurface(
+                    surface,
+                    palmRejection = false,
+                    rewindEnabled = true,
+                    canUndo = historyIndex > 0,
+                    canRedo = historyIndex < maxHistoryIndex
+                )
+                true
+            } else {
+                false
+            }
+        }
+        surface.onRedoRequested = {
+            if (historyIndex < maxHistoryIndex) {
+                historyIndex++
+                configureSurface(
+                    surface,
+                    palmRejection = false,
+                    rewindEnabled = true,
+                    canUndo = historyIndex > 0,
+                    canRedo = historyIndex < maxHistoryIndex
+                )
+                true
+            } else {
+                false
+            }
+        }
+        configureSurface(surface, palmRejection = false, rewindEnabled = true, canUndo = true, canRedo = false)
+
+        val t0 = SystemClock.uptimeMillis()
+        // 1. Rotate CCW by 2.4 rad (~7 step thresholds, way past 2 available undos!) without lifting
+        val afterCcwTime = dispatchTwoFingerRotation(
+            view = surface,
+            cx = 500f,
+            cy = 1000f,
+            startAngle = 0f,
+            radius = 140f,
+            stepRadii = List(80) { 140f },
+            stepAngles = List(80) { -0.03f },
+            downTime = t0,
+            frameIntervalMs = 16L,
+            liftAtEnd = false
+        )
+
+        assertEquals("History must stop at earliest (0)", 0, historyIndex)
+        assertEquals(
+            "Exactly 2 CLOCK_TICK haptics should fire for 2 real undo steps",
+            2,
+            haptics.count { it == HapticFeedbackConstants.CLOCK_TICK }
+        )
+        assertEquals(
+            "Boundary stop haptic must fire exactly once on hitting earliest",
+            1,
+            haptics.count { it == DrawingSurfaceView.REWIND_BOUNDARY_STOP_HAPTIC }
+        )
+        assertEquals(RewindBoundaryState.AT_EARLIEST, boundaryEvents.last())
+
+        val baseDegAtEarliest = getPrivateFloat(surface, "rewindBaseDialDeg")
+        val dampedDegAtEarliest = dialAngles.last()
+        val dampingOffset = dampedDegAtEarliest - baseDegAtEarliest
+        assertTrue("Damping offset at earliest must be negative, got $dampingOffset", dampingOffset < -1f)
+        assertTrue(
+            "Damping offset must stay bounded within -REWIND_BOUNDARY_MAX_DAMPING_DEG, got $dampingOffset",
+            abs(dampingOffset) < DrawingSurfaceView.REWIND_BOUNDARY_MAX_DAMPING_DEG
+        )
+
+        // 2. Immediately reverse CW by just 0.39 rad (~1.15 step thresholds) -> must release boundary and redo 1 step with ZERO dead zone!
+        haptics.clear()
+        var angle = -2.4f
+        var t = afterCcwTime
+        repeat(13) {
+            angle += 0.03f
+            t += 16L
+            val move = obtainMultiPointerEvent(
+                downTime = t0,
+                eventTime = t,
+                action = MotionEvent.ACTION_MOVE,
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(500f - cos(angle) * 140f, 500f + cos(angle) * 140f),
+                ys = floatArrayOf(1000f - sin(angle) * 140f, 1000f + sin(angle) * 140f)
+            )
+            surface.onTouchEvent(move)
+            move.recycle()
+        }
+
+        assertEquals("Reverse CW must immediately release AT_EARLIEST", RewindBoundaryState.NONE, boundaryEvents.last())
+        assertEquals("Zero-dead-zone reversal must redo 1 step within 0.39 rad", 1, historyIndex)
+        assertEquals(1, haptics.count { it == HapticFeedbackConstants.CLOCK_TICK })
+
+        // 3. Continue CW by another 1.8 rad (way past latest index 2!) -> must redo 1 more step then hit AT_LATEST
+        haptics.clear()
+        repeat(60) {
+            angle += 0.03f
+            t += 16L
+            val move = obtainMultiPointerEvent(
+                downTime = t0,
+                eventTime = t,
+                action = MotionEvent.ACTION_MOVE,
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(500f - cos(angle) * 140f, 500f + cos(angle) * 140f),
+                ys = floatArrayOf(1000f - sin(angle) * 140f, 1000f + sin(angle) * 140f)
+            )
+            surface.onTouchEvent(move)
+            move.recycle()
+        }
+
+        assertEquals("History must stop at latest (2)", 2, historyIndex)
+        assertEquals(
+            "Only 1 CLOCK_TICK should fire for the single remaining redo step",
+            1,
+            haptics.count { it == HapticFeedbackConstants.CLOCK_TICK }
+        )
+        assertEquals(
+            "Boundary stop haptic must fire exactly once on hitting latest",
+            1,
+            haptics.count { it == DrawingSurfaceView.REWIND_BOUNDARY_STOP_HAPTIC }
+        )
+        assertEquals(RewindBoundaryState.AT_LATEST, boundaryEvents.last())
+        val dampingOffsetLatest = dialAngles.last() - getPrivateFloat(surface, "rewindBaseDialDeg")
+        assertTrue("Damping offset at latest must be positive, got $dampingOffsetLatest", dampingOffsetLatest > 1f)
+        assertTrue(
+            "Damping offset at latest must stay bounded, got $dampingOffsetLatest",
+            dampingOffsetLatest < DrawingSurfaceView.REWIND_BOUNDARY_MAX_DAMPING_DEG
+        )
+    }
+
+    @Test
+    fun canvasScreen_rewindClockDial_displaysEarliestAndLatestSimplifiedChineseBoundaryLabels() {
+        var toolState by mutableStateOf(CanvasToolState())
+        var historyIndex by mutableStateOf(1) // 1 undo available, 0 redo available
+        val maxHistoryIndex = 1
+        val page = PageEntity(
+            id = "p_rewind_boundary",
+            journalId = "j_1",
+            pageIndex = 0,
+            title = "Rewind Boundary Page",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            updatedAt = 1000L
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = page,
+                    pageIndexLabel = "1 / 1",
+                    content = PageContent(),
+                    toolState = toolState,
+                    settings = StudioSettings(rewindGestureEnabled = true),
+                    canUndo = historyIndex > 0,
+                    canRedo = historyIndex < maxHistoryIndex,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {
+                        if (historyIndex > 0) {
+                            historyIndex--
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onRedo = {
+                        if (historyIndex < maxHistoryIndex) {
+                            historyIndex++
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = { delta ->
+                        toolState = toolState.copy(rewindIndicatorDelta = delta)
+                    },
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        val surface = findDrawingSurfaceView(composeRule.activity.window.decorView)!!
+
+        // 1. Rotate CCW past 1 available undo and into earliest boundary
+        val downTime = SystemClock.uptimeMillis()
+        var currentTime = 0L
+        composeRule.runOnUiThread {
+            currentTime = dispatchTwoFingerRotation(
+                view = surface,
+                cx = surface.width * 0.5f,
+                cy = surface.height * 0.5f,
+                startAngle = 0f,
+                radius = 120f,
+                stepRadii = List(35) { 120f },
+                stepAngles = List(35) { -0.03f },
+                downTime = downTime,
+                frameIntervalMs = 16L,
+                liftAtEnd = false
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_rewind_clock_dial").assertIsDisplayed()
+        composeRule.onNodeWithTag("paper_rewind_clock_dial_label").assertTextEquals("已到最早")
+
+        // 2. Reverse CW past 1 available redo and into latest boundary
+        composeRule.runOnUiThread {
+            var angle = -1.05f
+            val cx = surface.width * 0.5f
+            val cy = surface.height * 0.5f
+            repeat(35) {
+                angle += 0.03f
+                currentTime += 16L
+                val move = obtainMultiPointerEvent(
+                    downTime = downTime,
+                    eventTime = currentTime,
+                    action = MotionEvent.ACTION_MOVE,
+                    pointerIds = intArrayOf(0, 1),
+                    toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                    xs = floatArrayOf(cx - cos(angle) * 120f, cx + cos(angle) * 120f),
+                    ys = floatArrayOf(cy - sin(angle) * 120f, cy + sin(angle) * 120f)
+                )
+                surface.onTouchEvent(move)
+                move.recycle()
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("paper_rewind_clock_dial").assertIsDisplayed()
+        composeRule.onNodeWithTag("paper_rewind_clock_dial_label").assertTextEquals("已到最新")
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -768,7 +1183,9 @@ class DrawingSurfaceViewRewindGestureTest {
     private fun configureSurface(
         view: DrawingSurfaceView,
         palmRejection: Boolean,
-        rewindEnabled: Boolean
+        rewindEnabled: Boolean,
+        canUndo: Boolean = true,
+        canRedo: Boolean = true
     ) {
         view.updateState(
             strokes = emptyList(),
@@ -788,8 +1205,164 @@ class DrawingSurfaceViewRewindGestureTest {
             selectedLassoIds = emptySet(),
             eyedropperActive = false,
             loupeActive = false,
-            loupeMagnification = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
+            loupeMagnification = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION,
+            canUndo = canUndo,
+            canRedo = canRedo
         )
+    }
+
+    private fun dispatchTwoFingerOrbit(
+        view: DrawingSurfaceView,
+        orbitCx: Float,
+        orbitCy: Float,
+        orbitRadius: Float,
+        fingerHalfSpan: Float,
+        startOrbitAngle: Float,
+        sweepOrbitAngles: List<Float>,
+        downTime: Long,
+        frameIntervalMs: Long,
+        liftAtEnd: Boolean
+    ): Long {
+        var orbitAngle = startOrbitAngle
+        var t = downTime
+
+        fun fingerCoords(a: Float): FloatArray {
+            val fx = orbitCx + cos(a) * orbitRadius
+            val fy = orbitCy + sin(a) * orbitRadius
+            // Keep two fingers parallel (constant horizontal offset -> angleDelta == 0)
+            return floatArrayOf(fx - fingerHalfSpan, fy, fx + fingerHalfSpan, fy)
+        }
+
+        val start = fingerCoords(orbitAngle)
+        val down0 = obtainSinglePointerEvent(downTime, t, MotionEvent.ACTION_DOWN, 0, MotionEvent.TOOL_TYPE_FINGER, start[0], start[1])
+        view.onTouchEvent(down0)
+        down0.recycle()
+
+        t += 8L
+        val down1 = obtainMultiPointerEvent(
+            downTime = downTime,
+            eventTime = t,
+            action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(0, 1),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(start[0], start[2]),
+            ys = floatArrayOf(start[1], start[3])
+        )
+        view.onTouchEvent(down1)
+        down1.recycle()
+
+        for (step in sweepOrbitAngles) {
+            orbitAngle += step
+            t += frameIntervalMs
+            val c = fingerCoords(orbitAngle)
+            val move = obtainMultiPointerEvent(
+                downTime = downTime,
+                eventTime = t,
+                action = MotionEvent.ACTION_MOVE,
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(c[0], c[2]),
+                ys = floatArrayOf(c[1], c[3])
+            )
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        if (liftAtEnd) {
+            val end = fingerCoords(orbitAngle)
+            t += frameIntervalMs
+            val up1 = obtainMultiPointerEvent(
+                downTime = downTime,
+                eventTime = t,
+                action = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(end[0], end[2]),
+                ys = floatArrayOf(end[1], end[3])
+            )
+            view.onTouchEvent(up1)
+            up1.recycle()
+
+            t += frameIntervalMs
+            val up0 = obtainSinglePointerEvent(downTime, t, MotionEvent.ACTION_UP, 0, MotionEvent.TOOL_TYPE_FINGER, end[0], end[1])
+            view.onTouchEvent(up0)
+            up0.recycle()
+        }
+        return t
+    }
+
+    private fun dispatchTwoFingerLinearPan(
+        view: DrawingSurfaceView,
+        startCx: Float,
+        startCy: Float,
+        dx: Float,
+        dy: Float,
+        fingerHalfSpan: Float,
+        steps: Int,
+        downTime: Long,
+        frameIntervalMs: Long
+    ) {
+        var t = downTime
+        val down0 = obtainSinglePointerEvent(
+            downTime, t, MotionEvent.ACTION_DOWN, 0, MotionEvent.TOOL_TYPE_FINGER,
+            startCx - fingerHalfSpan, startCy
+        )
+        view.onTouchEvent(down0)
+        down0.recycle()
+
+        t += 8L
+        val down1 = obtainMultiPointerEvent(
+            downTime = downTime,
+            eventTime = t,
+            action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(0, 1),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(startCx - fingerHalfSpan, startCx + fingerHalfSpan),
+            ys = floatArrayOf(startCy, startCy)
+        )
+        view.onTouchEvent(down1)
+        down1.recycle()
+
+        for (i in 1..steps) {
+            t += frameIntervalMs
+            val f = i.toFloat() / steps.toFloat()
+            val cx = startCx + dx * f
+            val cy = startCy + dy * f
+            val move = obtainMultiPointerEvent(
+                downTime = downTime,
+                eventTime = t,
+                action = MotionEvent.ACTION_MOVE,
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(cx - fingerHalfSpan, cx + fingerHalfSpan),
+                ys = floatArrayOf(cy, cy)
+            )
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        val endCx = startCx + dx
+        val endCy = startCy + dy
+        t += frameIntervalMs
+        val up1 = obtainMultiPointerEvent(
+            downTime = downTime,
+            eventTime = t,
+            action = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(0, 1),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(endCx - fingerHalfSpan, endCx + fingerHalfSpan),
+            ys = floatArrayOf(endCy, endCy)
+        )
+        view.onTouchEvent(up1)
+        up1.recycle()
+
+        t += frameIntervalMs
+        val up0 = obtainSinglePointerEvent(
+            downTime, t, MotionEvent.ACTION_UP, 0, MotionEvent.TOOL_TYPE_FINGER,
+            endCx - fingerHalfSpan, endCy
+        )
+        view.onTouchEvent(up0)
+        up0.recycle()
     }
 
     private fun dispatchTwoFingerRotation(
@@ -1002,5 +1575,11 @@ class DrawingSurfaceViewRewindGestureTest {
         val field = DrawingSurfaceView::class.java.getDeclaredField(fieldName)
         field.isAccessible = true
         return field.getFloat(view)
+    }
+
+    private fun setPrivateFloat(view: DrawingSurfaceView, fieldName: String, value: Float) {
+        val field = DrawingSurfaceView::class.java.getDeclaredField(fieldName)
+        field.isAccessible = true
+        field.setFloat(view, value)
     }
 }

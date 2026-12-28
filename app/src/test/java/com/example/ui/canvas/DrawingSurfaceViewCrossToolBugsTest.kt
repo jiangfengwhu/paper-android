@@ -153,8 +153,8 @@ class DrawingSurfaceViewCrossToolBugsTest {
         var undoCount = 0
         var redoCount = 0
         var committedStrokes = 0
-        view.onUndoRequested = { undoCount++ }
-        view.onRedoRequested = { redoCount++ }
+        view.onUndoRequested = { undoCount++; true }
+        view.onRedoRequested = { redoCount++; true }
         view.onStrokeCompleted = { committedStrokes++ }
 
         // Quick 2-finger tap directly on ruler body
@@ -266,7 +266,7 @@ class DrawingSurfaceViewCrossToolBugsTest {
 
         var undoCount = 0
         var committedStrokes = 0
-        view.onUndoRequested = { undoCount++ }
+        view.onUndoRequested = { undoCount++; true }
         view.onStrokeCompleted = { committedStrokes++ }
 
         val t0 = SystemClock.uptimeMillis()

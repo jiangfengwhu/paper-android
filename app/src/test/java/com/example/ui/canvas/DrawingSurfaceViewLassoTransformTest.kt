@@ -252,7 +252,7 @@ class DrawingSurfaceViewLassoTransformTest {
         view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
             committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
-        view.onUndoRequested = { undoTriggered = true }
+        view.onUndoRequested = { undoTriggered = true; true }
         view.onRewindAngleChanged = { rewindAngleTriggered = true }
 
         val cx = 500f
@@ -479,7 +479,7 @@ class DrawingSurfaceViewLassoTransformTest {
         view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
             committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
         }
-        view.onUndoRequested = { undoCount++ }
+        view.onUndoRequested = { undoCount++; true }
 
         val t0 = 9000L
         view.onTouchEvent(multiTouchEvent(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 450f, 500f)))
