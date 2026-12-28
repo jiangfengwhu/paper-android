@@ -311,4 +311,307 @@ class BackupRestoreSecurityTest {
             .orEmpty()
         assertTrue(remainingStages.isEmpty())
     }
+
+    private fun assertNoRemainingStagingDirs() {
+        val remainingStages = context.cacheDir.listFiles()
+            ?.filter { it.name.startsWith("inkpaper_restore_stage_") }
+            .orEmpty()
+        assertTrue("Expected no remaining staging dirs, found: $remainingStages", remainingStages.isEmpty())
+    }
+
+    private fun buildZipWithDuplicateEntryName(
+        libraryJson: String,
+        targetEntryName: String,
+        firstBytes: ByteArray,
+        secondBytes: ByteArray
+    ): ByteArray {
+        val placeholderName = targetEntryName.dropLast(1) + if (targetEntryName.endsWith("1")) "2" else "1"
+        assertEquals(targetEntryName.length, placeholderName.length)
+        val zipBytes = buildZipBytes(
+            libraryJson = libraryJson,
+            entries = linkedMapOf(
+                targetEntryName to firstBytes,
+                placeholderName to secondBytes
+            )
+        )
+        val raw = String(zipBytes, Charsets.ISO_8859_1)
+        val patched = raw.replace(placeholderName, targetEntryName)
+        return patched.toByteArray(Charsets.ISO_8859_1)
+    }
+
+    @Test
+    fun stageBackupForRestore_blocksNonWhitelistedDirectoryAndCleansStagingDir() = runBlocking {
+        val validJson = serializePayload(emptyList(), emptyList())
+        val maliciousZip = buildZipBytes(
+            libraryJson = validJson,
+            entries = mapOf(
+                "assets/datastore/prefs.preferences_pb" to "evil-prefs".toByteArray()
+            )
+        )
+
+        val result = repo.stageBackupForRestore(ByteArrayInputStream(maliciousZip))
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is SecurityException)
+        assertFalse(File(context.filesDir, "datastore/prefs.preferences_pb").exists())
+        assertNoRemainingStagingDirs()
+    }
+
+    @Test
+    fun stageBackupForRestore_blocksNestedSubdirectoriesAndDisguisedPaths() = runBlocking {
+        val validJson = serializePayload(emptyList(), emptyList())
+        val illegalEntryNames = listOf(
+            "assets/covers/nested/a.jpg",
+            "assets/collage/sub/deep/b.jpg",
+            "assets\\covers\\a.jpg",
+            "assets/covers\\..\\datastore\\prefs.pb",
+            "assets/covers/.",
+            "assets/covers/..",
+            "assets/covers/   ",
+            "unexpected_root.txt"
+        )
+
+        illegalEntryNames.forEach { badEntry ->
+            val zip = buildZipBytes(
+                libraryJson = validJson,
+                entries = mapOf(badEntry to "payload".toByteArray())
+            )
+            val result = repo.stageBackupForRestore(ByteArrayInputStream(zip))
+            assertTrue("Expected failure for entry: $badEntry", result.isFailure)
+            assertTrue(
+                "Expected SecurityException for entry: $badEntry, got: ${result.exceptionOrNull()}",
+                result.exceptionOrNull() is SecurityException
+            )
+            assertNoRemainingStagingDirs()
+        }
+    }
+
+    @Test
+    fun stageBackupForRestore_blocksDuplicateEntriesAndCleansStagingDir() = runBlocking {
+        val validJson = serializePayload(emptyList(), emptyList())
+        val duplicateZip = buildZipWithDuplicateEntryName(
+            libraryJson = validJson,
+            targetEntryName = "assets/covers/dup1.jpg",
+            firstBytes = "FIRST".toByteArray(),
+            secondBytes = "SECOND".toByteArray()
+        )
+
+        val result = repo.stageBackupForRestore(ByteArrayInputStream(duplicateZip))
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is SecurityException)
+        assertNoRemainingStagingDirs()
+    }
+
+    @Test
+    fun applyStagedBackup_rejectsCraftedIllegalRelativePathsUnderBothStrategies() = runBlocking {
+        val illegalRelPaths = listOf(
+            "datastore/prefs.preferences_pb",
+            "covers/nested/a.jpg",
+            "covers\\a.jpg",
+            "../escaped.txt"
+        )
+
+        val strategies = listOf(
+            RestoreConflictStrategy.OVERWRITE_ALL,
+            RestoreConflictStrategy.KEEP_NEWER
+        )
+
+        strategies.forEach { strategy ->
+            illegalRelPaths.forEach { badRel ->
+                val fakeStageDir = File(context.cacheDir, "inkpaper_restore_stage_crafted_${System.nanoTime()}").apply {
+                    mkdirs()
+                }
+                val stagedFile = File(fakeStageDir, "payload.bin").apply {
+                    writeText("MALICIOUS")
+                }
+                val crafted = StagedBackupRestore(
+                    stagingDir = fakeStageDir,
+                    payload = InkPaperBackupPayload(
+                        formatVersion = 1,
+                        exportedAt = 1_700_000_000_000L,
+                        journals = emptyList(),
+                        pages = emptyList()
+                    ),
+                    stagedAssetsByRelPath = mapOf(badRel to stagedFile),
+                    summary = BackupRestoreSummary(0, 0, 0, 0)
+                )
+
+                val result = repo.applyStagedBackup(crafted, strategy)
+                assertTrue("Expected failure for rel=$badRel strategy=$strategy", result.isFailure)
+                assertTrue(
+                    "Expected SecurityException for rel=$badRel strategy=$strategy, got: ${result.exceptionOrNull()}",
+                    result.exceptionOrNull() is SecurityException
+                )
+                assertFalse("Staging dir must be deleted in finally", fakeStageDir.exists())
+                assertFalse(File(context.filesDir, "datastore/prefs.preferences_pb").exists())
+                assertFalse(File(context.filesDir, "covers/nested/a.jpg").exists())
+                assertFalse(File(context.filesDir.parentFile, "escaped.txt").exists())
+            }
+        }
+    }
+
+    @Test
+    fun stageBackupForRestore_enforcesDecompressionQuotasAndCleansStagingDir() = runBlocking {
+        val validJson = serializePayload(emptyList(), emptyList())
+
+        // 1. Entry count quota
+        val entryLimitedRepo = InkPaperRepository(
+            context = context,
+            dao = dao,
+            preferences = prefs,
+            database = db,
+            backupRestoreLimits = BackupRestoreLimits(maxEntryCount = 3)
+        )
+        val tooManyEntriesZip = buildZipBytes(
+            libraryJson = validJson,
+            entries = mapOf(
+                "assets/covers/c1.jpg" to byteArrayOf(1),
+                "assets/covers/c2.jpg" to byteArrayOf(2),
+                "assets/covers/c3.jpg" to byteArrayOf(3)
+            )
+        )
+        val entryResult = entryLimitedRepo.stageBackupForRestore(ByteArrayInputStream(tooManyEntriesZip))
+        assertTrue(entryResult.isFailure)
+        assertTrue(entryResult.exceptionOrNull()?.message?.contains("过多条目") == true)
+        assertNoRemainingStagingDirs()
+
+        // 2. library.json byte quota
+        val jsonLimitedRepo = InkPaperRepository(
+            context = context,
+            dao = dao,
+            preferences = prefs,
+            database = db,
+            backupRestoreLimits = BackupRestoreLimits(maxLibraryJsonBytes = 32L)
+        )
+        val oversizedJsonZip = buildZipBytes(libraryJson = validJson)
+        val jsonResult = jsonLimitedRepo.stageBackupForRestore(ByteArrayInputStream(oversizedJsonZip))
+        assertTrue(jsonResult.isFailure)
+        assertTrue(jsonResult.exceptionOrNull()?.message?.contains("索引文件过大") == true)
+        assertNoRemainingStagingDirs()
+
+        // 3. Single media asset byte quota
+        val assetLimitedRepo = InkPaperRepository(
+            context = context,
+            dao = dao,
+            preferences = prefs,
+            database = db,
+            backupRestoreLimits = BackupRestoreLimits(
+                maxLibraryJsonBytes = 4096L,
+                maxAssetFileBytes = 64L,
+                maxTotalUncompressedBytes = 8192L
+            )
+        )
+        val oversizedAssetZip = buildZipBytes(
+            libraryJson = validJson,
+            entries = mapOf("assets/covers/big.jpg" to ByteArray(128) { 0x42 })
+        )
+        val assetResult = assetLimitedRepo.stageBackupForRestore(ByteArrayInputStream(oversizedAssetZip))
+        assertTrue(assetResult.isFailure)
+        assertTrue(assetResult.exceptionOrNull()?.message?.contains("单个媒体文件过大") == true)
+        assertNoRemainingStagingDirs()
+
+        // 4. Total uncompressed bytes quota
+        val jsonSize = validJson.toByteArray(Charsets.UTF_8).size.toLong()
+        val totalLimitedRepo = InkPaperRepository(
+            context = context,
+            dao = dao,
+            preferences = prefs,
+            database = db,
+            backupRestoreLimits = BackupRestoreLimits(
+                maxLibraryJsonBytes = jsonSize + 512L,
+                maxAssetFileBytes = 512L,
+                maxTotalUncompressedBytes = jsonSize + 300L
+            )
+        )
+        val oversizedTotalZip = buildZipBytes(
+            libraryJson = validJson,
+            entries = mapOf(
+                "assets/covers/a.jpg" to ByteArray(200) { 1 },
+                "assets/collage/b.jpg" to ByteArray(200) { 2 }
+            )
+        )
+        val totalResult = totalLimitedRepo.stageBackupForRestore(ByteArrayInputStream(oversizedTotalZip))
+        assertTrue(totalResult.isFailure)
+        assertTrue(totalResult.exceptionOrNull()?.message?.contains("体积超过上限") == true)
+        assertNoRemainingStagingDirs()
+    }
+
+    @Test
+    fun applyStagedBackup_isolatesSameFilenameAcrossCoversAndCollageDirectories() = runBlocking {
+        val coverBytes = "COVER_SHARED_CONTENT".toByteArray()
+        val collageBytes = "COLLAGE_SHARED_CONTENT".toByteArray()
+
+        val backupJson = serializePayload(
+            journals = listOf(
+                BackupJournalDto(
+                    id = "j_shared",
+                    title = "同名媒体隔离测试",
+                    coverType = "CUSTOM_PHOTO",
+                    coverValue = "covers/shared.jpg",
+                    defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                    sortOrder = 0,
+                    createdAt = 1000L,
+                    updatedAt = 5000L
+                )
+            ),
+            pages = listOf(
+                BackupPageDto(
+                    id = "p_shared",
+                    journalId = "j_shared",
+                    pageIndex = 0,
+                    title = "拼贴页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    paperGrainEnabled = true,
+                    contentJson = repo.serializePageContent(
+                        PageContent(
+                            photos = listOf(
+                                CollagePhotoItem(
+                                    id = "ph_shared",
+                                    filePath = "collage/shared.jpg",
+                                    centerX = 0.5f,
+                                    centerY = 0.5f
+                                )
+                            )
+                        )
+                    ),
+                    updatedAt = 5000L
+                )
+            )
+        )
+        val zipBytes = buildZipBytes(
+            libraryJson = backupJson,
+            entries = linkedMapOf(
+                "assets/covers/shared.jpg" to coverBytes,
+                "assets/collage/shared.jpg" to collageBytes
+            )
+        )
+
+        val expectedCoverFile = File(context.filesDir, "covers/shared.jpg").canonicalFile
+        val expectedCollageFile = File(context.filesDir, "collage/shared.jpg").canonicalFile
+
+        // Verify under KEEP_NEWER
+        val stagedKeepNewer = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        repo.applyStagedBackup(stagedKeepNewer, RestoreConflictStrategy.KEEP_NEWER).getOrThrow()
+
+        assertTrue(expectedCoverFile.exists())
+        assertTrue(expectedCollageFile.exists())
+        assertEquals("COVER_SHARED_CONTENT", expectedCoverFile.readText())
+        assertEquals("COLLAGE_SHARED_CONTENT", expectedCollageFile.readText())
+        assertEquals(expectedCoverFile.absolutePath, dao.getJournalById("j_shared")?.coverValue)
+        val restoredPageKeepNewer = dao.getPageById("p_shared")!!
+        val restoredPhotosKeepNewer = repo.parsePageContent(restoredPageKeepNewer.contentJson).photos
+        assertEquals(listOf(expectedCollageFile.absolutePath), restoredPhotosKeepNewer.map { it.filePath })
+
+        // Verify under OVERWRITE_ALL as well
+        expectedCoverFile.writeText("STALE_COVER")
+        expectedCollageFile.writeText("STALE_COLLAGE")
+        val stagedOverwrite = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        repo.applyStagedBackup(stagedOverwrite, RestoreConflictStrategy.OVERWRITE_ALL).getOrThrow()
+
+        assertEquals("COVER_SHARED_CONTENT", expectedCoverFile.readText())
+        assertEquals("COLLAGE_SHARED_CONTENT", expectedCollageFile.readText())
+        assertEquals(expectedCoverFile.absolutePath, dao.getJournalById("j_shared")?.coverValue)
+        val restoredPageOverwrite = dao.getPageById("p_shared")!!
+        val restoredPhotosOverwrite = repo.parsePageContent(restoredPageOverwrite.contentJson).photos
+        assertEquals(listOf(expectedCollageFile.absolutePath), restoredPhotosOverwrite.map { it.filePath })
+    }
 }
