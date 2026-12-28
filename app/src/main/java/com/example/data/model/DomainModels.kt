@@ -233,6 +233,12 @@ data class CanvasStroke(
 )
 
 @JsonClass(generateAdapter = true)
+data class NormalizedPoint(
+    val x: Float,
+    val y: Float
+)
+
+@JsonClass(generateAdapter = true)
 data class CollagePhotoItem(
     val id: String,
     val filePath: String,
@@ -241,7 +247,8 @@ data class CollagePhotoItem(
     val widthNorm: Float = 0.38f,
     val aspectRatio: Float = 1.0f,
     val rotationDeg: Float = 0f,
-    val cropShape: String = "RECT"
+    val cropShape: String = "RECT",
+    val cropPolygon: List<NormalizedPoint>? = null
 )
 
 @JsonClass(generateAdapter = true)

@@ -17,6 +17,11 @@ import com.example.data.model.CollagePhotoItem
  */
 object CollagePhotoRenderer {
 
+    const val CROP_SHAPE_RECT = "RECT"
+    const val CROP_SHAPE_ROUNDED = "ROUNDED"
+    const val CROP_SHAPE_FREEHAND_OVAL = "FREEHAND_OVAL"
+    const val CROP_SHAPE_FREEHAND_POLYGON = "FREEHAND_POLYGON"
+
     const val MIN_ASPECT_RATIO = 0.1f
     const val MAX_ASPECT_RATIO = 10.0f
     const val MIN_PHOTO_WIDTH_NORM = 0.16f
@@ -67,6 +72,59 @@ object CollagePhotoRenderer {
         val clipPath = Path()
         val outerRect = RectF()
         val innerRect = RectF()
+    }
+
+    fun hasValidFreehandPolygon(item: CollagePhotoItem): Boolean {
+        if (item.cropShape != CROP_SHAPE_FREEHAND_POLYGON) return false
+        val poly = item.cropPolygon ?: return false
+        var validCount = 0
+        for (pt in poly) {
+            if (pt.x.isFinite() && pt.y.isFinite()) {
+                validCount++
+                if (validCount >= 3) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Populates [outPath] with [item]'s freehand crop polygon in photo-local pixel coordinates
+     * matching `innerRect` (`[-photoW/2, +photoW/2] x [-photoH/2, +photoH/2]`).
+     * Returns true if at least 3 finite vertices were added.
+     */
+    fun buildFreehandClipPath(
+        item: CollagePhotoItem,
+        photoW: Float,
+        photoH: Float,
+        outPath: Path
+    ): Boolean {
+        outPath.reset()
+        val poly = item.cropPolygon ?: return false
+        if (poly.size < 3 || !photoW.isFinite() || !photoH.isFinite() || photoW <= 0f || photoH <= 0f) {
+            return false
+        }
+        val halfW = photoW * 0.5f
+        val halfH = photoH * 0.5f
+        var started = false
+        var count = 0
+        for (pt in poly) {
+            if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+            val px = -halfW + pt.x.coerceIn(0f, 1f) * photoW
+            val py = -halfH + pt.y.coerceIn(0f, 1f) * photoH
+            if (!started) {
+                outPath.moveTo(px, py)
+                started = true
+            } else {
+                outPath.lineTo(px, py)
+            }
+            count++
+        }
+        if (count < 3) {
+            outPath.reset()
+            return false
+        }
+        outPath.close()
+        return true
     }
 
     fun sanitizeAspectRatio(aspectRatio: Float): Float {
@@ -122,7 +180,8 @@ object CollagePhotoRenderer {
             centerY = 0.5f,
             widthNorm = fillWidthNorm,
             rotationDeg = 0f,
-            cropShape = "RECT"
+            cropShape = CROP_SHAPE_RECT,
+            cropPolygon = null
         )
     }
 
@@ -140,7 +199,8 @@ object CollagePhotoRenderer {
             centerY = 0.5f,
             widthNorm = fitWidthNorm,
             rotationDeg = 0f,
-            cropShape = "RECT"
+            cropShape = CROP_SHAPE_RECT,
+            cropPolygon = null
         )
     }
 
@@ -194,7 +254,7 @@ object CollagePhotoRenderer {
         canvasHeight: Float,
         tolerancePx: Float = 1.0f
     ): Boolean {
-        if (item.cropShape != "RECT" || canvasWidth <= 0f || canvasHeight <= 0f) return false
+        if (item.cropShape != CROP_SHAPE_RECT || hasValidFreehandPolygon(item) || canvasWidth <= 0f || canvasHeight <= 0f) return false
         val normalizedRot = ((item.rotationDeg % 360f) + 360f) % 360f
         val is0Or180 = normalizedRot < 0.01f ||
             kotlin.math.abs(normalizedRot - 360f) < 0.01f ||
@@ -395,15 +455,20 @@ object CollagePhotoRenderer {
                 canvas.translate(cx, cy)
                 canvas.rotate(item.rotationDeg)
 
-                when (item.cropShape) {
-                    "FREEHAND_OVAL" -> {
+                when {
+                    hasValidFreehandPolygon(item) && buildFreehandClipPath(item, photoW, photoH, state.clipPath) -> {
+                        canvas.drawPath(state.clipPath, framePaint)
+                        canvas.clipPath(state.clipPath)
+                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                    }
+                    item.cropShape == CROP_SHAPE_FREEHAND_OVAL -> {
                         canvas.drawOval(state.outerRect, framePaint)
                         state.clipPath.reset()
                         state.clipPath.addOval(state.innerRect, Path.Direction.CW)
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
                     }
-                    "ROUNDED" -> {
+                    item.cropShape == CROP_SHAPE_ROUNDED -> {
                         val r = photoW * 0.08f
                         canvas.drawRoundRect(state.outerRect, r, r, framePaint)
                         state.clipPath.reset()

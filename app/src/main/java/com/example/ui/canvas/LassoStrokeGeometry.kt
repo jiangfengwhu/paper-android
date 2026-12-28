@@ -2,9 +2,13 @@ package com.example.ui.canvas
 
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NormalizedPoint
 import com.example.data.model.StrokePoint
+import com.example.engine.CollagePhotoRenderer
 import com.example.engine.StrokeRenderer
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -27,12 +31,24 @@ object LassoStrokeGeometry {
     private const val RESAMPLE_STEP_PX = 4.0f
     private const val MAX_STEPS_PER_SEGMENT = 128
     private const val MAX_RESAMPLED_POINTS = 2048
+    internal const val MIN_PHOTO_CROP_AREA_FRACTION = 0.015f
+    internal const val MIN_PHOTO_CROP_AREA_PX2 = 400f
+    private const val FULL_PHOTO_ENCLOSURE_RATIO = 0.92f
+    private const val MAX_CROP_POLYGON_VERTICES = 128
+    private const val MAX_OUTLINE_POLYGON_VERTICES = 160
 
     data class LassoClipResult(
         val updatedStrokes: List<CanvasStroke>,
         val selectedIds: Set<String>,
         val didModifyStrokes: Boolean,
         val hitOriginalStrokeIds: Set<String> = selectedIds
+    )
+
+    data class LassoPhotoClipResult(
+        val updatedPhotos: List<CollagePhotoItem>,
+        val selectedPhotoIds: Set<String>,
+        val didModifyPhotos: Boolean,
+        val hitOriginalPhotoIds: Set<String> = selectedPhotoIds
     )
 
     private class EraserGeometry(
@@ -533,5 +549,575 @@ object LassoStrokeGeometry {
         val dx = px - cx
         val dy = py - cy
         return dx * dx + dy * dy
+    }
+
+    /**
+     * Converts a canvas normalized coordinate ([nx], [ny]) into [photo]'s local normalized
+     * coordinate space where `(0, 0)` is top-left and `(1, 1)` is bottom-right of `innerRect`.
+     */
+    fun canvasNormToPhotoLocal(
+        nx: Float,
+        ny: Float,
+        photo: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): NormalizedPoint {
+        val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
+        val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
+        val photoW = (photo.widthNorm * wF).coerceAtLeast(1e-3f)
+        val photoH = (photoW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)).coerceAtLeast(1e-3f)
+        val cx = photo.centerX * wF
+        val cy = photo.centerY * hF
+        val px = StrokeRenderer.sanitizeCoord(nx) * wF
+        val py = StrokeRenderer.sanitizeCoord(ny) * hF
+        val dx = px - cx
+        val dy = py - cy
+        val rad = Math.toRadians(photo.rotationDeg.toDouble())
+        val cosR = cos(rad).toFloat()
+        val sinR = sin(rad).toFloat()
+        val lx = dx * cosR + dy * sinR
+        val ly = -dx * sinR + dy * cosR
+        return NormalizedPoint(
+            x = (lx / photoW) + 0.5f,
+            y = (ly / photoH) + 0.5f
+        )
+    }
+
+    /**
+     * Converts a photo-local normalized coordinate ([u], [v]) back into canvas normalized coordinates.
+     */
+    fun photoLocalToCanvasNorm(
+        u: Float,
+        v: Float,
+        photo: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): NormalizedPoint {
+        val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
+        val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
+        val photoW = (photo.widthNorm * wF).coerceAtLeast(1e-3f)
+        val photoH = (photoW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)).coerceAtLeast(1e-3f)
+        val cx = photo.centerX * wF
+        val cy = photo.centerY * hF
+        val lx = (u - 0.5f) * photoW
+        val ly = (v - 0.5f) * photoH
+        val rad = Math.toRadians(photo.rotationDeg.toDouble())
+        val cosR = cos(rad).toFloat()
+        val sinR = sin(rad).toFloat()
+        val px = cx + lx * cosR - ly * sinR
+        val py = cy + lx * sinR + ly * cosR
+        return NormalizedPoint(
+            x = px / wF,
+            y = py / hF
+        )
+    }
+
+    /**
+     * Applies the same aspect-ratio-preserving 2D similarity transform as [transformStroke]
+     * to a [CollagePhotoItem] so ink strokes and collage photos stay locked together during
+     * live drag/pinch/rotate and after commit.
+     */
+    fun transformPhoto(
+        photo: CollagePhotoItem,
+        dxNorm: Float,
+        dyNorm: Float,
+        scaleFactor: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float,
+        aspectRatio: Float = 1f
+    ): CollagePhotoItem {
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 1f
+        val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
+        val safeRot = if (rotationRad.isFinite()) rotationRad else 0f
+        val safeDx = if (dxNorm.isFinite()) dxNorm else 0f
+        val safeDy = if (dyNorm.isFinite()) dyNorm else 0f
+        val safePivotX = if (pivotX.isFinite()) pivotX else 0.5f
+        val safePivotY = if (pivotY.isFinite()) pivotY else 0.5f
+        val cosA = cos(safeRot)
+        val sinA = sin(safeRot)
+
+        val rx = (photo.centerX - safePivotX) * safeAspect * safeScale
+        val ry = (photo.centerY - safePivotY) * safeScale
+        val nextCx = (rx * cosA - ry * sinA) / safeAspect + safePivotX + safeDx
+        val nextCy = rx * sinA + ry * cosA + safePivotY + safeDy
+        val nextWidthNorm = (photo.widthNorm * safeScale).coerceIn(
+            CollagePhotoRenderer.MIN_FIT_WIDTH_NORM,
+            CollagePhotoRenderer.MAX_PHOTO_WIDTH_NORM
+        )
+        val deltaDeg = Math.toDegrees(safeRot.toDouble()).toFloat()
+        return photo.copy(
+            centerX = nextCx,
+            centerY = nextCy,
+            widthNorm = nextWidthNorm,
+            rotationDeg = photo.rotationDeg + deltaDeg
+        )
+    }
+
+    /**
+     * Transforms a closed lasso outline polygon in normalized canvas coordinates using the
+     * exact same 2D similarity transform as [transformStroke] and [transformPhoto].
+     */
+    fun transformPolygon(
+        polygon: List<NormalizedPoint>,
+        dxNorm: Float,
+        dyNorm: Float,
+        scaleFactor: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float,
+        aspectRatio: Float = 1f
+    ): List<NormalizedPoint> {
+        if (polygon.isEmpty()) return emptyList()
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 1f
+        val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
+        val safeRot = if (rotationRad.isFinite()) rotationRad else 0f
+        val safeDx = if (dxNorm.isFinite()) dxNorm else 0f
+        val safeDy = if (dyNorm.isFinite()) dyNorm else 0f
+        val safePivotX = if (pivotX.isFinite()) pivotX else 0.5f
+        val safePivotY = if (pivotY.isFinite()) pivotY else 0.5f
+        val cosA = cos(safeRot)
+        val sinA = sin(safeRot)
+
+        return polygon.map { pt ->
+            val rx = (pt.x - safePivotX) * safeAspect * safeScale
+            val ry = (pt.y - safePivotY) * safeScale
+            NormalizedPoint(
+                x = (rx * cosA - ry * sinA) / safeAspect + safePivotX + safeDx,
+                y = rx * sinA + ry * cosA + safePivotY + safeDy
+            )
+        }
+    }
+
+    /**
+     * Normalizes and simplifies a raw hand-drawn lasso stroke into a compact closed polygon
+     * in normalized canvas coordinates suitable for real-time lifted paper cutout rendering.
+     */
+    fun normalizeLassoOutlinePolygon(rawPoints: List<StrokePoint>): List<NormalizedPoint> {
+        if (rawPoints.size < 3) return emptyList()
+        val raw = ArrayList<NormalizedPoint>(rawPoints.size)
+        for (pt in rawPoints) {
+            val sx = StrokeRenderer.sanitizeCoord(pt.x)
+            val sy = StrokeRenderer.sanitizeCoord(pt.y)
+            if (raw.isEmpty() || hypot(sx - raw.last().x, sy - raw.last().y) > 0.0015f) {
+                raw.add(NormalizedPoint(sx, sy))
+            }
+        }
+        if (raw.size >= 2 && hypot(raw.first().x - raw.last().x, raw.first().y - raw.last().y) <= 0.002f) {
+            raw.removeAt(raw.lastIndex)
+        }
+        if (raw.size < 3) return emptyList()
+        return simplifyClosedPolygon(raw, epsilon = 0.0025f, maxVertices = MAX_OUTLINE_POLYGON_VERTICES)
+    }
+
+    /**
+     * Hit-tests and freehand-clips [photos] against [lassoPolygon].
+     * Photos whose intersection with [lassoPolygon] meets the minimum effective area threshold
+     * are either selected as-is (if the lasso encloses nearly the entire existing photo shape)
+     * or cropped to [CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON] with normalized local
+     * vertices in `cropPolygon`.
+     */
+    fun clipPhotosForLassoPolygon(
+        photos: List<CollagePhotoItem>,
+        lassoPolygon: List<StrokePoint>,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): LassoPhotoClipResult {
+        if (photos.isEmpty() || lassoPolygon.size < 3) {
+            return LassoPhotoClipResult(photos, emptySet(), didModifyPhotos = false)
+        }
+        val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
+        val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
+
+        val outlineCanvas = normalizeLassoOutlinePolygon(lassoPolygon)
+        if (outlineCanvas.size < 3) {
+            return LassoPhotoClipResult(photos, emptySet(), didModifyPhotos = false)
+        }
+
+        val updatedPhotos = ArrayList<CollagePhotoItem>(photos.size)
+        val selectedPhotoIds = LinkedHashSet<String>()
+        val hitOriginalPhotoIds = LinkedHashSet<String>()
+        var didModifyPhotos = false
+
+        for (photo in photos) {
+            val photoW = photo.widthNorm * wF
+            val photoH = photoW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)
+            if (!photoW.isFinite() || !photoH.isFinite() || photoW <= 1f || photoH <= 1f) {
+                updatedPhotos.add(photo)
+                continue
+            }
+
+            // Map lasso vertices into photo-local [0..1]x[0..1] space
+            val lassoLocal = outlineCanvas.map { pt ->
+                canvasNormToPhotoLocal(pt.x, pt.y, photo, wF, hF)
+            }
+
+            // Fast AABB rejection against [0, 1] x [0, 1]
+            var minU = Float.MAX_VALUE
+            var minV = Float.MAX_VALUE
+            var maxU = -Float.MAX_VALUE
+            var maxV = -Float.MAX_VALUE
+            for (p in lassoLocal) {
+                if (p.x < minU) minU = p.x
+                if (p.y < minV) minV = p.y
+                if (p.x > maxU) maxU = p.x
+                if (p.y > maxV) maxV = p.y
+            }
+            if (maxU <= 0f || minU >= 1f || maxV <= 0f || minV >= 1f) {
+                updatedPhotos.add(photo)
+                continue
+            }
+
+            val existingPoly = buildExistingPhotoLocalPolygon(photo)
+            val existingArea = computePolygonArea(existingPoly).coerceAtLeast(1e-5f)
+
+            // Check if the lasso completely encloses the existing photo shape -> select without re-cropping
+            val allExistingInsideLasso = existingPoly.all { pt ->
+                isPointInsideNormalizedPolygon(pt.x, pt.y, lassoLocal)
+            }
+            if (allExistingInsideLasso) {
+                updatedPhotos.add(photo)
+                selectedPhotoIds.add(photo.id)
+                hitOriginalPhotoIds.add(photo.id)
+                continue
+            }
+
+            val clippedRaw = when {
+                CollagePhotoRenderer.hasValidFreehandPolygon(photo) -> {
+                    val clippedToRect = clipPolygonToUnitSquare(lassoLocal)
+                    if (isConvexPolygon(existingPoly)) {
+                        clipPolygonAgainstConvex(clippedToRect, existingPoly)
+                    } else if (clippedToRect.size >= 3 &&
+                        clippedToRect.all { pt -> isPointInsideNormalizedPolygon(pt.x, pt.y, existingPoly) }
+                    ) {
+                        clippedToRect
+                    } else {
+                        // General concave-concave overlap: intersect with existing polygon's AABB & validate overlap
+                        val existingBounds = computeNormalizedBounds(existingPoly)
+                        val clippedToBounds = clipPolygonToRect(
+                            clippedToRect,
+                            existingBounds[0],
+                            existingBounds[1],
+                            existingBounds[2],
+                            existingBounds[3]
+                        )
+                        val hasOverlap = clippedToBounds.any { pt ->
+                            isPointInsideNormalizedPolygon(pt.x, pt.y, existingPoly)
+                        } || existingPoly.any { pt ->
+                            isPointInsideNormalizedPolygon(pt.x, pt.y, lassoLocal)
+                        }
+                        if (hasOverlap) clippedToBounds else emptyList()
+                    }
+                }
+                photo.cropShape == CollagePhotoRenderer.CROP_SHAPE_FREEHAND_OVAL -> {
+                    clipPolygonAgainstConvex(clipPolygonToUnitSquare(lassoLocal), existingPoly)
+                }
+                else -> {
+                    clipPolygonToUnitSquare(lassoLocal)
+                }
+            }
+
+            val clipped = simplifyClosedPolygon(
+                clippedRaw.map { NormalizedPoint(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f)) },
+                epsilon = 0.003f,
+                maxVertices = MAX_CROP_POLYGON_VERTICES
+            )
+            if (clipped.size < 3) {
+                updatedPhotos.add(photo)
+                continue
+            }
+
+            val clippedAreaLocal = computePolygonArea(clipped)
+            val clippedAreaPx2 = clippedAreaLocal * photoW * photoH
+            if (clippedAreaLocal < MIN_PHOTO_CROP_AREA_FRACTION || clippedAreaPx2 < MIN_PHOTO_CROP_AREA_PX2) {
+                updatedPhotos.add(photo)
+                continue
+            }
+
+            val areaRatio = clippedAreaLocal / existingArea
+            if (areaRatio >= FULL_PHOTO_ENCLOSURE_RATIO) {
+                // Covers almost the entire photo: select in-place preserving existing cropShape
+                updatedPhotos.add(photo)
+                selectedPhotoIds.add(photo.id)
+                hitOriginalPhotoIds.add(photo.id)
+            } else {
+                val cropped = photo.copy(
+                    cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+                    cropPolygon = clipped
+                )
+                updatedPhotos.add(cropped)
+                selectedPhotoIds.add(cropped.id)
+                hitOriginalPhotoIds.add(photo.id)
+                didModifyPhotos = true
+            }
+        }
+
+        if (!didModifyPhotos) {
+            return LassoPhotoClipResult(
+                updatedPhotos = photos,
+                selectedPhotoIds = selectedPhotoIds,
+                didModifyPhotos = false,
+                hitOriginalPhotoIds = hitOriginalPhotoIds
+            )
+        }
+        return LassoPhotoClipResult(
+            updatedPhotos = updatedPhotos,
+            selectedPhotoIds = selectedPhotoIds,
+            didModifyPhotos = true,
+            hitOriginalPhotoIds = hitOriginalPhotoIds
+        )
+    }
+
+    /**
+     * Computes the unsigned area of a simple polygon using the Shoelace formula.
+     */
+    fun computePolygonArea(points: List<NormalizedPoint>): Float {
+        val n = points.size
+        if (n < 3) return 0f
+        var sum = 0.0
+        for (i in 0 until n) {
+            val a = points[i]
+            val b = points[(i + 1) % n]
+            sum += a.x.toDouble() * b.y.toDouble() - b.x.toDouble() * a.y.toDouble()
+        }
+        return abs(sum * 0.5).toFloat()
+    }
+
+    /**
+     * Standard even-odd ray-casting point-in-polygon check for [NormalizedPoint] polygons.
+     */
+    fun isPointInsideNormalizedPolygon(
+        px: Float,
+        py: Float,
+        polygon: List<NormalizedPoint>
+    ): Boolean {
+        val n = polygon.size
+        if (n < 3) return false
+        var inside = false
+        var j = n - 1
+        for (i in 0 until n) {
+            val xi = polygon[i].x
+            val yi = polygon[i].y
+            val xj = polygon[j].x
+            val yj = polygon[j].y
+            val intersects = ((yi > py) != (yj > py)) &&
+                (px < (xj - xi) * (py - yi) / ((yj - yi).takeIf { abs(it) > 1e-7f } ?: 1e-7f) + xi)
+            if (intersects) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
+    private fun buildExistingPhotoLocalPolygon(photo: CollagePhotoItem): List<NormalizedPoint> {
+        if (CollagePhotoRenderer.hasValidFreehandPolygon(photo)) {
+            return photo.cropPolygon!!.mapNotNull { pt ->
+                if (pt.x.isFinite() && pt.y.isFinite()) {
+                    NormalizedPoint(pt.x.coerceIn(0f, 1f), pt.y.coerceIn(0f, 1f))
+                } else null
+            }
+        }
+        if (photo.cropShape == CollagePhotoRenderer.CROP_SHAPE_FREEHAND_OVAL) {
+            val segments = 32
+            return List(segments) { idx ->
+                val theta = (2.0 * PI * idx) / segments
+                NormalizedPoint(
+                    x = (0.5 + 0.5 * cos(theta)).toFloat(),
+                    y = (0.5 + 0.5 * sin(theta)).toFloat()
+                )
+            }
+        }
+        return UNIT_SQUARE_CCW
+    }
+
+    private val UNIT_SQUARE_CCW = listOf(
+        NormalizedPoint(0f, 0f),
+        NormalizedPoint(1f, 0f),
+        NormalizedPoint(1f, 1f),
+        NormalizedPoint(0f, 1f)
+    )
+
+    private fun clipPolygonToUnitSquare(subject: List<NormalizedPoint>): List<NormalizedPoint> =
+        clipPolygonToRect(subject, 0f, 0f, 1f, 1f)
+
+    private fun clipPolygonToRect(
+        subject: List<NormalizedPoint>,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float
+    ): List<NormalizedPoint> {
+        if (subject.size < 3) return emptyList()
+        val rect = listOf(
+            NormalizedPoint(minX, minY),
+            NormalizedPoint(maxX, minY),
+            NormalizedPoint(maxX, maxY),
+            NormalizedPoint(minX, maxY)
+        )
+        return clipPolygonAgainstConvex(subject, rect)
+    }
+
+    /**
+     * Sutherland-Hodgman clipping of an arbitrary (convex or concave) [subject] polygon against
+     * a convex [clipPolygon].
+     */
+    internal fun clipPolygonAgainstConvex(
+        subject: List<NormalizedPoint>,
+        clipPolygon: List<NormalizedPoint>
+    ): List<NormalizedPoint> {
+        if (subject.size < 3 || clipPolygon.size < 3) return emptyList()
+        // Determine clip winding orientation (signed area > 0 means CCW in standard math coords)
+        var signedArea2 = 0.0
+        for (i in clipPolygon.indices) {
+            val a = clipPolygon[i]
+            val b = clipPolygon[(i + 1) % clipPolygon.size]
+            signedArea2 += a.x.toDouble() * b.y.toDouble() - b.x.toDouble() * a.y.toDouble()
+        }
+        if (abs(signedArea2) < 1e-9) return emptyList()
+        val windingSign = if (signedArea2 > 0.0) 1.0 else -1.0
+
+        var output = subject
+        for (i in clipPolygon.indices) {
+            if (output.isEmpty()) return emptyList()
+            val edgeStart = clipPolygon[i]
+            val edgeEnd = clipPolygon[(i + 1) % clipPolygon.size]
+            val input = output
+            val next = ArrayList<NormalizedPoint>(input.size + 2)
+            var s = input.last()
+            var sInside = isInsideClipEdge(s, edgeStart, edgeEnd, windingSign)
+            for (e in input) {
+                val eInside = isInsideClipEdge(e, edgeStart, edgeEnd, windingSign)
+                if (eInside) {
+                    if (!sInside) {
+                        intersectSegmentWithLine(s, e, edgeStart, edgeEnd)?.let { next.add(it) }
+                    }
+                    next.add(e)
+                } else if (sInside) {
+                    intersectSegmentWithLine(s, e, edgeStart, edgeEnd)?.let { next.add(it) }
+                }
+                s = e
+                sInside = eInside
+            }
+            output = next
+        }
+        return output
+    }
+
+    private fun isInsideClipEdge(
+        pt: NormalizedPoint,
+        edgeStart: NormalizedPoint,
+        edgeEnd: NormalizedPoint,
+        windingSign: Double
+    ): Boolean {
+        val cross = (edgeEnd.x - edgeStart.x).toDouble() * (pt.y - edgeStart.y).toDouble() -
+            (edgeEnd.y - edgeStart.y).toDouble() * (pt.x - edgeStart.x).toDouble()
+        return cross * windingSign >= -1e-7
+    }
+
+    private fun intersectSegmentWithLine(
+        s: NormalizedPoint,
+        e: NormalizedPoint,
+        a: NormalizedPoint,
+        b: NormalizedPoint
+    ): NormalizedPoint? {
+        val dx1 = (e.x - s.x).toDouble()
+        val dy1 = (e.y - s.y).toDouble()
+        val dx2 = (b.x - a.x).toDouble()
+        val dy2 = (b.y - a.y).toDouble()
+        val denom = dx1 * dy2 - dy1 * dx2
+        if (abs(denom) < 1e-10) return null
+        val t = (((a.x - s.x).toDouble() * dy2 - (a.y - s.y).toDouble() * dx2) / denom).coerceIn(0.0, 1.0)
+        return NormalizedPoint(
+            x = (s.x + dx1 * t).toFloat(),
+            y = (s.y + dy1 * t).toFloat()
+        )
+    }
+
+    private fun isConvexPolygon(points: List<NormalizedPoint>): Boolean {
+        val n = points.size
+        if (n < 3) return false
+        var sign = 0
+        for (i in 0 until n) {
+            val a = points[i]
+            val b = points[(i + 1) % n]
+            val c = points[(i + 2) % n]
+            val cross = (b.x - a.x).toDouble() * (c.y - b.y).toDouble() -
+                (b.y - a.y).toDouble() * (c.x - b.x).toDouble()
+            if (abs(cross) > 1e-7) {
+                val curSign = if (cross > 0.0) 1 else -1
+                if (sign == 0) {
+                    sign = curSign
+                } else if (sign != curSign) {
+                    return false
+                }
+            }
+        }
+        return sign != 0
+    }
+
+    private fun computeNormalizedBounds(points: List<NormalizedPoint>): FloatArray {
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (pt in points) {
+            if (pt.x < minX) minX = pt.x
+            if (pt.y < minY) minY = pt.y
+            if (pt.x > maxX) maxX = pt.x
+            if (pt.y > maxY) maxY = pt.y
+        }
+        return floatArrayOf(minX, minY, maxX, maxY)
+    }
+
+    private fun simplifyClosedPolygon(
+        points: List<NormalizedPoint>,
+        epsilon: Float,
+        maxVertices: Int
+    ): List<NormalizedPoint> {
+        if (points.size <= 3) return points
+        // Remove consecutive near-duplicate vertices first
+        val deduped = ArrayList<NormalizedPoint>(points.size)
+        for (pt in points) {
+            if (deduped.isEmpty() || hypot(pt.x - deduped.last().x, pt.y - deduped.last().y) > 1e-4f) {
+                deduped.add(pt)
+            }
+        }
+        if (deduped.size >= 2 && hypot(deduped.first().x - deduped.last().x, deduped.first().y - deduped.last().y) <= 1e-4f) {
+            deduped.removeAt(deduped.lastIndex)
+        }
+        if (deduped.size <= 3) return deduped
+
+        // Douglas-Peucker simplification along the closed loop
+        var simplified = rdpSimplify(deduped, epsilon)
+        if (simplified.size > maxVertices) {
+            val step = simplified.size.toFloat() / maxVertices.toFloat()
+            simplified = List(maxVertices) { i ->
+                simplified[(i * step).toInt().coerceIn(0, simplified.lastIndex)]
+            }
+        }
+        return simplified
+    }
+
+    private fun rdpSimplify(points: List<NormalizedPoint>, epsilon: Float): List<NormalizedPoint> {
+        if (points.size <= 3) return points
+        var maxDist = 0f
+        var index = 0
+        val first = points.first()
+        val last = points.last()
+        for (i in 1 until points.lastIndex) {
+            val d = kotlin.math.sqrt(
+                pointToSegmentDistSq(points[i].x, points[i].y, first.x, first.y, last.x, last.y)
+            )
+            if (d > maxDist) {
+                maxDist = d
+                index = i
+            }
+        }
+        return if (maxDist > epsilon) {
+            val left = rdpSimplify(points.subList(0, index + 1), epsilon)
+            val right = rdpSimplify(points.subList(index, points.size), epsilon)
+            left.dropLast(1) + right
+        } else {
+            listOf(first, last)
+        }
     }
 }
