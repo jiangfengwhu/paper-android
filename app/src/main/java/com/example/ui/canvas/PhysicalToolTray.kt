@@ -363,6 +363,7 @@ fun PhysicalToolTray(
     DisposableEffect(Unit) {
         onDispose {
             CanvasRulerSelection.setPhotoEditMode(false)
+            CanvasRulerSelection.setActive(false)
         }
     }
     var openDrawer by remember { mutableStateOf(TrayDrawer.NONE) }

@@ -489,10 +489,16 @@ fun CanvasScreen(
     BackHandler {
         if (toolState.showColorMixer) {
             onSetColorMixerVisible(false)
+        } else if (isEyedropperActive) {
+            isEyedropperActive = false
         } else if (isLoupeActive) {
             isLoupeActive = false
         } else if (isPhotoEditMode) {
             exitPhotoEditMode()
+        } else if (toolState.selectedLassoStrokeIds.isNotEmpty()) {
+            onLassoSelectionChanged(emptySet())
+        } else if (CanvasRulerSelection.current) {
+            CanvasRulerSelection.setActive(false)
         } else {
             onBackToPages()
         }
@@ -519,6 +525,7 @@ fun CanvasScreen(
         showNewNoteDialog = false
         isEyedropperActive = false
         isLoupeActive = false
+        CanvasRulerSelection.setActive(false)
         loupeMagnification = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
     }
 
