@@ -12,6 +12,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -551,5 +553,237 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_duplicate_feedback_badge").assertIsDisplayed()
         composeRule.onNodeWithTag("mixer_palette_slot_duplicate_marker_4", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(listOf(null, null, null, null, initialColor, null, null, null), slotPages[1])
+    }
+
+    @Test
+    fun subtractiveSwirlAnchors_blueAndYellowStayVibrantGreenWithoutGrayMud() {
+        val blue = Color(0xFF0000FF)
+        val yellow = Color(0xFFFFFF00)
+
+        val anchors = computeSubtractiveSwirlAnchors(blue, yellow)
+        assertEquals(blue.toArgb(), sampleSubtractiveSwirlColor(anchors, 0f).toArgb())
+        assertEquals(blendPigments(blue, yellow, 0.25f).toArgb(), sampleSubtractiveSwirlColor(anchors, 0.25f).toArgb())
+        assertEquals(blendPigments(blue, yellow, 0.50f).toArgb(), sampleSubtractiveSwirlColor(anchors, 0.50f).toArgb())
+        assertEquals(blendPigments(blue, yellow, 0.75f).toArgb(), sampleSubtractiveSwirlColor(anchors, 0.75f).toArgb())
+        assertEquals(yellow.toArgb(), sampleSubtractiveSwirlColor(anchors, 1f).toArgb())
+
+        // Sample across the mid-range where naive sRGB mix(blue, yellow, t) turns muddy gray
+        for (t in listOf(0.375f, 0.50f, 0.625f)) {
+            val sampled = sampleSubtractiveSwirlColor(anchors, t)
+            assertTrue(
+                "Expected subtractive swirl at t=$t to stay green-dominant over red, got $sampled",
+                sampled.green - sampled.red > 0.12f
+            )
+            assertTrue(
+                "Expected subtractive swirl at t=$t to stay green-dominant over blue, got $sampled",
+                sampled.green - sampled.blue > 0.12f
+            )
+            assertTrue(
+                "Expected subtractive swirl at t=$t to remain vibrant, got $sampled",
+                sampled.green > 0.45f
+            )
+        }
+
+        // Single-color initial state must stay pure colorA across all t without flicker
+        val singleAnchors = computeSubtractiveSwirlAnchors(blue, null)
+        for (t in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
+            assertEquals(blue.toArgb(), sampleSubtractiveSwirlColor(singleAnchors, t).toArgb())
+        }
+
+        // Verify AGSL shader binds all 3 intermediate subtractive uniforms and uses 5-anchor ramp
+        assertTrue(AGSL_PIGMENT_SWIRL_SHADER.contains("uniform float3 uMix25;"))
+        assertTrue(AGSL_PIGMENT_SWIRL_SHADER.contains("uniform float3 uMix50;"))
+        assertTrue(AGSL_PIGMENT_SWIRL_SHADER.contains("uniform float3 uMix75;"))
+        assertTrue(AGSL_PIGMENT_SWIRL_SHADER.contains("sampleSubtractiveRamp("))
+        assertFalse(AGSL_PIGMENT_SWIRL_SHADER.contains("mix(uColorA, uColorB"))
+    }
+
+    @Test
+    fun mixerHistoryStack_enforcesMaxCapacityAndDeduplicatesEquivalentSnapshots() {
+        val stack = mutableListOf<MixerBowlSnapshot>()
+        val base = Color(0xFF0000FF)
+        val second = Color(0xFFFFFF00)
+
+        for (i in 0 until 25) {
+            stack.pushBoundedSnapshot(
+                MixerBowlSnapshot(
+                    colorA = base,
+                    colorB = second,
+                    mixRatio = i / 25f,
+                    activeSlot = 1
+                )
+            )
+        }
+        assertEquals(MAX_MIXER_HISTORY_STEPS, stack.size)
+        assertEquals(5 / 25f, stack.first().mixRatio, 1e-4f)
+        assertEquals(24 / 25f, stack.last().mixRatio, 1e-4f)
+
+        // Pushing an equivalent snapshot at the top should be a no-op
+        stack.pushBoundedSnapshot(
+            MixerBowlSnapshot(
+                colorA = base,
+                colorB = second,
+                mixRatio = 24 / 25f + 1e-5f,
+                activeSlot = 1
+            )
+        )
+        assertEquals(MAX_MIXER_HISTORY_STEPS, stack.size)
+    }
+
+    @Test
+    fun inlineColorMixer_dropSwirlUndoAndResetRestoreExactStates() {
+        val initialBlue = 0xFF0000FFL
+        val yellow = 0xFFFFFF00L
+        val red = 0xFFFF0000L
+        val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
+        val redHex = String.format("%06X", red and 0xFFFFFFL)
+        var activeColor by mutableStateOf(initialBlue)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineColorMixerPanel(
+                    initialColorArgb = activeColor,
+                    favoriteColors = listOf(yellow, red),
+                    onColorChanged = { activeColor = it },
+                    onSaveFavorite = {},
+                    onClose = {}
+                )
+            }
+        }
+
+        // Initially both Undo and Reset are disabled
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsDisplayed().assertIsNotEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsDisplayed().assertIsNotEnabled()
+
+        // Swirling without secondary pigment must NOT create redundant snapshots
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 10
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
+
+        // Step 1: Select yellow secondary pigment (enables Undo & Reset)
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsEnabled()
+
+        // Tapping the exact same yellow swatch again at mixRatio == 0f must NOT push a duplicate snapshot
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.waitForIdle()
+
+        // Step 2: Swirl bowl to blend blue + yellow into green
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 12
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        val greenAfterSwirl = activeColor
+        assertNotEquals("Expected swirling blue+yellow to produce a new color", initialBlue, greenAfterSwirl)
+
+        // Step 3: Drop/tap red pigment -> solidifies green as base A, resets mixRatio to 0%
+        composeRule.onNodeWithTag("mixer_swatch_$redHex").performClick()
+        composeRule.waitForIdle()
+        val greenHex = String.format("#%06X", greenAfterSwirl and 0xFFFFFFL)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("$greenHex · 0%")
+
+        // Undo 1: Restores pre-red mixed green state (mixRatio > 0%)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(greenAfterSwirl, activeColor)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains(greenHex, substring = true)
+
+        // Undo 2: Restores pre-swirl state (pure blue at 0%, yellow still loaded as B)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+
+        // Undo 3: Restores initial single-color state (no redundant snapshot from repeated yellow tap)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
+
+        // Mix again across multiple steps, then verify Reset restores initialBlue and clears history
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 12
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.onNodeWithTag("mixer_swatch_$redHex").performClick()
+        composeRule.waitForIdle()
+        assertNotEquals(initialBlue, activeColor)
+
+        composeRule.onNodeWithTag("mixer_reset_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h360dp-xxhdpi")
+    fun inlineColorMixer_compactHeaderRow_placesUndoAndResetLeftOfSaveWithoutOverflow() {
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.size(width = 360.dp, height = 360.dp),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    InlineColorMixerPanel(
+                        initialColorArgb = 0xFF2A9D8FL,
+                        favoriteColors = listOf(0xFFE76F51L),
+                        onColorChanged = {},
+                        onSaveFavorite = {},
+                        onClose = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_save_favorite_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_close_button").assertIsDisplayed()
+
+        val panelBounds = composeRule.onNodeWithTag("inline_color_mixer_panel").getUnclippedBoundsInRoot()
+        val undoBounds = composeRule.onNodeWithTag("mixer_undo_button").getUnclippedBoundsInRoot()
+        val resetBounds = composeRule.onNodeWithTag("mixer_reset_button").getUnclippedBoundsInRoot()
+        val saveBounds = composeRule.onNodeWithTag("mixer_save_favorite_button").getUnclippedBoundsInRoot()
+        val closeBounds = composeRule.onNodeWithTag("mixer_close_button").getUnclippedBoundsInRoot()
+
+        assertTrue("Expected undo button left of reset button", undoBounds.right <= resetBounds.left + 1.dp)
+        assertTrue("Expected reset button left of save button", resetBounds.right <= saveBounds.left + 1.dp)
+        assertTrue("Expected save button left of close button", saveBounds.right <= closeBounds.left + 1.dp)
+        assertTrue(
+            "Expected all header action buttons inside panel width, close.right=${closeBounds.right}, panel.right=${panelBounds.right}",
+            closeBounds.right <= panelBounds.right + 1.dp
+        )
     }
 }
