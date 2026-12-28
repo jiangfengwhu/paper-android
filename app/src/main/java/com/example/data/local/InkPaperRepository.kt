@@ -124,6 +124,12 @@ data class DeletedPagesSnapshot(
     val autoCreatedReplacementPageId: String? = null
 )
 
+data class JournalTemplateSnapshot(
+    val journalId: String,
+    val defaultTemplate: PaperTemplate,
+    val pageTemplates: Map<String, PaperTemplate>
+)
+
 data class BackupRestoreLimits(
     val maxEntryCount: Int = InkPaperRepository.DEFAULT_BACKUP_MAX_ENTRY_COUNT,
     val maxLibraryJsonBytes: Long = InkPaperRepository.DEFAULT_BACKUP_MAX_LIBRARY_JSON_BYTES,
@@ -825,13 +831,54 @@ class InkPaperRepository(
         }
     }
 
+    suspend fun getJournalTemplateSnapshot(journalId: String): JournalTemplateSnapshot? =
+        withContext(Dispatchers.IO) {
+            val journal = dao.getJournalById(journalId) ?: return@withContext null
+            val defaultTemplate = PaperTemplate.entries.firstOrNull { it.name == journal.defaultTemplate }
+                ?: PaperTemplate.PURE_WHITE
+            val pageTemplates = dao.getPagesForJournalOnce(journalId).associate { page ->
+                val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
+                    ?: PaperTemplate.PURE_WHITE
+                page.id to template
+            }
+            JournalTemplateSnapshot(
+                journalId = journalId,
+                defaultTemplate = defaultTemplate,
+                pageTemplates = pageTemplates
+            )
+        }
+
+    suspend fun restoreJournalTemplateSnapshot(snapshot: JournalTemplateSnapshot) =
+        withContext(Dispatchers.IO) {
+            val now = clock()
+            inTransaction {
+                val existingPageIds = dao.getPagesForJournalOnce(snapshot.journalId)
+                    .mapTo(HashSet()) { it.id }
+                snapshot.pageTemplates.forEach { (pageId, template) ->
+                    if (pageId in existingPageIds) {
+                        dao.updatePageTemplate(pageId, template.name, now)
+                    }
+                }
+                dao.getJournalById(snapshot.journalId)?.let { journal ->
+                    dao.updateJournal(
+                        journal.copy(
+                            defaultTemplate = snapshot.defaultTemplate.name,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+        }
+
     suspend fun setPageTemplate(pageId: String, template: PaperTemplate, applyToJournalId: String? = null) =
         withContext(Dispatchers.IO) {
-            val now = System.currentTimeMillis()
+            val now = clock()
             if (applyToJournalId != null) {
-                dao.updateJournalPagesTemplate(applyToJournalId, template.name, now)
-                dao.getJournalById(applyToJournalId)?.let {
-                    dao.updateJournal(it.copy(defaultTemplate = template.name, updatedAt = now))
+                inTransaction {
+                    dao.updateJournalPagesTemplate(applyToJournalId, template.name, now)
+                    dao.getJournalById(applyToJournalId)?.let {
+                        dao.updateJournal(it.copy(defaultTemplate = template.name, updatedAt = now))
+                    }
                 }
             } else {
                 dao.updatePageTemplate(pageId, template.name, now)

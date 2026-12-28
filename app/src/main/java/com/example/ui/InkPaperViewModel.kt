@@ -9,6 +9,7 @@ import com.example.data.local.DeletedPagesSnapshot
 import com.example.data.local.InkPaperDatabase
 import com.example.data.local.InkPaperRepository
 import com.example.data.local.JournalEntity
+import com.example.data.local.JournalTemplateSnapshot
 import com.example.data.local.PageEntity
 import com.example.data.local.PageSearchResult
 import com.example.data.local.PreferencesRepository
@@ -160,10 +161,18 @@ class InkPaperViewModel internal constructor(
         val content: PageContent
     )
 
+    private data class JournalTemplateHistoryChange(
+        val journalId: String,
+        val previousDefaultTemplate: PaperTemplate,
+        val previousPageTemplates: Map<String, PaperTemplate>,
+        val appliedTemplate: PaperTemplate
+    )
+
     private data class PageHistorySnapshot(
         val content: PageContent,
         val paperTemplate: PaperTemplate,
-        val paperGrainEnabled: Boolean
+        val paperGrainEnabled: Boolean,
+        val journalTemplateChange: JournalTemplateHistoryChange? = null
     )
 
     private val database = InkPaperDatabase.getInstance(application)
@@ -323,6 +332,14 @@ class InkPaperViewModel internal constructor(
     internal var pageTemplateSaver: suspend (String, PaperTemplate, String?) -> Unit =
         { pageId, template, applyToJournalId ->
             repository.setPageTemplate(pageId, template, applyToJournalId)
+        }
+    internal var journalTemplateSnapshotReader: suspend (String) -> JournalTemplateSnapshot? =
+        { journalId ->
+            repository.getJournalTemplateSnapshot(journalId)
+        }
+    internal var journalTemplateSnapshotRestorer: suspend (JournalTemplateSnapshot) -> Unit =
+        { snapshot ->
+            repository.restoreJournalTemplateSnapshot(snapshot)
         }
     internal var pageGrainSaver: suspend (String, Boolean) -> Unit = { pageId, enabled ->
         repository.setPageGrain(pageId, enabled)
@@ -1406,25 +1423,62 @@ class InkPaperViewModel internal constructor(
 
     fun applyPaperTemplate(pageId: String, template: PaperTemplate, applyToWholeJournal: Boolean) {
         val journalId = if (applyToWholeJournal) _activeJournalId.value else null
-        if (_loadedPageId.value == pageId && _activePageId.value == pageId && !_isPageLoading.value) {
-            val previousTemplate = currentPageTemplate
-            if (previousTemplate != template) {
-                pushPageHistorySnapshot(
-                    PageHistorySnapshot(
-                        content = _livePageContent.value,
-                        paperTemplate = previousTemplate,
-                        paperGrainEnabled = currentPageGrainEnabled
+        if (!applyToWholeJournal || journalId == null) {
+            if (_loadedPageId.value == pageId && _activePageId.value == pageId && !_isPageLoading.value) {
+                val previousTemplate = currentPageTemplate
+                if (previousTemplate != template) {
+                    pushPageHistorySnapshot(
+                        PageHistorySnapshot(
+                            content = _livePageContent.value,
+                            paperTemplate = previousTemplate,
+                            paperGrainEnabled = currentPageGrainEnabled
+                        )
                     )
-                )
-                currentPageTemplate = template
+                    currentPageTemplate = template
+                }
             }
+            viewModelScope.launch {
+                pageTemplateSaver(pageId, template, null)
+                showSnackbar("已切换为「${template.label}」")
+            }
+            return
         }
+
         viewModelScope.launch {
+            val snapshot = journalTemplateSnapshotReader(journalId)
+            val isSameActiveLoadedPage = _loadedPageId.value == pageId &&
+                _activePageId.value == pageId &&
+                _activeJournalId.value == journalId &&
+                !_isPageLoading.value
+            if (isSameActiveLoadedPage) {
+                val previousTemplate = currentPageTemplate
+                val previousDefaultTemplate = snapshot?.defaultTemplate ?: previousTemplate
+                val previousPageTemplates = snapshot?.pageTemplates ?: mapOf(pageId to previousTemplate)
+                val hasJournalWideDifference = previousTemplate != template ||
+                    previousDefaultTemplate != template ||
+                    previousPageTemplates.values.any { it != template }
+                if (hasJournalWideDifference) {
+                    val journalChange = snapshot?.let {
+                        JournalTemplateHistoryChange(
+                            journalId = journalId,
+                            previousDefaultTemplate = it.defaultTemplate,
+                            previousPageTemplates = it.pageTemplates,
+                            appliedTemplate = template
+                        )
+                    }
+                    pushPageHistorySnapshot(
+                        PageHistorySnapshot(
+                            content = _livePageContent.value,
+                            paperTemplate = previousTemplate,
+                            paperGrainEnabled = currentPageGrainEnabled,
+                            journalTemplateChange = journalChange
+                        )
+                    )
+                    currentPageTemplate = template
+                }
+            }
             pageTemplateSaver(pageId, template, journalId)
-            showSnackbar(
-                if (applyToWholeJournal) "已为整本应用「${template.label}」"
-                else "已切换为「${template.label}」"
-            )
+            showSnackbar("已为整本应用「${template.label}」")
         }
     }
 
@@ -1567,7 +1621,9 @@ class InkPaperViewModel internal constructor(
             canvasHeight = canvasHeight
         )
         if (clipResult.didModifyStrokes) {
-            _livePageContent.value = current.copy(strokes = clipResult.updatedStrokes)
+            if (!commitContentMutation(current.copy(strokes = clipResult.updatedStrokes))) {
+                return emptySet()
+            }
         }
         _toolState.update { it.copy(selectedLassoStrokeIds = clipResult.selectedIds) }
         return clipResult.selectedIds
@@ -1796,11 +1852,12 @@ class InkPaperViewModel internal constructor(
         val current = PageHistorySnapshot(
             content = _livePageContent.value,
             paperTemplate = currentPageTemplate,
-            paperGrainEnabled = currentPageGrainEnabled
+            paperGrainEnabled = currentPageGrainEnabled,
+            journalTemplateChange = previous.journalTemplateChange
         )
         _undoStack.value = stack.dropLast(1)
         _redoStack.value = (_redoStack.value + current).takeLast(maxHistorySteps)
-        applyHistorySnapshot(pageId, current, previous)
+        applyHistorySnapshot(pageId, current, previous, isUndo = true)
         updateUndoRedoFlags()
         return true
     }
@@ -1814,11 +1871,12 @@ class InkPaperViewModel internal constructor(
         val current = PageHistorySnapshot(
             content = _livePageContent.value,
             paperTemplate = currentPageTemplate,
-            paperGrainEnabled = currentPageGrainEnabled
+            paperGrainEnabled = currentPageGrainEnabled,
+            journalTemplateChange = next.journalTemplateChange
         )
         _redoStack.value = stack.dropLast(1)
         _undoStack.value = (_undoStack.value + current).takeLast(maxHistorySteps)
-        applyHistorySnapshot(pageId, current, next)
+        applyHistorySnapshot(pageId, current, next, isUndo = false)
         updateUndoRedoFlags()
         return true
     }
@@ -1826,7 +1884,8 @@ class InkPaperViewModel internal constructor(
     private fun applyHistorySnapshot(
         pageId: String,
         from: PageHistorySnapshot,
-        to: PageHistorySnapshot
+        to: PageHistorySnapshot,
+        isUndo: Boolean
     ) {
         if (to.content != from.content) {
             _livePageContent.value = to.content
@@ -1840,7 +1899,30 @@ class InkPaperViewModel internal constructor(
             }
             persistLiveContentAsync(to.content)
         }
-        if (to.paperTemplate != from.paperTemplate) {
+        val journalTemplateChange = to.journalTemplateChange
+        if (journalTemplateChange != null) {
+            if (isUndo) {
+                currentPageTemplate = to.paperTemplate
+                viewModelScope.launch {
+                    journalTemplateSnapshotRestorer(
+                        JournalTemplateSnapshot(
+                            journalId = journalTemplateChange.journalId,
+                            defaultTemplate = journalTemplateChange.previousDefaultTemplate,
+                            pageTemplates = journalTemplateChange.previousPageTemplates
+                        )
+                    )
+                }
+            } else {
+                currentPageTemplate = journalTemplateChange.appliedTemplate
+                viewModelScope.launch {
+                    pageTemplateSaver(
+                        pageId,
+                        journalTemplateChange.appliedTemplate,
+                        journalTemplateChange.journalId
+                    )
+                }
+            }
+        } else if (to.paperTemplate != from.paperTemplate) {
             currentPageTemplate = to.paperTemplate
             viewModelScope.launch {
                 pageTemplateSaver(pageId, to.paperTemplate, null)
