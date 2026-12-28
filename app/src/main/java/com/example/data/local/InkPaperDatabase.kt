@@ -65,7 +65,7 @@ object SeedContentFactory {
     const val SEED_JOURNAL_COUNT = 5
 
     /**
-     * 供 3D 书架首次聚焦定位使用（`Unified3DSceneController` 与 `SpaceScreen`），
+     * 供 3D 书架首次聚焦定位使用（`Unified3DSceneController`），
      * 直接指向第 1 本旗舰示范手账《2026 年度总结》。
      */
     const val FEATURED_2025_JOURNAL_ID = SHOWCASE_JOURNAL_ID

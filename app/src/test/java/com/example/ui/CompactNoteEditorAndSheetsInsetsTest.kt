@@ -20,7 +20,7 @@ import com.example.ui.canvas.CanvasExportSheet
 import com.example.ui.canvas.CanvasViewportState
 import com.example.ui.canvas.InlineCanvasTextNoteEditor
 import com.example.ui.canvas.TextNoteEditorDialog
-import com.example.ui.space.JournalCoverStudioSheet
+import com.example.ui.components.JournalCoverStudioSheet
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi

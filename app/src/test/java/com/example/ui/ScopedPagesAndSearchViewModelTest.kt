@@ -15,7 +15,7 @@ import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.PageSearchResult
 import com.example.data.model.PaperTemplate
-import com.example.ui.space.GlobalSearchDialog
+import com.example.ui.components.GlobalSearchDialog
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -237,7 +237,7 @@ class ScopedPagesAndSearchViewModelTest {
         }
 
         // Regression guard: GlobalSearchDialog no longer accepts PageEntity list
-        val dialogMethods = Class.forName("com.example.ui.space.SpaceScreenKt").declaredMethods
+        val dialogMethods = Class.forName("com.example.ui.components.GlobalSearchDialogKt").declaredMethods
             .filter { it.name == "GlobalSearchDialog" }
         assertTrue(dialogMethods.isNotEmpty())
         assertFalse(
