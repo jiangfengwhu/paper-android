@@ -337,19 +337,27 @@ private fun InkPaperAppRoot(
                 }
             },
             onJournalOpened = { journalId ->
-                mainHandler.post { viewModel.openJournalPages(journalId) }
+                mainHandler.post {
+                    shelfCoverMenuToken = 0
+                    viewModel.openJournalPages(journalId)
+                }
             },
             onReturnedToShelf = {
                 mainHandler.post { viewModel.backToSpace() }
             },
             onCanvasAligned = { journalId, pageId ->
                 mainHandler.post {
+                    shelfCoverMenuToken = 0
                     paper3DViewRef?.pauseRendering()
                     viewModel.openPageCanvas(journalId, pageId)
                 }
             },
             onFocusedCoverBadgeTapped = { _ ->
-                mainHandler.post { shelfCoverMenuToken++ }
+                mainHandler.post {
+                    if (viewModel.tier.value is AppTier.Space && hudState.snapshot.openProgress < 0.15f) {
+                        shelfCoverMenuToken++
+                    }
+                }
             },
             onGridPageReordered = { journalId, pageId, targetIndex ->
                 mainHandler.post { viewModel.movePageToIndex(journalId, pageId, targetIndex) }
@@ -439,10 +447,12 @@ private fun InkPaperAppRoot(
     LaunchedEffect(tier) {
         when (val t = tier) {
             is AppTier.Canvas -> {
+                shelfCoverMenuToken = 0
                 paper3DView.pauseRendering()
                 sceneController.syncToCanvasSession(t.journalId, t.pageId)
             }
             is AppTier.Pages -> {
+                shelfCoverMenuToken = 0
                 paper3DView.resumeRendering()
                 if (!sceneController.shouldSkipOpenJournalForPages(t.journalId)) {
                     sceneController.openJournal(t.journalId, preferGrid = false)
@@ -578,6 +588,11 @@ private fun InkPaperAppRoot(
                 SpaceHudOverlay(
                     hudProvider = hudProvider,
                     coverMenuRequestToken = shelfCoverMenuToken,
+                    onCoverMenuRequestConsumed = { consumedToken ->
+                        if (shelfCoverMenuToken == consumedToken) {
+                            shelfCoverMenuToken = 0
+                        }
+                    },
                     journals = journals,
                     trashedJournals = trashedJournals,
                     journalPageCounts = journalPageCounts,

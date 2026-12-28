@@ -259,9 +259,12 @@ fun SpaceScreen(
         }
     }
 
-    LaunchedEffect(openingJournalId) {
+    LaunchedEffect(openingJournalId, openProgress > 0.02f) {
         if (openingJournalId != null) {
             isShelfEngaged = true
+        }
+        if (openingJournalId != null || openProgress > 0.02f) {
+            showJournalMenu = false
         }
     }
 
