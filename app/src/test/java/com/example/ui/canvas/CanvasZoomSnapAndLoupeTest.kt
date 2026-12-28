@@ -2,6 +2,7 @@ package com.example.ui.canvas
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -19,9 +20,13 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
+import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.EraserSoftness
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
+import com.example.data.model.StylusPreset
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
@@ -34,6 +39,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -310,6 +316,323 @@ class CanvasZoomSnapAndLoupeTest {
         val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
         surface.draw(Canvas(renderBmp))
         assertTrue("Dry ink bitmap must be reused without reallocation", surface.getDryInkBitmapForTest() === dryBefore)
+        renderBmp.recycle()
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeEdgeAutoFollow_mapsBeforeShifting_noForwardJumpAndNoHistoricalCompounding() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val committedStrokes = mutableListOf<CanvasStroke>()
+        surface.onStrokeCompleted = { committedStrokes.add(it) }
+
+        val startCxNorm = 0.5f
+        val startCyNorm = 0.4f
+        val mag = 2.5f
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = startCxNorm, centerYNorm = startCyNorm, magnification = mag)
+        )
+        val density = surface.resources.displayMetrics.density.coerceAtLeast(1f)
+        val radiusPx = CanvasZoomMath.computeLoupeRadiusPx(1000f, 2000f, density)
+        val startCx = startCxNorm * 1000f
+        val startCy = startCyNorm * 2000f
+
+        val t0 = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, startCx, startCy, 0)
+        surface.onTouchEvent(down)
+        down.recycle()
+
+        // Single ACTION_MOVE batch with 3 historical points + 1 current point all beyond 0.78 * radiusPx
+        val batchXs = listOf(
+            startCx + radiusPx * 0.82f,
+            startCx + radiusPx * 0.86f,
+            startCx + radiusPx * 0.90f,
+            startCx + radiusPx * 0.94f
+        )
+        val batchedMove = MotionEvent.obtain(t0, t0 + 4, MotionEvent.ACTION_MOVE, batchXs[0], startCy, 0)
+        batchedMove.addBatch(t0 + 8, batchXs[1], startCy, 0.5f, 0.2f, 0)
+        batchedMove.addBatch(t0 + 12, batchXs[2], startCy, 0.5f, 0.2f, 0)
+        batchedMove.addBatch(t0 + 16, batchXs[3], startCy, 0.5f, 0.2f, 0)
+        surface.onTouchEvent(batchedMove)
+        batchedMove.recycle()
+
+        val loupeAfterMove = surface.getLoupeStateForTest()
+        val (expectedCxNorm, expectedCyNorm) = DrawingSurfaceView.computeLoupeAutoFollowCenterNorm(
+            touchX = batchXs.last(),
+            touchY = startCy,
+            currentCxNorm = startCxNorm,
+            currentCyNorm = startCyNorm,
+            radiusPx = radiusPx,
+            viewWidth = 1000f,
+            viewHeight = 2000f
+        )
+        assertTrue("Loupe must follow rightward past 0.78*radiusPx", loupeAfterMove.centerXNorm > startCxNorm + 0.005f)
+        assertEquals("Loupe must follow once for batch final point without historical compounding", expectedCxNorm, loupeAfterMove.centerXNorm, 0.0005f)
+        assertEquals(expectedCyNorm, loupeAfterMove.centerYNorm, 0.0005f)
+
+        // Finger rests stationary at the rim -> must NOT draw a phantom jump line or drift loupe
+        val stationaryMove = MotionEvent.obtain(t0, t0 + 32, MotionEvent.ACTION_MOVE, batchXs.last(), startCy, 0)
+        surface.onTouchEvent(stationaryMove)
+        stationaryMove.recycle()
+        assertEquals("Stationary rim touch must not drift loupe", loupeAfterMove.centerXNorm, surface.getLoupeStateForTest().centerXNorm, 0.0001f)
+
+        val up = MotionEvent.obtain(t0, t0 + 48, MotionEvent.ACTION_UP, batchXs.last(), startCy, 0)
+        surface.onTouchEvent(up)
+        up.recycle()
+
+        assertEquals(1, committedStrokes.size)
+        val pts = committedStrokes.first().points
+        // 1 down + 3 historical + 1 current = 5 points (stationary event skipped)
+        assertEquals(5, pts.size)
+        for (i in batchXs.indices) {
+            val (expectedCanvasX, expectedCanvasY) = CanvasZoomMath.mapLoupeTouchToCanvas(
+                touchX = batchXs[i],
+                touchY = startCy,
+                loupeCx = startCx,
+                loupeCy = startCy,
+                viewScale = 1.0f,
+                offsetX = 0f,
+                offsetY = 0f,
+                magnification = mag
+            )
+            assertEquals(
+                "Sampled point $i must match pre-follow loupe center with zero forward jump",
+                expectedCanvasX / 1000f,
+                pts[i + 1].x,
+                0.0005f
+            )
+            assertEquals(expectedCanvasY / 2000f, pts[i + 1].y, 0.0005f)
+        }
+    }
+
+    @Test
+    fun loupeVisibleStrokeFiltering_respectsStrokeWidthPaddingAndSkipsHiddenLassoStrokes() {
+        val loupeBounds = CanvasZoomMath.computeLoupeCanvasBounds(
+            focusCanvasX = 500f,
+            focusCanvasY = 800f,
+            loupeRadiusPx = 250f,
+            effectiveScale = 2.5f
+        )
+        // Raw visible rect is [400..600, 700..900]
+        assertEquals(400f, loupeBounds.left, 0.01f)
+        assertEquals(600f, loupeBounds.right, 0.01f)
+        assertEquals(700f, loupeBounds.top, 0.01f)
+        assertEquals(900f, loupeBounds.bottom, 0.01f)
+
+        val insideStroke = CanvasStroke(
+            id = "s_inside",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+            points = listOf(StrokePoint(0.48f, 0.40f), StrokePoint(0.52f, 0.40f))
+        )
+        // Centerline at x = 640px (outside raw right=600px), but Watercolor pad = 34 * 2.4 = 81.6px -> overlaps [558.4..721.6]
+        val edgePaddedStroke = CanvasStroke(
+            id = "s_edge_pad",
+            tool = BrushTool.WATERCOLOR.name,
+            colorArgb = 0xFF2B6CB0L,
+            baseSize = BrushTool.WATERCOLOR.defaultSize,
+            points = listOf(StrokePoint(0.64f, 0.40f), StrokePoint(0.66f, 0.41f))
+        )
+        val farStroke = CanvasStroke(
+            id = "s_far",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+            points = listOf(StrokePoint(0.90f, 0.90f), StrokePoint(0.95f, 0.92f))
+        )
+        val hiddenLassoStroke = CanvasStroke(
+            id = "s_hidden",
+            tool = BrushTool.MARKER.name,
+            colorArgb = 0xFFD97706L,
+            baseSize = BrushTool.MARKER.defaultSize,
+            points = listOf(StrokePoint(0.49f, 0.39f), StrokePoint(0.51f, 0.41f))
+        )
+        val spotlightStroke = CanvasStroke(
+            id = "s_spotlight",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = BrushTool.SPOTLIGHT.defaultSize,
+            points = listOf(StrokePoint(0.50f, 0.40f), StrokePoint(0.51f, 0.40f))
+        )
+
+        val visible = DrawingSurfaceView.filterVisibleLoupeStrokes(
+            allStrokes = listOf(insideStroke, hiddenLassoStroke, farStroke, spotlightStroke, edgePaddedStroke),
+            hiddenLassoIds = setOf("s_hidden"),
+            loupeBounds = loupeBounds,
+            canvasWidth = 1000f,
+            canvasHeight = 2000f
+        )
+
+        assertEquals(listOf("s_inside", "s_edge_pad"), visible.map { it.id })
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeHighMagnification_triggersHdVectorRender_andCachesOverThreshold() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val baseStrokes = listOf(
+            CanvasStroke(
+                id = "s1",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFF1F1C19L,
+                baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+                points = listOf(StrokePoint(0.45f, 0.40f), StrokePoint(0.55f, 0.40f))
+            ),
+            CanvasStroke(
+                id = "s2",
+                tool = BrushTool.MARKER.name,
+                colorArgb = 0xFFD97706L,
+                baseSize = BrushTool.MARKER.defaultSize,
+                points = listOf(StrokePoint(0.48f, 0.38f), StrokePoint(0.52f, 0.42f))
+            )
+        )
+        surface.updateState(
+            strokes = baseStrokes,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 1.4f
+        )
+        val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
+        val renderCanvas = Canvas(renderBmp)
+
+        // effectiveScale = 1.4f <= 1.5f -> standard fallback path
+        surface.draw(renderCanvas)
+        assertFalse("effectiveScale <= 1.5f should not trigger HD vector path", surface.lastLoupeRenderUsedHdVectorForTest)
+
+        // effectiveScale = 2.5f > 1.5f -> HD vector path without cache bitmap (only 2 strokes)
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+        surface.draw(renderCanvas)
+        assertTrue("effectiveScale > 1.5f must trigger HD vector path", surface.lastLoupeRenderUsedHdVectorForTest)
+        assertEquals(2, surface.lastLoupeHdVisibleStrokeCountForTest)
+        assertFalse("Below stroke threshold should render vectors directly without cache bitmap", surface.lastLoupeHdUsedCacheBitmapForTest)
+
+        // Exceed performance threshold -> builds HD cache once and reuses on identical subsequent frames
+        val denseStrokes = (0 until DrawingSurfaceView.LOUPE_HD_CACHE_STROKE_THRESHOLD + 6).map { idx ->
+            val y = 0.38f + (idx % 10) * 0.004f
+            CanvasStroke(
+                id = "dense_$idx",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFF1F1C19L,
+                baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+                points = listOf(StrokePoint(0.46f, y), StrokePoint(0.54f, y))
+            )
+        }
+        surface.updateState(
+            strokes = denseStrokes,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 2.5f
+        )
+        surface.draw(renderCanvas)
+        assertTrue(surface.lastLoupeRenderUsedHdVectorForTest)
+        assertTrue("Dense visible strokes must enable local HD offscreen cache", surface.lastLoupeHdUsedCacheBitmapForTest)
+        assertEquals(1, surface.totalLoupeHdCacheRebuildsForTest)
+
+        // Second frame with unchanged loupe & strokes must reuse cached HD bitmap
+        surface.draw(renderCanvas)
+        assertEquals(1, surface.totalLoupeHdCacheRebuildsForTest)
+
+        // Moving loupe center invalidates and rebuilds cache once
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.52f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+        surface.draw(renderCanvas)
+        assertEquals(2, surface.totalLoupeHdCacheRebuildsForTest)
+        renderBmp.recycle()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun drawingSurfaceView_loupeHdVectorRender_isolatesEraserFromPaperBackground() {
+        val surface = createLaidOutSurfaceView(600, 800)
+        val paperTint = 0xFFFFF4D6L
+        val inkStroke = CanvasStroke(
+            id = "ink_1",
+            tool = BrushTool.MARKER.name,
+            colorArgb = 0xFF111111L,
+            baseSize = 48f,
+            points = listOf(StrokePoint(0.35f, 0.40f), StrokePoint(0.65f, 0.40f))
+        )
+        val eraserStroke = CanvasStroke(
+            id = "eraser_1",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0xFF000000L,
+            baseSize = 44f,
+            isSoftEraser = false,
+            points = listOf(StrokePoint(0.50f, 0.32f), StrokePoint(0.50f, 0.48f))
+        )
+        surface.updateState(
+            strokes = listOf(inkStroke, eraserStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = paperTint,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF111111L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 3.0f
+        )
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.50f, centerYNorm = 0.40f, magnification = 3.0f)
+        )
+
+        val renderBmp = Bitmap.createBitmap(600, 800, Bitmap.Config.ARGB_8888)
+        surface.draw(Canvas(renderBmp))
+        assertTrue(surface.lastLoupeRenderUsedHdVectorForTest)
+
+        // Sample inside the erased intersection band (offset from the center idle reticle crosshair):
+        // must show opaque warm cream paper, NOT transparent punched hole or black ink.
+        // At loupeCenter (300, 320) with 3x zoom, y=320..340 is well inside the 48px-tall marker
+        // stroke (which spans ±72 screen px vertically) and inside the 44px-wide vertical eraser band.
+        val erasedPixel = renderBmp.getPixel(300, 345)
+        assertEquals("Eraser inside HD loupe saveLayer must not punch transparent hole", 255, Color.alpha(erasedPixel))
+        assertTrue(
+            "Erased pixel should reveal warm cream paper (got #${Integer.toHexString(erasedPixel)})",
+            Color.red(erasedPixel) > 235 && Color.green(erasedPixel) > 225 && Color.blue(erasedPixel) > 195
+        )
+        // Also verify unerased translucent marker ink to the left of the eraser band darkened the paper
+        val inkPixel = renderBmp.getPixel(200, 320)
+        assertTrue(
+            "Unerased marker stroke inside HD loupe should darken paper significantly (got #${Integer.toHexString(inkPixel)} vs erased #${Integer.toHexString(erasedPixel)})",
+            Color.red(inkPixel) < Color.red(erasedPixel) - 60 &&
+                Color.green(inkPixel) < Color.green(erasedPixel) - 60 &&
+                Color.blue(inkPixel) < Color.blue(erasedPixel) - 60
+        )
         renderBmp.recycle()
     }
 
