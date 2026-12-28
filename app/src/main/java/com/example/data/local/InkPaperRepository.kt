@@ -28,6 +28,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -123,6 +124,20 @@ data class DeletedPagesSnapshot(
     val autoCreatedReplacementPageId: String? = null
 )
 
+data class BackupRestoreLimits(
+    val maxEntryCount: Int = InkPaperRepository.DEFAULT_BACKUP_MAX_ENTRY_COUNT,
+    val maxLibraryJsonBytes: Long = InkPaperRepository.DEFAULT_BACKUP_MAX_LIBRARY_JSON_BYTES,
+    val maxAssetFileBytes: Long = InkPaperRepository.DEFAULT_BACKUP_MAX_ASSET_FILE_BYTES,
+    val maxTotalUncompressedBytes: Long = InkPaperRepository.DEFAULT_BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES
+) {
+    init {
+        require(maxEntryCount > 0) { "maxEntryCount must be positive" }
+        require(maxLibraryJsonBytes > 0L) { "maxLibraryJsonBytes must be positive" }
+        require(maxAssetFileBytes > 0L) { "maxAssetFileBytes must be positive" }
+        require(maxTotalUncompressedBytes > 0L) { "maxTotalUncompressedBytes must be positive" }
+    }
+}
+
 class InkPaperRepository(
     private val context: Context,
     private val dao: InkPaperDao,
@@ -131,18 +146,34 @@ class InkPaperRepository(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val clock: () -> Long = System::currentTimeMillis,
-    private val orphanMediaGraceWindowMs: Long = DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS
+    private val orphanMediaGraceWindowMs: Long = DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS,
+    private val backupRestoreLimits: BackupRestoreLimits = BackupRestoreLimits()
 ) {
     internal data class ReferencedMediaFiles(
         val coverFileNames: Set<String>,
         val collageFileNames: Set<String>
     )
 
+    private data class ValidatedMediaPath(
+        val dirName: String,
+        val fileName: String
+    ) {
+        val relativePath: String
+            get() = "$dirName/$fileName"
+    }
+
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
         internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
         internal const val DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS = 10L * 60L * 1000L
+        internal const val DEFAULT_BACKUP_MAX_ENTRY_COUNT = 5_000
+        internal const val DEFAULT_BACKUP_MAX_LIBRARY_JSON_BYTES = 16L * 1024L * 1024L
+        internal const val DEFAULT_BACKUP_MAX_ASSET_FILE_BYTES = 25L * 1024L * 1024L
+        internal const val DEFAULT_BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L
+        private const val BACKUP_STREAM_BUFFER_SIZE = 8 * 1024
         private const val RESTORE_STAGE_PREFIX = "inkpaper_restore_stage_"
+        private val ALLOWED_BACKUP_MEDIA_DIRS = setOf("covers", "collage")
+        private val ALLOWED_BACKUP_DIR_ENTRIES = setOf("assets/", "assets/covers/", "assets/collage/")
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -1106,10 +1137,72 @@ class InkPaperRepository(
         }
     }
 
+    private fun validateAllowedMediaRelativePath(rawRelPath: String): ValidatedMediaPath {
+        if (rawRelPath.isBlank() ||
+            rawRelPath.contains('\\') ||
+            rawRelPath.contains('\u0000') ||
+            rawRelPath.startsWith("/") ||
+            rawRelPath.endsWith("/")
+        ) {
+            throw SecurityException("备份文件包含非法资源路径")
+        }
+        val segments = rawRelPath.split('/')
+        if (segments.size != 2) {
+            if (segments.any { it == "." || it == ".." }) {
+                throw SecurityException("检测到路径遍历风险，已阻止恢复")
+            }
+            throw SecurityException("备份文件仅允许 covers/ 与 collage/ 单层资源目录")
+        }
+        val dirName = segments[0]
+        val fileName = segments[1]
+        if (dirName !in ALLOWED_BACKUP_MEDIA_DIRS) {
+            if (dirName == "." || dirName == "..") {
+                throw SecurityException("检测到路径遍历风险，已阻止恢复")
+            }
+            throw SecurityException("备份文件包含不允许的资源目录")
+        }
+        if (fileName.isBlank() || fileName == "." || fileName == "..") {
+            throw SecurityException("备份文件包含非法资源文件名")
+        }
+        return ValidatedMediaPath(dirName = dirName, fileName = fileName)
+    }
+
+    private fun copyStreamWithLimits(
+        input: InputStream,
+        output: OutputStream,
+        maxEntryBytes: Long,
+        maxTotalBytes: Long,
+        totalBytesBeforeEntry: Long,
+        entryLimitErrorMessage: String,
+        totalLimitErrorMessage: String,
+        checkActive: () -> Unit
+    ): Long {
+        val buffer = ByteArray(BACKUP_STREAM_BUFFER_SIZE)
+        var entryBytes = 0L
+        var totalBytes = totalBytesBeforeEntry
+        while (true) {
+            checkActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            entryBytes += read
+            if (entryBytes > maxEntryBytes) {
+                throw IllegalArgumentException(entryLimitErrorMessage)
+            }
+            totalBytes += read
+            if (totalBytes > maxTotalBytes) {
+                throw IllegalArgumentException(totalLimitErrorMessage)
+            }
+            output.write(buffer, 0, read)
+        }
+        return totalBytes
+    }
+
     /**
      * Phase 1 of safe restore: extracts the `.inkpaper` ZIP archive into an isolated directory under
-     * `cacheDir` with strict canonical-path traversal validation, parses `library.json`, and
-     * computes a conflict summary against local journals and pages without modifying DB or filesDir.
+     * `cacheDir` with strict media directory whitelist validation and streaming decompression quotas,
+     * parses `library.json`, and computes a conflict summary against local journals and pages
+     * without modifying DB or filesDir.
      */
     suspend fun stageBackupForRestore(
         inputStream: InputStream,
@@ -1123,32 +1216,82 @@ class InkPaperRepository(
                 error("无法创建备份暂存目录")
             }
             val canonicalStageRoot = stagingDir.canonicalFile
-            val stageRootPrefix = canonicalStageRoot.path + File.separator
 
             var jsonString: String? = null
+            var entryCount = 0
+            var totalUncompressedBytes = 0L
+            val seenEntryNames = hashSetOf<String>()
             val stagedAssetsByRelPath = linkedMapOf<String, File>()
 
             ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
                     coroutineContext.ensureActive()
+                    entryCount++
+                    if (entryCount > backupRestoreLimits.maxEntryCount) {
+                        throw IllegalArgumentException("备份文件包含过多条目，已中止恢复")
+                    }
+
                     val name = entry.name
+                    if (name.isEmpty() || name.contains('\\') || name.contains('\u0000')) {
+                        throw SecurityException("备份文件包含非法条目路径")
+                    }
+                    if (!seenEntryNames.add(name)) {
+                        throw SecurityException("备份文件包含重复条目")
+                    }
+
                     when {
-                        name == "library.json" -> {
-                            jsonString = zis.readBytes().toString(Charsets.UTF_8)
-                        }
-                        name.startsWith("assets/") && !entry.isDirectory -> {
-                            val rel = name.removePrefix("assets/").replace('\\', '/')
-                            if (rel.isBlank() || rel.startsWith("/") || rel.startsWith("\\")) {
-                                throw SecurityException("备份文件包含非法资源路径")
+                        entry.isDirectory -> {
+                            if (name !in ALLOWED_BACKUP_DIR_ENTRIES) {
+                                throw SecurityException("备份文件包含不允许的目录路径")
                             }
-                            val targetFile = File(canonicalStageRoot, rel).canonicalFile
-                            if (!targetFile.path.startsWith(stageRootPrefix)) {
+                        }
+                        name == "library.json" -> {
+                            if (jsonString != null) {
+                                throw SecurityException("备份文件包含重复条目")
+                            }
+                            val baos = ByteArrayOutputStream()
+                            totalUncompressedBytes = copyStreamWithLimits(
+                                input = zis,
+                                output = baos,
+                                maxEntryBytes = backupRestoreLimits.maxLibraryJsonBytes,
+                                maxTotalBytes = backupRestoreLimits.maxTotalUncompressedBytes,
+                                totalBytesBeforeEntry = totalUncompressedBytes,
+                                entryLimitErrorMessage = "备份索引文件过大，已中止恢复",
+                                totalLimitErrorMessage = "备份文件解压后体积超过上限，已中止恢复",
+                                checkActive = { coroutineContext.ensureActive() }
+                            )
+                            jsonString = baos.toString(Charsets.UTF_8.name())
+                        }
+                        name.startsWith("assets/") -> {
+                            val validated = validateAllowedMediaRelativePath(name.removePrefix("assets/"))
+                            if (stagedAssetsByRelPath.containsKey(validated.relativePath)) {
+                                throw SecurityException("备份文件包含重复条目")
+                            }
+                            val canonicalStageDir = File(canonicalStageRoot, validated.dirName).canonicalFile
+                            val targetFile = File(canonicalStageDir, validated.fileName).canonicalFile
+                            if (canonicalStageDir.parentFile != canonicalStageRoot ||
+                                targetFile.parentFile != canonicalStageDir
+                            ) {
                                 throw SecurityException("检测到路径遍历风险，已阻止解压")
                             }
-                            targetFile.parentFile?.mkdirs()
-                            FileOutputStream(targetFile).use { fos -> zis.copyTo(fos) }
-                            stagedAssetsByRelPath[rel] = targetFile
+                            canonicalStageDir.mkdirs()
+                            FileOutputStream(targetFile).use { fos ->
+                                totalUncompressedBytes = copyStreamWithLimits(
+                                    input = zis,
+                                    output = fos,
+                                    maxEntryBytes = backupRestoreLimits.maxAssetFileBytes,
+                                    maxTotalBytes = backupRestoreLimits.maxTotalUncompressedBytes,
+                                    totalBytesBeforeEntry = totalUncompressedBytes,
+                                    entryLimitErrorMessage = "备份中的单个媒体文件过大，已中止恢复",
+                                    totalLimitErrorMessage = "备份文件解压后体积超过上限，已中止恢复",
+                                    checkActive = { coroutineContext.ensureActive() }
+                                )
+                            }
+                            stagedAssetsByRelPath[validated.relativePath] = targetFile
+                        }
+                        else -> {
+                            throw SecurityException("备份文件包含不允许的条目路径")
                         }
                     }
                     zis.closeEntry()
@@ -1235,25 +1378,31 @@ class InkPaperRepository(
             if (!staged.stagingDir.exists()) {
                 error("恢复暂存文件已失效，请重新选择备份")
             }
+            val canonicalStageRoot = staged.stagingDir.canonicalFile
+            val stageRootPrefix = canonicalStageRoot.path + File.separator
             val canonicalFilesRoot = context.filesDir.canonicalFile
-            val filesRootPrefix = canonicalFilesRoot.path + File.separator
 
+            val validatedStagedAssetsByRelPath = linkedMapOf<String, File>()
             val destByRelPath = linkedMapOf<String, File>()
-            val destPathByFileName = linkedMapOf<String, String>()
-            val relPathByFileName = linkedMapOf<String, String>()
 
             staged.stagedAssetsByRelPath.forEach { (rel, stagedFile) ->
-                val normalizedRel = rel.replace('\\', '/')
-                if (normalizedRel.isBlank() || normalizedRel.startsWith("/")) {
-                    throw SecurityException("非法资源路径")
+                val validated = validateAllowedMediaRelativePath(rel)
+                if (destByRelPath.containsKey(validated.relativePath)) {
+                    throw SecurityException("备份文件包含重复资源路径")
                 }
-                val destFile = File(canonicalFilesRoot, normalizedRel).canonicalFile
-                if (!destFile.path.startsWith(filesRootPrefix)) {
+                val canonicalStagedFile = stagedFile.canonicalFile
+                if (!canonicalStagedFile.path.startsWith(stageRootPrefix)) {
+                    throw SecurityException("检测到暂存文件路径异常")
+                }
+                val canonicalDestDir = File(canonicalFilesRoot, validated.dirName).canonicalFile
+                val destFile = File(canonicalDestDir, validated.fileName).canonicalFile
+                if (canonicalDestDir.parentFile != canonicalFilesRoot ||
+                    destFile.parentFile != canonicalDestDir
+                ) {
                     throw SecurityException("检测到目标目录路径遍历风险")
                 }
-                destByRelPath[normalizedRel] = destFile
-                destPathByFileName[stagedFile.name] = destFile.absolutePath
-                relPathByFileName[stagedFile.name] = normalizedRel
+                validatedStagedAssetsByRelPath[validated.relativePath] = canonicalStagedFile
+                destByRelPath[validated.relativePath] = destFile
             }
 
             val appliedCount = inTransaction {
@@ -1283,9 +1432,15 @@ class InkPaperRepository(
 
                 val journalsToUpsert = selectedJournalDtos.map { dto ->
                     val resolvedCover = if (dto.coverType == "CUSTOM_PHOTO") {
-                        val fileName = File(dto.coverValue).name
-                        relPathByFileName[fileName]?.let { referencedRelPaths.add(it) }
-                        destPathByFileName[fileName] ?: dto.coverValue
+                        val fileName = extractCanonicalMediaFileName(dto.coverValue, "covers")
+                        val relPath = fileName?.let { "covers/$it" }
+                        val destFile = relPath?.let { destByRelPath[it] }
+                        if (relPath != null && destFile != null) {
+                            referencedRelPaths.add(relPath)
+                            destFile.absolutePath
+                        } else {
+                            dto.coverValue
+                        }
                     } else {
                         dto.coverValue
                     }
@@ -1305,9 +1460,15 @@ class InkPaperRepository(
                 val pagesToUpsert = selectedPageDtos.map { dto ->
                     val parsed = parsePageContent(dto.contentJson)
                     val updatedPhotos = parsed.photos.map { photo ->
-                        val fName = File(photo.filePath).name
-                        relPathByFileName[fName]?.let { referencedRelPaths.add(it) }
-                        photo.copy(filePath = destPathByFileName[fName] ?: photo.filePath)
+                        val fileName = extractCanonicalMediaFileName(photo.filePath, "collage")
+                        val relPath = fileName?.let { "collage/$it" }
+                        val destFile = relPath?.let { destByRelPath[it] }
+                        if (relPath != null && destFile != null) {
+                            referencedRelPaths.add(relPath)
+                            photo.copy(filePath = destFile.absolutePath)
+                        } else {
+                            photo
+                        }
                     }
                     PageEntity(
                         id = dto.id,
@@ -1329,15 +1490,15 @@ class InkPaperRepository(
                 }
 
                 val relPathsToCopy = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
-                    staged.stagedAssetsByRelPath.keys
+                    destByRelPath.keys
                 } else {
                     referencedRelPaths
                 }
 
                 relPathsToCopy.forEach { rel ->
-                    val stagedFile = staged.stagedAssetsByRelPath[rel] ?: return@forEach
+                    val stagedFile = validatedStagedAssetsByRelPath[rel] ?: return@forEach
                     val destFile = destByRelPath[rel] ?: return@forEach
-                    if (stagedFile.exists()) {
+                    if (stagedFile.exists() && stagedFile.isFile) {
                         destFile.parentFile?.mkdirs()
                         stagedFile.copyTo(destFile, overwrite = true)
                     }
