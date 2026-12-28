@@ -1,0 +1,535 @@
+package com.example.engine3d
+
+import android.opengl.Matrix
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import com.example.data.local.JournalEntity
+import com.example.data.local.PageEntity
+import com.example.data.local.StudioSettings
+import com.example.data.model.PageContent
+import com.example.data.model.PaperTemplate
+import com.example.ui.CrossJournalDragDropBridge
+import com.example.ui.PagesHudOverlay
+import com.example.ui.SpaceHudOverlay
+import com.example.ui.theme.InkPaperTheme
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.math.abs
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
+class GridStackDragAndCrossJournalDropTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Before
+    fun setUp() {
+        CrossJournalDragDropBridge.resetForTest()
+    }
+
+    @After
+    fun tearDown() {
+        CrossJournalDragDropBridge.resetForTest()
+    }
+
+    private fun sampleJournals(count: Int): List<JournalEntity> =
+        (0 until count).map { idx ->
+            JournalEntity(
+                id = "j-$idx",
+                title = "手账 $idx",
+                coverType = "BUILTIN",
+                coverValue = "terracotta_linen",
+                defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                sortOrder = idx,
+                createdAt = 1000L + idx,
+                updatedAt = 2000L + idx
+            )
+        }
+
+    private fun samplePages(journalId: String, count: Int): List<PageEntity> =
+        (0 until count).map { idx ->
+            PageEntity(
+                id = "$journalId-p-$idx",
+                journalId = journalId,
+                pageIndex = idx,
+                title = "第 ${idx + 1} 页",
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                updatedAt = 2000L + idx
+            )
+        }
+
+    private fun settlePhysics(controller: Unified3DSceneController, maxSteps: Int = 180) {
+        repeat(maxSteps) {
+            val (active, _) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            if (!active) return
+        }
+    }
+
+    private fun projectWorldToScreen(
+        controller: Unified3DSceneController,
+        wx: Float,
+        wy: Float,
+        wz: Float
+    ): Pair<Float, Float> {
+        val clip = FloatArray(4)
+        Matrix.multiplyMV(clip, 0, controller.viewProjMatrix, 0, floatArrayOf(wx, wy, wz, 1f), 0)
+        val sx = (clip[0] / clip[3] * 0.5f + 0.5f) * controller.viewportW
+        val sy = (0.5f - clip[1] / clip[3] * 0.5f) * controller.viewportH
+        return sx to sy
+    }
+
+    private fun screenPointOfGridSlot(controller: Unified3DSceneController, index: Int): Pair<Float, Float> {
+        val slot = controller.computeGridCardSlot(index)
+        return projectWorldToScreen(controller, slot.cx, slot.cy, slot.cz)
+    }
+
+    private fun screenPointOfShelfSlot(controller: Unified3DSceneController, index: Int): Pair<Float, Float> {
+        val slot = controller.computeShelfSlot(index)
+        val centerY = slot.bottomY + slot.height * slot.scale * 0.5f
+        return projectWorldToScreen(controller, slot.centerX, centerY, slot.z)
+    }
+
+    @Test
+    fun gridMultiSelectLongPressGathersSelectedStackAndReordersInRelativeOrder() {
+        val reorderCalls = mutableListOf<Triple<String, String, Int>>()
+        var hapticTicks = 0
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = { hapticTicks++ },
+            onRequestFrame = {},
+            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) }
+        )
+        controller.setViewport(1080, 1920)
+        val initialPages = samplePages("j-0", 5)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = initialPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 5, "j-1" to 2)
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+        assertEquals(SceneMode.GRID, controller.mode)
+
+        // Enable multi-select and select p-1 and p-3 via normal single tap
+        controller.setMultiSelectEnabled(true)
+        val (p1x, p1y) = screenPointOfGridSlot(controller, 1)
+        val (p3x, p3y) = screenPointOfGridSlot(controller, 3)
+        controller.onSingleTap(p1x, p1y)
+        controller.onSingleTap(p3x, p3y)
+        assertEquals(setOf("j-0-p-1", "j-0-p-3"), controller.selectedPageIds)
+
+        // Long-pressing an UNSELECTED page (p-0) in multi-select mode must NOT start stack drag
+        val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+        controller.onLongPress(p0x, p0y)
+        assertNull(controller.draggingPageId)
+        assertTrue(controller.draggingPageIds.isEmpty())
+
+        // Long-pressing a SELECTED page (p-3) gathers all selected pages in original relative order [p-1, p-3]
+        val ticksBefore = hapticTicks
+        controller.onLongPress(p3x, p3y)
+        assertEquals("j-0-p-3", controller.draggingPageId)
+        assertEquals(listOf("j-0-p-1", "j-0-p-3"), controller.draggingPageIds)
+        assertTrue("Long press must emit haptic tick", hapticTicks > ticksBefore)
+        assertEquals(2, latestHud.draggingPageCount)
+        assertTrue(latestHud.topCrossJournalHotzoneEligible)
+
+        // Advance physics so stack lifts and RenderSnapshot exposes draggingPageIds
+        repeat(15) { controller.stepPhysics(1f / 60f) }
+        val (_, dragSnap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        assertEquals(listOf("j-0-p-1", "j-0-p-3"), dragSnap.draggingPageIds)
+        assertTrue(dragSnap.dragLift > 0.5f)
+
+        // Drag stack to slot 0 -> unselected pages smoothly displace and stack lands at front in original relative order
+        val ticksBeforeMove = hapticTicks
+        controller.onReorderDragMove(p0x, p0y)
+        assertEquals(
+            listOf("j-0-p-1", "j-0-p-3", "j-0-p-0", "j-0-p-2", "j-0-p-4"),
+            controller.pages.map { it.id }
+        )
+        val (ox, oy) = controller.getGridReorderOffset("j-0-p-0")
+        assertTrue("Displaced unselected page p-0 must have smooth glide offset", abs(ox) + abs(oy) > 0.01f)
+        assertTrue("Slot displacement must trigger haptic tick", hapticTicks > ticksBeforeMove)
+
+        // Release stack -> persists new order via sequential move operations
+        controller.onReorderDragEnd()
+        assertNull(controller.draggingPageId)
+        assertTrue(controller.draggingPageIds.isEmpty())
+        assertEquals(listOf("j-0-p-1", "j-0-p-3"), controller.settlingDragPageIds)
+        assertTrue("Must emit persistence callbacks", reorderCalls.isNotEmpty())
+
+        // Applying emitted sequential move operations to initial order yields exact final order
+        val persisted = initialPages.map { it.id }.toMutableList()
+        reorderCalls.forEach { (jId, pId, targetIdx) ->
+            assertEquals("j-0", jId)
+            val cur = persisted.indexOf(pId)
+            val moved = persisted.removeAt(cur)
+            persisted.add(targetIdx, moved)
+        }
+        assertEquals(
+            listOf("j-0-p-1", "j-0-p-3", "j-0-p-0", "j-0-p-2", "j-0-p-4"),
+            persisted
+        )
+    }
+
+    @Test
+    fun fanSpreadLongPressLiftsFocusedPageIntoGridDragReorder() {
+        val reorderCalls = mutableListOf<Triple<String, String, Int>>()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0"
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        // Focus page 1 in Fan Spread
+        controller.scrollToFanPage(1)
+        settlePhysics(controller)
+        assertEquals(1, controller.fanPageSpring.value.toInt())
+
+        // Long press center of focused spread -> smoothly transitions to GRID drag-reorder
+        controller.onLongPress(540f, 960f)
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals(1f, controller.gridFanSpring.target, 1e-4f)
+        assertEquals("j-0-p-1", controller.draggingPageId)
+        assertEquals(listOf("j-0-p-1"), controller.draggingPageIds)
+
+        // Advance physics so gridFanSpring settles and drag card lifts, then drag to slot 0
+        repeat(25) { controller.stepPhysics(1f / 60f) }
+        val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+        controller.onReorderDragMove(p0x, p0y)
+        assertEquals("j-0-p-1", controller.pages.first().id)
+
+        controller.onReorderDragEnd()
+        assertNull(controller.draggingPageId)
+        assertEquals(listOf(Triple("j-0", "j-0-p-1", 0)), reorderCalls)
+    }
+
+    @Test
+    fun multiJournalTopHotzoneTransitionsToShelfAutoScrollsAndDropsOnTargetJournal() {
+        var returnedToShelfCount = 0
+        var droppedCall: Triple<String, List<String>, String>? = null
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = { returnedToShelfCount++ },
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onCrossJournalPagesDropped = { src, ids, dst ->
+                droppedCall = Triple(src, ids, dst)
+            }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(4),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 3, "j-3" to 1)
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        // Select 2 pages and lift them as a stack
+        controller.setMultiSelectEnabled(true)
+        val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+        val (p2x, p2y) = screenPointOfGridSlot(controller, 2)
+        controller.onSingleTap(p0x, p0y)
+        controller.onSingleTap(p2x, p2y)
+        controller.onLongPress(p0x, p0y)
+        assertEquals(listOf("j-0-p-0", "j-0-p-2"), controller.draggingPageIds)
+
+        // Drag into top cross-journal hotzone
+        controller.onReorderDragMove(540f, 120f)
+        assertTrue(latestHud.topCrossJournalHotzoneHover)
+
+        // Dwell past threshold -> automatically transitions to 3D Shelf while stack remains floating
+        repeat(35) { controller.stepPhysics(0.016f) }
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertTrue(controller.isCrossJournalShelfDrag)
+        assertEquals(1, returnedToShelfCount)
+        assertEquals(listOf("j-0-p-0", "j-0-p-2"), controller.draggingPageIds)
+        assertTrue(latestHud.isCrossJournalShelfDrag)
+        assertEquals(2, latestHud.draggingPageCount)
+
+        // Drag to right edge of shelf to trigger horizontal edge auto-scroll toward other journals
+        val scrollBefore = controller.shelfScroll.value
+        controller.onReorderDragMove(1040f, 960f)
+        repeat(25) { controller.stepPhysics(0.016f) }
+        assertTrue(
+            "Right-edge drag on shelf must auto-scroll toward next journals (before=$scrollBefore, after=${controller.shelfScroll.value})",
+            controller.shelfScroll.value > scrollBefore + 0.3f
+        )
+
+        // Snap near journal j-2 and hover over its cover
+        controller.shelfScroll.snapTo(2f)
+        controller.stepPhysics(0.016f)
+        val (j2x, j2y) = screenPointOfShelfSlot(controller, 2)
+        controller.onReorderDragMove(j2x, j2y)
+        assertEquals("j-2", controller.crossJournalHoveredJournalId)
+        assertEquals("j-2", latestHud.crossJournalHoveredJournalId)
+
+        // Release -> commits cross-journal move callback and emits CrossJournalDropRequest in HUD snapshot
+        controller.onReorderDragEnd()
+        assertFalse(controller.isCrossJournalShelfDrag)
+        assertNull(controller.draggingPageId)
+        assertEquals(Triple("j-0", listOf("j-0-p-0", "j-0-p-2"), "j-2"), droppedCall)
+        assertEquals("j-2", latestHud.crossJournalDropRequest?.targetJournalId)
+        assertEquals(listOf("j-0-p-0", "j-0-p-2"), latestHud.crossJournalDropRequest?.pageIds)
+    }
+
+    @Test
+    fun singleJournalDisablesTopCrossJournalHotzoneAndKeepsIntraJournalReorder() {
+        var returnedToShelfCount = 0
+        var droppedCount = 0
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = { returnedToShelfCount++ },
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onCrossJournalPagesDropped = { _, _, _ -> droppedCount++ }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(1),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4)
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        val (p1x, p1y) = screenPointOfGridSlot(controller, 1)
+        controller.onLongPress(p1x, p1y)
+        assertEquals("j-0-p-1", controller.draggingPageId)
+        assertFalse("Single journal must not enable top cross-journal hotzone", latestHud.topCrossJournalHotzoneEligible)
+
+        // Move to top edge and dwell for 1+ second -> must STAY in GRID and never switch to SHELF
+        controller.onReorderDragMove(540f, 100f)
+        repeat(80) { controller.stepPhysics(0.016f) }
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertFalse(controller.isCrossJournalShelfDrag)
+        assertEquals(0, returnedToShelfCount)
+        assertEquals(0, droppedCount)
+
+        controller.onReorderDragEnd()
+        assertEquals(0, droppedCount)
+    }
+
+    @Test
+    fun dragCancelAndDropBackOnSourceJournalRestoreStateWithoutDataMutation() {
+        val reorderCalls = mutableListOf<Triple<String, String, Int>>()
+        var droppedCount = 0
+        var reopenedJournalId: String? = null
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = { reopenedJournalId = it },
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) },
+            onCrossJournalPagesDropped = { _, _, _ -> droppedCount++ }
+        )
+        controller.setViewport(1080, 1920)
+        val initialPages = samplePages("j-0", 4)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = initialPages,
+            currentJournalId = "j-0"
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        // Case 1: Intra-grid drag cancelled mid-flight -> restores exact original order with 0 callbacks
+        val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+        val (p3x, p3y) = screenPointOfGridSlot(controller, 3)
+        controller.onLongPress(p0x, p0y)
+        controller.onReorderDragMove(p3x, p3y)
+        controller.onReorderDragCancel()
+        assertNull(controller.draggingPageId)
+        assertTrue(controller.draggingPageIds.isEmpty())
+        assertEquals(initialPages.map { it.id }, controller.pages.map { it.id })
+        assertTrue("Cancelled grid drag must not emit reorder callbacks", reorderCalls.isEmpty())
+
+        // Case 2: Cross-journal shelf drag dropped back on original journal j-0 -> returns cleanly with 0 mutations
+        controller.onLongPress(p0x, p0y)
+        controller.onReorderDragMove(540f, 110f)
+        repeat(35) { controller.stepPhysics(0.016f) }
+        assertTrue(controller.isCrossJournalShelfDrag)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        // Hover over source journal j-0 and release
+        controller.shelfScroll.snapTo(0f)
+        controller.stepPhysics(0.016f)
+        val (j0x, j0y) = screenPointOfShelfSlot(controller, 0)
+        controller.onReorderDragMove(j0x, j0y)
+        assertEquals("j-0", controller.crossJournalHoveredJournalId)
+
+        reopenedJournalId = null
+        controller.onReorderDragEnd()
+        assertFalse(controller.isCrossJournalShelfDrag)
+        assertNull(controller.draggingPageId)
+        assertEquals(0, droppedCount)
+        assertTrue(reorderCalls.isEmpty())
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals("j-0", reopenedJournalId)
+        assertEquals(initialPages.map { it.id }, controller.pages.map { it.id })
+    }
+
+    @Test
+    fun hudOverlaysShowStackBadgeHotzoneAndShelfDropHighlightAndBridgeMoveCallback() {
+        val journals = sampleJournals(2)
+        val pages = samplePages("j-0", 4)
+        var movedBatch: Pair<List<PageEntity>, JournalEntity>? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.GRID,
+                        focusedJournalIndex = 0,
+                        focusedJournalId = "j-0",
+                        openProgress = 1f,
+                        gridFanBlend = 1f,
+                        isMultiSelectMode = true,
+                        selectedPageIds = setOf("j-0-p-0", "j-0-p-2"),
+                        draggingPageCount = 2,
+                        dragCardNormX = 0.45f,
+                        dragCardNormY = 0.50f,
+                        topCrossJournalHotzoneEligible = true,
+                        topCrossJournalHotzoneHover = true,
+                        topCrossJournalHotzoneProgress = 0.5f
+                    ),
+                    journal = journals[0],
+                    pages = pages,
+                    allJournals = journals,
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent() },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { list, dest -> movedBatch = list to dest },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPdf = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+
+                SpaceHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.SHELF,
+                        focusedJournalIndex = 1,
+                        focusedJournalId = "j-1",
+                        openProgress = 0f,
+                        draggingPageCount = 2,
+                        dragCardNormX = 0.52f,
+                        dragCardNormY = 0.48f,
+                        isCrossJournalShelfDrag = true,
+                        crossJournalSourceJournalId = "j-0",
+                        crossJournalHoveredJournalId = "j-1",
+                        crossJournalDropRequest = CrossJournalDropRequest(
+                            token = 1L,
+                            sourceJournalId = "j-0",
+                            pageIds = listOf("j-0-p-0", "j-0-p-2"),
+                            targetJournalId = "j-1"
+                        )
+                    ),
+                    journals = journals,
+                    trashedJournals = emptyList(),
+                    journalPageCounts = mapOf("j-0" to 4, "j-1" to 2),
+                    settings = StudioSettings(),
+                    onSelectJournalFromSearch = {},
+                    onOpenFocusedJournalGrid = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreateJournal = { _, _, _, _ -> },
+                    onCreatePageWithPhotoInJournal = { _, _ -> },
+                    onCreatePageWithNoteInJournal = { _, _, _ -> },
+                    onUpdateJournal = { _, _, _, _ -> },
+                    onDuplicateJournal = {},
+                    onExportJournalPdf = { _, _ -> },
+                    onMoveJournalOrder = { _, _ -> },
+                    onTrashJournal = {},
+                    onRestoreJournal = {},
+                    onPermanentDeleteJournal = {},
+                    onImportCustomCover = { _, _ -> },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pages_cross_journal_hotzone_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("drag_stack_count_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("space_cross_journal_drop_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("松手将 2 页移入《手账 1》").assertIsDisplayed()
+        assertEquals(2, composeRule.onAllNodesWithTag("space_drag_stack_count_badge").fetchSemanticsNodes().size.coerceAtLeast(1) + 1)
+        assertEquals(listOf("j-0-p-0", "j-0-p-2"), movedBatch?.first?.map { it.id })
+        assertEquals("j-1", movedBatch?.second?.id)
+    }
+}

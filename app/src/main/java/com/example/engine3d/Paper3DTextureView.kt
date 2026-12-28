@@ -305,8 +305,13 @@ class Paper3DTextureView(
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
                 if (controller.isDraggingReorderItem) {
-                    controller.onReorderDragEnd()
+                    if (isCancel) {
+                        controller.onReorderDragCancel()
+                    } else {
+                        controller.onReorderDragEnd()
+                    }
                 } else if (isSingleFingerDragging) {
                     velocityTracker?.addMovement(event)
                     velocityTracker?.computeCurrentVelocity(1000)
@@ -802,6 +807,10 @@ class Paper3DTextureView(
             }
         }
 
+        if (snap.isCrossJournalShelfDrag && snap.dragStackPages.isNotEmpty() && snap.dragLift > 0.01f) {
+            drawFloatingCrossJournalStack(snap)
+        }
+
         return needsMoreFrames
     }
 
@@ -891,6 +900,8 @@ class Paper3DTextureView(
             val slot = controller.computeShelfSlot(i)
             val isOpeningBook = journal.id == openingId
             val isDraggedBook = journal.id == draggingJournalId
+            val isCrossJournalDropTarget = snap.isCrossJournalShelfDrag &&
+                snap.crossJournalHoveredJournalId == journal.id
             val reorderOx = if (!isDraggedBook) controller.getShelfReorderOffsetX(journal.id) else 0f
 
             val bookAlpha = if (isOpeningBook) {
@@ -914,7 +925,11 @@ class Paper3DTextureView(
             val standUpT = if (isOpeningBook) Math3D.easeInOutCubic((openP / stage1End).coerceIn(0f, 1f)) else 0f
             val baseW = slot.width * slot.scale
             val baseH = slot.height * slot.scale
-            val dragScaleBoost = if (isDraggedBook) (1f + 0.065f * dragLift) else 1f
+            val dragScaleBoost = when {
+                isDraggedBook -> 1f + 0.065f * dragLift
+                isCrossJournalDropTarget -> 1f + 0.065f * dragLift
+                else -> 1f
+            }
             val w: Float
             val h: Float
             if (isOpeningBook && directToFan && fanMetrics != null) {
@@ -986,10 +1001,10 @@ class Paper3DTextureView(
             } else {
                 baseRootY
             }
-            val rootZ = if (isDraggedBook) {
-                Math3D.lerp(baseRootZ, Unified3DSceneController.SHELF_FOCUSED_Z + 0.34f, dragLift)
-            } else {
-                baseRootZ
+            val rootZ = when {
+                isDraggedBook -> Math3D.lerp(baseRootZ, Unified3DSceneController.SHELF_FOCUSED_Z + 0.34f, dragLift)
+                isCrossJournalDropTarget -> baseRootZ + 0.12f * dragLift
+                else -> baseRootZ
             }
 
             val finalPitchX = if (isDraggedBook) {
@@ -1299,6 +1314,23 @@ class Paper3DTextureView(
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)
         val zoomId = snap.zoomingPageId
         val dragId = snap.draggingPageId ?: snap.settlingDragPageId
+        val dragStackIds = when {
+            snap.draggingPageIds.isNotEmpty() -> snap.draggingPageIds
+            snap.settlingDragPageIds.isNotEmpty() -> snap.settlingDragPageIds
+            dragId != null -> listOf(dragId)
+            else -> emptyList()
+        }
+        val dragStackRankById = HashMap<String, Int>(dragStackIds.size).apply {
+            var nextRank = 1
+            if (dragId != null && dragId in dragStackIds) {
+                put(dragId, 0)
+            }
+            for (id in dragStackIds) {
+                if (!containsKey(id)) {
+                    put(id, nextRank++)
+                }
+            }
+        }
         val dragLift = snap.dragLift
         val zoomP = snap.canvasZoom
         val zoomEase = Math3D.easeOutCubic(zoomP)
@@ -1327,6 +1359,7 @@ class Paper3DTextureView(
             val index: Int,
             val page: com.example.data.local.PageEntity,
             val isDragCard: Boolean,
+            val dragStackRank: Int,
             val isZoomTarget: Boolean,
             val deltaFromFocus: Int,
             val cx: Float,
@@ -1355,7 +1388,8 @@ class Paper3DTextureView(
         for (i in pages.indices) {
             val page = pages[i]
             val gridSlot = controller.computeGridCardSlot(i)
-            val isDragCard = page.id == dragId
+            val dragStackRank = dragStackRankById[page.id] ?: -1
+            val isDragCard = dragStackRank >= 0
 
             // Frustum cull far offscreen grid cards only when settled in pure Grid
             if (!isDragCard && gridFan > 0.98f && openP > 0.98f && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) continue
@@ -1480,16 +1514,22 @@ class Paper3DTextureView(
             var rotXDeg = gfPitchX + dealArcEnv * dealBankPitch
             var rotZDeg = gfRollZ
 
-            // --- C2. Active 3D Lifted Drag-and-Drop Card in Grid ---
+            // --- C2. Active 3D Lifted Drag-and-Drop Card or Multi-Page Physical Stack in Grid ---
             if (isDragCard) {
-                cx = Math3D.lerp(cx, snap.dragCardWorldX, dragLift)
-                cy = Math3D.lerp(cy, snap.dragCardWorldY, dragLift)
-                cz = Math3D.lerp(cz, 0.36f, dragLift)
-                val liftScale = 1f + 0.075f * dragLift
+                val clampedRank = dragStackRank.coerceAtMost(4)
+                val stackOffsetX = (if (clampedRank % 2 == 1) 1f else -1f) * clampedRank * 0.028f * dragLift
+                val stackOffsetY = -clampedRank * 0.020f * dragLift
+                val stackOffsetZ = -clampedRank * 0.018f * dragLift
+                val stackRollDeg = if (clampedRank == 0) 0f else (if (clampedRank % 2 == 1) -3.2f else 2.8f) * clampedRank * dragLift
+                cx = Math3D.lerp(cx, snap.dragCardWorldX + stackOffsetX, dragLift)
+                cy = Math3D.lerp(cy, snap.dragCardWorldY + stackOffsetY, dragLift)
+                cz = Math3D.lerp(cz, 0.36f + stackOffsetZ, dragLift)
+                val liftScale = (1f + 0.075f * dragLift) * (1f - clampedRank * 0.018f * dragLift)
                 cw *= liftScale
                 ch *= liftScale
                 rotYDeg += (snap.dragCardVelX * 2.1f).coerceIn(-14f, 14f) * dragLift
                 rotXDeg += (-snap.dragCardVelY * 2.1f).coerceIn(-14f, 14f) * dragLift
+                rotZDeg += stackRollDeg
             }
 
             val isZoomTarget = zoomId == page.id && zoomP > 0.001f
@@ -1566,6 +1606,7 @@ class Paper3DTextureView(
                     index = i,
                     page = page,
                     isDragCard = isDragCard,
+                    dragStackRank = dragStackRank,
                     isZoomTarget = isZoomTarget,
                     deltaFromFocus = deltaFromFocus,
                     cx = cx,
@@ -1591,11 +1632,12 @@ class Paper3DTextureView(
             )
         }
 
-        // Strict back-to-front painter's sort: dragged card & zoomed card ALWAYS draw last on top!
+        // Strict back-to-front painter's sort: dragged stack (trailing layers behind lead card) & zoomed card ALWAYS draw last on top!
         items.sortWith { a, b ->
             val aDrag = if (a.isDragCard) 1 else 0
             val bDrag = if (b.isDragCard) 1 else 0
             if (aDrag != bDrag) return@sortWith aDrag - bDrag
+            if (a.isDragCard && b.isDragCard) return@sortWith b.dragStackRank - a.dragStackRank
 
             val aZoom = if (a.isZoomTarget) 1 else 0
             val bZoom = if (b.isZoomTarget) 1 else 0
@@ -1770,6 +1812,88 @@ class Paper3DTextureView(
                         }
                     }
                 }
+            }
+        } finally {
+            GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        }
+    }
+
+    /**
+     * Renders the lifted 3D single page or multi-page physical stack floating smoothly above the 3D Shelf
+     * during cross-journal drag-and-drop.
+     */
+    private fun drawFloatingCrossJournalStack(snap: Unified3DSceneController.RenderSnapshot) {
+        val stackPages = snap.dragStackPages
+        if (stackPages.isEmpty()) return
+        val leadId = snap.draggingPageId ?: stackPages.first().id
+        val orderedTopFirst = buildList(stackPages.size) {
+            stackPages.firstOrNull { it.id == leadId }?.let { add(it) }
+            stackPages.forEach { page ->
+                if (page.id != leadId) add(page)
+            }
+        }
+        val visibleLayers = orderedTopFirst.take(5)
+        val gridSlot0 = controller.computeGridCardSlot(0)
+        val baseW = (gridSlot0.w * 0.78f).coerceIn(0.45f, 1.05f)
+        val baseH = (gridSlot0.h * 0.78f).coerceIn(0.36f, 0.90f)
+        val dragLift = snap.dragLift.coerceIn(0f, 1f)
+        val baseZ = Unified3DSceneController.SHELF_FOCUSED_Z + 0.44f
+
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        try {
+            // Draw back-to-front so lead card (rank 0) always renders cleanly on top of the stack
+            for (rank in visibleLayers.lastIndex downTo 0) {
+                val page = visibleLayers[rank]
+                val tex = lodTextures.getPageTexture(page, requestHighRes = rank == 0, matchViewportAspect = false)
+                val offsetX = (if (rank % 2 == 1) 1f else -1f) * rank * 0.032f
+                val offsetY = -rank * 0.022f
+                val cz = baseZ - rank * 0.018f
+                val scale = (1f - rank * 0.022f) * (0.94f + 0.06f * dragLift)
+                val cw = baseW * scale
+                val ch = baseH * scale
+                val cx = snap.dragCardWorldX + offsetX
+                val cy = snap.dragCardWorldY + offsetY
+                val rotYDeg = (snap.dragCardVelX * 2.0f).coerceIn(-14f, 14f) * dragLift
+                val rotXDeg = (-snap.dragCardVelY * 2.0f).coerceIn(-14f, 14f) * dragLift
+                val rotZDeg = if (rank == 0) 0f else (if (rank % 2 == 1) -3.5f else 3.0f) * rank
+
+                if (rank == visibleLayers.lastIndex) {
+                    drawSoftShadow(
+                        cx = cx,
+                        cy = cy - 0.14f,
+                        cz = cz - 0.16f,
+                        w = cw * 1.04f,
+                        h = ch * 1.04f,
+                        alpha = 0.38f * dragLift,
+                        softness = 0.28f,
+                        rotXDeg = rotXDeg * 0.5f,
+                        rotYDeg = rotYDeg * 0.5f
+                    )
+                }
+
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, cx, cy, cz)
+                if (abs(rotYDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
+                if (abs(rotXDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotXDeg, 1f, 0f, 0f)
+                if (abs(rotZDeg) > 0.05f) Matrix.rotateM(modelMatrix, 0, rotZDeg, 0f, 0f, 1f)
+                Matrix.scaleM(modelMatrix, 0, cw, ch, 1f)
+
+                drawStudioMesh(
+                    meshDraw = { centeredQuad.draw() },
+                    frontTex = tex,
+                    backTex = tex,
+                    useBackTex = false,
+                    frontUvRect = FULL_UV,
+                    backUvRect = FULL_UV,
+                    materialType = 0,
+                    gutterStrength = 0f,
+                    cornerRadius = UNIFIED_CARD_CORNER_RADIUS_Y,
+                    leftRound = 1.0f,
+                    selectedBorder = if (rank == 0 && snap.crossJournalHoveredJournalId != null) 1f else 0f,
+                    alpha = dragLift,
+                    wingShadow = 0f,
+                    cornerAspect = (cw / ch.coerceAtLeast(0.01f)).coerceIn(0.25f, 4.0f)
+                )
             }
         } finally {
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
