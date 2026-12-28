@@ -1,0 +1,473 @@
+package com.example.data.model
+
+import kotlin.math.max
+
+/**
+ * Unified WYSIWYG layout geometry specification for Paper 3.0 text notes, shared across:
+ * 1. Live canvas floating display ([com.example.ui.canvas.FloatingTextNoteItem])
+ * 2. In-place canvas editor ([com.example.ui.canvas.InlineCanvasTextNoteEditor])
+ * 3. Offscreen PNG/JPG/PDF export & 3D page thumbnail rendering ([com.example.engine.ExportEngine])
+ */
+data class NoteLayoutMetrics(
+    val blockStyle: NoteBlockStyle,
+    val scale: Float,
+    val effectiveFontSizePx: Float,
+    val padXPx: Float,
+    val padYPx: Float,
+    val cornerRadiusPx: Float,
+    val rightMarginPx: Float,
+    val defaultWidthRatio: Float,
+    val minWrapWidthPx: Int,
+    val checklistCircleRadiusPx: Float,
+    val checklistCircleDiameterPx: Float,
+    val checklistCircleStrokeWidthPx: Float,
+    val checklistLeadingWidthPx: Float,
+    val checklistPrefixGapPx: Float,
+    val checklistRowSpacingPx: Float,
+    val bulletDotRadiusPx: Float,
+    val bulletDotDiameterPx: Float,
+    val bulletLeadingWidthPx: Float,
+    val bulletPrefixGapPx: Float,
+    val bulletRowSpacingPx: Float,
+    val leadingDecorationWidthPx: Float,
+    val rowSpacingPx: Float,
+    val indicatorTopOffsetPx: Float,
+    val composeLineHeightMultiplier: Float,
+    val staticLayoutLineSpacingAddPx: Float,
+    val staticLayoutLineSpacingMult: Float,
+    val maxTextWidthPx: Int,
+    val effectiveMaxBoxWidthPx: Float
+)
+
+object PaperNoteLayoutSpec {
+    const val REFERENCE_CANVAS_WIDTH = 390f
+    const val BOX_PAD_X_UNITS = 8f
+    const val BOX_PAD_Y_UNITS = 5f
+    const val BOX_CORNER_RADIUS_UNITS = 10f
+    const val CHECKED_TEXT_COLOR_ARGB = 0xFF8E8A84.toInt()
+
+    const val CHECKLIST_BULLET_WIDTH_RATIO = 0.72f
+    const val BODY_HEADING_WIDTH_RATIO = 0.76f
+
+    const val CHECKLIST_BULLET_MIN_WRAP_PX = 80
+    const val BODY_HEADING_MIN_WRAP_PX = 100
+
+    const val CHECKLIST_ROW_SPACING_UNITS = 6f
+    const val BULLET_ROW_SPACING_UNITS = 5f
+
+    fun computeCanvasScale(canvasWidthPx: Float): Float {
+        val safeWidth = if (canvasWidthPx.isFinite() && canvasWidthPx > 0f) {
+            canvasWidthPx
+        } else {
+            REFERENCE_CANVAS_WIDTH
+        }
+        return safeWidth / REFERENCE_CANVAS_WIDTH
+    }
+
+    fun defaultWidthRatio(blockStyle: NoteBlockStyle): Float = when (blockStyle) {
+        NoteBlockStyle.CHECKLIST, NoteBlockStyle.BULLET -> CHECKLIST_BULLET_WIDTH_RATIO
+        NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> BODY_HEADING_WIDTH_RATIO
+    }
+
+    fun minWrapWidthPx(blockStyle: NoteBlockStyle): Int = when (blockStyle) {
+        NoteBlockStyle.CHECKLIST, NoteBlockStyle.BULLET -> CHECKLIST_BULLET_MIN_WRAP_PX
+        NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> BODY_HEADING_MIN_WRAP_PX
+    }
+
+    fun composeLineHeightMultiplier(blockStyle: NoteBlockStyle): Float = when (blockStyle) {
+        NoteBlockStyle.CHECKLIST -> 1.26f
+        NoteBlockStyle.BULLET -> 1.28f
+        NoteBlockStyle.HEADING -> 1.18f
+        NoteBlockStyle.BODY -> 1.32f
+    }
+
+    /**
+     * Computes the maximum text wrap width in pixels for a note anchored at [boxLeftPx],
+     * bounded both by [defaultWidthRatio] of [canvasWidthPx] and the remaining horizontal
+     * space to the canvas right edge so right-aligned notes wrap cleanly without clipping.
+     */
+    fun computeMaxTextWidthPx(
+        boxLeftPx: Float,
+        canvasWidthPx: Float,
+        scale: Float,
+        padXPx: Float,
+        leadingDecorationWidthPx: Float,
+        defaultWidthRatio: Float,
+        minWrapWidthPx: Int
+    ): Int {
+        val safeCanvasWidth = if (canvasWidthPx.isFinite() && canvasWidthPx > 0f) {
+            canvasWidthPx
+        } else {
+            REFERENCE_CANVAS_WIDTH
+        }
+        val rightMarginPx = BOX_PAD_X_UNITS * scale
+        val defaultBoxW = safeCanvasWidth * defaultWidthRatio
+        val remainingBoxW = (safeCanvasWidth - boxLeftPx - rightMarginPx).coerceAtLeast(0f)
+        val effectiveBoxW = minOf(defaultBoxW, remainingBoxW)
+        val availableTextW = (effectiveBoxW - leadingDecorationWidthPx - padXPx * 2f).toInt()
+        val hardRightBoundTextW = (safeCanvasWidth - boxLeftPx - leadingDecorationWidthPx - padXPx * 2f - rightMarginPx)
+            .toInt()
+            .coerceAtLeast(1)
+        val safeMinWrapW = minOf(minWrapWidthPx, hardRightBoundTextW).coerceAtLeast(1)
+        return availableTextW.coerceAtLeast(safeMinWrapW)
+    }
+
+    fun compute(
+        blockStyle: NoteBlockStyle,
+        baseFontSizeSp: Float,
+        canvasWidthPx: Float,
+        anchorNormX: Float
+    ): NoteLayoutMetrics {
+        val safeCanvasWidth = if (canvasWidthPx.isFinite() && canvasWidthPx > 0f) {
+            canvasWidthPx
+        } else {
+            REFERENCE_CANVAS_WIDTH
+        }
+        val scale = computeCanvasScale(safeCanvasWidth)
+        val effectiveFontSizePx = PaperNoteFormatter.effectiveFontSizeSp(baseFontSizeSp, blockStyle) * scale
+        val padXPx = BOX_PAD_X_UNITS * scale
+        val padYPx = BOX_PAD_Y_UNITS * scale
+        val cornerRadiusPx = BOX_CORNER_RADIUS_UNITS * scale
+        val rightMarginPx = BOX_PAD_X_UNITS * scale
+        val widthRatio = defaultWidthRatio(blockStyle)
+        val minWrapPx = minWrapWidthPx(blockStyle)
+
+        val checklistCircleRadiusPx = (effectiveFontSizePx * 0.34f).coerceIn(5f * scale, 11f * scale)
+        val checklistCircleDiameterPx = checklistCircleRadiusPx * 2f
+        val checklistCircleStrokeWidthPx = (1.6f * scale).coerceAtLeast(1.2f)
+        val checklistLeadingWidthPx = checklistCircleRadiusPx * 2.8f
+        val checklistPrefixGapPx = (checklistLeadingWidthPx - checklistCircleDiameterPx).coerceAtLeast(2f * scale)
+        val checklistRowSpacingPx = CHECKLIST_ROW_SPACING_UNITS * scale
+
+        val bulletDotRadiusPx = (effectiveFontSizePx * 0.16f).coerceIn(2.6f * scale, 5.2f * scale)
+        val bulletDotDiameterPx = bulletDotRadiusPx * 2f
+        val bulletLeadingWidthPx = (effectiveFontSizePx * 0.85f).coerceIn(14f * scale, 28f * scale)
+        val bulletPrefixGapPx = (bulletLeadingWidthPx - bulletDotDiameterPx).coerceAtLeast(2f * scale)
+        val bulletRowSpacingPx = BULLET_ROW_SPACING_UNITS * scale
+
+        val leadingDecorationWidthPx = when (blockStyle) {
+            NoteBlockStyle.CHECKLIST -> checklistLeadingWidthPx
+            NoteBlockStyle.BULLET -> bulletLeadingWidthPx
+            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> 0f
+        }
+        val rowSpacingPx = when (blockStyle) {
+            NoteBlockStyle.CHECKLIST -> checklistRowSpacingPx
+            NoteBlockStyle.BULLET -> bulletRowSpacingPx
+            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> 0f
+        }
+
+        val lineHeightMult = composeLineHeightMultiplier(blockStyle)
+        val firstLineHeightPx = effectiveFontSizePx * lineHeightMult
+        val indicatorTopOffsetPx = when (blockStyle) {
+            NoteBlockStyle.CHECKLIST -> ((firstLineHeightPx - checklistCircleDiameterPx) * 0.5f).coerceAtLeast(0f)
+            NoteBlockStyle.BULLET -> ((firstLineHeightPx - bulletDotDiameterPx) * 0.5f).coerceAtLeast(0f)
+            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> 0f
+        }
+
+        val staticLayoutLineSpacingAddPx = when (blockStyle) {
+            NoteBlockStyle.CHECKLIST, NoteBlockStyle.BULLET -> 3f * scale
+            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> 4f * scale
+        }
+        val staticLayoutLineSpacingMult = when (blockStyle) {
+            NoteBlockStyle.CHECKLIST -> 1.12f
+            NoteBlockStyle.BULLET -> 1.14f
+            NoteBlockStyle.HEADING -> 1.08f
+            NoteBlockStyle.BODY -> 1.15f
+        }
+
+        val boxLeftPx = anchorNormX.coerceIn(0f, 1f) * safeCanvasWidth
+        val maxTextWidthPx = computeMaxTextWidthPx(
+            boxLeftPx = boxLeftPx,
+            canvasWidthPx = safeCanvasWidth,
+            scale = scale,
+            padXPx = padXPx,
+            leadingDecorationWidthPx = leadingDecorationWidthPx,
+            defaultWidthRatio = widthRatio,
+            minWrapWidthPx = minWrapPx
+        )
+        val effectiveMaxBoxWidthPx = max(
+            1f,
+            maxTextWidthPx.toFloat() + leadingDecorationWidthPx + padXPx * 2f
+        )
+
+        return NoteLayoutMetrics(
+            blockStyle = blockStyle,
+            scale = scale,
+            effectiveFontSizePx = effectiveFontSizePx,
+            padXPx = padXPx,
+            padYPx = padYPx,
+            cornerRadiusPx = cornerRadiusPx,
+            rightMarginPx = rightMarginPx,
+            defaultWidthRatio = widthRatio,
+            minWrapWidthPx = minWrapPx,
+            checklistCircleRadiusPx = checklistCircleRadiusPx,
+            checklistCircleDiameterPx = checklistCircleDiameterPx,
+            checklistCircleStrokeWidthPx = checklistCircleStrokeWidthPx,
+            checklistLeadingWidthPx = checklistLeadingWidthPx,
+            checklistPrefixGapPx = checklistPrefixGapPx,
+            checklistRowSpacingPx = checklistRowSpacingPx,
+            bulletDotRadiusPx = bulletDotRadiusPx,
+            bulletDotDiameterPx = bulletDotDiameterPx,
+            bulletLeadingWidthPx = bulletLeadingWidthPx,
+            bulletPrefixGapPx = bulletPrefixGapPx,
+            bulletRowSpacingPx = bulletRowSpacingPx,
+            leadingDecorationWidthPx = leadingDecorationWidthPx,
+            rowSpacingPx = rowSpacingPx,
+            indicatorTopOffsetPx = indicatorTopOffsetPx,
+            composeLineHeightMultiplier = lineHeightMult,
+            staticLayoutLineSpacingAddPx = staticLayoutLineSpacingAddPx,
+            staticLayoutLineSpacingMult = staticLayoutLineSpacingMult,
+            maxTextWidthPx = maxTextWidthPx,
+            effectiveMaxBoxWidthPx = effectiveMaxBoxWidthPx
+        )
+    }
+}
+
+/**
+ * Structured row representation for syntax-free WYSIWYG checklist and bullet editing.
+ * Raw prefixes such as `- [ ] `, `- [x] `, and `• ` are stripped on parse and restored on serialize.
+ */
+data class NoteEditableListRow(
+    val id: Long,
+    val text: String,
+    val checked: Boolean = false
+)
+
+data class NoteListEditResult(
+    val rows: List<NoteEditableListRow>,
+    val blockStyle: NoteBlockStyle,
+    val focusedRowIndex: Int? = null,
+    val focusedCursorOffset: Int? = null,
+    val exitedToPlainText: String? = null
+)
+
+object PaperNoteListEditorModel {
+    private val checkedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
+    private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[\\s?\\]\\s*(.*)$")
+    private val bulletPrefixRegex = Regex("^\\s*(?:[•·●▪◦]|[-*])\\s+(.*)$")
+
+    fun isListStyle(blockStyle: NoteBlockStyle): Boolean =
+        blockStyle == NoteBlockStyle.CHECKLIST || blockStyle == NoteBlockStyle.BULLET
+
+    private fun stripRawPrefix(line: String): String {
+        checkedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        uncheckedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        bulletPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        return line
+    }
+
+    /**
+     * Parses persisted [rawText] into syntax-free [NoteEditableListRow] items for editing.
+     * Always returns at least one row so the user can start typing immediately.
+     */
+    fun parseEditableRows(
+        rawText: String,
+        blockStyle: NoteBlockStyle,
+        startId: Long = 1L
+    ): List<NoteEditableListRow> {
+        if (rawText.isBlank()) {
+            return listOf(NoteEditableListRow(id = startId, text = "", checked = false))
+        }
+        val lines = rawText.split("\n")
+        val rows = mutableListOf<NoteEditableListRow>()
+        var nextId = startId
+        for (rawLine in lines) {
+            if (rawLine.isBlank()) continue
+            when (blockStyle) {
+                NoteBlockStyle.CHECKLIST -> {
+                    val checkedMatch = checkedPrefixRegex.matchEntire(rawLine)
+                    if (checkedMatch != null) {
+                        rows.add(NoteEditableListRow(id = nextId++, text = checkedMatch.groupValues[1], checked = true))
+                    } else {
+                        val uncheckedMatch = uncheckedPrefixRegex.matchEntire(rawLine)
+                        if (uncheckedMatch != null) {
+                            rows.add(NoteEditableListRow(id = nextId++, text = uncheckedMatch.groupValues[1], checked = false))
+                        } else {
+                            rows.add(NoteEditableListRow(id = nextId++, text = stripRawPrefix(rawLine).trim(), checked = false))
+                        }
+                    }
+                }
+                NoteBlockStyle.BULLET -> {
+                    rows.add(NoteEditableListRow(id = nextId++, text = stripRawPrefix(rawLine).trim(), checked = false))
+                }
+                NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> {
+                    rows.add(NoteEditableListRow(id = nextId++, text = stripRawPrefix(rawLine), checked = false))
+                }
+            }
+        }
+        return if (rows.isEmpty()) {
+            listOf(NoteEditableListRow(id = startId, text = "", checked = false))
+        } else {
+            rows
+        }
+    }
+
+    /**
+     * Serializes structured [rows] back into the backward-compatible persisted note format
+     * (`- [ ] `, `- [x] `, or `• `). Returns an empty string if all rows are blank.
+     */
+    fun serializeEditableRows(
+        rows: List<NoteEditableListRow>,
+        blockStyle: NoteBlockStyle
+    ): String {
+        val nonBlankRows = rows.filter { it.text.isNotBlank() }
+        if (nonBlankRows.isEmpty()) return ""
+        return when (blockStyle) {
+            NoteBlockStyle.CHECKLIST -> nonBlankRows.joinToString("\n") { row ->
+                val clean = stripRawPrefix(row.text)
+                if (row.checked) "- [x] $clean" else "- [ ] $clean"
+            }
+            NoteBlockStyle.BULLET -> nonBlankRows.joinToString("\n") { row ->
+                "• ${stripRawPrefix(row.text)}"
+            }
+            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> nonBlankRows.joinToString("\n") { row ->
+                stripRawPrefix(row.text)
+            }
+        }
+    }
+
+    /**
+     * Converts structured [rows] into plain multi-line text when switching out of list mode.
+     */
+    fun toPlainText(rows: List<NoteEditableListRow>): String {
+        val nonEmpty = rows.dropLastWhile { it.text.isEmpty() }
+        if (nonEmpty.isEmpty()) return ""
+        return nonEmpty.joinToString("\n") { stripRawPrefix(it.text) }
+    }
+
+    /**
+     * Toggles the checked state of the row at [rowIndex] in edit mode.
+     */
+    fun toggleRowChecked(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int
+    ): List<NoteEditableListRow> {
+        if (rowIndex !in rows.indices) return rows
+        return rows.mapIndexed { idx, row ->
+            if (idx == rowIndex) row.copy(checked = !row.checked) else row
+        }
+    }
+
+    /**
+     * Applies a text edit to [rowIndex], handling Enter-to-continue/split, Enter-on-blank-to-exit,
+     * and multi-line paste (stripping any raw list prefixes from pasted lines).
+     */
+    fun applyRowTextChange(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int,
+        newText: String,
+        blockStyle: NoteBlockStyle,
+        allocateRowId: () -> Long
+    ): NoteListEditResult {
+        if (rowIndex !in rows.indices) {
+            return NoteListEditResult(rows = rows, blockStyle = blockStyle)
+        }
+        val normalizedNewText = newText.replace("\r\n", "\n").replace('\r', '\n')
+        if (!normalizedNewText.contains('\n')) {
+            val updated = rows.toMutableList()
+            updated[rowIndex] = updated[rowIndex].copy(text = normalizedNewText)
+            return NoteListEditResult(
+                rows = updated,
+                blockStyle = blockStyle,
+                focusedRowIndex = rowIndex
+            )
+        }
+
+        val currentRow = rows[rowIndex]
+        val isBlankRowEnter = currentRow.text.isBlank() && normalizedNewText.replace("\n", "").isBlank()
+        if (isBlankRowEnter) {
+            val hasOtherNonBlank = rows.indices.any { idx -> idx != rowIndex && rows[idx].text.isNotBlank() }
+            if (rows.size <= 1 || !hasOtherNonBlank) {
+                return NoteListEditResult(
+                    rows = emptyList(),
+                    blockStyle = NoteBlockStyle.BODY,
+                    exitedToPlainText = ""
+                )
+            }
+            val updated = rows.toMutableList()
+            updated.removeAt(rowIndex)
+            val targetIdx = (rowIndex - 1).coerceIn(0, updated.lastIndex)
+            return NoteListEditResult(
+                rows = updated,
+                blockStyle = blockStyle,
+                focusedRowIndex = targetIdx,
+                focusedCursorOffset = updated[targetIdx].text.length
+            )
+        }
+
+        val parts = normalizedNewText.split('\n')
+        val updated = rows.toMutableList()
+        updated[rowIndex] = currentRow.copy(text = parts.first())
+
+        val insertedRows = parts.drop(1).map { part ->
+            NoteEditableListRow(
+                id = allocateRowId(),
+                text = if (parts.size > 2) stripRawPrefix(part) else part,
+                checked = false
+            )
+        }
+        updated.addAll(rowIndex + 1, insertedRows)
+
+        val nextFocusIdx = rowIndex + insertedRows.size
+        val nextCursorOffset = if (parts.size == 2) 0 else updated[nextFocusIdx].text.length
+        return NoteListEditResult(
+            rows = updated,
+            blockStyle = blockStyle,
+            focusedRowIndex = nextFocusIdx,
+            focusedCursorOffset = nextCursorOffset
+        )
+    }
+
+    /**
+     * Handles Backspace pressed when the cursor is at index 0 of [rowIndex]:
+     * - Single-row list: exits list mode to [NoteBlockStyle.BODY] preserving plain text.
+     * - First row of multi-row list when blank: removes row 0 and focuses the next row.
+     * - Row index > 0: merges current row into the end of the previous row.
+     */
+    fun handleBackspaceAtRowStart(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int,
+        blockStyle: NoteBlockStyle
+    ): NoteListEditResult {
+        if (rowIndex !in rows.indices) {
+            return NoteListEditResult(rows = rows, blockStyle = blockStyle)
+        }
+        if (rowIndex == 0) {
+            if (rows.size <= 1) {
+                return NoteListEditResult(
+                    rows = emptyList(),
+                    blockStyle = NoteBlockStyle.BODY,
+                    exitedToPlainText = stripRawPrefix(rows[0].text)
+                )
+            }
+            if (rows[0].text.isEmpty()) {
+                val updated = rows.toMutableList().apply { removeAt(0) }
+                return NoteListEditResult(
+                    rows = updated,
+                    blockStyle = blockStyle,
+                    focusedRowIndex = 0,
+                    focusedCursorOffset = 0
+                )
+            }
+            return NoteListEditResult(
+                rows = rows,
+                blockStyle = blockStyle,
+                focusedRowIndex = 0,
+                focusedCursorOffset = 0
+            )
+        }
+
+        val prevRow = rows[rowIndex - 1]
+        val currentRow = rows[rowIndex]
+        val joinOffset = prevRow.text.length
+        val updated = rows.toMutableList()
+        updated[rowIndex - 1] = prevRow.copy(text = prevRow.text + currentRow.text)
+        updated.removeAt(rowIndex)
+        return NoteListEditResult(
+            rows = updated,
+            blockStyle = blockStyle,
+            focusedRowIndex = rowIndex - 1,
+            focusedCursorOffset = joinOffset
+        )
+    }
+}

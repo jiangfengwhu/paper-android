@@ -21,6 +21,7 @@ import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
 import com.example.data.model.PaperNoteFormatter
+import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.PaperTemplate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -52,11 +53,11 @@ object ExportEngine {
      * 3D thumbnail rendering ([drawTextNotes]) so note typography and padding stay WYSIWYG
      * across phone, tablet, thumbnail, PNG/JPG, and PDF resolutions.
      */
-    internal const val NOTE_REFERENCE_CANVAS_WIDTH = 390f
-    internal const val NOTE_BOX_PAD_X_UNITS = 8f
-    internal const val NOTE_BOX_PAD_Y_UNITS = 5f
-    internal const val NOTE_BOX_CORNER_RADIUS_UNITS = 10f
-    internal const val CHECKED_TEXT_COLOR_ARGB = 0xFF8E8A84.toInt()
+    internal const val NOTE_REFERENCE_CANVAS_WIDTH = PaperNoteLayoutSpec.REFERENCE_CANVAS_WIDTH
+    internal const val NOTE_BOX_PAD_X_UNITS = PaperNoteLayoutSpec.BOX_PAD_X_UNITS
+    internal const val NOTE_BOX_PAD_Y_UNITS = PaperNoteLayoutSpec.BOX_PAD_Y_UNITS
+    internal const val NOTE_BOX_CORNER_RADIUS_UNITS = PaperNoteLayoutSpec.BOX_CORNER_RADIUS_UNITS
+    internal const val CHECKED_TEXT_COLOR_ARGB = PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB
 
     internal data class NoteBoxMetrics(
         val scale: Float,
@@ -69,14 +70,8 @@ object ExportEngine {
         val contentTop: Float
     )
 
-    internal fun computeNoteCanvasScale(canvasWidth: Float): Float {
-        val safeWidth = if (canvasWidth.isFinite() && canvasWidth > 0f) {
-            canvasWidth
-        } else {
-            NOTE_REFERENCE_CANVAS_WIDTH
-        }
-        return safeWidth / NOTE_REFERENCE_CANVAS_WIDTH
-    }
+    internal fun computeNoteCanvasScale(canvasWidth: Float): Float =
+        PaperNoteLayoutSpec.computeCanvasScale(canvasWidth)
 
     internal fun computeNoteEffectiveTextSizePx(
         baseFontSizeSp: Float,
@@ -121,18 +116,15 @@ object ExportEngine {
         leadingDecorationWidth: Float,
         defaultWidthRatio: Float,
         minWrapWidthPx: Int
-    ): Int {
-        val rightMarginPx = NOTE_BOX_PAD_X_UNITS * scale
-        val defaultBoxW = canvasWidth * defaultWidthRatio
-        val remainingBoxW = (canvasWidth - boxLeft - rightMarginPx).coerceAtLeast(0f)
-        val effectiveBoxW = minOf(defaultBoxW, remainingBoxW)
-        val availableTextW = (effectiveBoxW - leadingDecorationWidth - padX * 2f).toInt()
-        val hardRightBoundTextW = (canvasWidth - boxLeft - leadingDecorationWidth - padX * 2f - rightMarginPx)
-            .toInt()
-            .coerceAtLeast(1)
-        val safeMinWrapW = minOf(minWrapWidthPx, hardRightBoundTextW).coerceAtLeast(1)
-        return availableTextW.coerceAtLeast(safeMinWrapW)
-    }
+    ): Int = PaperNoteLayoutSpec.computeMaxTextWidthPx(
+        boxLeftPx = boxLeft,
+        canvasWidthPx = canvasWidth,
+        scale = scale,
+        padXPx = padX,
+        leadingDecorationWidthPx = leadingDecorationWidth,
+        defaultWidthRatio = defaultWidthRatio,
+        minWrapWidthPx = minWrapWidthPx
+    )
 
     data class PageRenderReport(
         val totalPhotos: Int = 0,
@@ -308,15 +300,21 @@ object ExportEngine {
     ) {
         for (note in notes) {
             val metrics = computeNoteBoxMetrics(note, width, height)
-            val scale = metrics.scale
-            val padX = metrics.padX
-            val padY = metrics.padY
-            val cornerRadius = metrics.cornerRadius
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
             val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+            val layoutSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = blockStyle,
+                baseFontSizeSp = note.fontSizeSp,
+                canvasWidthPx = width,
+                anchorNormX = note.x
+            )
+            val scale = layoutSpec.scale
+            val padX = layoutSpec.padXPx
+            val padY = layoutSpec.padYPx
+            val cornerRadius = layoutSpec.cornerRadiusPx
             val baseTypeface = resolveTypeface(context, noteFontStyle)
-            val effectiveSizePx = computeNoteEffectiveTextSizePx(note.fontSizeSp, blockStyle, width)
+            val effectiveSizePx = layoutSpec.effectiveFontSizePx
             val isBold = PaperNoteFormatter.isBold(blockStyle)
             val resolvedTypeface = if (isBold) {
                 Typeface.create(baseTypeface, Typeface.BOLD)
@@ -333,18 +331,10 @@ object ExportEngine {
                     canvas.restore()
                     continue
                 }
-                val circleRadius = (effectiveSizePx * 0.34f).coerceIn(5f * scale, 11f * scale)
-                val circleGap = circleRadius * 2.8f
-                val maxItemTextW = computeNoteMaxTextWidthPx(
-                    boxLeft = metrics.boxLeft,
-                    canvasWidth = width,
-                    scale = scale,
-                    padX = padX,
-                    leadingDecorationWidth = circleGap,
-                    defaultWidthRatio = 0.72f,
-                    minWrapWidthPx = 80
-                )
-                val rowSpacing = 6f * scale
+                val circleRadius = layoutSpec.checklistCircleRadiusPx
+                val circleGap = layoutSpec.checklistLeadingWidthPx
+                val maxItemTextW = layoutSpec.maxTextWidthPx
+                val rowSpacing = layoutSpec.checklistRowSpacingPx
 
                 val layouts = items.map { item ->
                     val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -362,7 +352,10 @@ object ExportEngine {
                     val layout = StaticLayout.Builder
                         .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
                         .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(3f * scale, 1.12f)
+                        .setLineSpacing(
+                            layoutSpec.staticLayoutLineSpacingAddPx,
+                            layoutSpec.staticLayoutLineSpacingMult
+                        )
                         .build()
                     item to layout
                 }
@@ -397,7 +390,7 @@ object ExportEngine {
                         Color.blue(note.colorArgb.toInt())
                     )
                     style = Paint.Style.STROKE
-                    strokeWidth = (1.6f * scale).coerceAtLeast(1.2f)
+                    strokeWidth = layoutSpec.checklistCircleStrokeWidthPx
                 }
                 val checkedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#C85D3E")
@@ -452,18 +445,10 @@ object ExportEngine {
                     canvas.restore()
                     continue
                 }
-                val dotRadius = (effectiveSizePx * 0.16f).coerceIn(2.6f * scale, 5.2f * scale)
-                val dotGap = (effectiveSizePx * 0.85f).coerceIn(14f * scale, 28f * scale)
-                val maxItemTextW = computeNoteMaxTextWidthPx(
-                    boxLeft = metrics.boxLeft,
-                    canvasWidth = width,
-                    scale = scale,
-                    padX = padX,
-                    leadingDecorationWidth = dotGap,
-                    defaultWidthRatio = 0.72f,
-                    minWrapWidthPx = 80
-                )
-                val rowSpacing = 5f * scale
+                val dotRadius = layoutSpec.bulletDotRadiusPx
+                val dotGap = layoutSpec.bulletLeadingWidthPx
+                val maxItemTextW = layoutSpec.maxTextWidthPx
+                val rowSpacing = layoutSpec.bulletRowSpacingPx
 
                 val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = note.colorArgb.toInt()
@@ -474,7 +459,10 @@ object ExportEngine {
                     StaticLayout.Builder
                         .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
                         .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(3f * scale, 1.14f)
+                        .setLineSpacing(
+                            layoutSpec.staticLayoutLineSpacingAddPx,
+                            layoutSpec.staticLayoutLineSpacingMult
+                        )
                         .build()
                 }
 
@@ -536,19 +524,14 @@ object ExportEngine {
                         letterSpacing = -0.015f
                     }
                 }
-                val maxTextW = computeNoteMaxTextWidthPx(
-                    boxLeft = metrics.boxLeft,
-                    canvasWidth = width,
-                    scale = scale,
-                    padX = padX,
-                    leadingDecorationWidth = 0f,
-                    defaultWidthRatio = 0.76f,
-                    minWrapWidthPx = 100
-                )
+                val maxTextW = layoutSpec.maxTextWidthPx
                 val layout = StaticLayout.Builder
                     .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(4f * scale, if (blockStyle == NoteBlockStyle.HEADING) 1.08f else 1.15f)
+                    .setLineSpacing(
+                        layoutSpec.staticLayoutLineSpacingAddPx,
+                        layoutSpec.staticLayoutLineSpacingMult
+                    )
                     .build()
 
                 if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
