@@ -809,7 +809,92 @@ fun CanvasScreen(
             )
         }
 
-        // Explicit Photo Edit Mode Overlay (only active when editing photos; normal mode lets DrawingSurfaceView handle all touches)
+        // Resolve base paper color once so floating notes, top bar chrome, and inline editor share adaptive contrast
+        val basePaperInt = PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
+
+        // Floating Editorial Note Text Layer (rendered below active Photo Edit Overlay so handles/capsules are never occluded)
+        if (content.notes.isNotEmpty()) {
+            val noteLayerDensity = LocalDensity.current
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val scale = viewportState.scale
+                        if (scale < 0.995f && size.width > 0f && size.height > 0f) {
+                            val pinchProgress = ((1f - scale) / 0.38f).coerceIn(0f, 1f)
+                            val cornerRadiusPx = 18f * noteLayerDensity.density * pinchProgress * scale
+                            val left = viewportState.offsetX
+                            val top = viewportState.offsetY
+                            val right = left + size.width * scale
+                            val bottom = top + size.height * scale
+                            clip = true
+                            shape = GenericShape { _, _ ->
+                                addRoundRect(
+                                    RoundRect(
+                                        left = left,
+                                        top = top,
+                                        right = right,
+                                        bottom = bottom,
+                                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                                    )
+                                )
+                            }
+                        } else {
+                            clip = true
+                            shape = RectangleShape
+                        }
+                    }
+                    .testTag("floating_text_notes_layer")
+            ) {
+                content.notes.forEach { note ->
+                    if (editingNote?.id != note.id) {
+                        FloatingTextNoteItem(
+                            note = note,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            viewportState = viewportState,
+                            paperBaseColorInt = basePaperInt,
+                            onEdit = {
+                                exitPhotoEditMode()
+                                showNewNoteDialog = false
+                                editingNote = note
+                            },
+                            onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
+                            onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
+                            onCycleBlockStyle = { forward ->
+                                val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(currentStyle, forward)
+                                val converted = PaperNoteFormatter.convertTextForBlockStyle(note.text, nextStyle)
+                                val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                                    ?: NoteFontStyle.HANDWRITING
+                                if (onSaveTextNoteWithStyle != null) {
+                                    onSaveTextNoteWithStyle(
+                                        note.id,
+                                        converted,
+                                        noteFontStyle,
+                                        note.colorArgb,
+                                        note.fontSizeSp,
+                                        note.backgroundTintArgb,
+                                        nextStyle
+                                    )
+                                } else {
+                                    onSaveTextNote(
+                                        note.id,
+                                        converted,
+                                        noteFontStyle,
+                                        note.colorArgb,
+                                        note.fontSizeSp,
+                                        note.backgroundTintArgb
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Explicit Photo Edit Mode Overlay (rendered above floating notes so handles/capsules stay unobstructed)
         if (isPhotoEditMode && content.photos.isNotEmpty()) {
             Box(
                 modifier = Modifier
@@ -884,88 +969,7 @@ fun CanvasScreen(
             }
         }
 
-        // Floating Editorial Note Text Layer (clips cleanly to the shrinking rounded paper sheet during pinch-out)
-        if (content.notes.isNotEmpty()) {
-            val noteLayerDensity = LocalDensity.current
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val scale = viewportState.scale
-                        if (scale < 0.995f && size.width > 0f && size.height > 0f) {
-                            val pinchProgress = ((1f - scale) / 0.38f).coerceIn(0f, 1f)
-                            val cornerRadiusPx = 18f * noteLayerDensity.density * pinchProgress * scale
-                            val left = viewportState.offsetX
-                            val top = viewportState.offsetY
-                            val right = left + size.width * scale
-                            val bottom = top + size.height * scale
-                            clip = true
-                            shape = GenericShape { _, _ ->
-                                addRoundRect(
-                                    RoundRect(
-                                        left = left,
-                                        top = top,
-                                        right = right,
-                                        bottom = bottom,
-                                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                                    )
-                                )
-                            }
-                        } else {
-                            clip = true
-                            shape = RectangleShape
-                        }
-                    }
-                    .testTag("floating_text_notes_layer")
-            ) {
-                content.notes.forEach { note ->
-                    if (editingNote?.id != note.id) {
-                        FloatingTextNoteItem(
-                            note = note,
-                            containerWidthPx = containerWidthPx,
-                            containerHeightPx = containerHeightPx,
-                            viewportState = viewportState,
-                            onEdit = {
-                                showNewNoteDialog = false
-                                editingNote = note
-                            },
-                            onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
-                            onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
-                            onCycleBlockStyle = { forward ->
-                                val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(currentStyle, forward)
-                                val converted = PaperNoteFormatter.convertTextForBlockStyle(note.text, nextStyle)
-                                val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
-                                    ?: NoteFontStyle.HANDWRITING
-                                if (onSaveTextNoteWithStyle != null) {
-                                    onSaveTextNoteWithStyle(
-                                        note.id,
-                                        converted,
-                                        noteFontStyle,
-                                        note.colorArgb,
-                                        note.fontSizeSp,
-                                        note.backgroundTintArgb,
-                                        nextStyle
-                                    )
-                                } else {
-                                    onSaveTextNote(
-                                        note.id,
-                                        converted,
-                                        noteFontStyle,
-                                        note.colorArgb,
-                                        note.fontSizeSp,
-                                        note.backgroundTintArgb
-                                    )
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        }
-
         // Adapt top bar chrome contrast smoothly for rich rainbow pages (e.g. crimson red, teal, cobalt)
-        val basePaperInt = PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
         val paperLuma = (0.299f * android.graphics.Color.red(basePaperInt) +
             0.587f * android.graphics.Color.green(basePaperInt) +
             0.114f * android.graphics.Color.blue(basePaperInt)) / 255f
@@ -1472,7 +1476,10 @@ fun CanvasScreen(
                     enterPhotoEditMode()
                 }
             },
-            onAddTextNote = { showNewNoteDialog = true },
+            onAddTextNote = {
+                exitPhotoEditMode()
+                showNewNoteDialog = true
+            },
             onOpenExport = { showExportSheet = true },
             onTogglePalmRejection = { onTogglePalmRejection(!settings.palmRejectionEnabled) },
             onToggleSpreadMode = onToggleSpreadMode,
@@ -1518,6 +1525,7 @@ fun CanvasScreen(
                 containerWidthPx = containerWidthPx,
                 containerHeightPx = containerHeightPx,
                 viewportState = viewportState,
+                paperBaseColorInt = basePaperInt,
                 onDismiss = {
                     showNewNoteDialog = false
                     editingNote = null
@@ -2767,11 +2775,12 @@ internal fun computeFloatingNoteClampedScale(viewScale: Float): Float {
 }
 
 @Composable
-private fun FloatingTextNoteItem(
+internal fun FloatingTextNoteItem(
     note: CanvasTextNote,
     containerWidthPx: Float,
     containerHeightPx: Float,
     viewportState: CanvasViewportState,
+    paperBaseColorInt: Int = 0xFFFAF8F5.toInt(),
     onEdit: () -> Unit,
     onMove: (Float, Float) -> Unit,
     onToggleChecklistItem: (Int) -> Unit,
@@ -2828,11 +2837,21 @@ private fun FloatingTextNoteItem(
     val yPx = (ny * containerHeightPx * viewScale + viewOffsetY).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
     val inkColor = Color(note.colorArgb)
-    val checkedInkColor = Color(PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB)
+    val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+        paperBaseColorArgb = paperBaseColorInt,
+        noteBackgroundTintArgb = note.backgroundTintArgb
+    )
+    val checkedInkColor = Color(
+        PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+            inkColorArgb = note.colorArgb,
+            surfaceBgArgb = effectiveSurfaceBgArgb
+        )
+    )
 
     Box(
         modifier = Modifier
             .offset { IntOffset(xPx, yPx) }
+            .wrapContentSize(align = Alignment.TopStart, unbounded = true)
             .widthIn(max = maxBoxWidthDp)
             .pointerInput(note.id) {
                 awaitEachGesture {
@@ -3076,6 +3095,28 @@ internal fun computeInlineNoteEditorAnchor(
     )
 }
 
+internal fun reconcileListRowTextFieldValue(
+    cached: TextFieldValue?,
+    rowText: String
+): TextFieldValue {
+    if (cached != null && cached.text == rowText) {
+        return cached
+    }
+    val fallbackSelection = if (cached != null) {
+        TextRange(
+            cached.selection.start.coerceIn(0, rowText.length),
+            cached.selection.end.coerceIn(0, rowText.length)
+        )
+    } else {
+        TextRange(rowText.length)
+    }
+    return TextFieldValue(
+        text = rowText,
+        selection = fallbackSelection,
+        composition = null
+    )
+}
+
 @Composable
 internal fun InlineCanvasTextNoteEditor(
     initial: CanvasTextNote?,
@@ -3084,6 +3125,7 @@ internal fun InlineCanvasTextNoteEditor(
     containerWidthPx: Float,
     containerHeightPx: Float,
     viewportState: CanvasViewportState,
+    paperBaseColorInt: Int = 0xFFFAF8F5.toInt(),
     onDismiss: () -> Unit,
     onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
     onDelete: (() -> Unit)?
@@ -3105,7 +3147,7 @@ internal fun InlineCanvasTextNoteEditor(
     var nextRowId by remember(initial?.id) {
         mutableLongStateOf((editableRows.maxOfOrNull { it.id } ?: 0L) + 1L)
     }
-    var rowSelections by remember(initial?.id) { mutableStateOf<Map<Long, TextRange>>(emptyMap()) }
+    var rowFieldValues by remember(initial?.id) { mutableStateOf<Map<Long, TextFieldValue>>(emptyMap()) }
     val rowFocusRequesters = remember(initial?.id) { mutableMapOf<Long, FocusRequester>() }
     var pendingFocusRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
     var pendingPlainFocus by remember(initial?.id) { mutableStateOf(false) }
@@ -3198,18 +3240,35 @@ internal fun InlineCanvasTextNoteEditor(
             text = result.exitedToPlainText
             blockStyle = result.blockStyle
             editableRows = emptyList()
+            rowFieldValues = emptyMap()
             pendingPlainFocus = true
         } else {
+            val previousRowCount = editableRows.size
             editableRows = result.rows
+            val validIds = result.rows.mapTo(HashSet(result.rows.size)) { it.id }
+            var nextFieldValues = if (rowFieldValues.keys.any { it !in validIds }) {
+                rowFieldValues.filterKeys { it in validIds }
+            } else {
+                rowFieldValues
+            }
             val targetIdx = result.focusedRowIndex
             if (targetIdx != null && targetIdx in result.rows.indices) {
                 val targetRow = result.rows[targetIdx]
                 result.focusedCursorOffset?.let { offset ->
                     val clamped = offset.coerceIn(0, targetRow.text.length)
-                    rowSelections = rowSelections + (targetRow.id to TextRange(clamped))
+                    nextFieldValues = nextFieldValues + (
+                        targetRow.id to TextFieldValue(
+                            text = targetRow.text,
+                            selection = TextRange(clamped),
+                            composition = null
+                        )
+                    )
                 }
-                pendingFocusRowId = targetRow.id
+                if (result.focusedCursorOffset != null || result.rows.size != previousRowCount) {
+                    pendingFocusRowId = targetRow.id
+                }
             }
+            rowFieldValues = nextFieldValues
         }
     }
 
@@ -3271,7 +3330,16 @@ internal fun InlineCanvasTextNoteEditor(
     val maxTextWidthDp = with(density) { layoutSpec.maxTextWidthPx.toDp() }
     val fontFamily = resolveNoteFontFamily(fontStyle)
     val inkColor = Color(colorArgb)
-    val checkedInkColor = Color(PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB)
+    val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+        paperBaseColorArgb = paperBaseColorInt,
+        noteBackgroundTintArgb = bgTintArgb
+    )
+    val checkedInkColor = Color(
+        PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+            inkColorArgb = colorArgb,
+            surfaceBgArgb = effectiveSurfaceBgArgb
+        )
+    )
 
     val placeholderText = when (blockStyle) {
         NoteBlockStyle.HEADING -> "输入醒目手帐标题…"
@@ -3430,12 +3498,10 @@ internal fun InlineCanvasTextNoteEditor(
                                 val rowFocusRequester = remember(row.id) {
                                     rowFocusRequesters.getOrPut(row.id) { FocusRequester() }
                                 }
-                                val selection = rowSelections[row.id] ?: TextRange(row.text.length)
-                                val clampedSel = TextRange(
-                                    selection.start.coerceIn(0, row.text.length),
-                                    selection.end.coerceIn(0, row.text.length)
+                                val fieldValue = reconcileListRowTextFieldValue(
+                                    cached = rowFieldValues[row.id],
+                                    rowText = row.text
                                 )
-                                val fieldValue = TextFieldValue(text = row.text, selection = clampedSel)
 
                                 Row(
                                     verticalAlignment = Alignment.Top,
@@ -3521,7 +3587,10 @@ internal fun InlineCanvasTextNoteEditor(
                                     BasicTextField(
                                         value = fieldValue,
                                         onValueChange = { nextTfv ->
-                                            rowSelections = rowSelections + (row.id to nextTfv.selection)
+                                            val containsLineBreak = nextTfv.text.contains('\n') || nextTfv.text.contains('\r')
+                                            if (!containsLineBreak) {
+                                                rowFieldValues = rowFieldValues + (row.id to nextTfv)
+                                            }
                                             if (nextTfv.text != row.text) {
                                                 val result = PaperNoteListEditorModel.applyRowTextChange(
                                                     rows = editableRows,
@@ -3565,8 +3634,12 @@ internal fun InlineCanvasTextNoteEditor(
                                             .focusRequester(rowFocusRequester)
                                             .onPreviewKeyEvent { keyEvent ->
                                                 if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Backspace) {
-                                                    val currentSel = rowSelections[row.id] ?: TextRange(row.text.length)
-                                                    if (currentSel.collapsed && currentSel.start == 0) {
+                                                    val currentTfv = reconcileListRowTextFieldValue(
+                                                        cached = rowFieldValues[row.id],
+                                                        rowText = row.text
+                                                    )
+                                                    val currentSel = currentTfv.selection
+                                                    if (currentTfv.composition == null && currentSel.collapsed && currentSel.start == 0) {
                                                         val result = PaperNoteListEditorModel.handleBackspaceAtRowStart(
                                                             rows = editableRows,
                                                             rowIndex = rowIndex,
