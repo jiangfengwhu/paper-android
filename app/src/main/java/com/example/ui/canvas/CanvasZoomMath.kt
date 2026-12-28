@@ -50,6 +50,18 @@ object CanvasZoomMath {
 
     val LOUPE_MAGNIFICATION_STEPS: List<Float> = listOf(2.0f, 2.5f, 3.0f, 4.0f)
     const val DEFAULT_LOUPE_MAGNIFICATION = 2.5f
+    const val LOUPE_HD_VECTOR_MIN_EFFECTIVE_SCALE = 1.5f
+
+    data class CanvasBounds(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    ) {
+        fun intersects(otherLeft: Float, otherTop: Float, otherRight: Float, otherBottom: Float): Boolean {
+            return otherRight >= left && otherLeft <= right && otherBottom >= top && otherTop <= bottom
+        }
+    }
 
     data class PinchZoomStepResult(
         val nextScale: Float,
@@ -286,5 +298,27 @@ object CanvasZoomMath {
         val minYNorm = (radiusPx * 0.50f / viewHeight).coerceIn(0.12f, 0.35f)
         val maxYNorm = (1f - (radiusPx * 0.65f / viewHeight)).coerceIn(minYNorm, 0.80f)
         return cxNorm.coerceIn(minXNorm, maxXNorm) to cyNorm.coerceIn(minYNorm, maxYNorm)
+    }
+
+    /**
+     * Computes the canvas-space axis-aligned bounding box visible inside the circular loupe,
+     * centered at ([focusCanvasX], [focusCanvasY]) with radius `loupeRadiusPx / effectiveScale`
+     * plus an optional [extraMarginPx] expansion for stroke widths.
+     */
+    fun computeLoupeCanvasBounds(
+        focusCanvasX: Float,
+        focusCanvasY: Float,
+        loupeRadiusPx: Float,
+        effectiveScale: Float,
+        extraMarginPx: Float = 0f
+    ): CanvasBounds {
+        val safeEffectiveScale = effectiveScale.coerceAtLeast(0.01f)
+        val halfSpan = loupeRadiusPx.coerceAtLeast(0f) / safeEffectiveScale + extraMarginPx.coerceAtLeast(0f)
+        return CanvasBounds(
+            left = focusCanvasX - halfSpan,
+            top = focusCanvasY - halfSpan,
+            right = focusCanvasX + halfSpan,
+            bottom = focusCanvasY + halfSpan
+        )
     }
 }

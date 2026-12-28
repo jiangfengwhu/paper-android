@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.pow
@@ -76,6 +77,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
+    private var strokesVersion: Int = 0
     private var hasSpotlightStrokes: Boolean = false
     private var spotlightOverlayStrokes: List<CanvasStroke> = emptyList()
     private var photos: List<CollagePhotoItem> = emptyList()
@@ -183,11 +185,40 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     // Circular Zoom Loupe precision drawing state (reuses wet/dry ink pipeline with zero extra full-page bitmaps)
+    private data class LoupeHdCacheKey(
+        val bitmapSize: Int,
+        val focusCanvasX: Float,
+        val focusCanvasY: Float,
+        val loupeRadius: Float,
+        val effectiveScale: Float,
+        val canvasWidth: Float,
+        val canvasHeight: Float,
+        val strokesVersion: Int,
+        val hiddenLassoIds: Set<String>
+    )
+
     private var loupeState = CanvasZoomMath.LoupeState()
     private var isDraggingLoupe = false
     private var loupeDragGrabOffsetX = 0f
     private var loupeDragGrabOffsetY = 0f
     private var strokeStartedInLoupe = false
+    private var loupeLastSampledScreenX = 0f
+    private var loupeLastSampledScreenY = 0f
+    private var hasLoupeLastSampledScreen = false
+    private var loupeMovedSinceLastSample = false
+    private var loupeHdDryInkBitmap: Bitmap? = null
+    private var loupeHdDryInkCanvas: Canvas? = null
+    private var loupeHdCacheKey: LoupeHdCacheKey? = null
+    private val loupeHdLayerRect = RectF()
+    private val loupeHdDestRect = RectF()
+    internal var lastLoupeRenderUsedHdVectorForTest: Boolean = false
+        private set
+    internal var lastLoupeHdVisibleStrokeCountForTest: Int = 0
+        private set
+    internal var lastLoupeHdUsedCacheBitmapForTest: Boolean = false
+        private set
+    internal var totalLoupeHdCacheRebuildsForTest: Int = 0
+        private set
     private val zoomLoupeClipPath = Path()
     private val zoomLoupeRect = RectF()
     private val zoomLoupeShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -488,6 +519,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         updateStateCallCountForTest++
         if (strokes !== this.strokes) {
             this.strokes = strokes
+            this.strokesVersion++
             val hasSpotlight = StrokeRenderer.hasSpotlightStrokes(strokes)
             this.hasSpotlightStrokes = hasSpotlight
             this.spotlightOverlayStrokes = if (hasSpotlight) {
@@ -545,6 +577,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             this.loupeState = if (!loupeActive) {
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
+                resetLoupeStrokeFollowTracking()
+                clearLoupeHdDryInkCache()
                 this.loupeState.copy(active = false, magnification = loupeMagnification)
             } else {
                 this.loupeState.copy(active = true, magnification = loupeMagnification)
@@ -580,6 +614,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hasTriggeredSnapToOneHaptic = false
         isDraggingLoupe = false
         strokeStartedInLoupe = false
+        resetLoupeStrokeFollowTracking()
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
         activeStrokeRulerEdge = null
@@ -611,6 +646,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
         clearDryInkCheckpoints()
+        clearLoupeHdDryInkCache()
         dryInkBitmap?.recycle()
         wetInkBitmap?.recycle()
         paperBitmap?.recycle()
@@ -661,6 +697,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         eyedropperSampleBitmap = null
         eyedropperSampleCanvas = null
         clearDryInkCheckpoints()
+        clearLoupeHdDryInkCache()
         paperBitmap?.recycle()
         paperBitmap = null
         paperCanvas = null
@@ -1331,8 +1368,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
-    private fun drawCanvasContent(canvas: Canvas, wF: Float, hF: Float) {
-        // Layer 1: Cached tactile paper sheet & template (with safe direct-draw fallback)
+    private fun drawPaperBackgroundLayer(canvas: Canvas, wF: Float, hF: Float) {
         val cachedPaper = paperBitmap
         if (cachedPaper != null && !cachedPaper.isRecycled && !paperDirty) {
             paperDestRect.set(0f, 0f, wF, hF)
@@ -1340,12 +1376,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
         }
+    }
 
-        // Layer 1.5: Collage photos underneath ink (shared with ExportEngine for 1:1 WYSIWYG parity)
-        if (photos.isNotEmpty()) {
+    private fun drawPhotosLayer(
+        canvas: Canvas,
+        wF: Float,
+        hF: Float,
+        photosToDraw: List<CollagePhotoItem> = photos
+    ) {
+        if (photosToDraw.isNotEmpty()) {
             CollagePhotoRenderer.drawCollagePhotos(
                 canvas = canvas,
-                photos = photos,
+                photos = photosToDraw,
                 width = wF,
                 height = hF,
                 drawShadow = true,
@@ -1356,31 +1398,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
             }
         }
+    }
 
-        // Layer 2: Cached Dry-Ink offscreen bitmap (with live offscreen DST_OUT eraser preview)
-        dryInkBitmap?.let { bmp ->
-            if (!bmp.isRecycled) {
-                bitmapDestRect.set(0f, 0f, wF, hF)
-                if (isDrawingStroke && activeDrawingTool == BrushTool.ERASER && wetInkHasContent) {
-                    val saveCount = canvas.saveLayer(bitmapDestRect, null)
-                    canvas.drawBitmap(bmp, null, bitmapDestRect, null)
-                    wetInkBitmap?.let { wetBmp ->
-                        if (!wetBmp.isRecycled) {
-                            canvas.drawBitmap(wetBmp, null, bitmapDestRect, eraserDstOutPaint)
-                        }
-                    }
-                    if (!smartShapeApplied) {
-                        liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
-                    }
-                    canvas.restoreToCount(saveCount)
-                } else {
-                    canvas.drawBitmap(bmp, null, bitmapDestRect, null)
-                }
-            }
-        }
-
-        // Layer 3: Live dragged/scaled/rotated Lasso ink strokes (under Spotlight so dimming stays consistent)
-        // Use an isolated offscreen saveLayer while dragging so any CLEAR/DST_OUT mode can never punch through paper/photos.
+    private fun drawDraggedLassoInkLayer(canvas: Canvas, wF: Float, hF: Float) {
         if (selectedLassoIds.isNotEmpty() && isDraggingLasso) {
             val hasDraggedInkStroke = strokes.any {
                 it.id in selectedLassoIds && it.tool != BrushTool.SPOTLIGHT.name
@@ -1401,31 +1421,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 canvas.restoreToCount(saveCount)
             }
         }
+    }
 
-        // Layer 4: Live Wet-Ink current stroke (under Spotlight so wet-to-dry commit has zero brightness jump)
-        val isLiveInkStroke = isDrawingStroke &&
-            activePoints.isNotEmpty() &&
-            activeDrawingTool != BrushTool.CUT_LASSO &&
-            activeDrawingTool != BrushTool.FILL &&
-            activeDrawingTool != BrushTool.ERASER &&
-            activeDrawingTool != BrushTool.SPOTLIGHT
-        if (isLiveInkStroke) {
-            liveStrokeSession.compositeWetInkAndTail(
-                canvas = canvas,
-                wetBitmap = wetInkBitmap,
-                wetHasContent = wetInkHasContent,
-                rawPoints = activePoints,
-                viewWidth = wF,
-                viewHeight = hF,
-                bitmapPaint = wetInkCompositePaint,
-                destRect = bitmapDestRect,
-                includeTailPreview = !smartShapeApplied,
-                sourceInkBitmap = dryInkBitmap
-            )
-        }
-
-        // Layer 4.5: Spotlight dimming & cutout overlay above paper, photos, dry ink, and live ink
-        // (below assistant HUDs & text notes; zero saveLayer/bitmap overhead when absent).
+    private fun drawSpotlightOverlayLayer(canvas: Canvas, wF: Float, hF: Float) {
         val liveSpotlightPoints = if (isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()) {
             smartShapePoints ?: activePoints
         } else {
@@ -1491,8 +1489,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 liveIsSoftEraser = eraserSoftness == EraserSoftness.SOFT
             )
         }
+    }
 
-        // Layer 5: Live assistant HUDs (lasso selection outline, cut-lasso/fill previews, tool cursors, snap anchors)
+    private fun drawAssistantHudsLayer(canvas: Canvas, wF: Float, hF: Float) {
         if (selectedLassoIds.isNotEmpty()) {
             val saveCount = canvas.save()
             if (isDraggingLasso) {
@@ -1592,6 +1591,253 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
+    private fun drawCanvasContent(canvas: Canvas, wF: Float, hF: Float) {
+        // Layer 1: Cached tactile paper sheet & template (with safe direct-draw fallback)
+        drawPaperBackgroundLayer(canvas, wF, hF)
+
+        // Layer 1.5: Collage photos underneath ink (shared with ExportEngine for 1:1 WYSIWYG parity)
+        drawPhotosLayer(canvas, wF, hF)
+
+        // Layer 2: Cached Dry-Ink offscreen bitmap (with live offscreen DST_OUT eraser preview)
+        dryInkBitmap?.let { bmp ->
+            if (!bmp.isRecycled) {
+                bitmapDestRect.set(0f, 0f, wF, hF)
+                if (isDrawingStroke && activeDrawingTool == BrushTool.ERASER && wetInkHasContent) {
+                    val saveCount = canvas.saveLayer(bitmapDestRect, null)
+                    canvas.drawBitmap(bmp, null, bitmapDestRect, null)
+                    wetInkBitmap?.let { wetBmp ->
+                        if (!wetBmp.isRecycled) {
+                            canvas.drawBitmap(wetBmp, null, bitmapDestRect, eraserDstOutPaint)
+                        }
+                    }
+                    if (!smartShapeApplied) {
+                        liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
+                    }
+                    canvas.restoreToCount(saveCount)
+                } else {
+                    canvas.drawBitmap(bmp, null, bitmapDestRect, null)
+                }
+            }
+        }
+
+        // Layer 3: Live dragged/scaled/rotated Lasso ink strokes (under Spotlight so dimming stays consistent)
+        // Use an isolated offscreen saveLayer while dragging so any CLEAR/DST_OUT mode can never punch through paper/photos.
+        drawDraggedLassoInkLayer(canvas, wF, hF)
+
+        // Layer 4: Live Wet-Ink current stroke (under Spotlight so wet-to-dry commit has zero brightness jump)
+        val isLiveInkStroke = isDrawingStroke &&
+            activePoints.isNotEmpty() &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            activeDrawingTool != BrushTool.FILL &&
+            activeDrawingTool != BrushTool.ERASER &&
+            activeDrawingTool != BrushTool.SPOTLIGHT
+        if (isLiveInkStroke) {
+            liveStrokeSession.compositeWetInkAndTail(
+                canvas = canvas,
+                wetBitmap = wetInkBitmap,
+                wetHasContent = wetInkHasContent,
+                rawPoints = activePoints,
+                viewWidth = wF,
+                viewHeight = hF,
+                bitmapPaint = wetInkCompositePaint,
+                destRect = bitmapDestRect,
+                includeTailPreview = !smartShapeApplied,
+                sourceInkBitmap = dryInkBitmap
+            )
+        }
+
+        // Layer 4.5: Spotlight dimming & cutout overlay above paper, photos, dry ink, and live ink
+        // (below assistant HUDs & text notes; zero saveLayer/bitmap overhead when absent).
+        drawSpotlightOverlayLayer(canvas, wF, hF)
+
+        // Layer 5: Live assistant HUDs (lasso selection outline, cut-lasso/fill previews, tool cursors, snap anchors)
+        drawAssistantHudsLayer(canvas, wF, hF)
+    }
+
+    private fun clearLoupeHdDryInkCache() {
+        loupeHdDryInkBitmap?.let { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        loupeHdDryInkBitmap = null
+        loupeHdDryInkCanvas = null
+        loupeHdCacheKey = null
+    }
+
+    private fun getOrBuildLoupeHdDryInkBitmap(
+        visibleStrokes: List<CanvasStroke>,
+        hiddenLassoIds: Set<String>,
+        focusCanvasX: Float,
+        focusCanvasY: Float,
+        loupeRadius: Float,
+        effectiveScale: Float,
+        wF: Float,
+        hF: Float
+    ): Bitmap? {
+        val rawDim = ceil(loupeRadius * 2f).toInt().coerceAtLeast(1)
+        val bmpDim = rawDim.coerceAtMost(LOUPE_HD_CACHE_MAX_DIM)
+        val desiredKey = LoupeHdCacheKey(
+            bitmapSize = bmpDim,
+            focusCanvasX = focusCanvasX,
+            focusCanvasY = focusCanvasY,
+            loupeRadius = loupeRadius,
+            effectiveScale = effectiveScale,
+            canvasWidth = wF,
+            canvasHeight = hF,
+            strokesVersion = strokesVersion,
+            hiddenLassoIds = if (hiddenLassoIds.isEmpty()) emptySet() else hiddenLassoIds.toSet()
+        )
+        val existingBmp = loupeHdDryInkBitmap
+        if (existingBmp != null && !existingBmp.isRecycled && loupeHdCacheKey == desiredKey) {
+            return existingBmp
+        }
+
+        val targetBmp = if (existingBmp != null &&
+            !existingBmp.isRecycled &&
+            existingBmp.width == bmpDim &&
+            existingBmp.height == bmpDim
+        ) {
+            existingBmp
+        } else {
+            existingBmp?.let { if (!it.isRecycled) it.recycle() }
+            val created = Bitmap.createBitmap(bmpDim, bmpDim, Bitmap.Config.ARGB_8888)
+            loupeHdDryInkBitmap = created
+            loupeHdDryInkCanvas = Canvas(created)
+            created
+        }
+        val targetCanvas = loupeHdDryInkCanvas ?: Canvas(targetBmp).also { loupeHdDryInkCanvas = it }
+        targetCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        val bmpToScreenRatio = bmpDim.toFloat() / (loupeRadius * 2f).coerceAtLeast(1f)
+        targetCanvas.save()
+        targetCanvas.translate(bmpDim * 0.5f, bmpDim * 0.5f)
+        targetCanvas.scale(effectiveScale * bmpToScreenRatio, effectiveScale * bmpToScreenRatio)
+        targetCanvas.translate(-focusCanvasX, -focusCanvasY)
+        for (stroke in visibleStrokes) {
+            StrokeRenderer.renderStroke(targetCanvas, stroke, wF, hF, dryInkBitmap)
+        }
+        targetCanvas.restore()
+        loupeHdCacheKey = desiredKey
+        totalLoupeHdCacheRebuildsForTest++
+        return targetBmp
+    }
+
+    private fun drawLoupeHdVectorContent(
+        canvas: Canvas,
+        wF: Float,
+        hF: Float,
+        loupeRadius: Float,
+        focusCanvasX: Float,
+        focusCanvasY: Float,
+        effectiveScale: Float,
+        loupeViewportBounds: CanvasZoomMath.CanvasBounds,
+        isLiveVectorStroke: Boolean
+    ) {
+        // Layer 1: Paper background
+        drawPaperBackgroundLayer(canvas, wF, hF)
+
+        // Layer 1.5: Intersecting collage photos underneath ink
+        if (photos.isNotEmpty()) {
+            val visiblePhotos = photos.filter { item ->
+                val geom = CollagePhotoRenderer.computePhotoGeometry(item, wF, hF)
+                val maxHalfW = maxOf(abs(geom.outerRect.left), abs(geom.outerRect.right))
+                val maxHalfH = maxOf(abs(geom.outerRect.top), abs(geom.outerRect.bottom))
+                val boundRadius = hypot(maxHalfW, maxHalfH) + geom.border * 2f
+                loupeViewportBounds.intersects(
+                    geom.cx - boundRadius,
+                    geom.cy - boundRadius,
+                    geom.cx + boundRadius,
+                    geom.cy + boundRadius
+                )
+            }
+            drawPhotosLayer(canvas, wF, hF, visiblePhotos)
+        }
+
+        // Layer 2 & Layer 4: Visible dry strokes + live active stroke rendered directly as HD vectors
+        // inside an isolated saveLayer so eraser CLEAR/DST_OUT never penetrates paper or photos.
+        val hiddenLassoIds = if (isDraggingLasso && selectedLassoIds.isNotEmpty()) {
+            selectedLassoIds
+        } else {
+            emptySet()
+        }
+        val visibleStrokes = filterVisibleLoupeStrokes(
+            allStrokes = strokes,
+            hiddenLassoIds = hiddenLassoIds,
+            loupeBounds = loupeViewportBounds,
+            canvasWidth = wF,
+            canvasHeight = hF
+        )
+        lastLoupeHdVisibleStrokeCountForTest = visibleStrokes.size
+        val useCacheBitmap = visibleStrokes.size > LOUPE_HD_CACHE_STROKE_THRESHOLD
+        lastLoupeHdUsedCacheBitmapForTest = useCacheBitmap
+
+        if (visibleStrokes.isNotEmpty() || isLiveVectorStroke) {
+            val aaPad = (4f / effectiveScale).coerceAtLeast(1f)
+            loupeHdLayerRect.set(
+                loupeViewportBounds.left - aaPad,
+                loupeViewportBounds.top - aaPad,
+                loupeViewportBounds.right + aaPad,
+                loupeViewportBounds.bottom + aaPad
+            )
+            val inkSaveCount = canvas.saveLayer(loupeHdLayerRect, null)
+            if (visibleStrokes.isNotEmpty()) {
+                if (useCacheBitmap) {
+                    val cachedBmp = getOrBuildLoupeHdDryInkBitmap(
+                        visibleStrokes = visibleStrokes,
+                        hiddenLassoIds = hiddenLassoIds,
+                        focusCanvasX = focusCanvasX,
+                        focusCanvasY = focusCanvasY,
+                        loupeRadius = loupeRadius,
+                        effectiveScale = effectiveScale,
+                        wF = wF,
+                        hF = hF
+                    )
+                    if (cachedBmp != null && !cachedBmp.isRecycled) {
+                        val halfSpan = loupeRadius / effectiveScale
+                        loupeHdDestRect.set(
+                            focusCanvasX - halfSpan,
+                            focusCanvasY - halfSpan,
+                            focusCanvasX + halfSpan,
+                            focusCanvasY + halfSpan
+                        )
+                        canvas.drawBitmap(cachedBmp, null, loupeHdDestRect, null)
+                    }
+                } else {
+                    for (stroke in visibleStrokes) {
+                        StrokeRenderer.renderStroke(canvas, stroke, wF, hF, dryInkBitmap)
+                    }
+                }
+            }
+            if (isLiveVectorStroke) {
+                val livePts = smartShapePoints ?: activePoints
+                val liveStroke = CanvasStroke(
+                    id = "live_loupe_vector",
+                    tool = activeDrawingTool.name,
+                    colorArgb = activeColorArgb,
+                    baseSize = activeDrawingTool.defaultSize,
+                    opacity = 1f,
+                    isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                    isSmartShape = smartShapeApplied,
+                    points = livePts,
+                    patternId = if (activeDrawingTool == BrushTool.ROLLER) {
+                        activeRollerPatternId ?: RollerPatternSelection.current.id
+                    } else {
+                        null
+                    }
+                )
+                StrokeRenderer.renderStroke(canvas, liveStroke, wF, hF, dryInkBitmap)
+            }
+            canvas.restoreToCount(inkSaveCount)
+        }
+
+        // Layer 3: Dragged/scaled/rotated Lasso ink strokes (already vector HD inside saveLayer)
+        drawDraggedLassoInkLayer(canvas, wF, hF)
+
+        // Layer 4.5: Spotlight dimming & cutout overlay (preserves PR #88 stacking order)
+        drawSpotlightOverlayLayer(canvas, wF, hF)
+
+        // Layer 5: Assistant HUDs
+        drawAssistantHudsLayer(canvas, wF, hF)
+    }
+
     private fun drawCircularZoomLoupe(canvas: Canvas, wF: Float, hF: Float) {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val loupeRadius = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
@@ -1606,7 +1852,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.drawCircle(loupeCx, loupeCy + yShift, loupeRadius + spread * 0.5f, zoomLoupeShadowPaint)
         }
 
-        // Clipped circular magnified content reusing existing wet/dry ink pipeline
+        // Clipped circular magnified content with local HD vector redraw at high magnification
         val saveCount = canvas.save()
         zoomLoupeClipPath.reset()
         zoomLoupeClipPath.addCircle(loupeCx, loupeCy, loupeRadius, Path.Direction.CW)
@@ -1617,11 +1863,41 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val focusCanvasX = (loupeCx - offsetX) / safeScale
         val focusCanvasY = (loupeCy - offsetY) / safeScale
         val effectiveScale = safeScale * loupeState.magnification
+        val isLiveVectorStroke = isDrawingStroke &&
+            activePoints.isNotEmpty() &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            activeDrawingTool != BrushTool.FILL &&
+            activeDrawingTool != BrushTool.SPOTLIGHT
+        val useHdVector = effectiveScale > CanvasZoomMath.LOUPE_HD_VECTOR_MIN_EFFECTIVE_SCALE &&
+            (strokes.isNotEmpty() || isLiveVectorStroke)
+        lastLoupeRenderUsedHdVectorForTest = useHdVector
 
         canvas.translate(loupeCx, loupeCy)
         canvas.scale(effectiveScale, effectiveScale)
         canvas.translate(-focusCanvasX, -focusCanvasY)
-        drawCanvasContent(canvas, wF, hF)
+        if (useHdVector) {
+            val loupeViewportBounds = CanvasZoomMath.computeLoupeCanvasBounds(
+                focusCanvasX = focusCanvasX,
+                focusCanvasY = focusCanvasY,
+                loupeRadiusPx = loupeRadius,
+                effectiveScale = effectiveScale
+            )
+            drawLoupeHdVectorContent(
+                canvas = canvas,
+                wF = wF,
+                hF = hF,
+                loupeRadius = loupeRadius,
+                focusCanvasX = focusCanvasX,
+                focusCanvasY = focusCanvasY,
+                effectiveScale = effectiveScale,
+                loupeViewportBounds = loupeViewportBounds,
+                isLiveVectorStroke = isLiveVectorStroke
+            )
+        } else {
+            lastLoupeHdVisibleStrokeCountForTest = 0
+            lastLoupeHdUsedCacheBitmapForTest = false
+            drawCanvasContent(canvas, wF, hF)
+        }
         hoverPoint?.let { hp ->
             val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
             canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
@@ -2380,6 +2656,45 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val lockedRulerEdge = activeStrokeRulerEdge
                     val quickSlopPx = if (quickEyedropperPending) quickEyedropperMoveSlopPx() else 0f
                     val histSize = event.historySize
+
+                    val rawCurScreenX = event.getX(strokeIndex)
+                    val rawCurScreenY = event.getY(strokeIndex)
+                    val (curScreenX, curScreenY) = if (lockedRulerEdge != null) {
+                        CanvasRulerMath.projectPointToEdge(rawCurScreenX, rawCurScreenY, rulerState, lockedRulerEdge)
+                    } else {
+                        rawCurScreenX to rawCurScreenY
+                    }
+
+                    // If the loupe auto-followed at the end of the previous batch and the finger is
+                    // resting stationary on the rim, skip sampling & re-following so the shifted loupe
+                    // center cannot inject a phantom forward line jump.
+                    if (strokeStartedInLoupe && hasLoupeLastSampledScreen && loupeMovedSinceLastSample) {
+                        var movedBeyondSlop = hypot(
+                            curScreenX - loupeLastSampledScreenX,
+                            curScreenY - loupeLastSampledScreenY
+                        ) > LOUPE_STATIONARY_SLOP_PX
+                        if (!movedBeyondSlop && histSize > 0) {
+                            for (h in 0 until histSize) {
+                                val rawHxScreen = event.getHistoricalX(strokeIndex, h)
+                                val rawHyScreen = event.getHistoricalY(strokeIndex, h)
+                                val (hxScreen, hyScreen) = if (lockedRulerEdge != null) {
+                                    CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
+                                } else {
+                                    rawHxScreen to rawHyScreen
+                                }
+                                if (hypot(hxScreen - loupeLastSampledScreenX, hyScreen - loupeLastSampledScreenY) > LOUPE_STATIONARY_SLOP_PX) {
+                                    movedBeyondSlop = true
+                                    break
+                                }
+                            }
+                        }
+                        if (!movedBeyondSlop) {
+                            return true
+                        }
+                    }
+
+                    // Map all historical points and the current point against the pre-follow loupe
+                    // center anchor BEFORE auto-following, eliminating shiftPx * (1 - 1/mag) / s jumps.
                     for (h in 0 until histSize) {
                         val rawHxScreen = event.getHistoricalX(strokeIndex, h)
                         val rawHyScreen = event.getHistoricalY(strokeIndex, h)
@@ -2392,9 +2707,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
                         } else {
                             rawHxScreen to rawHyScreen
-                        }
-                        if (strokeStartedInLoupe) {
-                            autoFollowLoupeForTouch(hxScreen, hyScreen)
                         }
                         val (hCanvasX, hCanvasY) = screenToCanvasCoords(
                             hxScreen,
@@ -2411,8 +2723,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         )
                     }
 
-                    val rawCurScreenX = event.getX(strokeIndex)
-                    val rawCurScreenY = event.getY(strokeIndex)
                     if (quickEyedropperPending) {
                         if (hypot(rawCurScreenX - quickEyedropperDownX, rawCurScreenY - quickEyedropperDownY) >= quickSlopPx) {
                             cancelPendingQuickEyedropper()
@@ -2420,14 +2730,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             quickEyedropperLastX = rawCurScreenX
                             quickEyedropperLastY = rawCurScreenY
                         }
-                    }
-                    val (curScreenX, curScreenY) = if (lockedRulerEdge != null) {
-                        CanvasRulerMath.projectPointToEdge(rawCurScreenX, rawCurScreenY, rulerState, lockedRulerEdge)
-                    } else {
-                        rawCurScreenX to rawCurScreenY
-                    }
-                    if (strokeStartedInLoupe) {
-                        autoFollowLoupeForTouch(curScreenX, curScreenY)
                     }
                     val cur = toNormalizedPointAtScreenCoords(
                         screenX = curScreenX,
@@ -2438,6 +2740,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         useLoupeMapping = strokeStartedInLoupe
                     )
                     activePoints.add(cur)
+
+                    if (strokeStartedInLoupe) {
+                        loupeLastSampledScreenX = curScreenX
+                        loupeLastSampledScreenY = curScreenY
+                        hasLoupeLastSampledScreen = true
+                        loupeMovedSinceLastSample = autoFollowLoupeForTouch(curScreenX, curScreenY)
+                    }
 
                     if (lockedRulerEdge == null && smartShapeEnabled && activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS && strokes.isNotEmpty()) {
                         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
@@ -2884,6 +3193,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isActiveStrokeStylus = isStylus
         activePoints.clear()
         activePoints.add(startNormPt)
+        if (strokeStartedInLoupe) {
+            loupeLastSampledScreenX = startScreenX
+            loupeLastSampledScreenY = startScreenY
+            hasLoupeLastSampledScreen = true
+            loupeMovedSinceLastSample = false
+        } else {
+            resetLoupeStrokeFollowTracking()
+        }
         lastMovementX = startScreenX
         lastMovementY = startScreenY
         beginWetInkStroke()
@@ -2972,6 +3289,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         handler.removeCallbacks(smartShapeRunnable)
         cancelPendingQuickEyedropper()
         strokeStartedInLoupe = false
+        resetLoupeStrokeFollowTracking()
         activeStrokeRulerEdge = null
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
         isActiveStrokeStylus = false
@@ -3015,6 +3333,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         suppressRemainingPointersUntilUp = false
         isDraggingLoupe = false
         strokeStartedInLoupe = false
+        resetLoupeStrokeFollowTracking()
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
         isActiveStrokeStylus = false
         gestureSawStylus = false
@@ -3126,8 +3445,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return CanvasZoomMath.hitTestLoupe(touchX, touchY, loupeCx, loupeCy, radiusPx, density)
     }
 
-    private fun autoFollowLoupeForTouch(touchX: Float, touchY: Float) {
-        if (!loupeState.active || width <= 0 || height <= 0) return
+    private fun resetLoupeStrokeFollowTracking() {
+        loupeLastSampledScreenX = 0f
+        loupeLastSampledScreenY = 0f
+        hasLoupeLastSampledScreen = false
+        loupeMovedSinceLastSample = false
+    }
+
+    private fun autoFollowLoupeForTouch(touchX: Float, touchY: Float): Boolean {
+        if (!loupeState.active || width <= 0 || height <= 0) return false
         val wF = width.toFloat()
         val hF = height.toFloat()
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
@@ -3145,7 +3471,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             abs(nextCyNorm - loupeState.centerYNorm) > 0.0001f
         ) {
             loupeState = loupeState.copy(centerXNorm = nextCxNorm, centerYNorm = nextCyNorm)
+            return true
         }
+        return false
     }
 
     private fun screenToCanvasCoords(screenX: Float, screenY: Float, useLoupeMapping: Boolean): Pair<Float, Float> {
@@ -3293,9 +3621,59 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val REWIND_STEP_THRESHOLD_RAD = 0.34f
         internal const val SMART_SHAPE_HOLD_TOLERANCE_DP = 8f
         internal const val LOUPE_AUTO_FOLLOW_TRIGGER_RATIO = 0.78f
+        internal const val LOUPE_STATIONARY_SLOP_PX = 1.0f
+        internal const val LOUPE_HD_CACHE_STROKE_THRESHOLD = 24
+        internal const val LOUPE_HD_CACHE_MAX_DIM = 1024
         private const val LOUPE_AUTO_FOLLOW_INNER_DAMPING = 0.35f
         private const val LOUPE_AUTO_FOLLOW_TARGET_EDGE_RATIO = 0.88f
         private const val REWIND_DIRECTION_EPSILON = 0.0005f
+
+        internal fun computeStrokeBoundsPaddingPx(stroke: CanvasStroke, canvasWidth: Float): Float {
+            val scale = (canvasWidth / 1000f).coerceAtLeast(0.001f)
+            val safeBase = if (stroke.baseSize.isFinite() && stroke.baseSize > 0f) stroke.baseSize else 8f
+            val toolMultiplier = when (stroke.tool) {
+                BrushTool.WATERCOLOR.name -> 2.4f
+                BrushTool.ERASER.name -> 2.2f
+                BrushTool.PENCIL.name -> 2.2f
+                else -> 1.8f
+            }
+            return maxOf(safeBase * scale * toolMultiplier, 12f * scale)
+        }
+
+        internal fun filterVisibleLoupeStrokes(
+            allStrokes: List<CanvasStroke>,
+            hiddenLassoIds: Set<String>,
+            loupeBounds: CanvasZoomMath.CanvasBounds,
+            canvasWidth: Float,
+            canvasHeight: Float
+        ): List<CanvasStroke> {
+            if (allStrokes.isEmpty() || canvasWidth <= 0f || canvasHeight <= 0f) return emptyList()
+            val hasHidden = hiddenLassoIds.isNotEmpty()
+            val result = ArrayList<CanvasStroke>()
+            for (stroke in allStrokes) {
+                if (hasHidden && stroke.id in hiddenLassoIds) continue
+                if (stroke.tool == BrushTool.SPOTLIGHT.name || stroke.tool == BrushTool.CUT_LASSO.name) continue
+                val pts = stroke.points
+                if (pts.isEmpty()) continue
+                var minX = Float.MAX_VALUE
+                var minY = Float.MAX_VALUE
+                var maxX = -Float.MAX_VALUE
+                var maxY = -Float.MAX_VALUE
+                for (p in pts) {
+                    val px = p.x * canvasWidth
+                    val py = p.y * canvasHeight
+                    if (px < minX) minX = px
+                    if (py < minY) minY = py
+                    if (px > maxX) maxX = px
+                    if (py > maxY) maxY = py
+                }
+                val pad = computeStrokeBoundsPaddingPx(stroke, canvasWidth)
+                if (loupeBounds.intersects(minX - pad, minY - pad, maxX + pad, maxY + pad)) {
+                    result.add(stroke)
+                }
+            }
+            return result
+        }
 
         internal data class EyedropperLoupeMetrics(
             val ringRadiusPx: Float,
