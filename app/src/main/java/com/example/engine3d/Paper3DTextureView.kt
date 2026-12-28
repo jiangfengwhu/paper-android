@@ -22,6 +22,7 @@ import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import com.example.data.model.PageContent
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -46,6 +47,17 @@ class Paper3DTextureView(
     private val onRenderErrorChanged: ((String?) -> Unit)? = null
 ) : TextureView(context), TextureView.SurfaceTextureListener {
 
+    internal interface SceneGlBackend {
+        fun initEgl(surface: SurfaceTexture): Boolean
+        fun setViewport(width: Int, height: Int)
+        fun initSceneResources(): Boolean
+        fun renderScene(nowNanos: Long): Boolean
+        fun swapBuffers(): Boolean
+        fun getEglError(): Int
+        fun releaseGlResources()
+    }
+
+    private val renderThreadLock = Any()
     private var renderThread: HandlerThread? = null
     private var renderHandler: Handler? = null
 
@@ -56,8 +68,6 @@ class Paper3DTextureView(
     private val shaders = GlShaderPrograms()
     private val backdropMesh = FullScreenQuadMesh()
     private val centeredQuad = CardQuadMesh(pivotAtLeftEdge = false)
-    private val leftPivotQuad = CardQuadMesh(pivotAtLeftEdge = true)
-    private val boxMesh = BoxMesh()
     private val leftThickCard = RoundedThickCardMesh(
         anchorRightEdge = true,
         cornerRadiusNorm = FAN_HALF_CARD_CORNER_RADIUS_X,
@@ -91,6 +101,7 @@ class Paper3DTextureView(
 
     @Volatile private var isPaused = false
     @Volatile private var isSurfaceReady = false
+    private val surfaceGeneration = AtomicLong(0L)
     private val frameScheduled = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var activeSurfaceTexture: SurfaceTexture? = null
@@ -99,9 +110,32 @@ class Paper3DTextureView(
     @Volatile var renderErrorMessage: String? = null
         private set
     private var lastFrameNanos = 0L
+    private var consecutiveEglRecoveryAttempts = 0
+
+    internal var sceneGlBackend: SceneGlBackend = DefaultSceneGlBackend()
 
     internal val isSurfaceReadyForTest: Boolean
         get() = isSurfaceReady
+
+    internal val surfaceGenerationForTest: Long
+        get() = surfaceGeneration.get()
+
+    internal val renderThreadForTest: HandlerThread?
+        get() = synchronized(renderThreadLock) { renderThread }
+
+    internal val consecutiveEglRecoveryAttemptsForTest: Int
+        get() = consecutiveEglRecoveryAttempts
+
+    internal fun postFrameOnGlThreadForTest(
+        nowNanos: Long = System.nanoTime(),
+        generationOverride: Long? = null
+    ) {
+        val generation = generationOverride ?: surfaceGeneration.get()
+        val handler = synchronized(renderThreadLock) { renderHandler } ?: return
+        handler.post {
+            renderFrameOnGlThread(nowNanos, generation)
+        }
+    }
 
     // Reusable matrices on GL thread (zero per-frame allocations)
     private val modelMatrix = FloatArray(16)
@@ -164,8 +198,10 @@ class Paper3DTextureView(
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameScheduled.set(false)
         if (isPaused || !isSurfaceReady) return@FrameCallback
-        renderHandler?.post {
-            renderFrameOnGlThread(frameTimeNanos)
+        val generation = surfaceGeneration.get()
+        val handler = synchronized(renderThreadLock) { renderHandler } ?: return@FrameCallback
+        handler.post {
+            renderFrameOnGlThread(frameTimeNanos, generation)
         }
     }
 
@@ -325,7 +361,56 @@ class Paper3DTextureView(
 
     // region TextureView.SurfaceTextureListener & EGL14 Lifecycle
 
-    private fun ensureRenderThread(): Handler {
+    private inner class DefaultSceneGlBackend : SceneGlBackend {
+        override fun initEgl(surface: SurfaceTexture): Boolean = this@Paper3DTextureView.initEgl(surface)
+
+        override fun setViewport(width: Int, height: Int) {
+            GLES30.glViewport(0, 0, width, height)
+        }
+
+        override fun initSceneResources(): Boolean {
+            if (!shaders.init()) {
+                shaders.release()
+                return false
+            }
+            backdropMesh.init()
+            centeredQuad.init()
+            leftThickCard.init()
+            rightThickCard.init()
+            bookBoardMesh.init()
+            paperBlockMesh.init()
+            lodTextures.initSystemTextures()
+            return true
+        }
+
+        override fun renderScene(nowNanos: Long): Boolean = drawSceneFrameOnGlThread(nowNanos)
+
+        override fun swapBuffers(): Boolean {
+            val display = eglDisplay
+            val surface = eglSurface
+            return display != null &&
+                display != EGL14.EGL_NO_DISPLAY &&
+                surface != null &&
+                surface != EGL14.EGL_NO_SURFACE &&
+                EGL14.eglSwapBuffers(display, surface)
+        }
+
+        override fun getEglError(): Int = EGL14.eglGetError()
+
+        override fun releaseGlResources() {
+            lodTextures.releaseOnGlThread()
+            shaders.release()
+            backdropMesh.release()
+            centeredQuad.release()
+            leftThickCard.release()
+            rightThickCard.release()
+            bookBoardMesh.release()
+            paperBlockMesh.release()
+            releaseEgl()
+        }
+    }
+
+    private fun ensureRenderThread(): Handler = synchronized(renderThreadLock) {
         val existingHandler = renderHandler
         val existingThread = renderThread
         if (existingHandler != null && existingThread != null && existingThread.isAlive) {
@@ -338,46 +423,55 @@ class Paper3DTextureView(
         return handler
     }
 
+    private fun releaseGlResourcesOnGlThread() {
+        sceneGlBackend.releaseGlResources()
+    }
+
     private fun notifyRenderError(message: String?) {
         renderErrorMessage = message
         onRenderErrorChanged?.invoke(message)
     }
 
-    private fun initializeSceneOnGlThread(surface: SurfaceTexture, width: Int, height: Int) {
+    private fun initializeSceneOnGlThread(
+        surface: SurfaceTexture,
+        width: Int,
+        height: Int,
+        generation: Long
+    ) {
+        if (generation != surfaceGeneration.get()) return
         if (isSurfaceReady) return
-        if (!initEgl(surface)) {
+        if (!sceneGlBackend.initEgl(surface)) {
             Log.e(TAG, "EGL initialization failed for 3D studio scene")
-            releaseEgl()
+            releaseGlResourcesOnGlThread()
             isSurfaceReady = false
-            notifyRenderError(EGL_INIT_ERROR_MESSAGE)
+            if (generation == surfaceGeneration.get()) {
+                notifyRenderError(EGL_INIT_ERROR_MESSAGE)
+            }
             return
         }
-        GLES30.glViewport(0, 0, width, height)
-        if (!shaders.init()) {
+        sceneGlBackend.setViewport(width, height)
+        if (!sceneGlBackend.initSceneResources()) {
             Log.e(TAG, "Shader compilation/linking failed for 3D studio scene")
-            shaders.release()
-            releaseEgl()
+            releaseGlResourcesOnGlThread()
             isSurfaceReady = false
-            notifyRenderError(SHADER_INIT_ERROR_MESSAGE)
+            if (generation == surfaceGeneration.get()) {
+                notifyRenderError(SHADER_INIT_ERROR_MESSAGE)
+            }
             return
         }
-        backdropMesh.init()
-        centeredQuad.init()
-        leftPivotQuad.init()
-        boxMesh.init()
-        leftThickCard.init()
-        rightThickCard.init()
-        bookBoardMesh.init()
-        paperBlockMesh.init()
-        lodTextures.initSystemTextures()
+        if (generation != surfaceGeneration.get()) {
+            releaseGlResourcesOnGlThread()
+            isSurfaceReady = false
+            return
+        }
         isSurfaceReady = true
         lastFrameNanos = 0L
         notifyRenderError(null)
-        renderFrameOnGlThread(System.nanoTime())
+        renderFrameOnGlThread(System.nanoTime(), generation)
     }
 
     fun retryInitialization() {
-        if (isSurfaceReady) {
+        if (isSurfaceReady && renderErrorMessage == null) {
             notifyRenderError(null)
             requestRender()
             return
@@ -389,22 +483,33 @@ class Paper3DTextureView(
             notifyRenderError(SURFACE_UNAVAILABLE_ERROR_MESSAGE)
             return
         }
+        activeSurfaceTexture = surface
+        surfaceWidth = w
+        surfaceHeight = h
         notifyRenderError(null)
         controller.setViewport(w, h)
         lodTextures.setViewportAspectRatio(w, h)
+        val generation = surfaceGeneration.get()
         ensureRenderThread().post {
-            initializeSceneOnGlThread(surface, w, h)
+            if (generation != surfaceGeneration.get()) return@post
+            consecutiveEglRecoveryAttempts = 0
+            releaseGlResourcesOnGlThread()
+            isSurfaceReady = false
+            initializeSceneOnGlThread(surface, w, h, generation)
         }
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        val generation = surfaceGeneration.incrementAndGet()
         activeSurfaceTexture = surface
         surfaceWidth = width
         surfaceHeight = height
         controller.setViewport(width, height)
         lodTextures.setViewportAspectRatio(width, height)
         ensureRenderThread().post {
-            initializeSceneOnGlThread(surface, width, height)
+            if (generation != surfaceGeneration.get()) return@post
+            consecutiveEglRecoveryAttempts = 0
+            initializeSceneOnGlThread(surface, width, height, generation)
         }
     }
 
@@ -413,48 +518,35 @@ class Paper3DTextureView(
         surfaceHeight = height
         controller.setViewport(width, height)
         lodTextures.setViewportAspectRatio(width, height)
-        renderHandler?.post {
-            if (isSurfaceReady) {
-                GLES30.glViewport(0, 0, width, height)
-                renderFrameOnGlThread(System.nanoTime())
-            }
+        val generation = surfaceGeneration.get()
+        val handler = synchronized(renderThreadLock) { renderHandler } ?: return
+        handler.post {
+            if (generation != surfaceGeneration.get() || !isSurfaceReady) return@post
+            sceneGlBackend.setViewport(width, height)
+            renderFrameOnGlThread(System.nanoTime(), generation)
         }
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        surfaceGeneration.incrementAndGet()
         isSurfaceReady = false
         frameScheduled.set(false)
         if (activeSurfaceTexture === surface) {
             activeSurfaceTexture = null
         }
-        Choreographer.getInstance().removeFrameCallback(frameCallback)
-        val handler = renderHandler
-        val thread = renderThread
-        renderHandler = null
-        renderThread = null
+        removeFrameCallbackSafely()
+        val handler = synchronized(renderThreadLock) { renderHandler }
 
         val posted = handler?.post {
             try {
-                lodTextures.releaseOnGlThread()
-                shaders.release()
-                backdropMesh.release()
-                centeredQuad.release()
-                leftPivotQuad.release()
-                boxMesh.release()
-                leftThickCard.release()
-                rightThickCard.release()
-                bookBoardMesh.release()
-                paperBlockMesh.release()
-                releaseEgl()
+                releaseGlResourcesOnGlThread()
             } finally {
                 runCatching { surface.release() }
-                thread?.quitSafely()
             }
         } ?: false
 
         if (!posted) {
             runCatching { surface.release() }
-            thread?.quitSafely()
         }
         return false
     }
@@ -472,6 +564,75 @@ class Paper3DTextureView(
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         lodTextures.detach()
+        destroyRenderThread()
+    }
+
+    fun destroyRenderThread() {
+        surfaceGeneration.incrementAndGet()
+        isSurfaceReady = false
+        frameScheduled.set(false)
+        activeSurfaceTexture = null
+        removeFrameCallbackSafely()
+
+        val threadToQuit: HandlerThread?
+        val handlerToDrain: Handler?
+        synchronized(renderThreadLock) {
+            threadToQuit = renderThread
+            handlerToDrain = renderHandler
+            renderThread = null
+            renderHandler = null
+        }
+        if (threadToQuit == null) return
+
+        val posted = handlerToDrain?.post {
+            try {
+                releaseGlResourcesOnGlThread()
+            } finally {
+                threadToQuit.quitSafely()
+            }
+        } ?: false
+
+        if (!posted) {
+            threadToQuit.quitSafely()
+        }
+    }
+
+    private fun removeFrameCallbackSafely() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+        } else {
+            mainHandler.post { Choreographer.getInstance().removeFrameCallback(frameCallback) }
+        }
+    }
+
+    private fun handleSwapBuffersFailureOnGlThread(eglError: Int, generation: Long) {
+        if (generation != surfaceGeneration.get()) return
+        Log.w(TAG, "eglSwapBuffers failed with eglError=0x${Integer.toHexString(eglError)}")
+        frameScheduled.set(false)
+        isSurfaceReady = false
+        releaseGlResourcesOnGlThread()
+
+        if (!isRecoverableEglError(eglError)) {
+            notifyRenderError(EGL_SWAP_ERROR_MESSAGE)
+            return
+        }
+
+        val surface = activeSurfaceTexture
+        val w = surfaceWidth
+        val h = surfaceHeight
+        val canAutoRecover =
+            generation == surfaceGeneration.get() &&
+                surface != null &&
+                w > 0 &&
+                h > 0 &&
+                consecutiveEglRecoveryAttempts < MAX_AUTO_RECOVERY_ATTEMPTS
+
+        if (canAutoRecover) {
+            consecutiveEglRecoveryAttempts++
+            initializeSceneOnGlThread(surface!!, w, h, generation)
+        } else if (generation == surfaceGeneration.get()) {
+            notifyRenderError(EGL_RECOVERY_EXHAUSTED_ERROR_MESSAGE)
+        }
     }
 
     private fun initEgl(surface: SurfaceTexture): Boolean {
@@ -546,9 +707,25 @@ class Paper3DTextureView(
 
     // region Main Unified 3D Render Pipeline
 
-    private fun renderFrameOnGlThread(nowNanos: Long) {
-        if (!isSurfaceReady || isPaused) return
+    private fun renderFrameOnGlThread(nowNanos: Long, generation: Long) {
+        if (generation != surfaceGeneration.get() || !isSurfaceReady || isPaused) return
 
+        val needsMoreFrames = sceneGlBackend.renderScene(nowNanos)
+
+        if (!sceneGlBackend.swapBuffers()) {
+            val eglError = sceneGlBackend.getEglError()
+            handleSwapBuffersFailureOnGlThread(eglError, generation)
+            return
+        }
+
+        consecutiveEglRecoveryAttempts = 0
+
+        if (needsMoreFrames && generation == surfaceGeneration.get()) {
+            requestRender()
+        }
+    }
+
+    private fun drawSceneFrameOnGlThread(nowNanos: Long): Boolean {
         val dtSec = if (lastFrameNanos == 0L) 0.016f else ((nowNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.032f)
         lastFrameNanos = nowNanos
 
@@ -625,15 +802,7 @@ class Paper3DTextureView(
             }
         }
 
-        val display = eglDisplay
-        val surface = eglSurface
-        if (display == null || surface == null || !EGL14.eglSwapBuffers(display, surface)) {
-            Log.w(TAG, "eglSwapBuffers failed")
-        }
-
-        if (needsMoreFrames) {
-            requestRender()
-        }
+        return needsMoreFrames
     }
 
     private fun drawBackdrop(openP: Float) {
@@ -1959,41 +2128,6 @@ class Paper3DTextureView(
         GLES30.glDisable(GLES30.GL_CULL_FACE)
     }
 
-    private fun drawBookBoxPart(
-        x: Float, y: Float, z: Float,
-        w: Float, h: Float, d: Float,
-        rotYDeg: Float,
-        frontTex: Int,
-        backTex: Int,
-        materialType: Int,
-        alpha: Float,
-        cornerRadius: Float,
-        leftRound: Float,
-        tintR: Float = 1f, tintG: Float = 1f, tintB: Float = 1f
-    ) {
-        Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(modelMatrix, 0, x, y, z)
-        if (abs(rotYDeg) > 0.01f) {
-            Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
-        }
-        Matrix.scaleM(modelMatrix, 0, w, h, d)
-        drawStudioMesh(
-            meshDraw = { boxMesh.draw() },
-            frontTex = frontTex,
-            backTex = backTex,
-            useBackTex = false,
-            frontUvRect = FULL_UV,
-            backUvRect = FULL_UV,
-            materialType = materialType,
-            gutterStrength = 0f,
-            cornerRadius = cornerRadius,
-            leftRound = leftRound,
-            selectedBorder = 0f,
-            alpha = alpha,
-            tintR = tintR, tintG = tintG, tintB = tintB
-        )
-    }
-
     private fun drawStudioMesh(
         meshDraw: () -> Unit,
         frontTex: Int,
@@ -2125,9 +2259,17 @@ class Paper3DTextureView(
 
     companion object {
         private const val TAG = "Paper3DTextureView"
+        internal const val MAX_AUTO_RECOVERY_ATTEMPTS = 2
         internal const val EGL_INIT_ERROR_MESSAGE = "无法初始化 3D 图形环境，请点击重试或重启应用。"
         internal const val SHADER_INIT_ERROR_MESSAGE = "3D 着色器加载失败，书架视图暂时不可用，请点击重试。"
         internal const val SURFACE_UNAVAILABLE_ERROR_MESSAGE = "3D 画布尚未准备就绪，请稍后重试。"
+        internal const val EGL_RECOVERY_EXHAUSTED_ERROR_MESSAGE = "3D 图形上下文已丢失且自动恢复失败，请点击重试。"
+        internal const val EGL_SWAP_ERROR_MESSAGE = "3D 画面渲染异常，请点击重试恢复。"
+
+        internal fun isRecoverableEglError(eglError: Int): Boolean =
+            eglError == EGL14.EGL_CONTEXT_LOST ||
+                eglError == EGL14.EGL_BAD_SURFACE ||
+                eglError == EGL14.EGL_BAD_CONTEXT
         internal const val UNIFIED_CARD_CORNER_RADIUS_Y = 0.046f
         internal const val FAN_HALF_CARD_CORNER_RADIUS_X = UNIFIED_CARD_CORNER_RADIUS_Y * 1.5f
         internal const val BOOK_MESH_ASPECT_RATIO = 0.72f
