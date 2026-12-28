@@ -80,10 +80,19 @@ class CanvasRulerMathTest {
             CanvasRulerMath.RulerEdge.NEGATIVE,
             CanvasRulerMath.findNearestLockEdge(480f, 360f - 30f, state, threshold)
         )
-        // Slightly inside the ruler near the positive edge also locks to positive edge
+        // Ruler body interior (midline, near-edge inside, exact edge) must NOT lock to an edge
+        assertNull(CanvasRulerMath.findNearestLockEdge(500f, 400f, state, threshold))
+        assertNull(CanvasRulerMath.findNearestLockEdge(500f, 432f, state, threshold))
+        assertNull(CanvasRulerMath.findNearestLockEdge(500f, 368f, state, threshold))
+        assertNull(CanvasRulerMath.findNearestLockEdge(500f, 440f, state, threshold))
+        // Immediately outside the long edges locks cleanly without a dead zone
         assertEquals(
             CanvasRulerMath.RulerEdge.POSITIVE,
-            CanvasRulerMath.findNearestLockEdge(500f, 432f, state, threshold)
+            CanvasRulerMath.findNearestLockEdge(500f, 441f, state, threshold)
+        )
+        assertEquals(
+            CanvasRulerMath.RulerEdge.NEGATIVE,
+            CanvasRulerMath.findNearestLockEdge(500f, 359f, state, threshold)
         )
         // Beyond threshold (440 + 50 = 490 -> dist 50 >= 48) -> null
         assertNull(CanvasRulerMath.findNearestLockEdge(500f, 490f, state, threshold))
@@ -126,6 +135,60 @@ class CanvasRulerMathTest {
         val uy = sin(Math.toRadians(45.0)).toFloat()
         val dotWithTangent = (dx - rawX) * ux + (dy - rawY) * uy
         assertTrue("Projection vector must be orthogonal to ruler tangent", abs(dotWithTangent) < 0.01f)
+    }
+
+    @Test
+    fun isPointInsideRulerBody_partitionsInteriorFromExteriorAndInactive() {
+        val state = CanvasRulerState(
+            active = true,
+            centerX = 500f,
+            centerY = 400f,
+            angleDeg = 0f,
+            halfLengthPx = 300f,
+            halfThicknessPx = 52f // 26dp at 2x density
+        )
+
+        // Midline and interior points (including former 2dp midline band) are inside ruler body
+        assertTrue(CanvasRulerMath.isPointInsideRulerBody(500f, 400f, state))
+        assertTrue(CanvasRulerMath.isPointInsideRulerBody(500f, 402f, state))
+        assertTrue(CanvasRulerMath.isPointInsideRulerBody(500f, 452f, state))
+        assertTrue(CanvasRulerMath.isPointInsideRulerBody(800f, 348f, state))
+
+        // Exterior long-edge snap band and beyond short ends are outside ruler body
+        assertFalse(CanvasRulerMath.isPointInsideRulerBody(500f, 453f, state))
+        assertFalse(CanvasRulerMath.isPointInsideRulerBody(500f, 347f, state))
+        assertFalse(CanvasRulerMath.isPointInsideRulerBody(801f, 400f, state))
+        assertFalse(CanvasRulerMath.isPointInsideRulerBody(199f, 400f, state))
+
+        // Inactive ruler always returns false
+        assertFalse(CanvasRulerMath.isPointInsideRulerBody(500f, 400f, state.copy(active = false)))
+    }
+
+    @Test
+    fun projectPointToEdge_clampsLongitudinalProjectionToHalfLengthPx() {
+        // Horizontal ruler spanning x in [150, 850], POSITIVE edge at y = 430
+        val horiz = CanvasRulerState(
+            active = true,
+            centerX = 500f,
+            centerY = 400f,
+            angleDeg = 0f,
+            halfLengthPx = 350f,
+            halfThicknessPx = 30f
+        )
+        val (rightX, rightY) = CanvasRulerMath.projectPointToEdge(1200f, 455f, horiz, CanvasRulerMath.RulerEdge.POSITIVE)
+        assertEquals(850f, rightX, 0.01f)
+        assertEquals(430f, rightY, 0.01f)
+
+        val (leftX, leftY) = CanvasRulerMath.projectPointToEdge(-200f, 345f, horiz, CanvasRulerMath.RulerEdge.NEGATIVE)
+        assertEquals(150f, leftX, 0.01f)
+        assertEquals(370f, leftY, 0.01f)
+
+        // Diagonal 45° ruler: far-off point must stay clamped to [-halfLengthPx, halfLengthPx]
+        val diag = horiz.copy(angleDeg = 45f)
+        val (diagX, diagY) = CanvasRulerMath.projectPointToEdge(1500f, 1500f, diag, CanvasRulerMath.RulerEdge.POSITIVE)
+        val (clampedAlong, clampedAcross) = CanvasRulerMath.toLocalCoords(diagX, diagY, diag)
+        assertEquals(350f, clampedAlong, 0.05f)
+        assertEquals(30f, clampedAcross, 0.05f)
     }
 
     @Test
