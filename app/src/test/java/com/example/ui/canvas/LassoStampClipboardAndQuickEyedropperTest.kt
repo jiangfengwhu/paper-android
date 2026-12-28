@@ -727,26 +727,36 @@ class LassoStampClipboardAndQuickEyedropperTest {
     }
 
     // =========================================================================
-    // 5. Deferred Wet-Ink Quick Eyedropper & Safe-Area Split-Ring Loupe
+    // 5. Instant 0dp Wet-Ink with Atomic Rollback Quick Eyedropper & Safe-Area Split-Ring Loupe
     // =========================================================================
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun quickLongPressEyedropper_deferredWetInk_emitsZeroWetInkPixelsAndNeverNotifiesDrawingActiveDuringHold() {
+    fun quickLongPressEyedropper_instantWetInk_rendersAtZeroDpAndAtomicallyRollsBackOnHold() {
+        val underlyingBlue = 0xFF1D4ED8L
+        val brushRed = 0xFFC85D3EL
+        val blueStroke = makeStroke(
+            id = "blue_under",
+            points = listOf(StrokePoint(0.32f, 0.375f), StrokePoint(0.45f, 0.375f)),
+            colorArgb = underlyingBlue,
+            tool = BrushTool.MARKER
+        ).copy(baseSize = 80f)
+
         val view = createDrawingView(
             width = 800,
             height = 800,
+            strokes = listOf(blueStroke),
             tool = BrushTool.FOUNTAIN_PEN,
             pageBackgroundArgb = 0xFFFFFFFFL
         )
         view.updateState(
-            strokes = emptyList(),
+            strokes = listOf(blueStroke),
             template = PaperTemplate.PURE_WHITE,
             grainEnabled = false,
             spreadGutter = false,
             pageBackgroundArgb = 0xFFFFFFFFL,
             tool = BrushTool.FOUNTAIN_PEN,
-            colorArgb = 0xFFC85D3EL,
+            colorArgb = brushRed,
             eraserSoftness = EraserSoftness.SOFT,
             palmRejection = false,
             rewindEnabled = true,
@@ -760,53 +770,163 @@ class LassoStampClipboardAndQuickEyedropperTest {
 
         val drawingActiveEvents = mutableListOf<Boolean>()
         val committedStrokes = mutableListOf<CanvasStroke>()
+        val pickedColors = mutableListOf<Long>()
         view.onDrawingActiveChanged = { drawingActiveEvents.add(it) }
         view.onStrokeCompleted = { committedStrokes.add(it) }
+        view.onEyedropperColorPicked = { pickedColors.add(it) }
 
         val frameBitmap = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
         val frameCanvas = Canvas(frameBitmap)
 
-        // Finger down at (300, 300): enters deferred standby with zero wet ink and zero drawer-collapse signal
+        // Baseline underlying color at (300, 300) before touch (blue dry-ink stroke on white paper)
+        view.draw(frameCanvas)
+        val baselinePixelAt300 = frameBitmap.getPixel(300, 300)
+        assertTrue(
+            "Baseline pixel should reflect underlying blue dry ink",
+            Color.blue(baselinePixelAt300) > Color.red(baselinePixelAt300) + 40
+        )
+
+        // Finger down at (300, 300): 0dp instant wet ink rendered immediately, while HUD stays silent
         val down = singleTouchEvent(1000L, 1000L, MotionEvent.ACTION_DOWN, 300f, 300f)
         view.onTouchEvent(down)
         assertTrue(view.isQuickEyedropperPendingForTest())
-        assertTrue(view.isDeferredWetInkPendingForTest())
-        assertFalse("No wet ink content should be rendered during standby", view.hasWetInkContentForTest())
+        assertTrue("Wet ink must initialize immediately at 0dp", view.hasWetInkContentForTest())
+        assertTrue(view.getLiveStrokeSessionForTest().isActive)
         assertTrue("onDrawingActiveChanged(true) must not fire during quick-eyedropper hold", drawingActiveEvents.isEmpty())
 
         view.draw(frameCanvas)
-        assertEquals(
-            "Canvas pixel at touch point must remain untouched white during standby",
-            Color.WHITE,
-            frameBitmap.getPixel(300, 300)
+        val downPixelAt300 = frameBitmap.getPixel(300, 300)
+        assertTrue(
+            "Canvas pixel at touch point must show instant red wet ink at 0dp",
+            downPixelAt300 != baselinePixelAt300 && Color.red(downPixelAt300) > Color.red(baselinePixelAt300)
         )
 
-        // Micro tremor within slop stays deferred with zero ink & zero drawing-active callback
-        val microMove = singleTouchEvent(1000L, 1200L, MotionEvent.ACTION_MOVE, 302f, 301f)
+        // Micro move within 8dp slop continues updating wet ink while staying in standby without HUD flicker
+        val microMove = singleTouchEvent(1000L, 1200L, MotionEvent.ACTION_MOVE, 304f, 302f)
         view.onTouchEvent(microMove)
         assertTrue(view.isQuickEyedropperPendingForTest())
-        assertTrue(view.isDeferredWetInkPendingForTest())
-        assertFalse(view.hasWetInkContentForTest())
+        assertTrue(view.hasWetInkContentForTest())
         assertTrue(drawingActiveEvents.isEmpty())
 
         view.draw(frameCanvas)
-        assertEquals(Color.WHITE, frameBitmap.getPixel(300, 300))
+        val microMovePixel = frameBitmap.getPixel(304, 302)
+        assertTrue(
+            "Micro-movement within 8dp must continue rendering wet ink",
+            Color.red(microMovePixel) > Color.red(baselinePixelAt300)
+        )
 
-        // 480ms hold fires -> enters quick eyedropper directly without ever notifying drawingActive
+        // 480ms hold fires -> atomically clears wet ink & session, samples true underlying blue color, never notifies drawingActive
         view.triggerQuickEyedropperHoldForTest()
         assertTrue(view.isQuickEyedropperActiveForTest())
-        assertFalse(view.isDeferredWetInkPendingForTest())
-        assertFalse(view.hasWetInkContentForTest())
+        assertFalse(view.isQuickEyedropperPendingForTest())
+        assertFalse(view.isDrawingStrokeForTest())
+        assertFalse("Wet ink must be atomically cleared when quick eyedropper activates", view.hasWetInkContentForTest())
+        assertFalse("LiveStrokeSession must be reset when quick eyedropper activates", view.getLiveStrokeSessionForTest().isActive)
         assertTrue("Drawer must never be collapsed when long-press triggers quick eyedropper", drawingActiveEvents.isEmpty())
 
-        val up = singleTouchEvent(1000L, 1550L, MotionEvent.ACTION_UP, 302f, 301f)
+        val wetBmp = view.getWetInkBitmapForTest()!!
+        assertEquals(
+            "Wet ink bitmap must be completely transparent at touch point after atomic rollback",
+            0,
+            Color.alpha(wetBmp.getPixel(300 * wetBmp.width / 800, 300 * wetBmp.height / 800))
+        )
+
+        val sampledColor = view.getEyedropperSampledColorForTest()
+        assertTrue(
+            "Eyedropper must sample underlying blue color rather than rolled-back red preview (got #${Integer.toHexString(sampledColor)})",
+            Color.blue(sampledColor) > Color.red(sampledColor) + 40
+        )
+
+        val up = singleTouchEvent(1000L, 1550L, MotionEvent.ACTION_UP, 304f, 302f)
         view.onTouchEvent(up)
         assertTrue(drawingActiveEvents.isEmpty())
-        assertTrue(committedStrokes.isEmpty())
+        assertTrue("No temporary stroke may be committed to undo history", committedStrokes.isEmpty())
+        assertEquals(1, pickedColors.size)
+        val pickedInt = pickedColors[0].toInt()
+        assertTrue(
+            "Picked color on release must match underlying blue dry ink",
+            Color.blue(pickedInt) > Color.red(pickedInt) + 40
+        )
+
+        // Verify canvas after release has zero leftover temporary wet ink
+        view.draw(frameCanvas)
+        assertEquals(baselinePixelAt300, frameBitmap.getPixel(300, 300))
 
         down.recycle()
         microMove.recycle()
         up.recycle()
+        frameBitmap.recycle()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun coreBrushes_emitInstantZeroDpWetInkPixelsDuringQuickEyedropperStandby() {
+        val coreBrushes = listOf(
+            BrushTool.FOUNTAIN_PEN,
+            BrushTool.PENCIL,
+            BrushTool.MARKER,
+            BrushTool.WATERCOLOR
+        )
+        val frameBitmap = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        val frameCanvas = Canvas(frameBitmap)
+
+        for (tool in coreBrushes) {
+            val view = createDrawingView(
+                width = 600,
+                height = 600,
+                tool = tool,
+                pageBackgroundArgb = 0xFFFFFFFFL
+            )
+            view.updateState(
+                strokes = emptyList(),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = 0xFFFFFFFFL,
+                tool = tool,
+                colorArgb = 0xFF1F2937L,
+                eraserSoftness = EraserSoftness.SOFT,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = true,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                loupeActive = false
+            )
+            val drawingActiveEvents = mutableListOf<Boolean>()
+            view.onDrawingActiveChanged = { drawingActiveEvents.add(it) }
+
+            val down = singleTouchEvent(5000L, 5000L, MotionEvent.ACTION_DOWN, 300f, 300f)
+            view.onTouchEvent(down)
+            assertTrue("Expected quick eyedropper armed for $tool", view.isQuickEyedropperPendingForTest())
+            assertTrue("Expected instant wet ink content at 0dp for $tool", view.hasWetInkContentForTest())
+            assertTrue("Expected no HUD hide during standby for $tool", drawingActiveEvents.isEmpty())
+
+            view.draw(frameCanvas)
+            var foundNonWhite = false
+            for (dy in -6..6) {
+                for (dx in -6..6) {
+                    if (frameBitmap.getPixel(300 + dx, 300 + dy) != Color.WHITE) {
+                        foundNonWhite = true
+                        break
+                    }
+                }
+                if (foundNonWhite) break
+            }
+            assertTrue("Expected visible 0dp wet ink pixels for $tool", foundNonWhite)
+
+            // 480ms hold must cleanly roll back to pure white
+            view.triggerQuickEyedropperHoldForTest()
+            assertFalse("Expected wet ink cleared on hold for $tool", view.hasWetInkContentForTest())
+            assertEquals("Expected pure white sampled color after rollback for $tool", Color.WHITE, view.getEyedropperSampledColorForTest())
+
+            val up = singleTouchEvent(5000L, 5600L, MotionEvent.ACTION_UP, 300f, 300f)
+            view.onTouchEvent(up)
+            down.recycle()
+            up.recycle()
+        }
         frameBitmap.recycle()
     }
 
@@ -821,7 +941,7 @@ class LassoStampClipboardAndQuickEyedropperTest {
         val down = singleTouchEvent(2000L, 2000L, MotionEvent.ACTION_DOWN, 400f, 400f)
         view.onTouchEvent(down)
         assertTrue(view.isQuickEyedropperPendingForTest())
-        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertTrue("Wet ink should already be active on touch down", view.hasWetInkContentForTest())
         assertTrue(drawingActiveEvents.isEmpty())
 
         // Lift within 480ms -> must commit single-point dot stroke cleanly
@@ -830,7 +950,7 @@ class LassoStampClipboardAndQuickEyedropperTest {
 
         assertFalse(view.isQuickEyedropperPendingForTest())
         assertFalse(view.isQuickEyedropperActiveForTest())
-        assertFalse(view.isDeferredWetInkPendingForTest())
+        assertFalse(view.hasWetInkContentForTest())
         assertEquals("Quick tap must commit a single-dot stroke", 1, committedStrokes.size)
         assertEquals(1, committedStrokes[0].points.size)
         assertEquals(0.4f, committedStrokes[0].points[0].x, 0.001f)
@@ -852,19 +972,20 @@ class LassoStampClipboardAndQuickEyedropperTest {
         val slop = view.getQuickEyedropperMoveSlopPxForTest()
         val down = singleTouchEvent(3000L, 3000L, MotionEvent.ACTION_DOWN, 200f, 200f)
         view.onTouchEvent(down)
-        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertTrue(view.isQuickEyedropperPendingForTest())
+        assertTrue("Wet ink must activate immediately at 0dp", view.hasWetInkContentForTest())
         assertTrue(drawingActiveEvents.isEmpty())
 
         val microMove = singleTouchEvent(3000L, 3016L, MotionEvent.ACTION_MOVE, 202f, 200f)
         view.onTouchEvent(microMove)
-        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertTrue(view.isQuickEyedropperPendingForTest())
+        assertTrue(view.hasWetInkContentForTest())
         assertTrue(drawingActiveEvents.isEmpty())
 
         val fastMove1 = singleTouchEvent(3000L, 3032L, MotionEvent.ACTION_MOVE, 200f + slop + 30f, 200f)
         view.onTouchEvent(fastMove1)
         assertFalse(view.isQuickEyedropperPendingForTest())
-        assertFalse(view.isDeferredWetInkPendingForTest())
-        assertTrue("Wet ink must activate immediately once move exceeds slop", view.hasWetInkContentForTest())
+        assertTrue(view.hasWetInkContentForTest())
         assertEquals(listOf(true), drawingActiveEvents)
 
         val fastMove2 = singleTouchEvent(3000L, 3048L, MotionEvent.ACTION_MOVE, 200f + slop + 80f, 220f)
