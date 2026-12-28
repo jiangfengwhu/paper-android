@@ -390,29 +390,57 @@ object LassoStrokeGeometry {
         )
     }
 
-    private fun resampleStrokePoints(
+    internal fun resampleStrokePoints(
         rawPoints: List<StrokePoint>,
         wF: Float,
         hF: Float
     ): List<StrokePoint> {
         if (rawPoints.size <= 1) return rawPoints
-        val out = ArrayList<StrokePoint>(rawPoints.size * 2)
-        out.add(rawPoints[0])
-        for (i in 0 until rawPoints.size - 1) {
-            if (out.size >= MAX_RESAMPLED_POINTS) break
+        val segCount = rawPoints.size - 1
+        val segLengths = FloatArray(segCount)
+        var totalLengthPx = 0f
+        var estimatedPoints = 1
+        for (i in 0 until segCount) {
             val a = rawPoints[i]
             val b = rawPoints[i + 1]
             val distPx = hypot(
                 (StrokeRenderer.sanitizeCoord(b.x) - StrokeRenderer.sanitizeCoord(a.x)) * wF,
                 (StrokeRenderer.sanitizeCoord(b.y) - StrokeRenderer.sanitizeCoord(a.y)) * hF
             )
-            val steps = if (distPx > RESAMPLE_STEP_PX) {
+            segLengths[i] = distPx
+            totalLengthPx += distPx
+            estimatedPoints += if (distPx > RESAMPLE_STEP_PX) {
                 ceil((distPx / RESAMPLE_STEP_PX).toDouble()).toInt().coerceIn(1, MAX_STEPS_PER_SEGMENT)
             } else {
                 1
             }
-            val remainingBudget = MAX_RESAMPLED_POINTS - out.size
-            val actualSteps = min(steps, remainingBudget).coerceAtLeast(1)
+        }
+
+        val adaptiveNeeded = estimatedPoints > MAX_RESAMPLED_POINTS
+        val effectiveStepPx = if (!adaptiveNeeded) {
+            RESAMPLE_STEP_PX
+        } else if (rawPoints.size < MAX_RESAMPLED_POINTS) {
+            val interpolationBudget = (MAX_RESAMPLED_POINTS - rawPoints.size).coerceAtLeast(1)
+            max(RESAMPLE_STEP_PX, totalLengthPx / interpolationBudget.toFloat())
+        } else {
+            Float.POSITIVE_INFINITY
+        }
+
+        val initialCapacity = min(estimatedPoints, MAX_RESAMPLED_POINTS).coerceAtLeast(rawPoints.size)
+        val out = ArrayList<StrokePoint>(initialCapacity)
+        out.add(rawPoints[0])
+        for (i in 0 until segCount) {
+            val a = rawPoints[i]
+            val b = rawPoints[i + 1]
+            val distPx = segLengths[i]
+            val steps = if (distPx > effectiveStepPx) {
+                ceil((distPx / effectiveStepPx).toDouble()).toInt().coerceIn(1, MAX_STEPS_PER_SEGMENT)
+            } else {
+                1
+            }
+            val remainingSegmentsAfter = (segCount - 1) - i
+            val availableSteps = (MAX_RESAMPLED_POINTS - out.size - remainingSegmentsAfter).coerceAtLeast(1)
+            val actualSteps = min(steps, availableSteps).coerceAtLeast(1)
             for (s in 1..actualSteps) {
                 val t = s.toFloat() / actualSteps
                 if (s == actualSteps) {
