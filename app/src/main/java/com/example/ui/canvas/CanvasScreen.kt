@@ -176,6 +176,7 @@ import com.example.data.local.GestureHintsSeen
 import com.example.data.local.PageEntity
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.StudioSettings
+import com.example.data.model.BrushTool
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NoteBlockStyle
@@ -824,6 +825,17 @@ fun CanvasScreen(
 
         // Resolve base paper color once so floating notes, top bar chrome, and inline editor share adaptive contrast
         val basePaperInt = PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
+        val allowFloatingNoteInteraction = shouldAllowFloatingNoteInteraction(
+            isEyedropperActive = isEyedropperActive,
+            isQuickEyedropperActive = isQuickEyedropperActive,
+            isLoupeActive = isLoupeActive,
+            activeTool = toolState.activeTool,
+            hasLassoSelection = toolState.selectedLassoStrokeIds.isNotEmpty(),
+            isPhotoEditMode = isPhotoEditMode,
+            isRewindActive = isRewindActive,
+            isViewportTransforming = viewportState.isTransforming,
+            isDrawingActive = toolState.isDrawingActive
+        )
 
         // Floating Editorial Note Text Layer (rendered below active Photo Edit Overlay so handles/capsules are never occluded)
         if (content.notes.isNotEmpty()) {
@@ -877,6 +889,7 @@ fun CanvasScreen(
                             viewportState = viewportState,
                             paperBaseColorInt = basePaperInt,
                             topSafeOffsetPx = noteTopSafeOffsetsPx[note.id] ?: 0f,
+                            interactive = allowFloatingNoteInteraction,
                             onEdit = {
                                 exitPhotoEditMode()
                                 showNewNoteDialog = false
@@ -2898,6 +2911,28 @@ internal fun resolveInlineNoteFocusSurfaceColor(
     }
 }
 
+internal fun shouldAllowFloatingNoteInteraction(
+    isEyedropperActive: Boolean,
+    isQuickEyedropperActive: Boolean,
+    isLoupeActive: Boolean,
+    activeTool: BrushTool,
+    hasLassoSelection: Boolean,
+    isPhotoEditMode: Boolean,
+    isRewindActive: Boolean,
+    isViewportTransforming: Boolean,
+    isDrawingActive: Boolean
+): Boolean = !(
+    isEyedropperActive ||
+        isQuickEyedropperActive ||
+        isLoupeActive ||
+        activeTool == BrushTool.CUT_LASSO ||
+        hasLassoSelection ||
+        isPhotoEditMode ||
+        isRewindActive ||
+        isViewportTransforming ||
+        isDrawingActive
+    )
+
 @Composable
 internal fun FloatingTextNoteItem(
     note: CanvasTextNote,
@@ -2906,6 +2941,7 @@ internal fun FloatingTextNoteItem(
     viewportState: CanvasViewportState,
     paperBaseColorInt: Int = 0xFFFAF8F5.toInt(),
     topSafeOffsetPx: Float = 0f,
+    interactive: Boolean = true,
     onEdit: () -> Unit,
     onMove: (Float, Float) -> Unit,
     onToggleChecklistItem: (Int) -> Unit,
@@ -2922,6 +2958,12 @@ internal fun FloatingTextNoteItem(
     }
     var dragPreviewDx by remember(note.id) { mutableFloatStateOf(0f) }
     var dragPreviewDy by remember(note.id) { mutableFloatStateOf(0f) }
+    LaunchedEffect(interactive) {
+        if (!interactive) {
+            dragPreviewDx = 0f
+            dragPreviewDy = 0f
+        }
+    }
 
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -2973,85 +3015,91 @@ internal fun FloatingTextNoteItem(
         )
     )
 
+    val pointerModifier = if (interactive) {
+        Modifier.pointerInput(note.id) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val downPos = down.position
+                val downTime = down.uptimeMillis
+                var lastPos = downPos
+                var lastTime = downTime
+                var isDragging = false
+                var wasConsumedByChild = false
+                val touchSlop = viewConfiguration.touchSlop
+
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.isConsumed) {
+                        wasConsumedByChild = true
+                        break
+                    }
+                    if (!change.pressed) {
+                        lastPos = change.position
+                        lastTime = change.uptimeMillis
+                        break
+                    }
+                    lastPos = change.position
+                    lastTime = change.uptimeMillis
+                    val dx = lastPos.x - downPos.x
+                    val dy = lastPos.y - downPos.y
+                    if (!isDragging && hypot(dx, dy) > touchSlop) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        change.consume()
+                        dragPreviewDx = dx
+                        dragPreviewDy = dy
+                    }
+                }
+
+                val totalDx = lastPos.x - downPos.x
+                val totalDy = lastPos.y - downPos.y
+                val elapsed = (lastTime - downTime).coerceAtLeast(0L)
+                dragPreviewDx = 0f
+                dragPreviewDy = 0f
+
+                if (wasConsumedByChild) return@awaitEachGesture
+
+                if (!isDragging) {
+                    currentOnEdit()
+                } else {
+                    val isHorizontalSwipe = abs(totalDx) >= swipeThresholdPx &&
+                        abs(totalDx) > abs(totalDy) * 1.5f &&
+                        elapsed <= 500L
+                    if (isHorizontalSwipe) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnCycleBlockStyle(totalDx > 0f)
+                    } else {
+                        val (nextNx, nextNy) = computeDraggedNoteNormalizedPosition(
+                            startNx = nx,
+                            startNy = ny,
+                            dragDxPx = totalDx,
+                            dragDyPx = totalDy,
+                            containerWidthPx = currentContainerWidthPx,
+                            containerHeightPx = currentContainerHeightPx,
+                            viewScale = currentViewScale
+                        )
+                        nx = nextNx
+                        ny = nextNy
+                        currentOnMove(nx, ny)
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
     Box(
         modifier = Modifier
             .offset { IntOffset(xPx, yPx) }
             .wrapContentSize(align = Alignment.TopStart, unbounded = true)
             .widthIn(max = maxBoxWidthDp)
-            .pointerInput(note.id) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val downPos = down.position
-                    val downTime = down.uptimeMillis
-                    var lastPos = downPos
-                    var lastTime = downTime
-                    var isDragging = false
-                    var wasConsumedByChild = false
-                    val touchSlop = viewConfiguration.touchSlop
-
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (change.isConsumed) {
-                            wasConsumedByChild = true
-                            break
-                        }
-                        if (!change.pressed) {
-                            lastPos = change.position
-                            lastTime = change.uptimeMillis
-                            break
-                        }
-                        lastPos = change.position
-                        lastTime = change.uptimeMillis
-                        val dx = lastPos.x - downPos.x
-                        val dy = lastPos.y - downPos.y
-                        if (!isDragging && hypot(dx, dy) > touchSlop) {
-                            isDragging = true
-                        }
-                        if (isDragging) {
-                            change.consume()
-                            dragPreviewDx = dx
-                            dragPreviewDy = dy
-                        }
-                    }
-
-                    val totalDx = lastPos.x - downPos.x
-                    val totalDy = lastPos.y - downPos.y
-                    val elapsed = (lastTime - downTime).coerceAtLeast(0L)
-                    dragPreviewDx = 0f
-                    dragPreviewDy = 0f
-
-                    if (wasConsumedByChild) return@awaitEachGesture
-
-                    if (!isDragging) {
-                        currentOnEdit()
-                    } else {
-                        val isHorizontalSwipe = abs(totalDx) >= swipeThresholdPx &&
-                            abs(totalDx) > abs(totalDy) * 1.5f &&
-                            elapsed <= 500L
-                        if (isHorizontalSwipe) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            currentOnCycleBlockStyle(totalDx > 0f)
-                        } else {
-                            val (nextNx, nextNy) = computeDraggedNoteNormalizedPosition(
-                                startNx = nx,
-                                startNy = ny,
-                                dragDxPx = totalDx,
-                                dragDyPx = totalDy,
-                                containerWidthPx = currentContainerWidthPx,
-                                containerHeightPx = currentContainerHeightPx,
-                                viewScale = currentViewScale
-                            )
-                            nx = nextNx
-                            ny = nextNy
-                            currentOnMove(nx, ny)
-                        }
-                    }
-                }
-            }
+            .then(pointerModifier)
             .graphicsLayer {
-                translationX = dragPreviewDx
-                translationY = dragPreviewDy
+                translationX = if (interactive) dragPreviewDx else 0f
+                translationY = if (interactive) dragPreviewDy else 0f
             }
             .background(bgTint, RoundedCornerShape(boxCornerRadius))
             .padding(horizontal = boxPadX, vertical = boxPadY)
@@ -3071,40 +3119,66 @@ internal fun FloatingTextNoteItem(
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
                     ) {
-                        val checklistDescription = if (item.checked) {
-                            if (item.text.isNotBlank()) "已完成：${item.text}" else "已完成"
-                        } else {
-                            if (item.text.isNotBlank()) "未完成：${item.text}" else "未完成"
-                        }
-                        Box(
-                            modifier = Modifier
-                                .padding(top = circleTopOffset)
-                                .layout { measurable, _ ->
-                                    val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
-                                    val hitPx = maxOf(visualPx, 48.dp.roundToPx())
-                                    val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
-                                    layout(visualPx, visualPx) {
-                                        placeable.place(
-                                            x = (visualPx - hitPx) / 2,
-                                            y = (visualPx - hitPx) / 2
+                        if (interactive) {
+                            val checklistDescription = if (item.checked) {
+                                if (item.text.isNotBlank()) "已完成：${item.text}" else "已完成"
+                            } else {
+                                if (item.text.isNotBlank()) "未完成：${item.text}" else "未完成"
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = circleTopOffset)
+                                    .layout { measurable, _ ->
+                                        val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
+                                        val hitPx = maxOf(visualPx, 48.dp.roundToPx())
+                                        val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
+                                        layout(visualPx, visualPx) {
+                                            placeable.place(
+                                                x = (visualPx - hitPx) / 2,
+                                                y = (visualPx - hitPx) / 2
+                                            )
+                                        }
+                                    }
+                                    .clip(CircleShape)
+                                    .toggleable(
+                                        value = item.checked,
+                                        role = Role.Checkbox,
+                                        onValueChange = { onToggleChecklistItem(item.lineIndex) }
+                                    )
+                                    .semantics {
+                                        toggleableState = ToggleableState(item.checked)
+                                        contentDescription = checklistDescription
+                                    }
+                                    .testTag("checklist_toggle_${note.id}_${item.lineIndex}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(circleSize)
+                                        .clip(CircleShape)
+                                        .background(if (item.checked) TerracottaPrimary else Color.Transparent)
+                                        .border(
+                                            width = if (item.checked) 0.dp else circleStrokeWidth,
+                                            color = if (item.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
+                                            shape = CircleShape
+                                        )
+                                        .testTag("checklist_visual_circle_${note.id}_${item.lineIndex}"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (item.checked) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(circleSize * 0.66f)
                                         )
                                     }
                                 }
-                                .clip(CircleShape)
-                                .toggleable(
-                                    value = item.checked,
-                                    role = Role.Checkbox,
-                                    onValueChange = { onToggleChecklistItem(item.lineIndex) }
-                                )
-                                .semantics {
-                                    toggleableState = ToggleableState(item.checked)
-                                    contentDescription = checklistDescription
-                                }
-                                .testTag("checklist_toggle_${note.id}_${item.lineIndex}"),
-                            contentAlignment = Alignment.Center
-                        ) {
+                            }
+                        } else {
                             Box(
                                 modifier = Modifier
+                                    .padding(top = circleTopOffset)
                                     .size(circleSize)
                                     .clip(CircleShape)
                                     .background(if (item.checked) TerracottaPrimary else Color.Transparent)
