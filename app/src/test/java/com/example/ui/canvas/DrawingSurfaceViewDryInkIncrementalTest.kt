@@ -137,7 +137,8 @@ class DrawingSurfaceViewDryInkIncrementalTest {
         strokes: List<CanvasStroke>,
         width: Int,
         height: Int,
-        hiddenIds: Set<String> = emptySet()
+        hiddenIds: Set<String> = emptySet(),
+        grainEnabled: Boolean = false
     ): Bitmap {
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -146,7 +147,14 @@ class DrawingSurfaceViewDryInkIncrementalTest {
         val hF = height.toFloat()
         for (stroke in strokes) {
             if (stroke.id in hiddenIds) continue
-            StrokeRenderer.renderStroke(canvas, stroke, wF, hF, bmp)
+            StrokeRenderer.renderStroke(
+                canvas = canvas,
+                stroke = stroke,
+                width = wF,
+                height = hF,
+                sourceInkBitmap = bmp,
+                paperGrainEnabled = grainEnabled
+            )
         }
         return bmp
     }

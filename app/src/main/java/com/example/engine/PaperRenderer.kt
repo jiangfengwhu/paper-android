@@ -1,14 +1,10 @@
 package com.example.engine
 
-import android.graphics.Bitmap
-import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Shader
 import com.example.data.model.PaperTemplate
-import kotlin.random.Random
 
 /**
  * Renders the 8 physical paper templates, custom rainbow/arbitrary ARGB page background tints,
@@ -48,53 +44,19 @@ object PaperRenderer {
     private const val PLANNER_ACCENT_LIGHT_COLOR = 0x66C85D3E
     private const val PLANNER_ACCENT_DARK_COLOR = 0x80FFEBC8.toInt()
 
-    @Volatile
-    private var cachedPaperGrainShader: BitmapShader? = null
-
     /**
-     * Thread-safe background pre-warming hook for the procedural cotton paper grain shader.
-     * Reuses the existing synchronized builder while preserving lazy initialization as a fallback.
+     * Thread-safe background pre-warming hook for the procedural cotton paper grain texture.
+     * Reuses the shared [ColdPressPaperGrain] synchronized builder while preserving lazy initialization.
      */
     fun warmUp() {
-        getPaperGrainShader()
+        ColdPressPaperGrain.warmUpPaperSurface()
     }
 
-    internal fun isPaperGrainWarmedUpForTest(): Boolean = cachedPaperGrainShader != null
+    internal fun isPaperGrainWarmedUpForTest(): Boolean =
+        ColdPressPaperGrain.isPaperSurfaceWarmedUpForTest()
 
     internal fun resetPaperGrainCacheForTest() {
-        synchronized(this) {
-            cachedPaperGrainShader = null
-        }
-    }
-
-    private fun getPaperGrainShader(): BitmapShader {
-        return cachedPaperGrainShader ?: synchronized(this) {
-            cachedPaperGrainShader ?: run {
-                val size = 192
-                val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                val rng = Random(5319)
-                val pixels = IntArray(size * size)
-                for (y in 0 until size) {
-                    for (x in 0 until size) {
-                        val n1 = rng.nextInt(-18, 19)
-                        val weave = if ((x + y) % 4 == 0) 5 else if ((x - y) % 5 == 0) -4 else 0
-                        val lum = (128 + n1 + weave).coerceIn(90, 170)
-                        val alpha = if (lum > 128) (lum - 128) / 2 else (128 - lum) / 2
-                        val tone = if (lum > 128) 255 else 92
-                        pixels[y * size + x] = Color.argb(
-                            alpha.coerceIn(0, 22),
-                            tone,
-                            (tone * 0.96f).toInt(),
-                            (tone * 0.9f).toInt()
-                        )
-                    }
-                }
-                bmp.setPixels(pixels, 0, size, 0, 0, size, size)
-                BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT).also {
-                    cachedPaperGrainShader = it
-                }
-            }
-        }
+        ColdPressPaperGrain.resetPaperSurfaceCacheForTest()
     }
 
     fun getPaperBaseColor(template: PaperTemplate, customTintArgb: Long? = null): Int {
@@ -193,9 +155,10 @@ object PaperRenderer {
         }
 
         if (grainEnabled) {
+            val canvasScale = ColdPressPaperGrain.computeCanvasScale(width)
             val grainPaint = Paint().apply {
-                shader = getPaperGrainShader()
-                isFilterBitmap = false
+                shader = ColdPressPaperGrain.createPaperSurfaceShader(canvasScale)
+                isFilterBitmap = true
             }
             canvas.drawRect(0f, 0f, width, height, grainPaint)
         }

@@ -122,6 +122,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var hasRenderedDryInk: Boolean = false
     private var renderedStrokes: List<CanvasStroke> = emptyList()
     private var renderedHiddenLassoIds: Set<String> = emptySet()
+    private var renderedPaperGrainEnabled: Boolean = true
+    private var renderedPaperDarkMode: Boolean = false
     private val dryInkCheckpoints = ArrayDeque<DryInkCheckpoint>()
     private var dryInkCheckpointTotalBytes: Long = 0L
     private val checkpointRestorePaint = Paint().apply {
@@ -201,7 +203,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val canvasWidth: Float,
         val canvasHeight: Float,
         val strokesVersion: Int,
-        val hiddenLassoIds: Set<String>
+        val hiddenLassoIds: Set<String>,
+        val paperGrainEnabled: Boolean,
+        val paperDarkMode: Boolean
     )
 
     private var loupeState = CanvasZoomMath.LoupeState()
@@ -599,12 +603,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (photosChanged) {
             syncPhotoBitmapCache()
         }
+        val prevPaperBaseColor = PaperRenderer.getPaperBaseColor(this.paperTemplate, this.pageBackgroundArgb)
+        val nextPaperBaseColor = PaperRenderer.getPaperBaseColor(template, pageBackgroundArgb)
+        val grainChanged = this.paperGrainEnabled != grainEnabled
+        val paperDarkModeChanged = PaperRenderer.isDarkColor(prevPaperBaseColor) != PaperRenderer.isDarkColor(nextPaperBaseColor)
         val paperChanged = this.paperTemplate != template ||
-            this.paperGrainEnabled != grainEnabled ||
+            grainChanged ||
             this.isSpreadGutter != spreadGutter ||
             this.pageBackgroundArgb != pageBackgroundArgb
         if (paperChanged) {
             paperDirty = true
+        }
+        if (grainChanged || paperDarkModeChanged) {
+            dryInkDirty = true
+            clearDryInkCheckpoints()
+            clearLoupeHdDryInkCache()
         }
         this.paperTemplate = template
         this.paperGrainEnabled = grainEnabled
@@ -1033,6 +1046,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val c = wetInkCanvas ?: return
         if (bmp.isRecycled) return
         clearWetInkLayer()
+        val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         liveStrokeSession.begin(
             tool = activeDrawingTool,
             colorArgb = activeColorArgb,
@@ -1042,7 +1056,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             width = bmp.width.toFloat(),
             height = bmp.height.toFloat(),
             isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
-            patternId = if (activeDrawingTool == BrushTool.ROLLER) activeRollerPatternId else null
+            patternId = if (activeDrawingTool == BrushTool.ROLLER) activeRollerPatternId else null,
+            paperGrainEnabled = paperGrainEnabled,
+            paperBaseColorArgb = currentPaperBaseColor
         )
         liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
         wetInkHasContent = true
@@ -1077,6 +1093,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             liveStrokeSession.reset()
             return
         }
+        val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         liveStrokeSession.rebuildFull(
             wetCanvas = c,
             tool = activeDrawingTool,
@@ -1089,7 +1106,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             points = points,
             sourceInkBitmap = dryInkBitmap,
             isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
-            patternId = if (activeDrawingTool == BrushTool.ROLLER) activeRollerPatternId else null
+            patternId = if (activeDrawingTool == BrushTool.ROLLER) activeRollerPatternId else null,
+            paperGrainEnabled = paperGrainEnabled,
+            paperBaseColorArgb = currentPaperBaseColor
         )
         wetInkHasContent = true
     }
@@ -1188,9 +1207,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             emptySet()
         }
+        val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+        val currentPaperDarkMode = PaperRenderer.isDarkColor(currentPaperBaseColor)
+        val renderStyleChanged = !hasRenderedDryInk ||
+            renderedPaperGrainEnabled != paperGrainEnabled ||
+            renderedPaperDarkMode != currentPaperDarkMode
         val canCaptureCheckpoints = desiredHiddenLassoIds.isEmpty()
 
-        if (hasRenderedDryInk &&
+        if (!renderStyleChanged &&
             renderedStrokes === strokes &&
             renderedHiddenLassoIds == desiredHiddenLassoIds
         ) {
@@ -1200,14 +1224,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val wF = bmp.width.toFloat()
         val hF = bmp.height.toFloat()
-        val commonPrefix = if (hasRenderedDryInk) {
+        val commonPrefix = if (!renderStyleChanged) {
             findCommonPrefixLength(renderedStrokes, renderedHiddenLassoIds, strokes, desiredHiddenLassoIds)
         } else {
             0
         }
 
         // No-op if effective rendered prefix already matches target state completely
-        if (hasRenderedDryInk &&
+        if (!renderStyleChanged &&
             commonPrefix == renderedStrokes.size &&
             commonPrefix == strokes.size
         ) {
@@ -1217,7 +1241,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             return
         }
 
-        val isPureAppend = hasRenderedDryInk &&
+        val isPureAppend = !renderStyleChanged &&
             commonPrefix == renderedStrokes.size &&
             strokes.size > renderedStrokes.size &&
             canCaptureCheckpoints &&
@@ -1228,8 +1252,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
             // Incremental append: keep existing dryInkBitmap pixels and render only the new tail strokes
             startIndex = commonPrefix
         } else {
-            invalidateCheckpointsAfter(commonPrefix)
-            val checkpoint = if (hasRenderedDryInk) {
+            if (renderStyleChanged) {
+                clearDryInkCheckpoints()
+            } else {
+                invalidateCheckpointsAfter(commonPrefix)
+            }
+            val checkpoint = if (!renderStyleChanged) {
                 findLatestCheckpointAtOrBefore(commonPrefix, bmp)
             } else {
                 null
@@ -1248,7 +1276,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (desiredHiddenLassoIds.isNotEmpty() && stroke.id in desiredHiddenLassoIds) {
                 continue
             }
-            StrokeRenderer.renderStroke(c, stroke, wF, hF, bmp)
+            StrokeRenderer.renderStroke(
+                canvas = c,
+                stroke = stroke,
+                width = wF,
+                height = hF,
+                sourceInkBitmap = bmp,
+                paperGrainEnabled = paperGrainEnabled,
+                paperBaseColorArgb = currentPaperBaseColor
+            )
             totalDryInkStrokesRenderedForTest++
             if (canCaptureCheckpoints) {
                 captureCheckpointIfNeeded(i + 1, bmp)
@@ -1257,6 +1293,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         renderedStrokes = strokes
         renderedHiddenLassoIds = if (desiredHiddenLassoIds.isEmpty()) emptySet() else desiredHiddenLassoIds.toSet()
+        renderedPaperGrainEnabled = paperGrainEnabled
+        renderedPaperDarkMode = currentPaperDarkMode
         hasRenderedDryInk = true
         dryInkDirty = false
     }
@@ -1602,6 +1640,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 val smudgeSourceCvs = if (smudgeSourceBmp != null) lassoSmudgeSourceCanvas else null
 
+                val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
                 val saveCount = canvas.saveLayer(0f, 0f, wF, hF, null)
                 for (stroke in draggedStrokes) {
                     val transformed = LassoStrokeGeometry.transformStroke(
@@ -1615,14 +1654,24 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         aspectRatio = aspectRatio
                     )
                     val sourceForStroke = smudgeSourceBmp ?: dryInkBitmap
-                    StrokeRenderer.renderStroke(canvas, transformed, wF, hF, sourceForStroke)
+                    StrokeRenderer.renderStroke(
+                        canvas = canvas,
+                        stroke = transformed,
+                        width = wF,
+                        height = hF,
+                        sourceInkBitmap = sourceForStroke,
+                        paperGrainEnabled = paperGrainEnabled,
+                        paperBaseColorArgb = currentPaperBaseColor
+                    )
                     if (smudgeSourceCvs != null && smudgeSourceBmp != null) {
                         StrokeRenderer.renderStroke(
-                            smudgeSourceCvs,
-                            transformed,
-                            smudgeSourceBmp.width.toFloat(),
-                            smudgeSourceBmp.height.toFloat(),
-                            smudgeSourceBmp
+                            canvas = smudgeSourceCvs,
+                            stroke = transformed,
+                            width = smudgeSourceBmp.width.toFloat(),
+                            height = smudgeSourceBmp.height.toFloat(),
+                            sourceInkBitmap = smudgeSourceBmp,
+                            paperGrainEnabled = paperGrainEnabled,
+                            paperBaseColorArgb = currentPaperBaseColor
                         )
                     }
                 }
@@ -1913,6 +1962,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     ): Bitmap? {
         val rawDim = ceil(loupeRadius * 2f).toInt().coerceAtLeast(1)
         val bmpDim = rawDim.coerceAtMost(LOUPE_HD_CACHE_MAX_DIM)
+        val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+        val currentPaperDarkMode = PaperRenderer.isDarkColor(currentPaperBaseColor)
         val desiredKey = LoupeHdCacheKey(
             bitmapSize = bmpDim,
             focusCanvasX = focusCanvasX,
@@ -1922,7 +1973,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvasWidth = wF,
             canvasHeight = hF,
             strokesVersion = strokesVersion,
-            hiddenLassoIds = if (hiddenLassoIds.isEmpty()) emptySet() else hiddenLassoIds.toSet()
+            hiddenLassoIds = if (hiddenLassoIds.isEmpty()) emptySet() else hiddenLassoIds.toSet(),
+            paperGrainEnabled = paperGrainEnabled,
+            paperDarkMode = currentPaperDarkMode
         )
         val existingBmp = loupeHdDryInkBitmap
         if (existingBmp != null && !existingBmp.isRecycled && loupeHdCacheKey == desiredKey) {
@@ -1950,7 +2003,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         targetCanvas.scale(effectiveScale * bmpToScreenRatio, effectiveScale * bmpToScreenRatio)
         targetCanvas.translate(-focusCanvasX, -focusCanvasY)
         for (stroke in visibleStrokes) {
-            StrokeRenderer.renderStroke(targetCanvas, stroke, wF, hF, dryInkBitmap)
+            StrokeRenderer.renderStroke(
+                canvas = targetCanvas,
+                stroke = stroke,
+                width = wF,
+                height = hF,
+                sourceInkBitmap = dryInkBitmap,
+                paperGrainEnabled = paperGrainEnabled,
+                paperBaseColorArgb = currentPaperBaseColor
+            )
         }
         targetCanvas.restore()
         loupeHdCacheKey = desiredKey
@@ -2017,6 +2078,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             )
             val inkSaveCount = canvas.saveLayer(loupeHdLayerRect, null)
             if (visibleStrokes.isNotEmpty()) {
+                val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
                 if (useCacheBitmap) {
                     val cachedBmp = getOrBuildLoupeHdDryInkBitmap(
                         visibleStrokes = visibleStrokes,
@@ -2040,11 +2102,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                 } else {
                     for (stroke in visibleStrokes) {
-                        StrokeRenderer.renderStroke(canvas, stroke, wF, hF, dryInkBitmap)
+                        StrokeRenderer.renderStroke(
+                            canvas = canvas,
+                            stroke = stroke,
+                            width = wF,
+                            height = hF,
+                            sourceInkBitmap = dryInkBitmap,
+                            paperGrainEnabled = paperGrainEnabled,
+                            paperBaseColorArgb = currentPaperBaseColor
+                        )
                     }
                 }
             }
             if (isLiveVectorStroke) {
+                val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
                 val livePts = smartShapePoints ?: activePoints
                 val liveStroke = CanvasStroke(
                     id = "live_loupe_vector",
@@ -2061,7 +2132,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         null
                     }
                 )
-                StrokeRenderer.renderStroke(canvas, liveStroke, wF, hF, dryInkBitmap)
+                StrokeRenderer.renderStroke(
+                    canvas = canvas,
+                    stroke = liveStroke,
+                    width = wF,
+                    height = hF,
+                    sourceInkBitmap = dryInkBitmap,
+                    paperGrainEnabled = paperGrainEnabled,
+                    paperBaseColorArgb = currentPaperBaseColor
+                )
             }
             canvas.restoreToCount(inkSaveCount)
         }

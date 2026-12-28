@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
+import android.graphics.BlendMode
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -44,12 +45,16 @@ import kotlin.random.Random
  */
 object StrokeRenderer {
 
-    @Volatile
-    private var graphiteGrainBitmap: Bitmap? = null
-
     private const val ROLLER_TILE_SIZE = 64
     private const val MAX_ROLLER_TINTED_TILE_CACHE = 24
     internal const val SPOTLIGHT_DIM_ALPHA = 140 // ~55% black dimming mask
+    private const val SMOOTH_PENCIL_ALPHA_FACTOR = 0.68f
+
+    internal enum class WatercolorBlendMode {
+        OPTICAL_MULTIPLY,
+        API24_DARKEN_FALLBACK,
+        DARK_PAPER_SRC_OVER
+    }
 
     private val rollerPatternMasks = HashMap<RollerPattern, ByteArray>(4)
     private val rollerTintedTileCache = object : LinkedHashMap<Long, Bitmap>(MAX_ROLLER_TINTED_TILE_CACHE, 0.75f, true) {
@@ -59,19 +64,69 @@ object StrokeRenderer {
     }
 
     /**
-     * Thread-safe background pre-warming hook for the procedural graphite paper-tooth grain bitmap.
-     * Reuses the existing synchronized builder while preserving lazy initialization as a fallback.
+     * Thread-safe background pre-warming hook for the shared procedural cold-press brush grain bitmaps.
+     * Reuses the shared [ColdPressPaperGrain] synchronized builder while preserving lazy initialization.
      */
     fun warmUp() {
-        getGraphiteGrainBitmap()
+        ColdPressPaperGrain.warmUpBrushGrain()
     }
 
-    internal fun isGraphiteGrainWarmedUpForTest(): Boolean = graphiteGrainBitmap != null
+    internal fun isGraphiteGrainWarmedUpForTest(): Boolean =
+        ColdPressPaperGrain.isGraphiteToothWarmedUpForTest()
 
     internal fun resetGraphiteGrainCacheForTest() {
-        synchronized(this) {
-            graphiteGrainBitmap = null
+        ColdPressPaperGrain.resetBrushGrainCacheForTest()
+    }
+
+    /**
+     * Resolves the optical watercolor compositing strategy based on paper brightness and API level:
+     * - Dark paper ([PaperRenderer.isDarkColor]): falls back to translucent [DARK_PAPER_SRC_OVER]
+     *   so light watercolor pigments remain luminous and readable instead of being swallowed into black.
+     * - Light paper on API 29+: uses true SVG/Porter-Duff [BlendMode.MULTIPLY] ([OPTICAL_MULTIPLY])
+     *   for subtractive light absorption across overlapping transparent layers.
+     * - Light paper on API 24-28: uses hardware-accelerated [PorterDuff.Mode.DARKEN]
+     *   ([API24_DARKEN_FALLBACK]) because legacy [PorterDuff.Mode.MULTIPLY] (`kModulate`) clears
+     *   alpha on transparent offscreen ink bitmaps.
+     */
+    internal fun resolveWatercolorBlendMode(
+        paperBaseColorArgb: Int? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): WatercolorBlendMode {
+        if (paperBaseColorArgb != null && PaperRenderer.isDarkColor(paperBaseColorArgb)) {
+            return WatercolorBlendMode.DARK_PAPER_SRC_OVER
         }
+        return if (sdkInt >= Build.VERSION_CODES.Q) {
+            WatercolorBlendMode.OPTICAL_MULTIPLY
+        } else {
+            WatercolorBlendMode.API24_DARKEN_FALLBACK
+        }
+    }
+
+    internal fun configureWatercolorCompositePaint(
+        paint: Paint,
+        alpha: Int,
+        paperBaseColorArgb: Int? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Paint {
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.alpha = alpha.coerceIn(0, 255)
+        when (resolveWatercolorBlendMode(paperBaseColorArgb, sdkInt)) {
+            WatercolorBlendMode.OPTICAL_MULTIPLY -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    paint.blendMode = BlendMode.MULTIPLY
+                } else {
+                    paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DARKEN)
+                }
+            }
+            WatercolorBlendMode.API24_DARKEN_FALLBACK -> {
+                paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DARKEN)
+            }
+            WatercolorBlendMode.DARK_PAPER_SRC_OVER -> {
+                // Keep default SRC_OVER for readable luminous wash on dark paper backgrounds.
+            }
+        }
+        return paint
     }
 
     internal fun getRollerPatternAlphaMask(pattern: RollerPattern): ByteArray {
@@ -451,38 +506,7 @@ object StrokeRenderer {
         }
     }
 
-    private fun getGraphiteGrainBitmap(): Bitmap {
-        return graphiteGrainBitmap ?: synchronized(this) {
-            graphiteGrainBitmap ?: run {
-                val size = 128
-                val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ALPHA_8)
-                val rng = Random(4207)
-                val pixels = ByteArray(size * size)
-                val twoPi = (2.0 * PI).toFloat()
-                for (y in 0 until size) {
-                    val ny = y.toFloat() / size
-                    for (x in 0 until size) {
-                        val nx = x.toFloat() / size
-                        // Cold-press cotton paper multi-frequency woven tooth + micro-grain
-                        val weaveA = sin((nx * 19f + ny * 7f) * twoPi) * 0.5f + 0.5f
-                        val weaveB = cos((nx * 11f - ny * 23f) * twoPi) * 0.5f + 0.5f
-                        val macroTooth = weaveA * 0.52f + weaveB * 0.48f
-                        val microNoise = rng.nextFloat()
-                        val ridge = macroTooth * 0.44f + microNoise * 0.56f
-                        // Deep paper valleys skip graphite cleanly; tooth ridges catch dense organic pigment
-                        val alpha = when {
-                            ridge > 0.42f -> (((ridge - 0.42f) / 0.58f).pow(1.12f) * 255f).toInt().coerceIn(0, 255)
-                            ridge > 0.28f -> ((ridge - 0.28f) / 0.14f * 34f).toInt().coerceIn(0, 34)
-                            else -> 0
-                        }
-                        pixels[y * size + x] = alpha.toByte()
-                    }
-                }
-                bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(pixels))
-                bmp.also { graphiteGrainBitmap = it }
-            }
-        }
-    }
+    private fun getGraphiteGrainBitmap(): Bitmap = ColdPressPaperGrain.getGraphiteToothBitmap()
 
     internal fun sanitizeCoord(v: Float): Float = if (v.isFinite()) v.coerceIn(-4f, 5f) else 0f
 
@@ -575,24 +599,20 @@ object StrokeRenderer {
     }
 
     /**
-     * Resolution-independent cold-press paper grain scale shared by pencil and watercolor shaders.
+     * Resolution-independent cold-press paper grain scale shared by paper, pencil, and watercolor shaders.
      */
-    internal fun computePaperGrainScale(scale: Float): Float {
-        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
-        return max(0.68f, safeScale * 0.88f)
-    }
+    internal fun computePaperGrainScale(scale: Float): Float =
+        ColdPressPaperGrain.computeGrainScale(scale)
 
     /**
-     * Creates a tiled cold-press paper grain [BitmapShader] with a local scale matrix
-     * matching [scale] so grain proportions stay consistent across densities and exports.
+     * Creates a tiled cold-press paper tooth [BitmapShader] with a local scale matrix
+     * matching [scale] so grain proportions stay locked across paper, brushes, and exports.
      */
-    internal fun createScaledPaperGrainShader(scale: Float): BitmapShader {
-        val shader = BitmapShader(getGraphiteGrainBitmap(), Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-        val grainScale = computePaperGrainScale(scale)
-        val matrix = Matrix().apply { setScale(grainScale, grainScale) }
-        shader.setLocalMatrix(matrix)
-        return shader
-    }
+    internal fun createScaledPaperGrainShader(scale: Float): BitmapShader =
+        ColdPressPaperGrain.createGraphiteToothShader(scale)
+
+    internal fun createScaledWatercolorGrainShader(scale: Float): BitmapShader =
+        ColdPressPaperGrain.createWatercolorGranulationShader(scale)
 
     /**
      * Hardware-accelerated [BlurMaskFilter] is unsupported below API 28 (Android P, minSdk = 24).
@@ -1549,11 +1569,19 @@ object StrokeRenderer {
         grainPaint: Paint,
         haloBlur: BlurMaskFilter?,
         edgeBlur: BlurMaskFilter?,
-        coreBlur: BlurMaskFilter?
+        coreBlur: BlurMaskFilter?,
+        includeGrainPass: Boolean = true,
+        paperBaseColorArgb: Int? = null,
+        compositeLayerPaint: Paint? = null
     ) {
         val allowBlur = isBlurMaskFilterSupported(canvas)
         val saveCount = if (washAlpha != null && bounds != null) {
-            canvas.saveLayerAlpha(bounds, washAlpha)
+            val layerPaint = configureWatercolorCompositePaint(
+                paint = compositeLayerPaint ?: Paint(),
+                alpha = washAlpha,
+                paperBaseColorArgb = paperBaseColorArgb
+            )
+            canvas.saveLayer(bounds, layerPaint)
         } else {
             -1
         }
@@ -1591,7 +1619,9 @@ object StrokeRenderer {
                     strokeLayers = 2
                 )
             }
-            canvas.drawPath(grainPath, grainPaint)
+            if (includeGrainPass) {
+                canvas.drawPath(grainPath, grainPaint)
+            }
         } finally {
             if (saveCount >= 0) {
                 canvas.restoreToCount(saveCount)
@@ -1619,18 +1649,20 @@ object StrokeRenderer {
         stroke: CanvasStroke,
         width: Float,
         height: Float,
-        sourceInkBitmap: Bitmap? = null
+        sourceInkBitmap: Bitmap? = null,
+        paperGrainEnabled: Boolean = true,
+        paperBaseColorArgb: Int? = null
     ) {
         val pts = stroke.points
         if (pts.isEmpty() || !width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
-        val scale = (width / 1000f).coerceAtLeast(0.001f)
+        val scale = ColdPressPaperGrain.computeCanvasScale(width)
         val tool = BrushTool.entries.firstOrNull { it.name == stroke.tool } ?: BrushTool.FOUNTAIN_PEN
 
         when (tool) {
             BrushTool.FOUNTAIN_PEN -> drawFountainPen(canvas, stroke, width, height, scale)
-            BrushTool.PENCIL -> drawPencil(canvas, stroke, width, height, scale)
+            BrushTool.PENCIL -> drawPencil(canvas, stroke, width, height, scale, paperGrainEnabled)
             BrushTool.MARKER -> drawMarker(canvas, stroke, width, height, scale)
-            BrushTool.WATERCOLOR -> drawWatercolor(canvas, stroke, width, height, scale)
+            BrushTool.WATERCOLOR -> drawWatercolor(canvas, stroke, width, height, scale, paperGrainEnabled, paperBaseColorArgb)
             BrushTool.FILL -> drawFillSilhouette(canvas, stroke, width, height)
             BrushTool.ERASER -> drawEraser(canvas, stroke, width, height, scale)
             BrushTool.SMUDGE -> drawSmudge(canvas, stroke, width, height, scale, sourceInkBitmap)
@@ -1775,11 +1807,12 @@ object StrokeRenderer {
         stroke: CanvasStroke,
         width: Float,
         height: Float,
-        scale: Float
+        scale: Float,
+        paperGrainEnabled: Boolean
     ) {
         val pts = smoothPoints(stroke.points)
         val baseColor = stroke.colorArgb.toInt()
-        val shader = createScaledPaperGrainShader(scale)
+        val shader = if (paperGrainEnabled) createScaledPaperGrainShader(scale) else null
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = baseColor
@@ -1810,7 +1843,12 @@ object StrokeRenderer {
             val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
             val radiusX = baseSize * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
             val radiusY = baseSize * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
-            paint.alpha = computePencilAlpha(pressure, speed, tiltFactor, stroke.opacity)
+            val rawAlpha = computePencilAlpha(pressure, speed, tiltFactor, stroke.opacity)
+            paint.alpha = if (paperGrainEnabled) {
+                rawAlpha
+            } else {
+                (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
+            }
 
             val steps = max(1, (dist / max(1.5f, baseSize * 0.52f)).toInt()).coerceAtMost(34)
             for (s in 0..steps) {
@@ -1823,12 +1861,14 @@ object StrokeRenderer {
                     canvas.rotate(orientDeg)
                     canvas.drawOval(RectF(-radiusX, -radiusY, radiusX, radiusY), paint)
                     canvas.restore()
-                } else {
+                } else if (paperGrainEnabled) {
                     // Organic graphite tooth micro-jitter & subtle grain radius modulation
                     val jx = (rng.nextFloat() - 0.5f) * baseSize * 0.42f
                     val jy = (rng.nextFloat() - 0.5f) * baseSize * 0.42f
                     val grainScale = 0.88f + rng.nextFloat() * 0.24f
                     canvas.drawCircle(cx + jx, cy + jy, radiusX * grainScale, paint)
+                } else {
+                    canvas.drawCircle(cx, cy, radiusX, paint)
                 }
             }
         }
@@ -1902,14 +1942,18 @@ object StrokeRenderer {
     /**
      * Signature Watercolor Engine:
      * Multi-pass wet-on-wet translucent wash with capillary soft outer bleed,
-     * darker pigment edge pooling (bloom), luminous diluted water core, and cold-press granulation.
+     * darker pigment edge pooling (bloom), luminous diluted water core, optional cold-press
+     * valley granulation synced with [PaperRenderer], and optical multiply compositing on light paper
+     * (with adaptive translucent fallback on dark paper backgrounds).
      */
     private fun drawWatercolor(
         canvas: Canvas,
         stroke: CanvasStroke,
         width: Float,
         height: Float,
-        scale: Float
+        scale: Float,
+        paperGrainEnabled: Boolean,
+        paperBaseColorArgb: Int?
     ) {
         val pts = smoothPoints(stroke.points)
         if (pts.isEmpty()) return
@@ -1935,7 +1979,9 @@ object StrokeRenderer {
         haloPath.addCircle(xStart, yStart, rStart * 1.30f, Path.Direction.CW)
         edgePath.addCircle(xStart, yStart, rStart * 1.04f, Path.Direction.CW)
         corePath.addCircle(xStart, yStart, rStart * 0.74f, Path.Direction.CW)
-        grainPath.addCircle(xStart, yStart, rStart * 0.94f, Path.Direction.CW)
+        if (paperGrainEnabled) {
+            grainPath.addCircle(xStart, yStart, rStart * 0.94f, Path.Direction.CW)
+        }
 
         for (i in 0 until pts.size - 1) {
             val p0 = pts[i]
@@ -1954,14 +2000,16 @@ object StrokeRenderer {
             appendVariableWidthCapsule(haloPath, x0, y0, r0 * 1.30f, x1, y1, r1 * 1.30f, includeStartCap = false)
             appendVariableWidthCapsule(edgePath, x0, y0, r0 * 1.04f, x1, y1, r1 * 1.04f, includeStartCap = false)
             appendVariableWidthCapsule(corePath, x0, y0, r0 * 0.74f, x1, y1, r1 * 0.74f, includeStartCap = false)
-            appendVariableWidthCapsule(grainPath, x0, y0, r0 * 0.94f, x1, y1, r1 * 0.94f, includeStartCap = false)
+            if (paperGrainEnabled) {
+                appendVariableWidthCapsule(grainPath, x0, y0, r0 * 0.94f, x1, y1, r1 * 0.94f, includeStartCap = false)
+            }
             prevWidth = w1
             if (w1 > maxWidthPx) maxWidthPx = w1
         }
 
         val bounds = computeBounds(pts, width, height, maxWidthPx * 2.4f)
 
-        // Isolate entire wet stroke into a luminous translucent layer so wet-on-wet washes stay glowing
+        // Isolate entire wet stroke into a single translucent optical layer (zero extra nesting)
         val washAlpha = computeWatercolorWashAlpha(avgPressure, stroke.opacity)
         val allowBlur = isBlurMaskFilterSupported(canvas)
 
@@ -1993,12 +2041,11 @@ object StrokeRenderer {
             strokeJoin = Paint.Join.ROUND
         }
 
-        // Pass 4: Cold-press cotton paper-tooth pigment granulation speckles (resolution-independent scale)
-        val grainShader = createScaledPaperGrainShader(scale)
+        // Pass 4: Cold-press cotton paper valley granulation speckles synced with paper world coordinates
         val grainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = edgeColor
             alpha = 78
-            shader = grainShader
+            shader = if (paperGrainEnabled) createScaledWatercolorGrainShader(scale) else null
             style = Paint.Style.FILL
         }
 
@@ -2017,7 +2064,9 @@ object StrokeRenderer {
             grainPaint = grainPaint,
             haloBlur = haloBlur,
             edgeBlur = edgeBlur,
-            coreBlur = coreBlur
+            coreBlur = coreBlur,
+            includeGrainPass = paperGrainEnabled,
+            paperBaseColorArgb = paperBaseColorArgb
         )
     }
 
@@ -2207,6 +2256,8 @@ object StrokeRenderer {
         private var height: Float = 1f
         private var scale: Float = 1f
         private var strokeSeed: Int = 0
+        private var paperGrainEnabled: Boolean = true
+        private var paperBaseColorArgb: Int? = null
 
         // Incremental 3-point smoothing buffer: indices 0 until finalizedSmoothCount are immutable.
         private val smoothedPoints = ArrayList<StrokePoint>(256)
@@ -2301,6 +2352,8 @@ object StrokeRenderer {
         private val reusablePath = Path()
         private val dirtyRect = RectF()
         private var graphiteShader: BitmapShader? = null
+        private var watercolorGrainShader: BitmapShader? = null
+        private val wcCompositeLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         private val wcHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -2336,10 +2389,18 @@ object StrokeRenderer {
 
         private fun ensureGraphiteShader(): BitmapShader {
             return graphiteShader ?: BitmapShader(
-                getGraphiteGrainBitmap(),
+                ColdPressPaperGrain.getGraphiteToothBitmap(),
                 Shader.TileMode.REPEAT,
                 Shader.TileMode.REPEAT
             ).also { graphiteShader = it }
+        }
+
+        private fun ensureWatercolorGrainShader(): BitmapShader {
+            return watercolorGrainShader ?: BitmapShader(
+                ColdPressPaperGrain.getWatercolorGranulationBitmap(),
+                Shader.TileMode.REPEAT,
+                Shader.TileMode.REPEAT
+            ).also { watercolorGrainShader = it }
         }
 
         /**
@@ -2365,7 +2426,9 @@ object StrokeRenderer {
             height: Float,
             strokeSeed: Int = "wet_live".hashCode(),
             isSoftEraser: Boolean = false,
-            patternId: String? = null
+            patternId: String? = null,
+            paperGrainEnabled: Boolean = true,
+            paperBaseColorArgb: Int? = null
         ) {
             this.tool = tool
             this.colorArgb = colorArgb
@@ -2375,8 +2438,10 @@ object StrokeRenderer {
             this.isSoftEraser = isSoftEraser
             this.width = (if (width.isFinite()) width else 1f).coerceAtLeast(1f)
             this.height = (if (height.isFinite()) height else 1f).coerceAtLeast(1f)
-            this.scale = (this.width / 1000f).coerceAtLeast(0.001f)
+            this.scale = ColdPressPaperGrain.computeCanvasScale(this.width)
             this.strokeSeed = strokeSeed
+            this.paperGrainEnabled = paperGrainEnabled
+            this.paperBaseColorArgb = paperBaseColorArgb
 
             this.smoothedPoints.clear()
             this.finalizedSmoothCount = 0
@@ -2408,15 +2473,19 @@ object StrokeRenderer {
                 BrushTool.PENCIL -> {
                     pencilRng = Random(strokeSeed)
                     compositeAlpha = 255
-                    val shader = ensureGraphiteShader()
-                    val grainScale = computePaperGrainScale(scale)
-                    reusableMatrix.reset()
-                    reusableMatrix.setScale(grainScale, grainScale)
-                    shader.setLocalMatrix(reusableMatrix)
                     reusablePaint.reset()
                     reusablePaint.isAntiAlias = true
                     reusablePaint.color = colorInt
-                    reusablePaint.shader = shader
+                    if (paperGrainEnabled) {
+                        val shader = ensureGraphiteShader()
+                        val grainScale = computePaperGrainScale(scale)
+                        reusableMatrix.reset()
+                        reusableMatrix.setScale(grainScale, grainScale)
+                        shader.setLocalMatrix(reusableMatrix)
+                        reusablePaint.shader = shader
+                    } else {
+                        reusablePaint.shader = null
+                    }
                     reusablePaint.style = Paint.Style.FILL
                 }
                 BrushTool.MARKER -> {
@@ -2463,14 +2532,18 @@ object StrokeRenderer {
                     wcCorePaint.style = Paint.Style.FILL
                     wcCorePaint.maskFilter = null
 
-                    val shader = ensureGraphiteShader()
-                    val grainScale = computePaperGrainScale(scale)
-                    reusableMatrix.reset()
-                    reusableMatrix.setScale(grainScale, grainScale)
-                    shader.setLocalMatrix(reusableMatrix)
                     wcGrainPaint.color = edgeColor
                     wcGrainPaint.alpha = 78
-                    wcGrainPaint.shader = shader
+                    if (paperGrainEnabled) {
+                        val shader = ensureWatercolorGrainShader()
+                        val grainScale = computePaperGrainScale(scale)
+                        reusableMatrix.reset()
+                        reusableMatrix.setScale(grainScale, grainScale)
+                        shader.setLocalMatrix(reusableMatrix)
+                        wcGrainPaint.shader = shader
+                    } else {
+                        wcGrainPaint.shader = null
+                    }
                     wcGrainPaint.style = Paint.Style.FILL
                     updateWatercolorWidthAndAlpha(0.5f)
                 }
@@ -2674,9 +2747,24 @@ object StrokeRenderer {
             sourceInkBitmap: Bitmap? = null,
             strokeSeed: Int = "wet_live".hashCode(),
             isSoftEraser: Boolean = false,
-            patternId: String? = null
+            patternId: String? = null,
+            paperGrainEnabled: Boolean = true,
+            paperBaseColorArgb: Int? = null
         ) {
-            begin(tool, colorArgb, baseSize, opacity, isSmartShape, width, height, strokeSeed, isSoftEraser, patternId)
+            begin(
+                tool = tool,
+                colorArgb = colorArgb,
+                baseSize = baseSize,
+                opacity = opacity,
+                isSmartShape = isSmartShape,
+                width = width,
+                height = height,
+                strokeSeed = strokeSeed,
+                isSoftEraser = isSoftEraser,
+                patternId = patternId,
+                paperGrainEnabled = paperGrainEnabled,
+                paperBaseColorArgb = paperBaseColorArgb
+            )
             appendPoints(wetCanvas, points, sourceInkBitmap, includeTail = isSmartShape)
         }
 
@@ -2707,7 +2795,12 @@ object StrokeRenderer {
             sourceInkBitmap: Bitmap? = null
         ) {
             if (usesUnifiedTranslucentComposite()) {
-                val saveCount = canvas.saveLayerAlpha(0f, 0f, viewWidth, viewHeight, compositeAlpha)
+                val saveCount = if (tool == BrushTool.WATERCOLOR) {
+                    configureWatercolorCompositePaint(wcCompositeLayerPaint, compositeAlpha, paperBaseColorArgb)
+                    canvas.saveLayer(0f, 0f, viewWidth, viewHeight, wcCompositeLayerPaint)
+                } else {
+                    canvas.saveLayerAlpha(0f, 0f, viewWidth, viewHeight, compositeAlpha)
+                }
                 try {
                     if (wetBitmap != null && !wetBitmap.isRecycled && wetHasContent) {
                         bitmapPaint.alpha = 255
@@ -2806,7 +2899,12 @@ object StrokeRenderer {
                     val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
                     val radiusX = baseSizePx * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
                     val radiusY = baseSizePx * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
-                    reusablePaint.alpha = computePencilAlpha(pressure, speed, tiltFactor, opacity)
+                    val rawAlpha = computePencilAlpha(pressure, speed, tiltFactor, opacity)
+                    reusablePaint.alpha = if (paperGrainEnabled) {
+                        rawAlpha
+                    } else {
+                        (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
+                    }
                     val steps = max(1, (dist / max(1.5f, baseSizePx * 0.52f)).toInt()).coerceAtMost(34)
                     for (s in 1..steps) {
                         val t = s.toFloat() / steps
@@ -2914,7 +3012,10 @@ object StrokeRenderer {
                         grainPaint = wcGrainPaint,
                         haloBlur = wcHaloBlur,
                         edgeBlur = wcEdgeBlur,
-                        coreBlur = wcCoreBlur
+                        coreBlur = wcCoreBlur,
+                        includeGrainPass = paperGrainEnabled,
+                        paperBaseColorArgb = paperBaseColorArgb,
+                        compositeLayerPaint = wcCompositeLayerPaint
                     )
                     canvas.restore()
                 }
@@ -3281,7 +3382,12 @@ object StrokeRenderer {
             val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
             val radiusX = baseSizePx * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
             val radiusY = baseSizePx * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
-            reusablePaint.alpha = computePencilAlpha(pressure, speed, tiltFactor, opacity)
+            val rawAlpha = computePencilAlpha(pressure, speed, tiltFactor, opacity)
+            reusablePaint.alpha = if (paperGrainEnabled) {
+                rawAlpha
+            } else {
+                (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
+            }
 
             val steps = max(1, (dist / max(1.5f, baseSizePx * 0.52f)).toInt()).coerceAtMost(34)
             for (s in 0..steps) {
@@ -3295,11 +3401,13 @@ object StrokeRenderer {
                     reusableRectF.set(-radiusX, -radiusY, radiusX, radiusY)
                     canvas.drawOval(reusableRectF, reusablePaint)
                     canvas.restore()
-                } else {
+                } else if (paperGrainEnabled) {
                     val jx = (pencilRng.nextFloat() - 0.5f) * baseSizePx * 0.42f
                     val jy = (pencilRng.nextFloat() - 0.5f) * baseSizePx * 0.42f
                     val grainScale = 0.88f + pencilRng.nextFloat() * 0.24f
                     canvas.drawCircle(cx + jx, cy + jy, radiusX * grainScale, reusablePaint)
+                } else {
+                    canvas.drawCircle(cx, cy, radiusX, reusablePaint)
                 }
             }
         }
@@ -3501,7 +3609,9 @@ object StrokeRenderer {
                     grainPaint = wcGrainPaint,
                     haloBlur = wcHaloBlur,
                     edgeBlur = wcEdgeBlur,
-                    coreBlur = wcCoreBlur
+                    coreBlur = wcCoreBlur,
+                    includeGrainPass = paperGrainEnabled,
+                    paperBaseColorArgb = paperBaseColorArgb
                 )
                 canvas.restoreToCount(drawSave)
                 wcPrevDirtyRect.set(dirtyRect)
