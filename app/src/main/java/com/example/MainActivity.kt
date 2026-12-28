@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -992,9 +993,17 @@ internal fun RenderErrorRecoveryOverlay(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    BackHandler {
+        // Consume system back while 3D recovery overlay is active
+    }
     Box(
         modifier = modifier
             .background(PaperPagesBackdropBot.copy(alpha = 0.88f))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = {}
+            )
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -1052,6 +1061,11 @@ internal fun ExportProgressOverlay(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    BackHandler {
+        if (state.cancellable) {
+            onCancel()
+        }
+    }
     Box(
         modifier = modifier.testTag("export_progress_overlay"),
         contentAlignment = Alignment.Center
@@ -1193,6 +1207,11 @@ internal fun SyncProgressOverlay(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    BackHandler {
+        if (state.cancellable) {
+            onCancel()
+        }
+    }
     Box(
         modifier = modifier
             .background(Color.Black.copy(alpha = 0.42f))
