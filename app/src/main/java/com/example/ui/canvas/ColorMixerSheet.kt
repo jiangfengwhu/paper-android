@@ -37,6 +37,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,6 +88,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.example.data.local.CustomPaletteWriteResult
+import com.example.data.local.applyCustomPaletteFavoriteAdd
+import com.example.data.local.applyCustomPaletteSlotAssignment
+import com.example.data.local.normalizeCustomPaletteSlotPage
 import com.example.data.model.PaletteCatalog
 import kotlinx.coroutines.delay
 import kotlin.math.PI
@@ -101,6 +107,14 @@ import kotlin.math.sqrt
 
 private val MixerAccentBlue = Color(0xFF2F80ED)
 private val MixerSaveGreen = Color(0xFF34C759)
+private val MixerDuplicateAmber = Color(0xFFFFB703)
+private val MixerErrorRed = Color(0xFFFF5C5C)
+
+private enum class MixerFeedbackTone {
+    SUCCESS,
+    DUPLICATE,
+    ERROR
+}
 
 internal val INLINE_MIXER_COMPACT_HEIGHT_THRESHOLD_DP = 460.dp
 internal val INLINE_MIXER_DUAL_COLUMN_MIN_WIDTH_DP = 520.dp
@@ -317,7 +331,12 @@ fun InlineColorMixerPanel(
     modifier: Modifier = Modifier,
     paletteSlotColors: List<Long> = favoriteColors.take(8),
     paletteSlotCount: Int = 8,
-    onAssignColorToSlot: ((slotIndex: Int, argb: Long) -> Unit)? = null
+    onAssignColorToSlot: ((slotIndex: Int, argb: Long) -> Unit)? = null,
+    customPaletteSlotPages: List<List<Long?>>? = null,
+    selectedCustomPageIndex: Int = 0,
+    onSelectCustomPageIndex: ((Int) -> Unit)? = null,
+    onSaveFavoriteWithResult: ((pageIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null,
+    onAssignColorToSlotWithResult: ((pageIndex: Int, slotIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -332,10 +351,34 @@ fun InlineColorMixerPanel(
     val pendingEmittedArgbs = remember { ArrayDeque<Long>() }
     var savedFeedbackPulse by remember { mutableIntStateOf(0) }
     var savedFeedbackLabel by remember { mutableStateOf("已收藏") }
+    var savedFeedbackTone by remember { mutableStateOf(MixerFeedbackTone.SUCCESS) }
     var showSavedBadge by remember { mutableStateOf(false) }
+    var duplicateHighlightSlotIndex by remember { mutableStateOf<Int?>(null) }
+    var duplicateHighlightPulse by remember { mutableIntStateOf(0) }
     var needSecondaryHintPulse by remember { mutableIntStateOf(0) }
     var highlightSwatchStrip by remember { mutableStateOf(false) }
     var showSecondaryPromptHint by remember { mutableStateOf(false) }
+
+    val resolvedSlotCount = paletteSlotCount.coerceIn(1, 8)
+    val resolvedSlotPages: List<List<Long?>> = remember(
+        customPaletteSlotPages,
+        paletteSlotColors,
+        resolvedSlotCount
+    ) {
+        if (!customPaletteSlotPages.isNullOrEmpty()) {
+            customPaletteSlotPages.map { normalizeCustomPaletteSlotPage(it) }
+        } else {
+            listOf(List(resolvedSlotCount) { idx -> paletteSlotColors.getOrNull(idx) })
+        }
+    }
+    var currentCustomPageIndex by remember {
+        mutableIntStateOf(selectedCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex))
+    }
+    LaunchedEffect(selectedCustomPageIndex, resolvedSlotPages.size) {
+        currentCustomPageIndex = selectedCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex)
+    }
+    val safeCustomPageIndex = currentCustomPageIndex.coerceIn(0, resolvedSlotPages.lastIndex)
+    val activePageSlots: List<Long?> = resolvedSlotPages[safeCustomPageIndex]
 
     // Sync base color A when external color changes (e.g., eyedropper or external swatch selection)
     LaunchedEffect(initialColorArgb) {
@@ -369,8 +412,15 @@ fun InlineColorMixerPanel(
     LaunchedEffect(savedFeedbackPulse) {
         if (savedFeedbackPulse > 0) {
             showSavedBadge = true
-            delay(1100)
+            delay(1350)
             showSavedBadge = false
+        }
+    }
+
+    LaunchedEffect(duplicateHighlightPulse) {
+        if (duplicateHighlightPulse > 0) {
+            delay(1500)
+            duplicateHighlightSlotIndex = null
         }
     }
 
@@ -464,6 +514,23 @@ fun InlineColorMixerPanel(
     val currentFavoriteBounds by rememberUpdatedState(favoriteDropZoneBoundsInRoot)
     val currentOnSaveFavorite by rememberUpdatedState(onSaveFavorite)
     val currentOnAssignColorToSlot by rememberUpdatedState(onAssignColorToSlot)
+    val currentOnSaveFavoriteWithResult by rememberUpdatedState(onSaveFavoriteWithResult)
+    val currentOnAssignColorToSlotWithResult by rememberUpdatedState(onAssignColorToSlotWithResult)
+    val currentOnSelectCustomPageIndex by rememberUpdatedState(onSelectCustomPageIndex)
+    val currentResolvedSlotPages by rememberUpdatedState(resolvedSlotPages)
+    val currentSafeCustomPageIndex by rememberUpdatedState(safeCustomPageIndex)
+
+    fun selectCustomPage(nextIndex: Int) {
+        val pages = currentResolvedSlotPages
+        if (pages.isEmpty()) return
+        val clamped = nextIndex.coerceIn(0, pages.lastIndex)
+        if (clamped != currentCustomPageIndex) {
+            currentCustomPageIndex = clamped
+            duplicateHighlightSlotIndex = null
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            currentOnSelectCustomPageIndex?.invoke(clamped)
+        }
+    }
 
     // Continuous multi-round chaining when dropping a pigment bead into the bowl
     fun dropColorIntoBowl(incomingArgb: Long) {
@@ -495,23 +562,90 @@ fun InlineColorMixerPanel(
         }
     }
 
+    fun applyWriteFeedback(result: CustomPaletteWriteResult) {
+        when (result) {
+            is CustomPaletteWriteResult.SavedToSlot -> {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                savedFeedbackTone = MixerFeedbackTone.SUCCESS
+                savedFeedbackLabel = "已存入槽位 ${result.slotIndex + 1}"
+                duplicateHighlightSlotIndex = null
+                savedFeedbackPulse += 1
+            }
+            is CustomPaletteWriteResult.ReplacedSlot -> {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                savedFeedbackTone = MixerFeedbackTone.SUCCESS
+                savedFeedbackLabel = "已替换槽位 ${result.slotIndex + 1}"
+                duplicateHighlightSlotIndex = null
+                savedFeedbackPulse += 1
+            }
+            is CustomPaletteWriteResult.DuplicateInPage -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                savedFeedbackTone = MixerFeedbackTone.DUPLICATE
+                savedFeedbackLabel = "当前页已有此色 · 槽位 ${result.existingSlotIndex + 1}"
+                if (result.pageIndex in currentResolvedSlotPages.indices &&
+                    result.pageIndex != currentCustomPageIndex
+                ) {
+                    currentCustomPageIndex = result.pageIndex
+                    currentOnSelectCustomPageIndex?.invoke(result.pageIndex)
+                }
+                duplicateHighlightSlotIndex = result.existingSlotIndex
+                duplicateHighlightPulse += 1
+                savedFeedbackPulse += 1
+            }
+            is CustomPaletteWriteResult.InvalidSlot -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                savedFeedbackTone = MixerFeedbackTone.ERROR
+                savedFeedbackLabel = result.reason.ifBlank { "槽位不可用" }
+                duplicateHighlightSlotIndex = null
+                savedFeedbackPulse += 1
+            }
+        }
+    }
+
     fun triggerSaveFavorite(argbToSave: Long) {
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        currentOnSaveFavorite(argbToSave)
-        savedFeedbackLabel = "已收藏"
-        savedFeedbackPulse += 1
+        val pageIdx = currentSafeCustomPageIndex
+        val resultHandler = currentOnSaveFavoriteWithResult
+        val result = if (resultHandler != null) {
+            resultHandler(pageIdx, argbToSave)
+        } else {
+            val evaluated = applyCustomPaletteFavoriteAdd(
+                pages = currentResolvedSlotPages,
+                pageIndex = pageIdx,
+                argb = argbToSave
+            ).second
+            if (evaluated !is CustomPaletteWriteResult.DuplicateInPage) {
+                currentOnSaveFavorite(argbToSave)
+            }
+            evaluated
+        }
+        applyWriteFeedback(result)
     }
 
     fun triggerAssignToSlot(slotIndex: Int, argbToSave: Long) {
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        val slotHandler = currentOnAssignColorToSlot
-        if (slotHandler != null) {
-            slotHandler(slotIndex, argbToSave)
+        val pageIdx = currentSafeCustomPageIndex
+        val resultHandler = currentOnAssignColorToSlotWithResult
+        val result = if (resultHandler != null) {
+            resultHandler(pageIdx, slotIndex, argbToSave)
         } else {
-            currentOnSaveFavorite(argbToSave)
+            val evaluated = applyCustomPaletteSlotAssignment(
+                pages = currentResolvedSlotPages,
+                pageIndex = pageIdx,
+                slotIndex = slotIndex,
+                argb = argbToSave
+            ).second
+            if (evaluated !is CustomPaletteWriteResult.DuplicateInPage &&
+                evaluated !is CustomPaletteWriteResult.InvalidSlot
+            ) {
+                val slotHandler = currentOnAssignColorToSlot
+                if (slotHandler != null) {
+                    slotHandler(slotIndex, argbToSave)
+                } else {
+                    currentOnSaveFavorite(argbToSave)
+                }
+            }
+            evaluated
         }
-        savedFeedbackLabel = "已存入槽位 ${slotIndex + 1}"
-        savedFeedbackPulse += 1
+        applyWriteFeedback(result)
     }
 
     val currentDropIntoBowl by rememberUpdatedState(::dropColorIntoBowl)
@@ -549,7 +683,6 @@ fun InlineColorMixerPanel(
         } else {
             targetColorB?.toArgb()?.toLong()?.and(0xFFFFFFFFL)
         }
-        val resolvedSlotCount = paletteSlotCount.coerceIn(1, 8)
         val isDraggingMixedBead = activeDrag?.source == DragBeadSource.MIXED_TO_FAVORITE
 
         val hintTextColor by animateColorAsState(
@@ -595,8 +728,47 @@ fun InlineColorMixerPanel(
         )
 
         @Composable
+        fun FeedbackBadge() {
+            if (!showSavedBadge) return
+            val (badgeColor, textColor, tag) = when (savedFeedbackTone) {
+                MixerFeedbackTone.SUCCESS -> Triple(
+                    MixerSaveGreen,
+                    Color(0xFF9DE0AD),
+                    "mixer_saved_feedback_badge"
+                )
+                MixerFeedbackTone.DUPLICATE -> Triple(
+                    MixerDuplicateAmber,
+                    Color(0xFFFFE082),
+                    "mixer_duplicate_feedback_badge"
+                )
+                MixerFeedbackTone.ERROR -> Triple(
+                    MixerErrorRed,
+                    Color(0xFFFFB3B3),
+                    "mixer_error_feedback_badge"
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = badgeColor.copy(alpha = 0.24f),
+                border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.72f)),
+                modifier = Modifier.testTag(tag)
+            ) {
+                Text(
+                    text = savedFeedbackLabel,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                )
+            }
+        }
+
+        @Composable
         fun HeaderRow(singleLineCompact: Boolean) {
             val buttonSize = if (singleLineCompact) 32.dp else 36.dp
+            val isSuccessFeedbackVisible = showSavedBadge && savedFeedbackTone == MixerFeedbackTone.SUCCESS
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -615,22 +787,7 @@ fun InlineColorMixerPanel(
                             color = Color.White,
                             maxLines = 1
                         )
-                        if (showSavedBadge) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MixerSaveGreen.copy(alpha = 0.24f),
-                                border = BorderStroke(0.8.dp, MixerSaveGreen.copy(alpha = 0.7f)),
-                                modifier = Modifier.testTag("mixer_saved_feedback_badge")
-                            ) {
-                                Text(
-                                    text = savedFeedbackLabel,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = Color(0xFF9DE0AD),
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                )
-                            }
-                        }
+                        FeedbackBadge()
                         Text(
                             text = hintText,
                             fontSize = 11.sp,
@@ -654,22 +811,7 @@ fun InlineColorMixerPanel(
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White
                             )
-                            if (showSavedBadge) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = MixerSaveGreen.copy(alpha = 0.24f),
-                                    border = BorderStroke(0.8.dp, MixerSaveGreen.copy(alpha = 0.7f)),
-                                    modifier = Modifier.testTag("mixer_saved_feedback_badge")
-                                ) {
-                                    Text(
-                                        text = savedFeedbackLabel,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = Color(0xFF9DE0AD),
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                    )
-                                }
-                            }
+                            FeedbackBadge()
                         }
                         Text(
                             text = hintText,
@@ -690,9 +832,9 @@ fun InlineColorMixerPanel(
                             .testTag("mixer_save_favorite_button")
                     ) {
                         Icon(
-                            imageVector = if (showSavedBadge) Icons.Rounded.Check else Icons.Rounded.BookmarkAdd,
+                            imageVector = if (isSuccessFeedbackVisible) Icons.Rounded.Check else Icons.Rounded.BookmarkAdd,
                             contentDescription = "收藏当前混色",
-                            tint = if (showSavedBadge) MixerSaveGreen else Color.White.copy(alpha = 0.88f),
+                            tint = if (isSuccessFeedbackVisible) MixerSaveGreen else Color.White.copy(alpha = 0.88f),
                             modifier = Modifier.size(19.dp)
                         )
                     }
@@ -1276,6 +1418,9 @@ fun InlineColorMixerPanel(
 
         @Composable
         fun PaletteSlotStripRow(modifier: Modifier = Modifier) {
+            val hasMultiplePages = resolvedSlotPages.size > 1
+            val canGoPrev = safeCustomPageIndex > 0
+            val canGoNext = safeCustomPageIndex < resolvedSlotPages.lastIndex
             Row(
                 modifier = modifier
                     .clip(RoundedCornerShape(12.dp))
@@ -1291,19 +1436,80 @@ fun InlineColorMixerPanel(
                         },
                         shape = RoundedCornerShape(12.dp)
                     )
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .padding(horizontal = if (layoutSpec.isCompactWidth) 6.dp else 8.dp, vertical = 4.dp)
                     .testTag("mixer_palette_slot_strip"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = if (isDraggingMixedBead) "拖入槽位" else "色板槽位",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (isDraggingMixedBead) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.60f),
-                    maxLines = 1
-                )
-                Spacer(modifier = Modifier.width(6.dp))
+                if (hasMultiplePages) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.testTag("mixer_palette_page_switcher")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (canGoPrev) Color(0xFF3A3A44) else Color.Transparent
+                                )
+                                .clickable(enabled = canGoPrev) {
+                                    selectCustomPage(safeCustomPageIndex - 1)
+                                }
+                                .semantics { contentDescription = "上一页自定义色板" }
+                                .testTag("mixer_palette_prev_page_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronLeft,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = if (canGoPrev) 0.9f else 0.28f),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Text(
+                            text = "${safeCustomPageIndex + 1}/${resolvedSlotPages.size}",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isDraggingMixedBead) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.84f),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.testTag("mixer_palette_page_indicator")
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (canGoNext) Color(0xFF3A3A44) else Color.Transparent
+                                )
+                                .clickable(enabled = canGoNext) {
+                                    selectCustomPage(safeCustomPageIndex + 1)
+                                }
+                                .semantics { contentDescription = "下一页自定义色板" }
+                                .testTag("mixer_palette_next_page_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = if (canGoNext) 0.9f else 0.28f),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = if (isDraggingMixedBead) "拖入槽位" else "色板槽位",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isDraggingMixedBead) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.60f),
+                        maxLines = 1,
+                        modifier = Modifier.testTag("mixer_palette_page_indicator")
+                    )
+                }
+                Spacer(modifier = Modifier.width(if (layoutSpec.isCompactWidth) 4.dp else 6.dp))
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1311,10 +1517,15 @@ fun InlineColorMixerPanel(
                 ) {
                     val slotSize = if (layoutSpec.isCompactWidth || layoutSpec.isCompactHeight) 22.dp else 24.dp
                     for (slotIdx in 0 until resolvedSlotCount) {
-                        val slotColorArgb = paletteSlotColors.getOrNull(slotIdx)
+                        val slotColorArgb = activePageSlots.getOrNull(slotIdx)
                         val isHovered = hoveredPaletteSlotIndex == slotIdx
+                        val isDuplicateHighlighted = duplicateHighlightSlotIndex == slotIdx
                         val slotScale by animateFloatAsState(
-                            targetValue = if (isHovered) 1.24f else 1.0f,
+                            targetValue = when {
+                                isHovered -> 1.24f
+                                isDuplicateHighlighted -> 1.22f
+                                else -> 1.0f
+                            },
                             animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
                             label = "paletteSlotDropScale_$slotIdx"
                         )
@@ -1328,12 +1539,14 @@ fun InlineColorMixerPanel(
                                 }
                                 .clip(CircleShape)
                                 .then(
-                                    if (isHovered) {
-                                        Modifier
+                                    when {
+                                        isHovered -> Modifier
                                             .border(2.dp, MixerSaveGreen, CircleShape)
                                             .padding(2.dp)
-                                    } else {
-                                        Modifier.padding(2.dp)
+                                        isDuplicateHighlighted -> Modifier
+                                            .border(2.2.dp, MixerDuplicateAmber, CircleShape)
+                                            .padding(2.dp)
+                                        else -> Modifier.padding(2.dp)
                                     }
                                 )
                                 .clip(CircleShape)
@@ -1341,9 +1554,10 @@ fun InlineColorMixerPanel(
                                     if (slotColorArgb != null) Color(slotColorArgb) else Color(0xFF34343D)
                                 )
                                 .border(
-                                    width = if (isHovered) 1.2.dp else 0.9.dp,
+                                    width = if (isHovered || isDuplicateHighlighted) 1.2.dp else 0.9.dp,
                                     color = when {
                                         isHovered -> Color.White
+                                        isDuplicateHighlighted -> MixerDuplicateAmber
                                         slotColorArgb != null -> Color.White.copy(alpha = 0.35f)
                                         else -> Color.White.copy(alpha = 0.24f)
                                     },
@@ -1358,10 +1572,10 @@ fun InlineColorMixerPanel(
                                 }
                                 .testTag("mixer_palette_slot_$slotIdx")
                                 .semantics {
-                                    contentDescription = if (slotColorArgb != null) {
-                                        "色板槽位 ${slotIdx + 1}"
-                                    } else {
-                                        "空色板槽位 ${slotIdx + 1}"
+                                    contentDescription = when {
+                                        isDuplicateHighlighted -> "色板槽位 ${slotIdx + 1}，当前页已有此色"
+                                        slotColorArgb != null -> "色板槽位 ${slotIdx + 1}"
+                                        else -> "空色板槽位 ${slotIdx + 1}"
                                     }
                                 },
                             contentAlignment = Alignment.Center
@@ -1372,6 +1586,14 @@ fun InlineColorMixerPanel(
                                     contentDescription = null,
                                     tint = if (isHovered) MixerSaveGreen else Color.White.copy(alpha = 0.55f),
                                     modifier = Modifier.size(12.dp)
+                                )
+                            } else if (isDuplicateHighlighted) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(MixerDuplicateAmber)
+                                        .testTag("mixer_palette_slot_duplicate_marker_$slotIdx")
                                 )
                             }
                         }
