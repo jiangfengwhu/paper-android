@@ -27,6 +27,7 @@ import android.view.animation.DecelerateInterpolator
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.data.model.BrushTool
+import com.example.data.model.CanvasAspectRatioSpec
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
@@ -103,6 +104,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onLoupeMagnificationChanged: ((Float) -> Unit)? = null
     var onLoupeClosed: (() -> Unit)? = null
     var onLoupeGeometryChanged: ((active: Boolean, centerXNorm: Float, centerYNorm: Float, radiusPx: Float) -> Unit)? = null
+    var onCanvasAspectRatioChanged: ((Float) -> Unit)? = null
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
@@ -883,6 +885,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
+        CanvasAspectRatioSpec.computeFromSize(w, h)?.let { aspectRatio ->
+            onCanvasAspectRatioChanged?.invoke(aspectRatio)
+        }
         clearDryInkCheckpoints()
         clearLoupeHdDryInkCache()
         dryInkBitmap?.recycle()

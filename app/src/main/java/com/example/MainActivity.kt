@@ -896,6 +896,9 @@ private fun InkPaperAppRoot(
                     onPinchExitEnd = { committed, _, releaseZoomVelocity ->
                         livePinchExitCoordinator.onEnd(committed, releaseZoomVelocity)
                     },
+                    onCanvasAspectRatioChanged = { ratio ->
+                        viewModel.updateActiveCanvasAspectRatio(ratio)
+                    },
                     onFlipPage = { delta ->
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
                         val targetIdx = currentIdx + delta

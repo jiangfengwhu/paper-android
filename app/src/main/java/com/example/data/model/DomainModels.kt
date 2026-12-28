@@ -257,13 +257,42 @@ data class CanvasTextNote(
     val blockStyle: String = NoteBlockStyle.BODY.name
 )
 
+/**
+ * Shared validation and fallback rules for recorded drawing canvas aspect ratios (width / height).
+ * Ensures legacy pages without a recorded ratio and any invalid/out-of-range values safely
+ * fall back to the classic 3:4 (0.75) portrait proportion.
+ */
+object CanvasAspectRatioSpec {
+    const val DEFAULT_ASPECT_RATIO: Float = 0.75f
+    const val MIN_ASPECT_RATIO: Float = 0.35f
+    const val MAX_ASPECT_RATIO: Float = 2.8f
+
+    fun isValid(ratio: Float?): Boolean =
+        ratio != null && ratio.isFinite() && ratio in MIN_ASPECT_RATIO..MAX_ASPECT_RATIO
+
+    fun sanitizeOrNull(ratio: Float?): Float? =
+        if (isValid(ratio)) ratio else null
+
+    fun resolveOrDefault(ratio: Float?): Float =
+        sanitizeOrNull(ratio) ?: DEFAULT_ASPECT_RATIO
+
+    fun computeFromSize(width: Int, height: Int): Float? {
+        if (width <= 0 || height <= 0) return null
+        return sanitizeOrNull(width.toFloat() / height.toFloat())
+    }
+}
+
 @JsonClass(generateAdapter = true)
 data class PageContent(
     val strokes: List<CanvasStroke> = emptyList(),
     val photos: List<CollagePhotoItem> = emptyList(),
     val notes: List<CanvasTextNote> = emptyList(),
-    val pageBackgroundArgb: Long? = null // Optional custom rainbow page background tint
-)
+    val pageBackgroundArgb: Long? = null, // Optional custom rainbow page background tint
+    val canvasAspectRatio: Float? = null // Optional recorded drawing canvas width/height ratio
+) {
+    val hasVisualContent: Boolean
+        get() = strokes.isNotEmpty() || photos.isNotEmpty() || notes.isNotEmpty()
+}
 
 /**
  * Curated rainbow page tint presets matching the video's colorful spread deck.

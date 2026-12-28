@@ -15,6 +15,7 @@ import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.data.local.PageEntity
 import com.example.data.model.BrushTool
+import com.example.data.model.CanvasAspectRatioSpec
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NoteBlockStyle
@@ -32,6 +33,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * High-resolution offscreen renderer & exporter for PNG (opaque or transparent),
@@ -41,6 +43,122 @@ object ExportEngine {
 
     const val EXPORT_WIDTH = 1536
     const val EXPORT_HEIGHT = 2048
+    internal const val EXPORT_LONG_EDGE = 2048
+    internal const val EXPORT_MAX_DIMENSION = 2048
+    internal const val EXPORT_MAX_TOTAL_PIXELS = 3_600_000L
+    internal const val PDF_SINGLE_LONG_EDGE = 1200
+    internal const val PDF_MAX_TOTAL_PIXELS = 1_440_000L
+    internal const val PDF_SPREAD_SLOT_WIDTH = 900
+    internal const val PDF_SPREAD_SLOT_HEIGHT = 1200
+
+    /**
+     * Computes aspect-ratio-preserving pixel dimensions bounded by [longEdge], [maxDimension],
+     * and [maxTotalPixels] to maintain clarity while preventing OOM on extreme ratios.
+     */
+    internal fun computeExportDimensions(
+        aspectRatio: Float?,
+        longEdge: Int = EXPORT_LONG_EDGE,
+        maxDimension: Int = EXPORT_MAX_DIMENSION,
+        maxTotalPixels: Long = EXPORT_MAX_TOTAL_PIXELS
+    ): Pair<Int, Int> {
+        val safeMaxDim = maxDimension.coerceAtLeast(1)
+        val safeLongEdge = longEdge.coerceIn(1, safeMaxDim)
+        val safeMaxPixels = maxTotalPixels.coerceAtLeast(1L)
+        val resolvedRatio = CanvasAspectRatioSpec.resolveOrDefault(aspectRatio)
+
+        var rawW: Double
+        var rawH: Double
+        if (resolvedRatio >= 1f) {
+            rawW = safeLongEdge.toDouble()
+            rawH = safeLongEdge.toDouble() / resolvedRatio.toDouble()
+        } else {
+            rawH = safeLongEdge.toDouble()
+            rawW = safeLongEdge.toDouble() * resolvedRatio.toDouble()
+        }
+
+        if (rawW > safeMaxDim || rawH > safeMaxDim) {
+            val dimScale = minOf(safeMaxDim.toDouble() / rawW, safeMaxDim.toDouble() / rawH)
+            rawW *= dimScale
+            rawH *= dimScale
+        }
+
+        val totalPixels = rawW * rawH
+        if (totalPixels > safeMaxPixels.toDouble()) {
+            val areaScale = sqrt(safeMaxPixels.toDouble() / totalPixels)
+            rawW *= areaScale
+            rawH *= areaScale
+        }
+
+        val width = rawW.roundToInt().coerceIn(1, safeMaxDim)
+        val height = rawH.roundToInt().coerceIn(1, safeMaxDim)
+        return width to height
+    }
+
+    internal fun computeSinglePageExportSize(aspectRatio: Float?): Pair<Int, Int> =
+        computeExportDimensions(
+            aspectRatio = aspectRatio,
+            longEdge = EXPORT_LONG_EDGE,
+            maxDimension = EXPORT_MAX_DIMENSION,
+            maxTotalPixels = EXPORT_MAX_TOTAL_PIXELS
+        )
+
+    internal fun computePdfPageSize(aspectRatio: Float?): Pair<Int, Int> =
+        computeExportDimensions(
+            aspectRatio = aspectRatio,
+            longEdge = PDF_SINGLE_LONG_EDGE,
+            maxDimension = PDF_SINGLE_LONG_EDGE,
+            maxTotalPixels = PDF_MAX_TOTAL_PIXELS
+        )
+
+    /**
+     * Computes a uniform center-fit destination rectangle for placing a rendered page bitmap
+     * inside a fixed spread slot without non-uniform stretching.
+     */
+    internal fun computeCenterFitRect(
+        contentWidth: Float,
+        contentHeight: Float,
+        slotLeft: Float,
+        slotTop: Float,
+        slotWidth: Float,
+        slotHeight: Float
+    ): RectF {
+        val safeSlotW = slotWidth.coerceAtLeast(0f)
+        val safeSlotH = slotHeight.coerceAtLeast(0f)
+        if (contentWidth <= 0f || contentHeight <= 0f || safeSlotW <= 0f || safeSlotH <= 0f) {
+            return RectF(slotLeft, slotTop, slotLeft + safeSlotW, slotTop + safeSlotH)
+        }
+        val scale = minOf(safeSlotW / contentWidth, safeSlotH / contentHeight)
+        val drawW = contentWidth * scale
+        val drawH = contentHeight * scale
+        val left = slotLeft + (safeSlotW - drawW) * 0.5f
+        val top = slotTop + (safeSlotH - drawH) * 0.5f
+        return RectF(left, top, left + drawW, top + drawH)
+    }
+
+    private fun drawSpreadSlotBackdrop(
+        canvas: Canvas,
+        slotLeft: Float,
+        slotWidth: Float,
+        slotHeight: Float,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        customTintArgb: Long?
+    ) {
+        val matchingPaperColorArgb = PaperRenderer.getPaperBaseColor(template, customTintArgb).toLong() and 0xFFFFFFFFL
+        canvas.save()
+        canvas.translate(slotLeft, 0f)
+        canvas.clipRect(0f, 0f, slotWidth, slotHeight)
+        PaperRenderer.drawPaperBackground(
+            canvas = canvas,
+            width = slotWidth,
+            height = slotHeight,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = grainEnabled,
+            isSpreadGutter = false,
+            customTintArgb = matchingPaperColorArgb
+        )
+        canvas.restore()
+    }
 
     internal const val PHOTO_CLARITY_HEADROOM = 1.25f
     internal const val MIN_PHOTO_DECODE_DIMENSION = 64
@@ -668,12 +786,15 @@ object ExportEngine {
             )
             currentCoroutineContext().ensureActive()
 
+            val (targetWidth, targetHeight) = computeSinglePageExportSize(content.canvasAspectRatio)
             val rendered = renderPageToBitmapWithReport(
                 context = context,
                 content = content,
                 template = template,
                 grainEnabled = grainEnabled,
-                transparentBackground = asPng && transparentBackground
+                transparentBackground = asPng && transparentBackground,
+                width = targetWidth,
+                height = targetHeight
             )
             try {
                 currentCoroutineContext().ensureActive()
@@ -797,8 +918,8 @@ object ExportEngine {
             )
 
             val pdf = pdfSessionFactory()
-            val singleW = 900
-            val singleH = 1200
+            val slotW = PDF_SPREAD_SLOT_WIDTH
+            val slotH = PDF_SPREAD_SLOT_HEIGHT
             val totalPages = pages.size
             var totalPhotos = 0
             var failedPhotos = 0
@@ -807,7 +928,8 @@ object ExportEngine {
                 if (!twoPageSpread) {
                     pages.forEachIndexed { idx, (entity, content) ->
                         currentCoroutineContext().ensureActive()
-                        val pdfPage = pdf.startPage(singleW, singleH, idx + 1)
+                        val (pageW, pageH) = computePdfPageSize(content.canvasAspectRatio)
+                        val pdfPage = pdf.startPage(pageW, pageH, idx + 1)
                         val template = PaperTemplate.entries.firstOrNull { it.name == entity.paperTemplate }
                             ?: PaperTemplate.PURE_WHITE
                         var renderedBitmap: Bitmap? = null
@@ -818,8 +940,8 @@ object ExportEngine {
                                 template = template,
                                 grainEnabled = entity.paperGrainEnabled,
                                 transparentBackground = false,
-                                width = singleW,
-                                height = singleH
+                                width = pageW,
+                                height = pageH
                             )
                             renderedBitmap = rendered.bitmap
                             totalPhotos += rendered.report.totalPhotos
@@ -834,12 +956,13 @@ object ExportEngine {
                         onProgress?.invoke(idx + 1, totalPages)
                     }
                 } else {
-                    val spreadW = singleW * 2
+                    val spreadW = slotW * 2
+                    val bitmapFitPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                     var sheetNumber = 1
                     var i = 0
                     while (i < pages.size) {
                         currentCoroutineContext().ensureActive()
-                        val pdfPage = pdf.startPage(spreadW, singleH, sheetNumber++)
+                        val pdfPage = pdf.startPage(spreadW, slotH, sheetNumber++)
 
                         val (leftEntity, leftContent) = pages[i]
                         val leftTemplate = PaperTemplate.entries.firstOrNull { it.name == leftEntity.paperTemplate }
@@ -848,63 +971,107 @@ object ExportEngine {
                         var rightBitmap: Bitmap? = null
                         var blankBitmap: Bitmap? = null
                         try {
+                            val (leftW, leftH) = computePdfPageSize(leftContent.canvasAspectRatio)
                             val leftRendered = renderPageToBitmapWithReport(
                                 context = context,
                                 content = leftContent,
                                 template = leftTemplate,
                                 grainEnabled = leftEntity.paperGrainEnabled,
                                 transparentBackground = false,
-                                width = singleW,
-                                height = singleH
+                                width = leftW,
+                                height = leftH
                             )
                             leftBitmap = leftRendered.bitmap
                             totalPhotos += leftRendered.report.totalPhotos
                             failedPhotos += leftRendered.report.failedPhotos
-                            pdfPage.canvas.drawBitmap(leftRendered.bitmap, 0f, 0f, null)
+                            if (leftW == slotW && leftH == slotH) {
+                                pdfPage.canvas.drawBitmap(leftRendered.bitmap, 0f, 0f, null)
+                            } else {
+                                drawSpreadSlotBackdrop(
+                                    canvas = pdfPage.canvas,
+                                    slotLeft = 0f,
+                                    slotWidth = slotW.toFloat(),
+                                    slotHeight = slotH.toFloat(),
+                                    template = leftTemplate,
+                                    grainEnabled = leftEntity.paperGrainEnabled,
+                                    customTintArgb = leftContent.pageBackgroundArgb
+                                )
+                                val leftDest = computeCenterFitRect(
+                                    contentWidth = leftW.toFloat(),
+                                    contentHeight = leftH.toFloat(),
+                                    slotLeft = 0f,
+                                    slotTop = 0f,
+                                    slotWidth = slotW.toFloat(),
+                                    slotHeight = slotH.toFloat()
+                                )
+                                pdfPage.canvas.drawBitmap(leftRendered.bitmap, null, leftDest, bitmapFitPaint)
+                            }
 
                             if (i + 1 < pages.size) {
                                 currentCoroutineContext().ensureActive()
                                 val (rightEntity, rightContent) = pages[i + 1]
                                 val rightTemplate = PaperTemplate.entries.firstOrNull { it.name == rightEntity.paperTemplate }
                                     ?: PaperTemplate.PURE_WHITE
+                                val (rightW, rightH) = computePdfPageSize(rightContent.canvasAspectRatio)
                                 val rightRendered = renderPageToBitmapWithReport(
                                     context = context,
                                     content = rightContent,
                                     template = rightTemplate,
                                     grainEnabled = rightEntity.paperGrainEnabled,
                                     transparentBackground = false,
-                                    width = singleW,
-                                    height = singleH
+                                    width = rightW,
+                                    height = rightH
                                 )
                                 rightBitmap = rightRendered.bitmap
                                 totalPhotos += rightRendered.report.totalPhotos
                                 failedPhotos += rightRendered.report.failedPhotos
-                                pdfPage.canvas.drawBitmap(rightRendered.bitmap, singleW.toFloat(), 0f, null)
+                                if (rightW == slotW && rightH == slotH) {
+                                    pdfPage.canvas.drawBitmap(rightRendered.bitmap, slotW.toFloat(), 0f, null)
+                                } else {
+                                    drawSpreadSlotBackdrop(
+                                        canvas = pdfPage.canvas,
+                                        slotLeft = slotW.toFloat(),
+                                        slotWidth = slotW.toFloat(),
+                                        slotHeight = slotH.toFloat(),
+                                        template = rightTemplate,
+                                        grainEnabled = rightEntity.paperGrainEnabled,
+                                        customTintArgb = rightContent.pageBackgroundArgb
+                                    )
+                                    val rightDest = computeCenterFitRect(
+                                        contentWidth = rightW.toFloat(),
+                                        contentHeight = rightH.toFloat(),
+                                        slotLeft = slotW.toFloat(),
+                                        slotTop = 0f,
+                                        slotWidth = slotW.toFloat(),
+                                        slotHeight = slotH.toFloat()
+                                    )
+                                    pdfPage.canvas.drawBitmap(rightRendered.bitmap, null, rightDest, bitmapFitPaint)
+                                }
                             } else {
                                 // Clean matching blank facing sheet
-                                blankBitmap = Bitmap.createBitmap(singleW, singleH, Bitmap.Config.ARGB_8888)
+                                blankBitmap = Bitmap.createBitmap(slotW, slotH, Bitmap.Config.ARGB_8888)
                                 PaperRenderer.drawPaperBackground(
                                     canvas = Canvas(blankBitmap),
-                                    width = singleW.toFloat(),
-                                    height = singleH.toFloat(),
+                                    width = slotW.toFloat(),
+                                    height = slotH.toFloat(),
                                     template = leftTemplate,
                                     grainEnabled = leftEntity.paperGrainEnabled,
                                     isSpreadGutter = false,
                                     customTintArgb = leftContent.pageBackgroundArgb
                                 )
-                                pdfPage.canvas.drawBitmap(blankBitmap, singleW.toFloat(), 0f, null)
+                                pdfPage.canvas.drawBitmap(blankBitmap, slotW.toFloat(), 0f, null)
                             }
 
                             // Draw subtle bookbinding gutter shadow down center
                             val gutterPaint = Paint().apply {
                                 shader = android.graphics.LinearGradient(
-                                    singleW - 28f, 0f, singleW + 28f, 0f,
+                                    slotW - 28f, 0f, slotW + 28f, 0f,
                                     intArrayOf(Color.TRANSPARENT, Color.argb(42, 40, 30, 20), Color.TRANSPARENT),
                                     floatArrayOf(0f, 0.5f, 1f),
                                     android.graphics.Shader.TileMode.CLAMP
                                 )
                             }
-                            pdfPage.canvas.drawRect(singleW - 28f, 0f, singleW + 28f, singleH.toFloat(), gutterPaint)
+                            pdfPage.canvas.drawRect(slotW - 28f, 0f, slotW + 28f, slotH.toFloat(), gutterPaint)
 
                             pdf.finishPage(pdfPage)
                         } finally {
