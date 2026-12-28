@@ -7,11 +7,15 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.example.R
 import com.example.data.local.GestureHintType
@@ -490,8 +494,15 @@ class ContextualGestureHintTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("canvas_gesture_hint_pill").assertIsDisplayed()
 
-        // Collapse tray via handle -> immediately marks tray hint seen and hides pill
-        composeRule.onNodeWithTag("hide_tray_handle").performClick()
+        // Collapse tray via downward swipe -> immediately marks tray hint seen and hides pill
+        composeRule.onNodeWithTag("physical_tool_tray_bar").performTouchInput {
+            val start = Offset(centerX, top + 6.dp.toPx())
+            swipeDown(
+                startY = start.y,
+                endY = start.y + 84.dp.toPx(),
+                durationMillis = 180
+            )
+        }
         composeRule.waitForIdle()
 
         assertFalse(toolState.trayExpanded)
