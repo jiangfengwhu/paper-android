@@ -1462,15 +1462,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     canvas.drawCircle(last.x * wF, last.y * hF, r, hoverCursorPaint)
                 }
                 else -> {
-                    wetInkBitmap?.let { wetBmp ->
-                        if (!wetBmp.isRecycled && wetInkHasContent) {
-                            wetInkCompositePaint.alpha = liveStrokeSession.compositeAlpha
-                            bitmapDestRect.set(0f, 0f, wF, hF)
-                            canvas.drawBitmap(wetBmp, null, bitmapDestRect, wetInkCompositePaint)
-                        }
-                    }
+                    liveStrokeSession.compositeWetInkAndTail(
+                        canvas = canvas,
+                        wetBitmap = wetInkBitmap,
+                        wetHasContent = wetInkHasContent,
+                        rawPoints = activePoints,
+                        viewWidth = wF,
+                        viewHeight = hF,
+                        bitmapPaint = wetInkCompositePaint,
+                        destRect = bitmapDestRect,
+                        includeTailPreview = !smartShapeApplied,
+                        sourceInkBitmap = dryInkBitmap
+                    )
                     if (!smartShapeApplied) {
-                        liveStrokeSession.drawLiveTailPreview(canvas, activePoints, wF, hF, dryInkBitmap)
                         if (liveSnapPreviewAnchors.isNotEmpty()) {
                             val density = resources.displayMetrics.density.coerceAtLeast(1f)
                             val dotRadius = 3.2f * density
