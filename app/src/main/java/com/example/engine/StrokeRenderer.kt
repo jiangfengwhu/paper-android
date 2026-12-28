@@ -2591,6 +2591,14 @@ object StrokeRenderer {
                     rollerPaint.style = Paint.Style.STROKE
                     updateRollerWidth(0.5f)
                 }
+                BrushTool.FILL -> {
+                    compositeAlpha = 255
+                    reusablePaint.reset()
+                    reusablePaint.isAntiAlias = true
+                    reusablePaint.color = colorInt
+                    reusablePaint.style = Paint.Style.FILL
+                    reusablePaint.alpha = (this.opacity * 255f).toInt().coerceIn(0, 255)
+                }
                 else -> {
                     compositeAlpha = 255
                 }
@@ -2726,6 +2734,7 @@ object StrokeRenderer {
                 BrushTool.SMUDGE -> appendSmudge(wetCanvas, sourceInkBitmap)
                 BrushTool.ERASER -> appendEraser(wetCanvas, includeTail)
                 BrushTool.ROLLER -> appendRoller(wetCanvas, includeTail)
+                BrushTool.FILL -> appendFill(wetCanvas, rawPoints)
                 else -> Unit
             }
         }
@@ -3105,6 +3114,35 @@ object StrokeRenderer {
                 }
                 else -> Unit
             }
+        }
+
+        private fun appendFill(canvas: Canvas, rawPoints: List<StrokePoint>) {
+            val segEnd = (finalizedSmoothCount - 1).coerceAtLeast(0)
+            if (nextSegmentIndex < segEnd) {
+                totalSegmentsProcessed += (segEnd - nextSegmentIndex)
+                nextSegmentIndex = segEnd
+            }
+
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            val count = rawPoints.size
+            if (count < 3 || finalizedSmoothCount < count - 1) return
+
+            reusablePath.reset()
+            val p0 = smoothedPoints[0]
+            reusablePath.moveTo(sanitizeCoord(p0.x) * width, sanitizeCoord(p0.y) * height)
+            for (i in 1 until count - 1) {
+                val prev = smoothedPoints[i]
+                val next = if (i + 1 < count - 1) smoothedPoints[i + 1] else rawPoints[count - 1]
+                val prevX = sanitizeCoord(prev.x) * width
+                val prevY = sanitizeCoord(prev.y) * height
+                val nextX = sanitizeCoord(next.x) * width
+                val nextY = sanitizeCoord(next.y) * height
+                reusablePath.quadTo(prevX, prevY, (prevX + nextX) * 0.5f, (prevY + nextY) * 0.5f)
+            }
+            val last = rawPoints[count - 1]
+            reusablePath.lineTo(sanitizeCoord(last.x) * width, sanitizeCoord(last.y) * height)
+            reusablePath.close()
+            canvas.drawPath(reusablePath, reusablePaint)
         }
 
         private fun updateRollerWidth(avgPressureRaw: Float) {

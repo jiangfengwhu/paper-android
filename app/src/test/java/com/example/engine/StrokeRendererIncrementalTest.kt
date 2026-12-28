@@ -485,4 +485,144 @@ class StrokeRendererIncrementalTest {
         liveScreen.recycle()
         dryScreen.recycle()
     }
+
+    @Test
+    fun fillLiveSession_matchesDrawFillSilhouettePixelForPixelAndHandlesEdgeCases() {
+        val w = 256
+        val h = 256
+        val fillColor = 0xFF1F4E79L
+        val fillColorInt = fillColor.toInt()
+        val loopPoints = List(24) { i ->
+            val angle = (i.toFloat() / 24f) * (2.0 * Math.PI)
+            val radius = 0.28f + 0.04f * sin(i * 0.9f)
+            StrokePoint(
+                x = 0.5f + cos(angle).toFloat() * radius,
+                y = 0.5f + sin(angle).toFloat() * radius,
+                pressure = 0.8f,
+                timestamp = 1000L + i * 10L
+            )
+        }
+
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val dryCanvas = Canvas(dryBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+
+        fun countNonTransparent(bmp: Bitmap): Int {
+            val px = IntArray(bmp.width * bmp.height)
+            bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            return px.count { Color.alpha(it) > 0 }
+        }
+
+        fun assertBitmapsExactMatch(label: String, expected: Bitmap, actual: Bitmap) {
+            val expPx = IntArray(expected.width * expected.height)
+            val actPx = IntArray(actual.width * actual.height)
+            expected.getPixels(expPx, 0, expected.width, 0, 0, expected.width, expected.height)
+            actual.getPixels(actPx, 0, actual.width, 0, 0, actual.width, actual.height)
+            for (idx in expPx.indices) {
+                assertEquals(
+                    "$label: pixel mismatch at (${idx % w}, ${idx / w})",
+                    expPx[idx],
+                    actPx[idx]
+                )
+            }
+        }
+
+        session.begin(
+            tool = BrushTool.FILL,
+            colorArgb = fillColor,
+            baseSize = BrushTool.FILL.defaultSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat()
+        )
+        assertEquals(255, session.compositeAlpha)
+
+        val active = ArrayList<StrokePoint>(loopPoints.size)
+        for (i in loopPoints.indices) {
+            active.add(loopPoints[i])
+            session.appendPoints(wetCanvas, active)
+            if (active.size < 3) {
+                assertEquals(
+                    "Expected 0 pixels when fill point count is ${active.size} (< 3)",
+                    0,
+                    countNonTransparent(wetBmp)
+                )
+            } else if (i == 10 || i == loopPoints.lastIndex) {
+                dryBmp.eraseColor(Color.TRANSPARENT)
+                StrokeRenderer.renderStroke(
+                    dryCanvas,
+                    CanvasStroke(
+                        id = "dry_fill_$i",
+                        tool = BrushTool.FILL.name,
+                        colorArgb = fillColor,
+                        baseSize = BrushTool.FILL.defaultSize,
+                        opacity = 1f,
+                        points = active.toList()
+                    ),
+                    w.toFloat(),
+                    h.toFloat()
+                )
+                assertBitmapsExactMatch("incremental fill frame $i", dryBmp, wetBmp)
+            }
+        }
+
+        // Interior pixel must be 100% opaque fill color
+        assertEquals(fillColorInt, wetBmp.getPixel(w / 2, h / 2))
+
+        // rebuildFull with a smaller triangle must clear previous larger loop completely and match 1:1
+        val smallTriangle = listOf(
+            StrokePoint(0.45f, 0.45f, 0.8f, timestamp = 2000L),
+            StrokePoint(0.55f, 0.45f, 0.8f, timestamp = 2010L),
+            StrokePoint(0.50f, 0.55f, 0.8f, timestamp = 2020L)
+        )
+        session.rebuildFull(
+            wetCanvas = wetCanvas,
+            tool = BrushTool.FILL,
+            colorArgb = fillColor,
+            baseSize = BrushTool.FILL.defaultSize,
+            opacity = 1f,
+            isSmartShape = true,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            points = smallTriangle
+        )
+        dryBmp.eraseColor(Color.TRANSPARENT)
+        StrokeRenderer.renderStroke(
+            dryCanvas,
+            CanvasStroke(
+                id = "dry_fill_tri",
+                tool = BrushTool.FILL.name,
+                colorArgb = fillColor,
+                baseSize = BrushTool.FILL.defaultSize,
+                opacity = 1f,
+                isSmartShape = true,
+                points = smallTriangle
+            ),
+            w.toFloat(),
+            h.toFloat()
+        )
+        assertBitmapsExactMatch("rebuildFull smart triangle", dryBmp, wetBmp)
+        // Outer pixel from previous larger loop must be completely cleared
+        assertEquals(0, Color.alpha(wetBmp.getPixel((w * 0.30f).toInt(), h / 2)))
+
+        // rebuildFull with < 3 points safely clears wet canvas without crashing
+        session.rebuildFull(
+            wetCanvas = wetCanvas,
+            tool = BrushTool.FILL,
+            colorArgb = fillColor,
+            baseSize = BrushTool.FILL.defaultSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            points = smallTriangle.take(2)
+        )
+        assertEquals(0, countNonTransparent(wetBmp))
+
+        wetBmp.recycle()
+        dryBmp.recycle()
+    }
 }

@@ -478,10 +478,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
         pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
     }
 
-    private val fillPreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-
     private val hoverCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(140, 44, 42, 41)
         style = Paint.Style.STROKE
@@ -1029,7 +1025,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             tool == BrushTool.WATERCOLOR ||
             tool == BrushTool.SMUDGE ||
             tool == BrushTool.ERASER ||
-            tool == BrushTool.ROLLER
+            tool == BrushTool.ROLLER ||
+            tool == BrushTool.FILL
     }
 
     private fun clearWetInkLayer() {
@@ -1818,19 +1815,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     canvas.drawPath(path, lassoOutlinePaint)
                 }
-                BrushTool.FILL -> {
-                    val path = Path().apply {
-                        moveTo(renderPts[0].x * wF, renderPts[0].y * hF)
-                        for (i in 1 until renderPts.size) {
-                            lineTo(renderPts[i].x * wF, renderPts[i].y * hF)
-                        }
-                        close()
-                    }
-                    val cInt = activeColorArgb.toInt()
-                    fillPreviewPaint.color = Color.argb(145, Color.red(cInt), Color.green(cInt), Color.blue(cInt))
-                    canvas.drawPath(path, fillPreviewPaint)
-                    canvas.drawPath(path, lassoOutlinePaint)
-                }
                 BrushTool.ERASER -> {
                     val last = renderPts.last()
                     val r = liveStrokeSession.getCurrentEraserRadiusPx(wF).coerceAtLeast(4f)
@@ -1907,7 +1891,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val isLiveInkStroke = isDrawingStroke &&
             activePoints.isNotEmpty() &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
-            activeDrawingTool != BrushTool.FILL &&
             activeDrawingTool != BrushTool.ERASER &&
             activeDrawingTool != BrushTool.SPOTLIGHT
         if (isLiveInkStroke) {
@@ -2183,7 +2166,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val isLiveVectorStroke = isDrawingStroke &&
             activePoints.isNotEmpty() &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
-            activeDrawingTool != BrushTool.FILL &&
             activeDrawingTool != BrushTool.SPOTLIGHT
         val useHdVector = effectiveScale > CanvasZoomMath.LOUPE_HD_VECTOR_MIN_EFFECTIVE_SCALE &&
             (strokes.isNotEmpty() || isLiveVectorStroke)
