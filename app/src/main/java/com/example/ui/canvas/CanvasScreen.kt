@@ -40,16 +40,19 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -139,6 +142,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -662,8 +667,24 @@ fun CanvasScreen(
     ) {
         val isWideDevice = maxWidth >= 820.dp
         val showSpreadGutter = toolState.spreadModeEnabled || isWideDevice
-        val containerWidthPx = with(LocalDensity.current) { maxWidth.toPx() }
-        val containerHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
+        val density = LocalDensity.current
+        val containerWidthPx = with(density) { maxWidth.toPx() }
+        val containerHeightPx = with(density) { maxHeight.toPx() }
+        var measuredEyedropperBannerBottomPx by remember { mutableFloatStateOf(0f) }
+        val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
+        val navigationBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
+        val defaultEyedropperTopSafePx = statusBarTopPx + with(density) { 96.dp.toPx() }
+        val eyedropperTopSafeInsetPx = maxOf(
+            defaultEyedropperTopSafePx,
+            if (measuredEyedropperBannerBottomPx > 0f) {
+                measuredEyedropperBannerBottomPx + with(density) { 8.dp.toPx() }
+            } else {
+                0f
+            }
+        )
+        val eyedropperBottomSafeInsetPx = navigationBarBottomPx + with(density) {
+            (if (toolState.trayExpanded) 96.dp else 36.dp).toPx()
+        }
 
         // Full-Bleed Physical Paper & Two-Stage Ink Surface
         AndroidView(
@@ -749,7 +770,9 @@ fun CanvasScreen(
                     eyedropperActive = isEyedropperActive,
                     loupeActive = isLoupeActive,
                     loupeMagnification = loupeMagnification,
-                    photoEditMode = isPhotoEditMode
+                    photoEditMode = isPhotoEditMode,
+                    eyedropperTopSafeInsetPx = eyedropperTopSafeInsetPx,
+                    eyedropperBottomSafeInsetPx = eyedropperBottomSafeInsetPx
                 )
             }
         )
@@ -1004,6 +1027,12 @@ fun CanvasScreen(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 56.dp)
+                .onGloballyPositioned { coords ->
+                    val bottomPx = coords.positionInParent().y + coords.size.height
+                    if (bottomPx > 0f) {
+                        measuredEyedropperBannerBottomPx = bottomPx
+                    }
+                }
         ) {
             Surface(
                 shape = RoundedCornerShape(16.dp),

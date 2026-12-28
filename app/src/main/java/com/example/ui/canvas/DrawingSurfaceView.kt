@@ -308,6 +308,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     // Live Wet-Ink stroke state
     private val activePoints = mutableListOf<StrokePoint>()
     private var isDrawingStroke = false
+    private var deferredWetInkPending = false
+    private var drawingActiveNotified = false
     private var activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
     private var isActiveStrokeStylus = false
     private var gestureSawStylus = false
@@ -327,6 +329,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     // Eyedropper loupe state (explicit tool mode + single-finger stationary long-press quick mode)
     private var eyedropperPoint: PointF? = null
     private var eyedropperSampledColor: Int = Color.BLACK
+    private var eyedropperTopSafeInsetPx: Float = 0f
+    private var eyedropperBottomSafeInsetPx: Float = 0f
     private var isQuickEyedropperActive: Boolean = false
     private var quickEyedropperPending: Boolean = false
     private var quickEyedropperDownX: Float = 0f
@@ -409,7 +413,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private val smartShapeRunnable = Runnable {
-        if (!isDrawingStroke || !smartShapeEnabled || smartShapeApplied) return@Runnable
+        if (!isDrawingStroke || deferredWetInkPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
         if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
         val recognized = SmartShapeRecognizer.recognize(
@@ -473,6 +477,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private val loupeOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 22f
+        strokeCap = Paint.Cap.BUTT
+    }
+
+    private val eyedropperOldColorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 22f
+        strokeCap = Paint.Cap.BUTT
     }
 
     private val loupeRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -481,15 +492,52 @@ class DrawingSurfaceView(context: Context) : View(context) {
         strokeWidth = 4f
     }
 
+    private val eyedropperOuterHairlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(72, 24, 24, 28)
+        style = Paint.Style.STROKE
+    }
+
+    private val eyedropperShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(46, 18, 18, 22)
+        style = Paint.Style.FILL
+    }
+
+    private val eyedropperBackdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val eyedropperBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        isFilterBitmap = false
+    }
+
+    private val eyedropperSplitDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 255, 255, 255)
+        style = Paint.Style.STROKE
+    }
+
+    private val eyedropperReticleOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 255, 255, 255)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val eyedropperReticleInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 28, 26, 24)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
     private val eyedropperCenterDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
 
+    private val eyedropperLoupeClipPath = Path()
+    private val eyedropperLoupeArcRect = RectF()
+    private val eyedropperLoupeDstRect = RectF()
+
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         isFocusable = true
-        val initDensity = resources.displayMetrics.density.coerceAtLeast(1f)
-        loupeOuterPaint.setShadowLayer(6f * initDensity, 0f, 3f * initDensity, Color.argb(80, 0, 0, 0))
         CanvasRulerSelection.addListener(rulerSelectionListener)
         syncRulerSelectionState(triggerInvalidate = false)
         scheduleProceduralGrainWarmUpIfNeeded()
@@ -514,7 +562,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         eyedropperActive: Boolean,
         loupeActive: Boolean = false,
         loupeMagnification: Float = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION,
-        photoEditMode: Boolean = false
+        photoEditMode: Boolean = false,
+        eyedropperTopSafeInsetPx: Float = 0f,
+        eyedropperBottomSafeInsetPx: Float = 0f
     ) {
         updateStateCallCountForTest++
         if (strokes !== this.strokes) {
@@ -560,6 +610,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.stylusPreset = preset
         this.isEyedropperActive = eyedropperActive
         this.isPhotoEditMode = photoEditMode
+        val eyedropperSafeInsetsChanged =
+            abs(this.eyedropperTopSafeInsetPx - eyedropperTopSafeInsetPx.coerceAtLeast(0f)) > 0.5f ||
+                abs(this.eyedropperBottomSafeInsetPx - eyedropperBottomSafeInsetPx.coerceAtLeast(0f)) > 0.5f
+        this.eyedropperTopSafeInsetPx = eyedropperTopSafeInsetPx.coerceAtLeast(0f)
+        this.eyedropperBottomSafeInsetPx = eyedropperBottomSafeInsetPx.coerceAtLeast(0f)
         if (photoEditMode) {
             cancelQuickEyedropper(notify = true)
             if (isDrawingStroke) {
@@ -598,7 +653,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val rulerChanged = syncRulerSelectionState(triggerInvalidate = false)
 
-        if (dryInkDirty || paperChanged || lassoChanged || photosChanged || loupeChanged || rulerChanged) {
+        if (dryInkDirty || paperChanged || lassoChanged || photosChanged || loupeChanged || rulerChanged ||
+            (eyedropperSafeInsetsChanged && eyedropperPoint != null)
+        ) {
             invalidate()
         }
     }
@@ -663,7 +720,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         wetInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         wetInkCanvas = Canvas(wetInkBitmap!!)
         wetInkHasContent = false
-        if (isDrawingStroke && activePoints.isNotEmpty() && usesWetInkBitmap(activeDrawingTool)) {
+        if (isDrawingStroke && !deferredWetInkPending && activePoints.isNotEmpty() && usesWetInkBitmap(activeDrawingTool)) {
             val pts = smartShapePoints ?: activePoints
             rebuildWetInkLayer(pts, isSmartShape = smartShapeApplied)
         }
@@ -690,6 +747,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         handler.removeCallbacks(quickEyedropperRunnable)
         isQuickEyedropperActive = false
         quickEyedropperPending = false
+        deferredWetInkPending = false
+        drawingActiveNotified = false
         springBackAnimator?.cancel()
         springBackAnimator = null
         clearPhotoBitmapCache()
@@ -798,6 +857,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getQuickEyedropperMoveSlopPxForTest(): Float = quickEyedropperMoveSlopPx()
 
     internal fun isDrawingStrokeForTest(): Boolean = isDrawingStroke
+
+    internal fun isDeferredWetInkPendingForTest(): Boolean = deferredWetInkPending
+
+    internal fun hasWetInkContentForTest(): Boolean = wetInkHasContent
+
+    internal fun getEyedropperTopSafeInsetPxForTest(): Float = eyedropperTopSafeInsetPx
+
+    internal fun getEyedropperBottomSafeInsetPxForTest(): Float = eyedropperBottomSafeInsetPx
 
     internal fun getActiveStrokePointerIdForTest(): Int = activeStrokePointerId
 
@@ -1353,19 +1420,123 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // Layer 6: Paper's Iconic Floating Circular Eyedropper Loupe Ring (screen-space, density-scaled)
         eyedropperPoint?.let { ep ->
-            val metrics = computeEyedropperLoupeMetrics(resources.displayMetrics.density)
-            val loupeCy = (ep.y - metrics.verticalOffsetPx).coerceAtLeast(metrics.ringRadiusPx + metrics.topMarginPx)
-            loupeOuterPaint.color = eyedropperSampledColor
-            loupeOuterPaint.strokeWidth = metrics.ringStrokeWidthPx
-            loupeRimPaint.strokeWidth = metrics.rimStrokeWidthPx
-            canvas.drawCircle(ep.x, loupeCy, metrics.ringRadiusPx, loupeOuterPaint)
-            canvas.drawCircle(ep.x, loupeCy, metrics.ringRadiusPx - metrics.rimHalfGapPx, loupeRimPaint)
-            canvas.drawCircle(ep.x, loupeCy, metrics.ringRadiusPx + metrics.rimHalfGapPx, loupeRimPaint)
-            // Tiny sample crosshair dot right under finger
-            canvas.drawCircle(ep.x, ep.y, metrics.crosshairOuterRadiusPx, loupeRimPaint)
-            eyedropperCenterDotPaint.color = eyedropperSampledColor
-            canvas.drawCircle(ep.x, ep.y, metrics.crosshairInnerRadiusPx, eyedropperCenterDotPaint)
+            drawEyedropperLoupe(canvas, ep, wF, hF)
         }
+    }
+
+    private fun drawEyedropperLoupe(canvas: Canvas, ep: PointF, wF: Float, hF: Float) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val metrics = computeEyedropperLoupeMetrics(density)
+        val placement = computeEyedropperLoupePlacement(
+            touchX = ep.x,
+            touchY = ep.y,
+            viewWidth = wF,
+            viewHeight = hF,
+            metrics = metrics,
+            topSafeInsetPx = eyedropperTopSafeInsetPx,
+            bottomSafeInsetPx = eyedropperBottomSafeInsetPx
+        )
+        val cx = placement.centerX
+        val cy = placement.centerY
+        val ringR = metrics.ringRadiusPx
+        val halfRingStroke = metrics.ringStrokeWidthPx * 0.5f
+        val innerPreviewR = (ringR - halfRingStroke).coerceAtLeast(4f * density)
+        val outerRimR = ringR + metrics.rimHalfGapPx
+
+        // 1. Soft drop shadow beneath the floating loupe
+        canvas.drawCircle(cx, cy + 2.5f * density, outerRimR + metrics.rimStrokeWidthPx, eyedropperShadowPaint)
+
+        // 2. Magnified composited pixel preview inside the ring + center sampling crosshair
+        val previewSave = canvas.save()
+        eyedropperLoupeClipPath.reset()
+        eyedropperLoupeClipPath.addCircle(cx, cy, innerPreviewR, Path.Direction.CW)
+        canvas.clipPath(eyedropperLoupeClipPath)
+
+        eyedropperBackdropPaint.color = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+        canvas.drawCircle(cx, cy, innerPreviewR, eyedropperBackdropPaint)
+
+        val safeScale = viewScale.coerceAtLeast(0.01f)
+        val sampleCanvasX = (ep.x - offsetX) / safeScale
+        val sampleCanvasY = (ep.y - offsetY) / safeScale
+        val previewScale = EYEDROPPER_PREVIEW_MAGNIFICATION * safeScale
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(previewScale, previewScale)
+        canvas.translate(-sampleCanvasX, -sampleCanvasY)
+
+        val cachedPaper = paperBitmap
+        if (cachedPaper != null && !cachedPaper.isRecycled && !paperDirty) {
+            eyedropperLoupeDstRect.set(0f, 0f, wF, hF)
+            canvas.drawBitmap(cachedPaper, null, eyedropperLoupeDstRect, eyedropperBitmapPaint)
+        } else {
+            PaperRenderer.drawPaperBackground(canvas, wF, hF, paperTemplate, paperGrainEnabled, isSpreadGutter, pageBackgroundArgb)
+        }
+        if (photos.isNotEmpty()) {
+            drawPhotosLayer(canvas, wF, hF)
+        }
+        dryInkBitmap?.let { bmp ->
+            if (!bmp.isRecycled) {
+                eyedropperLoupeDstRect.set(0f, 0f, wF, hF)
+                canvas.drawBitmap(bmp, null, eyedropperLoupeDstRect, eyedropperBitmapPaint)
+            }
+        }
+        if (hasSpotlightStrokes) {
+            drawSpotlightOverlayLayer(canvas, wF, hF)
+        }
+        canvas.restore()
+
+        // High-contrast center sampling crosshair inside the magnified preview
+        val reticleInnerGap = 3.2f * density
+        val reticleArmLen = 8.2f * density
+        val reticleBoxHalf = 2.4f * density
+        eyedropperReticleOuterPaint.strokeWidth = 2.4f * density
+        eyedropperReticleInnerPaint.strokeWidth = 1.1f * density
+        drawEyedropperCrosshair(canvas, cx, cy, reticleInnerGap, reticleArmLen, reticleBoxHalf, eyedropperReticleOuterPaint)
+        drawEyedropperCrosshair(canvas, cx, cy, reticleInnerGap, reticleArmLen, reticleBoxHalf, eyedropperReticleInnerPaint)
+        canvas.restoreToCount(previewSave)
+
+        // 3. Split-color comparison outer ring: top half = newly sampled color, bottom half = current active color
+        eyedropperLoupeArcRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
+        loupeOuterPaint.color = eyedropperSampledColor
+        loupeOuterPaint.strokeWidth = metrics.ringStrokeWidthPx
+        canvas.drawArc(eyedropperLoupeArcRect, 180f, 180f, false, loupeOuterPaint)
+
+        eyedropperOldColorPaint.color = activeColorArgb.toInt()
+        eyedropperOldColorPaint.strokeWidth = metrics.ringStrokeWidthPx
+        canvas.drawArc(eyedropperLoupeArcRect, 0f, 180f, false, eyedropperOldColorPaint)
+
+        // Subtle horizontal seam dividers at 9 o'clock and 3 o'clock separating new vs. old color halves
+        eyedropperSplitDividerPaint.strokeWidth = 1.25f * density
+        canvas.drawLine(cx - ringR - halfRingStroke, cy, cx - ringR + halfRingStroke, cy, eyedropperSplitDividerPaint)
+        canvas.drawLine(cx + ringR - halfRingStroke, cy, cx + ringR + halfRingStroke, cy, eyedropperSplitDividerPaint)
+
+        // 4. Crisp white inner & outer rims + subtle dark outer hairline
+        loupeRimPaint.strokeWidth = metrics.rimStrokeWidthPx
+        canvas.drawCircle(cx, cy, ringR - metrics.rimHalfGapPx, loupeRimPaint)
+        canvas.drawCircle(cx, cy, outerRimR, loupeRimPaint)
+        eyedropperOuterHairlinePaint.strokeWidth = 1f * density
+        canvas.drawCircle(cx, cy, outerRimR + metrics.rimStrokeWidthPx * 0.5f, eyedropperOuterHairlinePaint)
+
+        // 5. Tiny sample crosshair dot right under finger
+        canvas.drawCircle(ep.x, ep.y, metrics.crosshairOuterRadiusPx, loupeRimPaint)
+        eyedropperCenterDotPaint.color = eyedropperSampledColor
+        canvas.drawCircle(ep.x, ep.y, metrics.crosshairInnerRadiusPx, eyedropperCenterDotPaint)
+    }
+
+    private fun drawEyedropperCrosshair(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        innerGap: Float,
+        armLen: Float,
+        boxHalf: Float,
+        paint: Paint
+    ) {
+        canvas.drawLine(cx - armLen, cy, cx - innerGap, cy, paint)
+        canvas.drawLine(cx + innerGap, cy, cx + armLen, cy, paint)
+        canvas.drawLine(cx, cy - armLen, cx, cy - innerGap, paint)
+        canvas.drawLine(cx, cy + innerGap, cx, cy + armLen, paint)
+        canvas.drawRect(cx - boxHalf, cy - boxHalf, cx + boxHalf, cy + boxHalf, paint)
     }
 
     private fun drawPaperBackgroundLayer(canvas: Canvas, wF: Float, hF: Float) {
@@ -1527,7 +1698,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.restoreToCount(saveCount)
         }
 
-        if (isDrawingStroke && activePoints.isNotEmpty()) {
+        if (isDrawingStroke && !deferredWetInkPending && activePoints.isNotEmpty()) {
             val renderPts = smartShapePoints ?: activePoints
             when (activeDrawingTool) {
                 BrushTool.CUT_LASSO -> {
@@ -1626,6 +1797,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // Layer 4: Live Wet-Ink current stroke (under Spotlight so wet-to-dry commit has zero brightness jump)
         val isLiveInkStroke = isDrawingStroke &&
+            !deferredWetInkPending &&
             activePoints.isNotEmpty() &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
             activeDrawingTool != BrushTool.FILL &&
@@ -2257,6 +2429,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 // Active stylus stroke always takes precedence over subsequent non-stylus contacts
                 if (isDrawingStroke && isActiveStrokeStylus) {
+                    activateDeferredStrokeIfPending()
                     return true
                 }
 
@@ -2702,6 +2875,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             hypot(rawHxScreen - quickEyedropperDownX, rawHyScreen - quickEyedropperDownY) >= quickSlopPx
                         ) {
                             cancelPendingQuickEyedropper()
+                            activateDeferredStrokeIfPending()
                         }
                         val (hxScreen, hyScreen) = if (lockedRulerEdge != null) {
                             CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
@@ -2726,6 +2900,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     if (quickEyedropperPending) {
                         if (hypot(rawCurScreenX - quickEyedropperDownX, rawCurScreenY - quickEyedropperDownY) >= quickSlopPx) {
                             cancelPendingQuickEyedropper()
+                            activateDeferredStrokeIfPending()
                         } else {
                             quickEyedropperLastX = rawCurScreenX
                             quickEyedropperLastY = rawCurScreenY
@@ -2740,6 +2915,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         useLoupeMapping = strokeStartedInLoupe
                     )
                     activePoints.add(cur)
+
+                    if (deferredWetInkPending) {
+                        return true
+                    }
 
                     if (strokeStartedInLoupe) {
                         loupeLastSampledScreenX = curScreenX
@@ -2781,6 +2960,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke) {
                     val upPointerId = getActionPointerId(event)
                     if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
+                        activateDeferredStrokeIfPending()
                         commitActiveStroke()
                         cancelActiveStroke()
                         suppressRemainingPointersUntilUp = true
@@ -2998,6 +3178,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
                     val upPointerId = getActionPointerId(event)
                     if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
+                        activateDeferredStrokeIfPending()
                         commitActiveStroke()
                     }
                 }
@@ -3203,17 +3384,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         lastMovementX = startScreenX
         lastMovementY = startScreenY
-        beginWetInkStroke()
-        onDrawingActiveChanged?.invoke(true)
-        if (lockedRulerEdge == null) {
-            scheduleSmartShapeCheck()
-        }
         val rulerHitPaddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
             resources.displayMetrics.density.coerceAtLeast(1f)
         val hitsPhysicalRuler = isRulerEffective() && (
             lockedRulerEdge != null ||
                 CanvasRulerMath.isPointOnRuler(px, py, rulerState, rulerHitPaddingPx)
             )
+        val isTiltedStylus = isStylus &&
+            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex) > STYLUS_TILT_IMMEDIATE_INK_THRESHOLD
         val canArmQuickEyedropper = event.pointerCount == 1 &&
             maxPointersInGesture == 1 &&
             (!palmRejectionEnabled || isStylus) &&
@@ -3227,8 +3405,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
             !CanvasRulerSelection.currentPhotoEditMode &&
             !loupeState.active &&
             !barrelPressed &&
+            !isTiltedStylus &&
             !hitsPhysicalRuler
         if (canArmQuickEyedropper) {
+            deferredWetInkPending = true
+            drawingActiveNotified = false
             quickEyedropperDownX = px
             quickEyedropperDownY = py
             quickEyedropperLastX = px
@@ -3239,8 +3420,26 @@ class DrawingSurfaceView(context: Context) : View(context) {
             handler.postDelayed(quickEyedropperRunnable, QUICK_EYEDROPPER_LONG_PRESS_MS)
         } else {
             cancelPendingQuickEyedropper()
+            deferredWetInkPending = false
+            drawingActiveNotified = true
+            beginWetInkStroke()
+            onDrawingActiveChanged?.invoke(true)
+            if (lockedRulerEdge == null) {
+                scheduleSmartShapeCheck()
+            }
+            invalidate()
         }
-        invalidate()
+    }
+
+    private fun activateDeferredStrokeIfPending() {
+        if (!deferredWetInkPending) return
+        deferredWetInkPending = false
+        drawingActiveNotified = true
+        beginWetInkStroke()
+        onDrawingActiveChanged?.invoke(true)
+        if (activeStrokeRulerEdge == null) {
+            scheduleSmartShapeCheck()
+        }
     }
 
     private fun notifyRewindActive(active: Boolean, isBack: Boolean) {
@@ -3295,7 +3494,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isActiveStrokeStylus = false
         activeRollerPatternId = null
         if (isDrawingStroke) {
+            val wasDeferred = deferredWetInkPending
+            val wasDrawingActiveNotified = drawingActiveNotified
             isDrawingStroke = false
+            deferredWetInkPending = false
+            drawingActiveNotified = false
             activePoints.clear()
             smartShapePoints = null
             smartShapeBaseResult = null
@@ -3305,10 +3508,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
             smartShapeSnapAnchors = emptyList()
             liveSnapPreviewAnchors = emptyList()
             smartShapeApplied = false
-            clearWetInkLayer()
-            liveStrokeSession.reset()
-            onDrawingActiveChanged?.invoke(false)
-            invalidate()
+            if (!wasDeferred || wetInkHasContent || liveStrokeSession.isActive) {
+                clearWetInkLayer()
+                liveStrokeSession.reset()
+            }
+            if (wasDrawingActiveNotified) {
+                onDrawingActiveChanged?.invoke(false)
+            }
+            if (!wasDeferred) {
+                invalidate()
+            }
         }
     }
 
@@ -3683,20 +3892,123 @@ class DrawingSurfaceView(context: Context) : View(context) {
             val rimStrokeWidthPx: Float,
             val rimHalfGapPx: Float,
             val crosshairOuterRadiusPx: Float,
-            val crosshairInnerRadiusPx: Float
+            val crosshairInnerRadiusPx: Float,
+            val edgeMarginPx: Float = topMarginPx,
+            val outerRadiusPx: Float = ringRadiusPx + rimHalfGapPx + rimStrokeWidthPx * 0.5f
+        )
+
+        internal data class EyedropperLoupePlacement(
+            val centerX: Float,
+            val centerY: Float,
+            val outerRadiusPx: Float,
+            val flippedBelow: Boolean,
+            val shiftedSideways: Boolean
         )
 
         internal fun computeEyedropperLoupeMetrics(density: Float): EyedropperLoupeMetrics {
             val d = density.coerceAtLeast(1f)
+            val ringRadiusPx = 32f * d
+            val topMarginPx = 12f * d
+            val rimStrokeWidthPx = 2f * d
+            val rimHalfGapPx = 6f * d
             return EyedropperLoupeMetrics(
-                ringRadiusPx = 32f * d,
+                ringRadiusPx = ringRadiusPx,
                 verticalOffsetPx = 56f * d,
-                topMarginPx = 12f * d,
+                topMarginPx = topMarginPx,
                 ringStrokeWidthPx = 11f * d,
-                rimStrokeWidthPx = 2f * d,
-                rimHalfGapPx = 6f * d,
+                rimStrokeWidthPx = rimStrokeWidthPx,
+                rimHalfGapPx = rimHalfGapPx,
                 crosshairOuterRadiusPx = 3.5f * d,
-                crosshairInnerRadiusPx = 2.5f * d
+                crosshairInnerRadiusPx = 2.5f * d,
+                edgeMarginPx = topMarginPx,
+                outerRadiusPx = ringRadiusPx + rimHalfGapPx + rimStrokeWidthPx * 0.5f
+            )
+        }
+
+        internal fun computeEyedropperLoupePlacement(
+            touchX: Float,
+            touchY: Float,
+            viewWidth: Float,
+            viewHeight: Float,
+            metrics: EyedropperLoupeMetrics,
+            topSafeInsetPx: Float = 0f,
+            bottomSafeInsetPx: Float = 0f
+        ): EyedropperLoupePlacement {
+            val outerR = metrics.outerRadiusPx
+            val marginX = metrics.edgeMarginPx
+            val minX = outerR + marginX
+            val maxX = viewWidth - outerR - marginX
+            val baseCx = if (minX <= maxX) {
+                touchX.coerceIn(minX, maxX)
+            } else {
+                (viewWidth * 0.5f).coerceAtLeast(outerR)
+            }
+
+            val safeTop = topSafeInsetPx.coerceAtLeast(0f)
+            val safeBottom = bottomSafeInsetPx.coerceAtLeast(0f)
+            val availableBand = (viewHeight - safeTop - safeBottom).coerceAtLeast(0f)
+            val effectiveMarginY = if (availableBand >= outerR * 2f + metrics.topMarginPx * 2f) {
+                metrics.topMarginPx
+            } else {
+                ((availableBand - outerR * 2f) * 0.5f).coerceAtLeast(0f)
+            }
+            val rawMinY = safeTop + outerR + effectiveMarginY
+            val rawMaxY = viewHeight - safeBottom - outerR - effectiveMarginY
+            val minY: Float
+            val maxY: Float
+            if (rawMinY <= rawMaxY) {
+                minY = rawMinY
+                maxY = rawMaxY
+            } else {
+                // Ultra-compact window fallback: prioritize staying below top banner and inside view bounds
+                val fallbackTop = (safeTop + outerR).coerceAtMost((viewHeight - outerR).coerceAtLeast(outerR))
+                val fallbackBottom = (viewHeight - safeBottom - outerR).coerceAtLeast(fallbackTop)
+                minY = fallbackTop
+                maxY = fallbackBottom.coerceAtMost((viewHeight - outerR).coerceAtLeast(fallbackTop))
+            }
+
+            val aboveY = touchY - metrics.verticalOffsetPx
+            if (aboveY >= minY) {
+                return EyedropperLoupePlacement(
+                    centerX = baseCx,
+                    centerY = aboveY.coerceIn(minY, maxY),
+                    outerRadiusPx = outerR,
+                    flippedBelow = false,
+                    shiftedSideways = false
+                )
+            }
+
+            val belowY = touchY + metrics.verticalOffsetPx
+            if (belowY <= maxY) {
+                return EyedropperLoupePlacement(
+                    centerX = baseCx,
+                    centerY = belowY.coerceIn(minY, maxY),
+                    outerRadiusPx = outerR,
+                    flippedBelow = true,
+                    shiftedSideways = false
+                )
+            }
+
+            // Compact landscape window: neither above nor below has full clearance without crossing safe bands.
+            // Dodge horizontally to the side with more room while strictly remaining inside [minX, maxX] x [minY, maxY].
+            val sideOffset = metrics.verticalOffsetPx
+            val preferredRight = touchX <= viewWidth * 0.5f
+            val rightCandidate = touchX + sideOffset
+            val leftCandidate = touchX - sideOffset
+            val sideCx = when {
+                minX > maxX -> baseCx
+                preferredRight && rightCandidate <= maxX -> rightCandidate.coerceIn(minX, maxX)
+                !preferredRight && leftCandidate >= minX -> leftCandidate.coerceIn(minX, maxX)
+                rightCandidate <= maxX -> rightCandidate.coerceIn(minX, maxX)
+                leftCandidate >= minX -> leftCandidate.coerceIn(minX, maxX)
+                else -> if (preferredRight) maxX else minX
+            }
+            return EyedropperLoupePlacement(
+                centerX = sideCx,
+                centerY = touchY.coerceIn(minY, maxY),
+                outerRadiusPx = outerR,
+                flippedBelow = false,
+                shiftedSideways = true
             )
         }
 
@@ -3738,6 +4050,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         private const val QUICK_EYEDROPPER_LONG_PRESS_MS = 480L
         private const val QUICK_EYEDROPPER_MOVE_SLOP_DP = 8f
+        private const val STYLUS_TILT_IMMEDIATE_INK_THRESHOLD = 0.05f
+        private const val EYEDROPPER_PREVIEW_MAGNIFICATION = 3.0f
         private val SMART_SHAPE_TOOLS = setOf(
             BrushTool.FOUNTAIN_PEN,
             BrushTool.PENCIL,

@@ -725,4 +725,322 @@ class LassoStampClipboardAndQuickEyedropperTest {
         assertEquals(1, deleteClicks)
         assertEquals(1, pasteClicks)
     }
+
+    // =========================================================================
+    // 5. Deferred Wet-Ink Quick Eyedropper & Safe-Area Split-Ring Loupe
+    // =========================================================================
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun quickLongPressEyedropper_deferredWetInk_emitsZeroWetInkPixelsAndNeverNotifiesDrawingActiveDuringHold() {
+        val view = createDrawingView(
+            width = 800,
+            height = 800,
+            tool = BrushTool.FOUNTAIN_PEN,
+            pageBackgroundArgb = 0xFFFFFFFFL
+        )
+        view.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFFC85D3EL,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = true,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = false
+        )
+
+        val drawingActiveEvents = mutableListOf<Boolean>()
+        val committedStrokes = mutableListOf<CanvasStroke>()
+        view.onDrawingActiveChanged = { drawingActiveEvents.add(it) }
+        view.onStrokeCompleted = { committedStrokes.add(it) }
+
+        val frameBitmap = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+        val frameCanvas = Canvas(frameBitmap)
+
+        // Finger down at (300, 300): enters deferred standby with zero wet ink and zero drawer-collapse signal
+        val down = singleTouchEvent(1000L, 1000L, MotionEvent.ACTION_DOWN, 300f, 300f)
+        view.onTouchEvent(down)
+        assertTrue(view.isQuickEyedropperPendingForTest())
+        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertFalse("No wet ink content should be rendered during standby", view.hasWetInkContentForTest())
+        assertTrue("onDrawingActiveChanged(true) must not fire during quick-eyedropper hold", drawingActiveEvents.isEmpty())
+
+        view.draw(frameCanvas)
+        assertEquals(
+            "Canvas pixel at touch point must remain untouched white during standby",
+            Color.WHITE,
+            frameBitmap.getPixel(300, 300)
+        )
+
+        // Micro tremor within slop stays deferred with zero ink & zero drawing-active callback
+        val microMove = singleTouchEvent(1000L, 1200L, MotionEvent.ACTION_MOVE, 302f, 301f)
+        view.onTouchEvent(microMove)
+        assertTrue(view.isQuickEyedropperPendingForTest())
+        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertFalse(view.hasWetInkContentForTest())
+        assertTrue(drawingActiveEvents.isEmpty())
+
+        view.draw(frameCanvas)
+        assertEquals(Color.WHITE, frameBitmap.getPixel(300, 300))
+
+        // 480ms hold fires -> enters quick eyedropper directly without ever notifying drawingActive
+        view.triggerQuickEyedropperHoldForTest()
+        assertTrue(view.isQuickEyedropperActiveForTest())
+        assertFalse(view.isDeferredWetInkPendingForTest())
+        assertFalse(view.hasWetInkContentForTest())
+        assertTrue("Drawer must never be collapsed when long-press triggers quick eyedropper", drawingActiveEvents.isEmpty())
+
+        val up = singleTouchEvent(1000L, 1550L, MotionEvent.ACTION_UP, 302f, 301f)
+        view.onTouchEvent(up)
+        assertTrue(drawingActiveEvents.isEmpty())
+        assertTrue(committedStrokes.isEmpty())
+
+        down.recycle()
+        microMove.recycle()
+        up.recycle()
+        frameBitmap.recycle()
+    }
+
+    @Test
+    fun quickTapWithinLongPressWindow_commitsCompleteSinglePointStrokeWithoutDroppingDot() {
+        val view = createDrawingView(width = 1000, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
+        val committedStrokes = mutableListOf<CanvasStroke>()
+        val drawingActiveEvents = mutableListOf<Boolean>()
+        view.onStrokeCompleted = { committedStrokes.add(it) }
+        view.onDrawingActiveChanged = { drawingActiveEvents.add(it) }
+
+        val down = singleTouchEvent(2000L, 2000L, MotionEvent.ACTION_DOWN, 400f, 400f)
+        view.onTouchEvent(down)
+        assertTrue(view.isQuickEyedropperPendingForTest())
+        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertTrue(drawingActiveEvents.isEmpty())
+
+        // Lift within 480ms -> must commit single-point dot stroke cleanly
+        val up = singleTouchEvent(2000L, 2080L, MotionEvent.ACTION_UP, 400f, 400f)
+        view.onTouchEvent(up)
+
+        assertFalse(view.isQuickEyedropperPendingForTest())
+        assertFalse(view.isQuickEyedropperActiveForTest())
+        assertFalse(view.isDeferredWetInkPendingForTest())
+        assertEquals("Quick tap must commit a single-dot stroke", 1, committedStrokes.size)
+        assertEquals(1, committedStrokes[0].points.size)
+        assertEquals(0.4f, committedStrokes[0].points[0].x, 0.001f)
+        assertEquals(0.4f, committedStrokes[0].points[0].y, 0.001f)
+        assertEquals(listOf(true, false), drawingActiveEvents)
+
+        down.recycle()
+        up.recycle()
+    }
+
+    @Test
+    fun quickDragBeyondMoveSlop_cancelsStandbyAndCommitsContinuousStrokeFromExactDownPoint() {
+        val view = createDrawingView(width = 1000, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
+        val committedStrokes = mutableListOf<CanvasStroke>()
+        val drawingActiveEvents = mutableListOf<Boolean>()
+        view.onStrokeCompleted = { committedStrokes.add(it) }
+        view.onDrawingActiveChanged = { drawingActiveEvents.add(it) }
+
+        val slop = view.getQuickEyedropperMoveSlopPxForTest()
+        val down = singleTouchEvent(3000L, 3000L, MotionEvent.ACTION_DOWN, 200f, 200f)
+        view.onTouchEvent(down)
+        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertTrue(drawingActiveEvents.isEmpty())
+
+        val microMove = singleTouchEvent(3000L, 3016L, MotionEvent.ACTION_MOVE, 202f, 200f)
+        view.onTouchEvent(microMove)
+        assertTrue(view.isDeferredWetInkPendingForTest())
+        assertTrue(drawingActiveEvents.isEmpty())
+
+        val fastMove1 = singleTouchEvent(3000L, 3032L, MotionEvent.ACTION_MOVE, 200f + slop + 30f, 200f)
+        view.onTouchEvent(fastMove1)
+        assertFalse(view.isQuickEyedropperPendingForTest())
+        assertFalse(view.isDeferredWetInkPendingForTest())
+        assertTrue("Wet ink must activate immediately once move exceeds slop", view.hasWetInkContentForTest())
+        assertEquals(listOf(true), drawingActiveEvents)
+
+        val fastMove2 = singleTouchEvent(3000L, 3048L, MotionEvent.ACTION_MOVE, 200f + slop + 80f, 220f)
+        view.onTouchEvent(fastMove2)
+        val up = singleTouchEvent(3000L, 3064L, MotionEvent.ACTION_UP, 200f + slop + 80f, 220f)
+        view.onTouchEvent(up)
+
+        assertEquals(1, committedStrokes.size)
+        val pts = committedStrokes[0].points
+        assertEquals("All points from down through drag must be preserved without gaps", 4, pts.size)
+        assertEquals(0.2f, pts.first().x, 0.001f)
+        assertEquals(0.2f, pts.first().y, 0.001f)
+        assertEquals(listOf(true, false), drawingActiveEvents)
+
+        down.recycle()
+        microMove.recycle()
+        fastMove1.recycle()
+        fastMove2.recycle()
+        up.recycle()
+    }
+
+    @Test
+    fun eyedropperLoupePlacement_clampsAllFourCornersAvoidsTopBannerAndHandlesCompactLandscape() {
+        // 1. Portrait phone (1080x2340 @ 3x density) with status bar + eyedropper_banner (360px) and bottom tray (288px)
+        val portraitMetrics = DrawingSurfaceView.computeEyedropperLoupeMetrics(3f)
+        val wPortrait = 1080f
+        val hPortrait = 2340f
+        val topSafePortrait = 360f
+        val bottomSafePortrait = 288f
+
+        val portraitSamples = listOf(
+            0f to 0f,                 // top-left corner
+            wPortrait to 0f,          // top-right corner
+            0f to hPortrait,          // bottom-left corner
+            wPortrait to hPortrait,   // bottom-right corner
+            540f to 180f              // top-center directly inside banner region
+        )
+        for ((tx, ty) in portraitSamples) {
+            val p = DrawingSurfaceView.computeEyedropperLoupePlacement(
+                touchX = tx,
+                touchY = ty,
+                viewWidth = wPortrait,
+                viewHeight = hPortrait,
+                metrics = portraitMetrics,
+                topSafeInsetPx = topSafePortrait,
+                bottomSafeInsetPx = bottomSafePortrait
+            )
+            assertTrue(
+                "Left edge clipped for ($tx, $ty): cx=${p.centerX}, outerR=${p.outerRadiusPx}",
+                p.centerX - p.outerRadiusPx >= portraitMetrics.edgeMarginPx - 0.01f
+            )
+            assertTrue(
+                "Right edge clipped for ($tx, $ty): cx=${p.centerX}, outerR=${p.outerRadiusPx}",
+                p.centerX + p.outerRadiusPx <= wPortrait - portraitMetrics.edgeMarginPx + 0.01f
+            )
+            assertTrue(
+                "Top banner overlap for ($tx, $ty): cy=${p.centerY}, outerR=${p.outerRadiusPx}, topSafe=$topSafePortrait",
+                p.centerY - p.outerRadiusPx >= topSafePortrait - 0.01f
+            )
+            assertTrue(
+                "Bottom tray overlap for ($tx, $ty): cy=${p.centerY}, outerR=${p.outerRadiusPx}, bottomSafe=$bottomSafePortrait",
+                p.centerY + p.outerRadiusPx <= hPortrait - bottomSafePortrait + 0.01f
+            )
+        }
+
+        val topCenterPlacement = DrawingSurfaceView.computeEyedropperLoupePlacement(
+            touchX = 540f,
+            touchY = 180f,
+            viewWidth = wPortrait,
+            viewHeight = hPortrait,
+            metrics = portraitMetrics,
+            topSafeInsetPx = topSafePortrait,
+            bottomSafeInsetPx = bottomSafePortrait
+        )
+        assertTrue("Loupe near top safe area should flip below finger", topCenterPlacement.flippedBelow)
+        assertTrue(topCenterPlacement.centerY > 180f)
+
+        // 2. Compact landscape window (800x340 @ 1x density) where both above & below collide with safe bands
+        val compactMetrics = DrawingSurfaceView.computeEyedropperLoupeMetrics(1f)
+        val wCompact = 800f
+        val hCompact = 340f
+        val topSafeCompact = 120f
+        val bottomSafeCompact = 96f
+        val compactPlacement = DrawingSurfaceView.computeEyedropperLoupePlacement(
+            touchX = 400f,
+            touchY = 175f,
+            viewWidth = wCompact,
+            viewHeight = hCompact,
+            metrics = compactMetrics,
+            topSafeInsetPx = topSafeCompact,
+            bottomSafeInsetPx = bottomSafeCompact
+        )
+        assertTrue("Compact landscape should shift sideways when vertical clearance is tight", compactPlacement.shiftedSideways)
+        assertTrue(compactPlacement.centerX - compactPlacement.outerRadiusPx >= compactMetrics.edgeMarginPx - 0.01f)
+        assertTrue(compactPlacement.centerX + compactPlacement.outerRadiusPx <= wCompact - compactMetrics.edgeMarginPx + 0.01f)
+        assertTrue(compactPlacement.centerY - compactPlacement.outerRadiusPx >= topSafeCompact - 0.01f)
+        assertTrue(compactPlacement.centerY + compactPlacement.outerRadiusPx <= hCompact - bottomSafeCompact + 0.01f)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun eyedropperLoupeRender_drawsMagnifiedPreviewAndTopNewBottomOldSplitComparisonRing() {
+        val blueStroke = makeStroke(
+            id = "blue_target",
+            points = listOf(StrokePoint(0.42f, 0.50f), StrokePoint(0.58f, 0.50f)),
+            colorArgb = 0xFF1D4ED8L,
+            tool = BrushTool.MARKER
+        ).copy(baseSize = 80f)
+
+        val view = createDrawingView(
+            width = 600,
+            height = 600,
+            strokes = listOf(blueStroke),
+            tool = BrushTool.FOUNTAIN_PEN,
+            pageBackgroundArgb = 0xFFFFFFFFL
+        )
+        view.updateState(
+            strokes = listOf(blueStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFFD93829L, // Current old brush color: vivid red
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = true,
+            loupeActive = false,
+            eyedropperTopSafeInsetPx = 120f,
+            eyedropperBottomSafeInsetPx = 60f
+        )
+
+        val bmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        // Initial draw populates dryInkBitmap
+        view.draw(canvas)
+
+        val down = singleTouchEvent(4000L, 4000L, MotionEvent.ACTION_DOWN, 300f, 300f)
+        view.onTouchEvent(down)
+        view.draw(canvas)
+
+        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val metrics = DrawingSurfaceView.computeEyedropperLoupeMetrics(density)
+        val placement = DrawingSurfaceView.computeEyedropperLoupePlacement(
+            touchX = 300f,
+            touchY = 300f,
+            viewWidth = 600f,
+            viewHeight = 600f,
+            metrics = metrics,
+            topSafeInsetPx = 120f,
+            bottomSafeInsetPx = 60f
+        )
+        val cx = placement.centerX.toInt()
+        val topRingPixel = bmp.getPixel(cx, (placement.centerY - metrics.ringRadiusPx).toInt())
+        val bottomRingPixel = bmp.getPixel(cx, (placement.centerY + metrics.ringRadiusPx).toInt())
+        val innerPreviewPixel = bmp.getPixel(cx + (6f * density).toInt(), placement.centerY.toInt() + (6f * density).toInt())
+
+        assertTrue(
+            "Top half of comparison ring should show newly sampled blue color, got #${Integer.toHexString(topRingPixel)}",
+            Color.blue(topRingPixel) > Color.red(topRingPixel) + 50
+        )
+        assertTrue(
+            "Bottom half of comparison ring should show current active red brush color, got #${Integer.toHexString(bottomRingPixel)}",
+            Color.red(bottomRingPixel) > Color.blue(bottomRingPixel) + 50
+        )
+        assertTrue(
+            "Inner magnified preview should render the sampled blue stroke pixels, got #${Integer.toHexString(innerPreviewPixel)}",
+            Color.blue(innerPreviewPixel) > Color.red(innerPreviewPixel) + 40
+        )
+
+        down.recycle()
+        bmp.recycle()
+    }
 }
