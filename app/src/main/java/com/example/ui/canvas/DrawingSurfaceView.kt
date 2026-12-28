@@ -93,6 +93,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var stylusPreset: StylusPreset = StylusPreset.STANDARD
     private var selectedLassoIds: Set<String> = emptySet()
     private var isEyedropperActive: Boolean = false
+    private var isPhotoEditMode: Boolean = false
 
     // Offscreen Dry-Ink cache bitmap & bounded checkpoint snapshots
     private data class DryInkCheckpoint(
@@ -342,7 +343,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val quickEyedropperRunnable = Runnable {
         if (!quickEyedropperPending || !isDrawingStroke || smartShapeApplied) return@Runnable
-        if (isEyedropperActive || CanvasRulerSelection.currentPhotoEditMode || loupeState.active) return@Runnable
+        if (isEyedropperActive || isPhotoEditMode || CanvasRulerSelection.currentPhotoEditMode || loupeState.active) return@Runnable
         if (activeDrawingTool == BrushTool.CUT_LASSO ||
             activeDrawingTool == BrushTool.ERASER ||
             activeDrawingTool == BrushTool.SPOTLIGHT ||
@@ -481,7 +482,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         selectedLassoIds: Set<String>,
         eyedropperActive: Boolean,
         loupeActive: Boolean = false,
-        loupeMagnification: Float = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
+        loupeMagnification: Float = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION,
+        photoEditMode: Boolean = false
     ) {
         updateStateCallCountForTest++
         if (strokes !== this.strokes) {
@@ -525,6 +527,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.stylusBarrelEraser = barrelEraser
         this.stylusPreset = preset
         this.isEyedropperActive = eyedropperActive
+        this.isPhotoEditMode = photoEditMode
+        if (photoEditMode) {
+            cancelQuickEyedropper(notify = true)
+            if (isDrawingStroke) {
+                cancelActiveStroke()
+            }
+        }
         if (eyedropperActive || tool == BrushTool.CUT_LASSO || loupeActive) {
             cancelQuickEyedropper(notify = true)
         }
@@ -1910,6 +1919,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val downIsStylus = isStylusAtIndex(event, downIndex)
                 gestureSawStylus = downIsStylus
 
+                if (isPhotoEditMode) {
+                    return true
+                }
+
                 if (palmRejectionEnabled && !downIsStylus && activeTool != BrushTool.SMUDGE) {
                     val downX = event.getX(downIndex)
                     val downY = event.getY(downIndex)
@@ -2770,6 +2783,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isStylus: Boolean,
         allowLoupeBezelDrag: Boolean
     ) {
+        if (isPhotoEditMode) return
         if (pointerIndex !in 0 until event.pointerCount) return
         val px = event.getX(pointerIndex)
         val py = event.getY(pointerIndex)
@@ -2892,6 +2906,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             activeDrawingTool != BrushTool.SPOTLIGHT &&
             activeDrawingTool != BrushTool.SMUDGE &&
             selectedLassoIds.isEmpty() &&
+            !isPhotoEditMode &&
             !CanvasRulerSelection.currentPhotoEditMode &&
             !loupeState.active &&
             !barrelPressed &&

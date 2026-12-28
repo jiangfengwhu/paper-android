@@ -1,5 +1,8 @@
 package com.example.ui.canvas
 
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -7,19 +10,27 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.EraserSoftness
 import com.example.data.model.PageContent
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StylusPreset
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -926,5 +937,437 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_source_picker_dialog").assertIsDisplayed()
         composeRule.onNodeWithTag("photo_source_cancel_button").performClick()
         composeRule.onNodeWithTag("photo_source_picker_dialog").assertDoesNotExist()
+    }
+
+    private fun makePage(id: String, index: Int = 0) = PageEntity(
+        id = id,
+        journalId = "j_photo_test",
+        pageIndex = index,
+        title = "第 ${index + 1} 页",
+        paperTemplate = PaperTemplate.PURE_WHITE.name,
+        updatedAt = 1000L + index
+    )
+
+    private fun dispatchPointerStroke(
+        view: DrawingSurfaceView,
+        toolType: Int,
+        startX: Float = 200f,
+        startY: Float = 300f,
+        endX: Float = 360f,
+        endY: Float = 420f
+    ): Boolean {
+        val downTime = SystemClock.uptimeMillis()
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                this.toolType = toolType
+            }
+        )
+        fun obtain(action: Int, eventTime: Long, x: Float, y: Float): MotionEvent {
+            val coords = arrayOf(
+                MotionEvent.PointerCoords().apply {
+                    this.x = x
+                    this.y = y
+                    pressure = 0.7f
+                    size = 0.1f
+                }
+            )
+            return MotionEvent.obtain(
+                downTime,
+                eventTime,
+                action,
+                1,
+                props,
+                coords,
+                0,
+                0,
+                1f,
+                1f,
+                0,
+                0,
+                0,
+                0
+            )
+        }
+        val down = obtain(MotionEvent.ACTION_DOWN, downTime, startX, startY)
+        val move = obtain(MotionEvent.ACTION_MOVE, downTime + 16L, endX, endY)
+        val up = obtain(MotionEvent.ACTION_UP, downTime + 32L, endX, endY)
+        var wasDrawingDuringMove = false
+        try {
+            view.onTouchEvent(down)
+            view.onTouchEvent(move)
+            wasDrawingDuringMove = view.isDrawingStrokeForTest()
+            view.onTouchEvent(up)
+        } finally {
+            down.recycle()
+            move.recycle()
+            up.recycle()
+        }
+        return wasDrawingDuringMove
+    }
+
+    @Test
+    fun asyncPageLoadWithExistingPhotos_keepsPhotoEditModeOff_andSubsequentNewPhotoEntersEditMode() {
+        val page = makePage("page_existing_photos")
+        var isPageLoading by mutableStateOf(true)
+        var content by mutableStateOf(PageContent())
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = page,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    isPageLoading = isPageLoading,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // While loading: loading shield is active and photo edit mode is off
+        composeRule.onNodeWithTag("canvas_page_loading_shield").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+
+        // Async page load finishes with existing photos -> must stay in normal drawing mode
+        content = PageContent(photos = listOf(makePhoto("ph_loaded_1")))
+        isPageLoading = false
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("canvas_page_loading_shield").assertDoesNotExist()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_loaded_1").assertDoesNotExist()
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed()
+
+        // User inserts a new photo after load completion -> auto-enters photo edit mode & selects new photo
+        content = content.copy(photos = content.photos + makePhoto("ph_added_2"))
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_added_2").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_added_2").assertIsDisplayed()
+    }
+
+    @Test
+    fun asyncEmptyPageLoad_thenFirstPhotoInserted_autoEntersPhotoEditMode() {
+        val page = makePage("page_empty")
+        var isPageLoading by mutableStateOf(true)
+        var content by mutableStateOf(PageContent())
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = page,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    isPageLoading = isPageLoading,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Finish loading an empty page
+        isPageLoading = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+
+        // Insert the very first photo -> must NOT be swallowed as initial baseline
+        content = PageContent(photos = listOf(makePhoto("ph_first")))
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_first").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_capsule_ph_first").assertIsDisplayed()
+    }
+
+    @Test
+    fun photoEditMode_tappingOutsidePhotoAndCapsule_exitsCleanlyWithoutDrawingStroke() {
+        val page = makePage("page_outside_tap")
+        var content by mutableStateOf(PageContent(photos = listOf(makePhoto("ph_center"))))
+        var toolState by mutableStateOf(CanvasToolState())
+        val completedStrokes = mutableListOf<CanvasStroke>()
+        val drawingActiveEvents = mutableListOf<Boolean>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = page,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = { completedStrokes += it },
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = { drawingActiveEvents += it },
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Enter photo edit mode via top bar shortcut
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_outside_scrim").assertIsDisplayed()
+
+        // Tap outside both the centered photo and its floating capsule
+        composeRule.onNodeWithTag("photo_edit_outside_scrim").performTouchInput {
+            click(Offset(24f, height * 0.72f))
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+        composeRule.onNodeWithTag("photo_edit_outside_scrim").assertDoesNotExist()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_center").assertDoesNotExist()
+        assertTrue(
+            "Tapping outside photo in edit mode must not commit any ink stroke",
+            completedStrokes.isEmpty()
+        )
+        assertFalse(
+            "Tapping outside photo in edit mode must not activate drawing",
+            drawingActiveEvents.any { it }
+        )
+    }
+
+    @Test
+    fun rapidConsecutivePageSwitches_neverFalselyTriggerPhotoEditMode() {
+        val page1 = makePage("page_rapid_1", 0)
+        val page2 = makePage("page_rapid_2", 1)
+        val page3 = makePage("page_rapid_3", 2)
+        var currentPage by mutableStateOf(page1)
+        var isPageLoading by mutableStateOf(true)
+        var content by mutableStateOf(PageContent())
+        var toolState by mutableStateOf(CanvasToolState())
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = currentPage,
+                    pageIndexLabel = "1/3",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    isPageLoading = isPageLoading,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Load page 1 with a photo
+        content = PageContent(photos = listOf(makePhoto("ph_p1")))
+        isPageLoading = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+
+        // Switch to page 2 (loading) -> rapidly switch to page 3 before page 2 finishes
+        currentPage = page2
+        isPageLoading = true
+        content = PageContent()
+        composeRule.waitForIdle()
+
+        currentPage = page3
+        isPageLoading = true
+        content = PageContent()
+        composeRule.waitForIdle()
+
+        // Page 3 finishes loading with two existing photos -> must NOT trigger photo edit mode
+        content = PageContent(photos = listOf(makePhoto("ph_p3_a"), makePhoto("ph_p3_b")))
+        isPageLoading = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+
+        // Switch back to page 1 and finish loading -> must still NOT trigger photo edit mode
+        currentPage = page1
+        isPageLoading = true
+        content = PageContent()
+        composeRule.waitForIdle()
+
+        content = PageContent(photos = listOf(makePhoto("ph_p1")))
+        isPageLoading = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
+    }
+
+    @Test
+    fun drawingSurfaceView_photoEditModeBlocksFingerAndStylusStrokes_andRestoresDrawingWhenExited() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val surfaceView = DrawingSurfaceView(context)
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.EXACTLY)
+        surfaceView.measure(widthSpec, heightSpec)
+        surfaceView.layout(0, 0, 800, 1200)
+
+        val completedStrokes = mutableListOf<CanvasStroke>()
+        surfaceView.onStrokeCompleted = { completedStrokes += it }
+
+        fun syncState(photoEditMode: Boolean) {
+            surfaceView.updateState(
+                strokes = emptyList(),
+                photos = listOf(makePhoto("ph_guard")),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = null,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.SOFT,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                loupeActive = false,
+                photoEditMode = photoEditMode
+            )
+        }
+
+        // While photoEditMode = true, both finger and stylus strokes must be blocked
+        syncState(photoEditMode = true)
+        val fingerDrewInEditMode = dispatchPointerStroke(surfaceView, MotionEvent.TOOL_TYPE_FINGER)
+        val stylusDrewInEditMode = dispatchPointerStroke(surfaceView, MotionEvent.TOOL_TYPE_STYLUS)
+        assertFalse("Finger must not start a stroke in photoEditMode", fingerDrewInEditMode)
+        assertFalse("Stylus must not start a stroke in photoEditMode", stylusDrewInEditMode)
+        assertTrue("No strokes should be committed in photoEditMode", completedStrokes.isEmpty())
+
+        // After exiting photoEditMode, normal drawing resumes
+        syncState(photoEditMode = false)
+        val fingerDrewAfterExit = dispatchPointerStroke(surfaceView, MotionEvent.TOOL_TYPE_FINGER)
+        assertTrue("Finger should start a stroke after exiting photoEditMode", fingerDrewAfterExit)
+        assertEquals("Expected 1 committed stroke after exiting photoEditMode", 1, completedStrokes.size)
     }
 }

@@ -430,7 +430,8 @@ fun CanvasScreen(
     var isPhotoEditMode by remember { mutableStateOf(false) }
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
     var previewPhotoOverride by remember(page?.id) { mutableStateOf<CollagePhotoItem?>(null) }
-    var knownPhotoIds by remember(page?.id) { mutableStateOf(content.photos.map { it.id }.toSet()) }
+    var knownPhotoIds by remember(page?.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var hasSyncedInitialPhotos by remember(page?.id) { mutableStateOf(false) }
     var isEyedropperActive by remember { mutableStateOf(false) }
     var isQuickEyedropperActive by remember { mutableStateOf(false) }
     var isLoupeActive by remember { mutableStateOf(false) }
@@ -527,10 +528,28 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(page?.id, content.photos) {
+    LaunchedEffect(page?.id, isPageLoading, content.photos) {
         val currentIds = content.photos.map { it.id }.toSet()
         if (previewPhotoOverride != null && previewPhotoOverride?.id !in currentIds) {
             previewPhotoOverride = null
+        }
+        if (isPageLoading) {
+            hasSyncedInitialPhotos = false
+            knownPhotoIds = emptySet()
+            if (isPhotoEditMode) {
+                exitPhotoEditMode()
+            }
+            return@LaunchedEffect
+        }
+        if (!hasSyncedInitialPhotos) {
+            knownPhotoIds = currentIds
+            hasSyncedInitialPhotos = true
+            if (content.photos.isEmpty()) {
+                exitPhotoEditMode()
+            } else if (selectedPhotoId != null && selectedPhotoId !in currentIds) {
+                selectedPhotoId = content.photos.lastOrNull()?.id
+            }
+            return@LaunchedEffect
         }
         val newlyAdded = content.photos.filter { it.id !in knownPhotoIds }
         if (newlyAdded.isNotEmpty()) {
@@ -665,7 +684,7 @@ fun CanvasScreen(
                         onBackToPages()
                     }
                     this.onDrawingActiveChanged = { active ->
-                        if (active) selectedPhotoId = null
+                        if (active && isPhotoEditMode) exitPhotoEditMode()
                         onSetDrawingActive(active)
                     }
                     this.onSmartShapeRecognized = { label -> onSmartShapeBanner(label) }
@@ -729,7 +748,8 @@ fun CanvasScreen(
                     selectedLassoIds = toolState.selectedLassoStrokeIds,
                     eyedropperActive = isEyedropperActive,
                     loupeActive = isLoupeActive,
-                    loupeMagnification = loupeMagnification
+                    loupeMagnification = loupeMagnification,
+                    photoEditMode = isPhotoEditMode
                 )
             }
         )
@@ -757,6 +777,17 @@ fun CanvasScreen(
                     .fillMaxSize()
                     .clipToBounds()
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("photo_edit_outside_scrim")
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { exitPhotoEditMode() }
+                        )
+                )
+
                 content.photos.forEach { photo ->
                     PhotoEditSelectionOverlay(
                         item = photo,
