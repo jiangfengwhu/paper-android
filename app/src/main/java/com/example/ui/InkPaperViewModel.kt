@@ -123,7 +123,9 @@ data class SyncOperationState(
     val type: SyncOperationType,
     val stageMessage: String,
     val cancellable: Boolean = true,
-    val onCancel: (() -> Unit)? = null
+    val onCancel: (() -> Unit)? = null,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = -1L
 )
 
 data class PendingRestoreConfirmation(
@@ -472,15 +474,35 @@ class InkPaperViewModel internal constructor(
     private fun updateSyncOperation(
         type: SyncOperationType,
         stageMessage: String,
-        cancellable: Boolean = true
+        cancellable: Boolean = true,
+        bytesTransferred: Long = 0L,
+        totalBytes: Long = -1L
     ) {
         _syncOperationState.value = SyncOperationState(
             type = type,
             stageMessage = stageMessage,
             cancellable = cancellable,
-            onCancel = if (cancellable) ({ cancelActiveSyncOperation() }) else null
+            onCancel = if (cancellable) ({ cancelActiveSyncOperation() }) else null,
+            bytesTransferred = bytesTransferred,
+            totalBytes = totalBytes
         )
         refreshBusyFlag()
+    }
+
+    private fun updateSyncTransferProgress(
+        type: SyncOperationType,
+        stageMessage: String,
+        bytesTransferred: Long,
+        totalBytes: Long
+    ) {
+        val current = _syncOperationState.value
+        if (current != null && current.type == type) {
+            _syncOperationState.value = current.copy(
+                stageMessage = stageMessage,
+                bytesTransferred = bytesTransferred,
+                totalBytes = totalBytes
+            )
+        }
     }
 
     private fun clearSyncOperation() {
@@ -2636,6 +2658,14 @@ class InkPaperViewModel internal constructor(
                     onStageChanged = { stage ->
                         updateSyncOperation(SyncOperationType.WEBDAV_UPLOAD, stage)
                     },
+                    onProgress = { transferred, total ->
+                        updateSyncTransferProgress(
+                            type = SyncOperationType.WEBDAV_UPLOAD,
+                            stageMessage = "正在上传",
+                            bytesTransferred = transferred,
+                            totalBytes = total
+                        )
+                    },
                     onCallCreated = { call -> activeHttpCall.set(call) }
                 )
                 res.onSuccess { outcome ->
@@ -2703,6 +2733,14 @@ class InkPaperViewModel internal constructor(
                     password = pass,
                     onStageChanged = { stage ->
                         updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, stage)
+                    },
+                    onProgress = { transferred, total ->
+                        updateSyncTransferProgress(
+                            type = SyncOperationType.WEBDAV_DOWNLOAD,
+                            stageMessage = "正在下载",
+                            bytesTransferred = transferred,
+                            totalBytes = total
+                        )
                     },
                     onCallCreated = { call -> activeHttpCall.set(call) }
                 )

@@ -231,4 +231,34 @@ class OverlayBackAndClickInterceptionTest {
         pressSystemBack()
         assertEquals(1, underlyingBackCalls)
     }
+
+    @Test
+    fun syncProgressOverlay_displaysDeterminateProgressAndByteCounts_whilePreservingCancel() {
+        var cancelCalls = 0
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    SyncProgressOverlay(
+                        state = SyncOperationState(
+                            type = SyncOperationType.WEBDAV_UPLOAD,
+                            stageMessage = "正在上传",
+                            cancellable = true,
+                            bytesTransferred = 512L * 1024L,
+                            totalBytes = 1024L * 1024L
+                        ),
+                        onCancel = { cancelCalls++ },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("sync_progress_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("sync_progress_detail").assertIsDisplayed()
+        composeRule.onNodeWithText("50% · 512.0 KB / 1.00 MB").assertIsDisplayed()
+
+        composeRule.onNodeWithText("取消").performClick()
+        assertEquals(1, cancelCalls)
+    }
 }

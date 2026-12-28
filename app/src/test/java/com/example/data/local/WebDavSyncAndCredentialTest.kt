@@ -284,4 +284,281 @@ class WebDavSyncAndCredentialTest {
             saveResult.exceptionOrNull()?.message
         )
     }
+
+    @Test
+    fun okHttpClients_useTieredTimeoutsForControlVsTransfer() {
+        val repo = InkPaperRepository(context, dao, prefs, db)
+        val control = repo.controlHttpClientForTest()
+        val transfer = repo.transferHttpClientForTest()
+
+        assertEquals(15_000, control.connectTimeoutMillis)
+        assertEquals(30_000, control.readTimeoutMillis)
+        assertEquals(30_000, control.writeTimeoutMillis)
+
+        assertEquals(15_000, transfer.connectTimeoutMillis)
+        assertEquals(180_000, transfer.readTimeoutMillis)
+        assertEquals(180_000, transfer.writeTimeoutMillis)
+    }
+
+    @Test
+    fun resolveWebDavTargetUrl_allowsLanHttpAndBlocksPublicHttp() {
+        val repo = InkPaperRepository(context, dao, prefs, db)
+
+        // Public HTTPS allowed
+        assertEquals(
+            "https://dav.jianguoyun.com/dav/InkPaper/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("https://dav.jianguoyun.com/dav/InkPaper/")
+        )
+
+        // LAN HTTP allowed (RFC1918, localhost, .local)
+        assertEquals(
+            "http://192.168.1.10:5005/InkPaper/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://192.168.1.10:5005/InkPaper/")
+        )
+        assertEquals(
+            "http://10.0.0.2:8080/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://10.0.0.2:8080/dav")
+        )
+        assertEquals(
+            "http://172.16.5.20/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://172.16.5.20/dav")
+        )
+        assertEquals(
+            "http://172.31.255.1/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://172.31.255.1/dav")
+        )
+        assertEquals(
+            "http://localhost:8080/dav/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://localhost:8080/dav")
+        )
+        assertEquals(
+            "http://my-nas.local:5005/InkPaper/InkPaper_Backup.inkpaper",
+            repo.resolveWebDavTargetUrl("http://my-nas.local:5005/InkPaper")
+        )
+
+        // Public HTTP must be rejected
+        val blockedUrls = listOf(
+            "http://dav.jianguoyun.com/dav/InkPaper/",
+            "http://example.com/webdav",
+            "http://8.8.8.8/dav",
+            "http://172.15.0.1/dav",
+            "http://172.32.0.1/dav",
+            "http://192.169.1.1/dav"
+        )
+        blockedUrls.forEach { badUrl ->
+            val err = runCatching { repo.resolveWebDavTargetUrl(badUrl) }.exceptionOrNull()
+            assertNotNull("Public HTTP URL should be rejected: $badUrl", err)
+            assertTrue(
+                "Error message should instruct using https:// for $badUrl, got: ${err?.message}",
+                err!!.message.orEmpty().contains("https://")
+            )
+        }
+    }
+
+    @Test
+    fun testWebDavConnection_verifiesParentDirectoryOnTarget404_withPropfindAndFallbacks() = runBlocking {
+        // 1. Target exists (200) -> succeeds directly without PROPFIND
+        val seen1 = CopyOnWriteArrayList<String>()
+        val repoTargetExists = InkPaperRepository(
+            context, dao, prefs, db,
+            httpClient = buildClient { req ->
+                seen1.add("${req.method}:${req.url}")
+                responseFor(req, 200)
+            }
+        )
+        assertTrue(repoTargetExists.testWebDavConnection("https://dav.example.com/dav/InkPaper", "u", "p").isSuccess)
+        assertEquals(listOf("HEAD:https://dav.example.com/dav/InkPaper/InkPaper_Backup.inkpaper"), seen1)
+
+        // 2. Target 404 + parent PROPFIND (Depth: 0) returns 207 -> succeeds
+        val seen2 = CopyOnWriteArrayList<String>()
+        var sawDepthZero = false
+        val repoParentExists = InkPaperRepository(
+            context, dao, prefs, db,
+            httpClient = buildClient { req ->
+                seen2.add("${req.method}:${req.url}")
+                when (req.method) {
+                    "HEAD" -> responseFor(req, 404)
+                    "PROPFIND" -> {
+                        sawDepthZero = req.header("Depth") == "0"
+                        responseFor(req, 207)
+                    }
+                    else -> responseFor(req, 405)
+                }
+            }
+        )
+        assertTrue(repoParentExists.testWebDavConnection("https://dav.example.com/dav/InkPaper", "u", "p").isSuccess)
+        assertTrue("PROPFIND must include Depth: 0 header", sawDepthZero)
+        assertEquals(
+            listOf(
+                "HEAD:https://dav.example.com/dav/InkPaper/InkPaper_Backup.inkpaper",
+                "PROPFIND:https://dav.example.com/dav/InkPaper/"
+            ),
+            seen2
+        )
+
+        // 3. Target 404 + parent PROPFIND returns 404 / 409 -> fails with clear Chinese directory error
+        listOf(404, 409).forEach { missingCode ->
+            val repoMissingParent = InkPaperRepository(
+                context, dao, prefs, db,
+                httpClient = buildClient { req ->
+                    when (req.method) {
+                        "HEAD" -> responseFor(req, 404)
+                        "PROPFIND" -> responseFor(req, missingCode)
+                        else -> responseFor(req, 405)
+                    }
+                }
+            )
+            val res = repoMissingParent.testWebDavConnection("https://dav.example.com/dav/Missing", "u", "secret-pw")
+            assertTrue("Parent HTTP $missingCode must fail testWebDavConnection", res.isFailure)
+            val msg = res.exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected directory-missing hint, got: $msg", msg.contains("目录不存在"))
+            assertFalse(msg.contains("secret-pw"))
+        }
+
+        // 4. Target 404 + PROPFIND 405 -> falls back to parent HEAD (200 -> success)
+        val seenFallbackHead = CopyOnWriteArrayList<String>()
+        val repoFallbackHead = InkPaperRepository(
+            context, dao, prefs, db,
+            httpClient = buildClient { req ->
+                seenFallbackHead.add("${req.method}:${req.url}")
+                when {
+                    req.method == "HEAD" && req.url.encodedPath.endsWith(".inkpaper") -> responseFor(req, 404)
+                    req.method == "PROPFIND" -> responseFor(req, 405)
+                    req.method == "HEAD" && req.url.encodedPath.endsWith("/InkPaper/") -> responseFor(req, 200)
+                    else -> responseFor(req, 500)
+                }
+            }
+        )
+        assertTrue(repoFallbackHead.testWebDavConnection("https://dav.example.com/dav/InkPaper", "u", "p").isSuccess)
+        assertEquals(
+            listOf(
+                "HEAD:https://dav.example.com/dav/InkPaper/InkPaper_Backup.inkpaper",
+                "PROPFIND:https://dav.example.com/dav/InkPaper/",
+                "HEAD:https://dav.example.com/dav/InkPaper/"
+            ),
+            seenFallbackHead
+        )
+
+        // 5. Target 404 + PROPFIND 501 + parent HEAD 405 -> falls back to OPTIONS (200 -> success)
+        val seenFallbackOptions = CopyOnWriteArrayList<String>()
+        val repoFallbackOptions = InkPaperRepository(
+            context, dao, prefs, db,
+            httpClient = buildClient { req ->
+                seenFallbackOptions.add("${req.method}:${req.url}")
+                when {
+                    req.method == "HEAD" && req.url.encodedPath.endsWith(".inkpaper") -> responseFor(req, 404)
+                    req.method == "PROPFIND" -> responseFor(req, 501)
+                    req.method == "HEAD" -> responseFor(req, 405)
+                    req.method == "OPTIONS" -> responseFor(req, 200)
+                    else -> responseFor(req, 500)
+                }
+            }
+        )
+        assertTrue(repoFallbackOptions.testWebDavConnection("https://dav.example.com/dav/InkPaper", "u", "p").isSuccess)
+        assertEquals(
+            listOf(
+                "HEAD:https://dav.example.com/dav/InkPaper/InkPaper_Backup.inkpaper",
+                "PROPFIND:https://dav.example.com/dav/InkPaper/",
+                "HEAD:https://dav.example.com/dav/InkPaper/",
+                "OPTIONS:https://dav.example.com/dav/InkPaper/"
+            ),
+            seenFallbackOptions
+        )
+    }
+
+    @Test
+    fun uploadAndDownloadWebDav_reportByteProgressAndCleanDownloadTempFile() = runBlocking {
+        // Seed a journal so backup ZIP has non-trivial size
+        dao.upsertJournals(
+            listOf(
+                JournalEntity(
+                    id = "j_prog_1",
+                    title = "进度测试手帐",
+                    coverType = "BUILTIN",
+                    coverValue = "cloth_espresso",
+                    defaultTemplate = "PURE_WHITE",
+                    sortOrder = 0,
+                    createdAt = 1000L,
+                    updatedAt = 2000L
+                )
+            )
+        )
+
+        val uploadedBuffer = okio.Buffer()
+        val uploadProgress = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val uploadRepo = InkPaperRepository(
+            context, dao, prefs, db,
+            httpClient = buildClient { req ->
+                when (req.method) {
+                    "HEAD" -> responseFor(req, 404)
+                    "PUT" -> {
+                        req.body?.writeTo(uploadedBuffer)
+                        responseFor(req, 201, headers = mapOf("ETag" to "\"etag-prog-1\""))
+                    }
+                    else -> responseFor(req, 405)
+                }
+            }
+        )
+
+        val uploadRes = uploadRepo.uploadBackupToWebDav(
+            url = "http://192.168.1.50:5005/InkPaper/",
+            username = "nas-user",
+            password = "nas-password",
+            onProgress = { transferred, total -> uploadProgress.add(transferred to total) }
+        )
+        assertTrue(uploadRes.isSuccess)
+        assertTrue("Upload progress should have been reported", uploadProgress.isNotEmpty())
+        assertEquals(0L, uploadProgress.first().first)
+        assertTrue(uploadProgress.last().second > 0L)
+        assertEquals(uploadProgress.last().second, uploadProgress.last().first)
+
+        val zipBytes = uploadedBuffer.readByteArray()
+        val downloadProgress = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val downloadRepo = InkPaperRepository(
+            context, dao, prefs, db,
+            httpClient = buildClient { req ->
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Length", zipBytes.size.toString())
+                    .header("ETag", "\"etag-prog-1\"")
+                    .body(zipBytes.toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+        )
+
+        val stagedRes = downloadRepo.downloadBackupFromWebDavForStaging(
+            url = "http://192.168.1.50:5005/InkPaper/",
+            username = "nas-user",
+            password = "nas-password",
+            onProgress = { transferred, total -> downloadProgress.add(transferred to total) }
+        )
+        assertTrue(stagedRes.isSuccess)
+        assertTrue("Download progress should have been reported", downloadProgress.isNotEmpty())
+        assertEquals(0L, downloadProgress.first().first)
+        assertEquals(zipBytes.size.toLong(), downloadProgress.last().first)
+        assertEquals(zipBytes.size.toLong(), downloadProgress.last().second)
+
+        val leftoverDownloadTemps = context.cacheDir.listFiles { f ->
+            f.name.startsWith(InkPaperRepository.WEBDAV_DOWNLOAD_TEMP_PREFIX)
+        }.orEmpty()
+        assertTrue("Temporary download files must be cleaned up", leftoverDownloadTemps.isEmpty())
+        downloadRepo.discardStagedBackup(stagedRes.getOrThrow())
+    }
+
+    @Test
+    fun manifestAndNetworkSecurityConfig_enableControlledLanCleartextSupport() {
+        val manifestFile = File("src/main/AndroidManifest.xml")
+        val configFile = File("src/main/res/xml/network_security_config.xml")
+        assertTrue("AndroidManifest.xml should exist", manifestFile.exists())
+        assertTrue("network_security_config.xml should exist", configFile.exists())
+
+        val manifestXml = manifestFile.readText()
+        val configXml = configFile.readText()
+        assertTrue(manifestXml.contains("android:networkSecurityConfig=\"@xml/network_security_config\""))
+        assertTrue(configXml.contains("<network-security-config>"))
+        assertTrue(configXml.contains("cleartextTrafficPermitted=\"true\""))
+    }
 }

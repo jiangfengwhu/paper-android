@@ -2100,6 +2100,12 @@ internal fun StudioSettingsSheet(
                                                 .fillMaxWidth()
                                                 .testTag("settings_webdav_url_input")
                                         )
+                                        Text(
+                                            text = "公网网盘（如坚果云）请使用 https://；局域网 NAS（如 192.168.x.x、10.x.x.x、.local）支持 http://。请先在远端创建目标目录。",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = InkMuted,
+                                            modifier = Modifier.testTag("settings_webdav_url_hint")
+                                        )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             OutlinedTextField(
                                                 value = webDavUser,

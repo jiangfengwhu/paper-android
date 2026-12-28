@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android networkSecurityConfig does not support CIDR/wildcard matching for arbitrary RFC1918
+    LAN IP addresses (e.g. 192.168.x.x, 10.x.x.x, 172.16-31.x.x) or *.local NAS hosts.
+    Cleartext traffic is permitted at the platform layer solely so user-configured LAN NAS
+    WebDAV endpoints can connect on Android 9+, while InkPaperRepository.resolveWebDavTargetUrl
+    strictly enforces HTTPS for all public hosts and blocks non-LAN http:// URLs before any
+    network request is created.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
