@@ -32,6 +32,7 @@ import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +77,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ControlPointDuplicate
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.FlipToBack
 import androidx.compose.material.icons.rounded.FlipToFront
@@ -111,6 +113,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -146,10 +149,13 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -1074,6 +1080,31 @@ fun CanvasScreen(
                                     onSaveTextNote(
                                         note.id,
                                         converted,
+                                        noteFontStyle,
+                                        note.colorArgb,
+                                        note.fontSizeSp,
+                                        note.backgroundTintArgb
+                                    )
+                                }
+                            },
+                            onReorderListText = { reorderedText ->
+                                val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+                                val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                                    ?: NoteFontStyle.HANDWRITING
+                                if (onSaveTextNoteWithStyle != null) {
+                                    onSaveTextNoteWithStyle(
+                                        note.id,
+                                        reorderedText,
+                                        noteFontStyle,
+                                        note.colorArgb,
+                                        note.fontSizeSp,
+                                        note.backgroundTintArgb,
+                                        currentStyle
+                                    )
+                                } else {
+                                    onSaveTextNote(
+                                        note.id,
+                                        reorderedText,
                                         noteFontStyle,
                                         note.colorArgb,
                                         note.fontSizeSp,
@@ -3154,7 +3185,8 @@ internal fun FloatingTextNoteItem(
     onEdit: () -> Unit,
     onMove: (Float, Float) -> Unit,
     onToggleChecklistItem: (Int) -> Unit,
-    onCycleBlockStyle: (Boolean) -> Unit
+    onCycleBlockStyle: (Boolean) -> Unit,
+    onReorderListText: ((String) -> Unit)? = null
 ) {
     val viewScale = viewportState.scale
     val viewOffsetX = viewportState.offsetX
@@ -3167,12 +3199,10 @@ internal fun FloatingTextNoteItem(
     }
     var dragPreviewDx by remember(note.id) { mutableFloatStateOf(0f) }
     var dragPreviewDy by remember(note.id) { mutableFloatStateOf(0f) }
-    LaunchedEffect(interactive) {
-        if (!interactive) {
-            dragPreviewDx = 0f
-            dragPreviewDy = 0f
-        }
-    }
+    var draggingRowId by remember(note.id) { mutableStateOf<Long?>(null) }
+    var rowDragOffsetY by remember(note.id) { mutableFloatStateOf(0f) }
+    var draggingRows by remember(note.id) { mutableStateOf<List<NoteEditableListRow>?>(null) }
+    val rowHeightsPx = remember(note.id) { mutableStateMapOf<Long, Int>() }
 
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -3183,11 +3213,23 @@ internal fun FloatingTextNoteItem(
     val currentOnEdit by rememberUpdatedState(onEdit)
     val currentOnMove by rememberUpdatedState(onMove)
     val currentOnCycleBlockStyle by rememberUpdatedState(onCycleBlockStyle)
+    val currentOnReorderListText by rememberUpdatedState(onReorderListText)
+    val currentNoteText by rememberUpdatedState(note.text)
 
     val fontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
         ?: NoteFontStyle.HANDWRITING
     val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
     val fontFamily = resolveNoteFontFamily(fontStyle)
+
+    LaunchedEffect(interactive, note.id, note.text, blockStyle) {
+        draggingRowId = null
+        rowDragOffsetY = 0f
+        draggingRows = null
+        if (!interactive) {
+            dragPreviewDx = 0f
+            dragPreviewDy = 0f
+        }
+    }
 
     val clampedScale = computeFloatingNoteClampedScale(viewScale)
     val referenceWidthPx = if (containerWidthPx > 0f) {
@@ -3316,142 +3358,492 @@ internal fun FloatingTextNoteItem(
     ) {
         if (blockStyle == NoteBlockStyle.CHECKLIST) {
             val checklistItems = remember(note.text) { PaperNoteFormatter.parseChecklistItems(note.text) }
+            val baseRows = remember(checklistItems) {
+                checklistItems.mapIndexed { idx, item ->
+                    NoteEditableListRow(
+                        id = idx.toLong() + 1L,
+                        text = item.text,
+                        checked = item.checked
+                    )
+                }
+            }
+            val lineIndexById = remember(checklistItems) {
+                checklistItems.mapIndexed { idx, item -> (idx.toLong() + 1L) to item.lineIndex }.toMap()
+            }
+            val currentBaseRows by rememberUpdatedState(baseRows)
+            val displayedRows = draggingRows ?: baseRows
+            val canReorder = interactive && baseRows.size > 1 && onReorderListText != null
+            val fallbackRowHeightPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier).coerceAtLeast(24f)
             val circleDiameterPx = layoutSpec.checklistCircleDiameterPx
             val circleSize = with(density) { circleDiameterPx.toDp() }
             val circleStrokeWidth = with(density) { layoutSpec.checklistCircleStrokeWidthPx.toDp() }
             val circleTopOffset = with(density) { layoutSpec.indicatorTopOffsetPx.toDp() }
             val prefixGapDp = with(density) { layoutSpec.checklistPrefixGapPx.toDp() }
             val rowSpacingDp = with(density) { layoutSpec.checklistRowSpacingPx.toDp() }
+            val liftShadowPx = with(density) { 8.dp.toPx() }
             Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
-                checklistItems.forEach { item ->
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
-                    ) {
-                        if (interactive) {
-                            val checklistDescription = if (item.checked) {
-                                if (item.text.isNotBlank()) "已完成：${item.text}" else "已完成"
-                            } else {
-                                if (item.text.isNotBlank()) "未完成：${item.text}" else "未完成"
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = circleTopOffset)
-                                    .layout { measurable, _ ->
-                                        val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
-                                        val hitPx = maxOf(visualPx, 48.dp.roundToPx())
-                                        val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
-                                        layout(visualPx, visualPx) {
-                                            placeable.place(
-                                                x = (visualPx - hitPx) / 2,
-                                                y = (visualPx - hitPx) / 2
-                                            )
+                displayedRows.forEachIndexed { rowIndex, row ->
+                    key(row.id) {
+                        val lineIndex = lineIndexById[row.id] ?: rowIndex
+                        val isRowDragging = draggingRowId == row.id
+                        val showTopIndicator = isRowDragging && rowDragOffsetY < -4f && rowIndex > 0
+                        val showBottomIndicator = isRowDragging && rowDragOffsetY > 4f && rowIndex < displayedRows.lastIndex
+                        val rowReorderModifier = if (canReorder) {
+                            Modifier.pointerInput(note.id, row.id) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downPos = down.position
+                                    val touchSlop = viewConfiguration.touchSlop
+                                    val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
+
+                                    var cancelledBeforeLongPress = false
+                                    var initialDragDeltaY = 0f
+                                    withTimeoutOrNull(longPressTimeoutMs) {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Main)
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                            if (change == null || change.isConsumed || !change.pressed) {
+                                                cancelledBeforeLongPress = true
+                                                break
+                                            }
+                                            if (change.uptimeMillis - down.uptimeMillis >= longPressTimeoutMs) {
+                                                initialDragDeltaY = change.positionChange().y
+                                                change.consume()
+                                                break
+                                            }
+                                            val dx = change.position.x - downPos.x
+                                            val dy = change.position.y - downPos.y
+                                            if (hypot(dx, dy) > touchSlop) {
+                                                cancelledBeforeLongPress = true
+                                                break
+                                            }
                                         }
                                     }
-                                    .clip(CircleShape)
-                                    .toggleable(
-                                        value = item.checked,
-                                        role = Role.Checkbox,
-                                        onValueChange = { onToggleChecklistItem(item.lineIndex) }
-                                    )
-                                    .semantics {
-                                        toggleableState = ToggleableState(item.checked)
-                                        contentDescription = checklistDescription
+                                    if (cancelledBeforeLongPress) return@awaitEachGesture
+
+                                    val snapshotRows = currentBaseRows
+                                    if (snapshotRows.size <= 1) return@awaitEachGesture
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    draggingRowId = row.id
+                                    rowDragOffsetY = initialDragDeltaY
+                                    draggingRows = snapshotRows
+                                    if (initialDragDeltaY != 0f) {
+                                        val step = PaperNoteListEditorModel.resolveVerticalDragStep(
+                                            rows = snapshotRows,
+                                            draggingRowId = row.id,
+                                            dragOffsetY = initialDragDeltaY,
+                                            rowHeightsPx = rowHeightsPx,
+                                            rowSpacingPx = layoutSpec.checklistRowSpacingPx,
+                                            fallbackRowHeightPx = fallbackRowHeightPx
+                                        )
+                                        if (step.swapped) {
+                                            draggingRows = step.rows
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        rowDragOffsetY = step.adjustedDragOffsetY
                                     }
-                                    .testTag("checklist_toggle_${note.id}_${item.lineIndex}"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(circleSize)
-                                        .clip(CircleShape)
-                                        .background(if (item.checked) TerracottaPrimary else Color.Transparent)
-                                        .border(
-                                            width = if (item.checked) 0.dp else circleStrokeWidth,
-                                            color = if (item.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
-                                            shape = CircleShape
-                                        )
-                                        .testTag("checklist_visual_circle_${note.id}_${item.lineIndex}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (item.checked) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(circleSize * 0.66f)
-                                        )
+                                    var releasedNormally = false
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                            val dy = change.positionChange().y
+                                            change.consume()
+                                            if (!change.pressed) {
+                                                releasedNormally = true
+                                                break
+                                            }
+                                            if (dy != 0f) {
+                                                val activeRows = draggingRows ?: snapshotRows
+                                                val step = PaperNoteListEditorModel.resolveVerticalDragStep(
+                                                    rows = activeRows,
+                                                    draggingRowId = row.id,
+                                                    dragOffsetY = rowDragOffsetY + dy,
+                                                    rowHeightsPx = rowHeightsPx,
+                                                    rowSpacingPx = layoutSpec.checklistRowSpacingPx,
+                                                    fallbackRowHeightPx = fallbackRowHeightPx
+                                                )
+                                                if (step.swapped) {
+                                                    draggingRows = step.rows
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                                rowDragOffsetY = step.adjustedDragOffsetY
+                                            }
+                                        }
+                                    } finally {
+                                        val finalRows = draggingRows
+                                        draggingRowId = null
+                                        rowDragOffsetY = 0f
+                                        draggingRows = null
+                                        if (releasedNormally && finalRows != null) {
+                                            val reorderedText = PaperNoteListEditorModel.serializeEditableRows(
+                                                finalRows,
+                                                NoteBlockStyle.CHECKLIST
+                                            )
+                                            if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
+                                                currentOnReorderListText?.invoke(reorderedText)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         } else {
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = circleTopOffset)
-                                    .size(circleSize)
-                                    .clip(CircleShape)
-                                    .background(if (item.checked) TerracottaPrimary else Color.Transparent)
-                                    .border(
-                                        width = if (item.checked) 0.dp else circleStrokeWidth,
-                                        color = if (item.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
-                                        shape = CircleShape
-                                    )
-                                    .testTag("checklist_visual_circle_${note.id}_${item.lineIndex}"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (item.checked) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(circleSize * 0.66f)
-                                    )
+                            Modifier
+                        }
+                        Column(
+                            modifier = Modifier
+                                .zIndex(if (isRowDragging) 1f else 0f)
+                                .onSizeChanged { rowHeightsPx[row.id] = it.height }
+                                .then(rowReorderModifier)
+                                .graphicsLayer {
+                                    if (isRowDragging) {
+                                        translationY = rowDragOffsetY
+                                        scaleX = 1.02f
+                                        scaleY = 1.02f
+                                        shadowElevation = liftShadowPx
+                                        shape = RoundedCornerShape(8.dp)
+                                        clip = false
+                                    }
                                 }
+                                .then(
+                                    if (isRowDragging) {
+                                        Modifier
+                                            .background(StudioCardSurface.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
+                                            .border(1.dp, TerracottaPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .testTag("checklist_row_${note.id}_$lineIndex")
+                        ) {
+                            if (showTopIndicator) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 3.dp)
+                                        .height(2.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(TerracottaPrimary)
+                                        .testTag("floating_note_drag_insertion_indicator")
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
+                            ) {
+                                if (interactive) {
+                                    val checklistDescription = if (row.checked) {
+                                        if (row.text.isNotBlank()) "已完成：${row.text}" else "已完成"
+                                    } else {
+                                        if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = circleTopOffset)
+                                            .layout { measurable, _ ->
+                                                val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
+                                                val hitPx = maxOf(visualPx, 48.dp.roundToPx())
+                                                val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
+                                                layout(visualPx, visualPx) {
+                                                    placeable.place(
+                                                        x = (visualPx - hitPx) / 2,
+                                                        y = (visualPx - hitPx) / 2
+                                                    )
+                                                }
+                                            }
+                                            .clip(CircleShape)
+                                            .toggleable(
+                                                value = row.checked,
+                                                role = Role.Checkbox,
+                                                onValueChange = { onToggleChecklistItem(lineIndex) }
+                                            )
+                                            .semantics {
+                                                toggleableState = ToggleableState(row.checked)
+                                                contentDescription = checklistDescription
+                                            }
+                                            .testTag("checklist_toggle_${note.id}_$lineIndex"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(circleSize)
+                                                .clip(CircleShape)
+                                                .background(if (row.checked) TerracottaPrimary else Color.Transparent)
+                                                .border(
+                                                    width = if (row.checked) 0.dp else circleStrokeWidth,
+                                                    color = if (row.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
+                                                    shape = CircleShape
+                                                )
+                                                .testTag("checklist_visual_circle_${note.id}_$lineIndex"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (row.checked) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(circleSize * 0.66f)
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = circleTopOffset)
+                                            .size(circleSize)
+                                            .clip(CircleShape)
+                                            .background(if (row.checked) TerracottaPrimary else Color.Transparent)
+                                            .border(
+                                                width = if (row.checked) 0.dp else circleStrokeWidth,
+                                                color = if (row.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
+                                                shape = CircleShape
+                                            )
+                                            .testTag("checklist_visual_circle_${note.id}_$lineIndex"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (row.checked) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(circleSize * 0.66f)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = row.text,
+                                    color = if (row.checked) checkedInkColor else inkColor,
+                                    fontFamily = fontFamily,
+                                    fontSize = effectiveFontSize,
+                                    lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
+                                    textDecoration = if (row.checked) TextDecoration.LineThrough else TextDecoration.None,
+                                    modifier = Modifier
+                                        .widthIn(max = maxTextWidthDp)
+                                        .testTag("checklist_item_text_${note.id}_$lineIndex")
+                                )
+                            }
+                            if (showBottomIndicator) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 3.dp)
+                                        .height(2.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(TerracottaPrimary)
+                                        .testTag("floating_note_drag_insertion_indicator")
+                                )
                             }
                         }
-                        Text(
-                            text = item.text,
-                            color = if (item.checked) checkedInkColor else inkColor,
-                            fontFamily = fontFamily,
-                            fontSize = effectiveFontSize,
-                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
-                            textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
-                            modifier = Modifier
-                                .widthIn(max = maxTextWidthDp)
-                                .testTag("checklist_item_text_${note.id}_${item.lineIndex}")
-                        )
                     }
                 }
             }
         } else if (blockStyle == NoteBlockStyle.BULLET) {
             val bulletItems = remember(note.text) { PaperNoteFormatter.parseBulletItems(note.text) }
+            val baseRows = remember(bulletItems) {
+                bulletItems.mapIndexed { idx, item ->
+                    NoteEditableListRow(
+                        id = idx.toLong() + 1L,
+                        text = item.text,
+                        checked = false
+                    )
+                }
+            }
+            val lineIndexById = remember(bulletItems) {
+                bulletItems.mapIndexed { idx, item -> (idx.toLong() + 1L) to item.lineIndex }.toMap()
+            }
+            val currentBaseRows by rememberUpdatedState(baseRows)
+            val displayedRows = draggingRows ?: baseRows
+            val canReorder = interactive && baseRows.size > 1 && onReorderListText != null
+            val fallbackRowHeightPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier).coerceAtLeast(24f)
             val dotSize = with(density) { layoutSpec.bulletDotDiameterPx.toDp() }
             val dotTopPadding = with(density) { layoutSpec.indicatorTopOffsetPx.toDp() }
             val prefixGapDp = with(density) { layoutSpec.bulletPrefixGapPx.toDp() }
             val rowSpacingDp = with(density) { layoutSpec.bulletRowSpacingPx.toDp() }
+            val liftShadowPx = with(density) { 8.dp.toPx() }
             Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
-                bulletItems.forEach { item ->
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
-                    ) {
-                        Box(
+                displayedRows.forEachIndexed { rowIndex, row ->
+                    key(row.id) {
+                        val lineIndex = lineIndexById[row.id] ?: rowIndex
+                        val isRowDragging = draggingRowId == row.id
+                        val showTopIndicator = isRowDragging && rowDragOffsetY < -4f && rowIndex > 0
+                        val showBottomIndicator = isRowDragging && rowDragOffsetY > 4f && rowIndex < displayedRows.lastIndex
+                        val rowReorderModifier = if (canReorder) {
+                            Modifier.pointerInput(note.id, row.id) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downPos = down.position
+                                    val touchSlop = viewConfiguration.touchSlop
+                                    val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
+
+                                    var cancelledBeforeLongPress = false
+                                    var initialDragDeltaY = 0f
+                                    withTimeoutOrNull(longPressTimeoutMs) {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Main)
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                            if (change == null || change.isConsumed || !change.pressed) {
+                                                cancelledBeforeLongPress = true
+                                                break
+                                            }
+                                            if (change.uptimeMillis - down.uptimeMillis >= longPressTimeoutMs) {
+                                                initialDragDeltaY = change.positionChange().y
+                                                change.consume()
+                                                break
+                                            }
+                                            val dx = change.position.x - downPos.x
+                                            val dy = change.position.y - downPos.y
+                                            if (hypot(dx, dy) > touchSlop) {
+                                                cancelledBeforeLongPress = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if (cancelledBeforeLongPress) return@awaitEachGesture
+
+                                    val snapshotRows = currentBaseRows
+                                    if (snapshotRows.size <= 1) return@awaitEachGesture
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    draggingRowId = row.id
+                                    rowDragOffsetY = initialDragDeltaY
+                                    draggingRows = snapshotRows
+                                    if (initialDragDeltaY != 0f) {
+                                        val step = PaperNoteListEditorModel.resolveVerticalDragStep(
+                                            rows = snapshotRows,
+                                            draggingRowId = row.id,
+                                            dragOffsetY = initialDragDeltaY,
+                                            rowHeightsPx = rowHeightsPx,
+                                            rowSpacingPx = layoutSpec.bulletRowSpacingPx,
+                                            fallbackRowHeightPx = fallbackRowHeightPx
+                                        )
+                                        if (step.swapped) {
+                                            draggingRows = step.rows
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        rowDragOffsetY = step.adjustedDragOffsetY
+                                    }
+                                    var releasedNormally = false
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                            val dy = change.positionChange().y
+                                            change.consume()
+                                            if (!change.pressed) {
+                                                releasedNormally = true
+                                                break
+                                            }
+                                            if (dy != 0f) {
+                                                val activeRows = draggingRows ?: snapshotRows
+                                                val step = PaperNoteListEditorModel.resolveVerticalDragStep(
+                                                    rows = activeRows,
+                                                    draggingRowId = row.id,
+                                                    dragOffsetY = rowDragOffsetY + dy,
+                                                    rowHeightsPx = rowHeightsPx,
+                                                    rowSpacingPx = layoutSpec.bulletRowSpacingPx,
+                                                    fallbackRowHeightPx = fallbackRowHeightPx
+                                                )
+                                                if (step.swapped) {
+                                                    draggingRows = step.rows
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                                rowDragOffsetY = step.adjustedDragOffsetY
+                                            }
+                                        }
+                                    } finally {
+                                        val finalRows = draggingRows
+                                        draggingRowId = null
+                                        rowDragOffsetY = 0f
+                                        draggingRows = null
+                                        if (releasedNormally && finalRows != null) {
+                                            val reorderedText = PaperNoteListEditorModel.serializeEditableRows(
+                                                finalRows,
+                                                NoteBlockStyle.BULLET
+                                            )
+                                            if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
+                                                currentOnReorderListText?.invoke(reorderedText)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                        Column(
                             modifier = Modifier
-                                .padding(top = dotTopPadding)
-                                .size(dotSize)
-                                .clip(CircleShape)
-                                .background(inkColor.copy(alpha = 0.88f))
-                        )
-                        Text(
-                            text = item.text,
-                            color = inkColor,
-                            fontFamily = fontFamily,
-                            fontSize = effectiveFontSize,
-                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
-                            modifier = Modifier
-                                .widthIn(max = maxTextWidthDp)
-                                .testTag("bullet_item_text_${note.id}_${item.lineIndex}")
-                        )
+                                .zIndex(if (isRowDragging) 1f else 0f)
+                                .onSizeChanged { rowHeightsPx[row.id] = it.height }
+                                .then(rowReorderModifier)
+                                .graphicsLayer {
+                                    if (isRowDragging) {
+                                        translationY = rowDragOffsetY
+                                        scaleX = 1.02f
+                                        scaleY = 1.02f
+                                        shadowElevation = liftShadowPx
+                                        shape = RoundedCornerShape(8.dp)
+                                        clip = false
+                                    }
+                                }
+                                .then(
+                                    if (isRowDragging) {
+                                        Modifier
+                                            .background(StudioCardSurface.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
+                                            .border(1.dp, TerracottaPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .testTag("bullet_row_${note.id}_$lineIndex")
+                        ) {
+                            if (showTopIndicator) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 3.dp)
+                                        .height(2.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(TerracottaPrimary)
+                                        .testTag("floating_note_drag_insertion_indicator")
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(top = dotTopPadding)
+                                        .size(dotSize)
+                                        .clip(CircleShape)
+                                        .background(inkColor.copy(alpha = 0.88f))
+                                )
+                                Text(
+                                    text = row.text,
+                                    color = inkColor,
+                                    fontFamily = fontFamily,
+                                    fontSize = effectiveFontSize,
+                                    lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
+                                    modifier = Modifier
+                                        .widthIn(max = maxTextWidthDp)
+                                        .testTag("bullet_item_text_${note.id}_$lineIndex")
+                                )
+                            }
+                            if (showBottomIndicator) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 3.dp)
+                                        .height(2.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(TerracottaPrimary)
+                                        .testTag("floating_note_drag_insertion_indicator")
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -3559,6 +3951,18 @@ internal fun InlineCanvasTextNoteEditor(
     val rowFocusRequesters = remember(initial?.id) { mutableMapOf<Long, FocusRequester>() }
     var pendingFocusRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
     var pendingPlainFocus by remember(initial?.id) { mutableStateOf(false) }
+    var draggingRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
+    var rowDragOffsetY by remember(initial?.id) { mutableFloatStateOf(0f) }
+    var preDragRows by remember(initial?.id) { mutableStateOf<List<NoteEditableListRow>?>(null) }
+    val rowHeightsPx = remember(initial?.id) { mutableStateMapOf<Long, Int>() }
+
+    LaunchedEffect(blockStyle, editableRows.size) {
+        if (!PaperNoteListEditorModel.isListStyle(blockStyle) || editableRows.size <= 1) {
+            draggingRowId = null
+            rowDragOffsetY = 0f
+            preDragRows = null
+        }
+    }
 
     var fontStyle by remember(initial?.id) {
         mutableStateOf(
@@ -3913,6 +4317,7 @@ internal fun InlineCanvasTextNoteEditor(
             ) {
                 if (PaperNoteListEditorModel.isListStyle(blockStyle)) {
                     val isChecklist = blockStyle == NoteBlockStyle.CHECKLIST
+                    val canReorder = editableRows.size > 1
                     val rowSpacingDp = with(density) { layoutSpec.rowSpacingPx.toDp() }
                     val prefixGapDp = with(density) {
                         if (isChecklist) layoutSpec.checklistPrefixGapPx.toDp() else layoutSpec.bulletPrefixGapPx.toDp()
@@ -3922,11 +4327,14 @@ internal fun InlineCanvasTextNoteEditor(
                     val circleSizeDp = with(density) { circleDiameterPx.toDp() }
                     val circleStrokeWidthDp = with(density) { layoutSpec.checklistCircleStrokeWidthPx.toDp() }
                     val dotSizeDp = with(density) { layoutSpec.bulletDotDiameterPx.toDp() }
+                    val dragHandleReserveDp = if (canReorder) 28.dp else 0.dp
+                    val fallbackRowHeightPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier).coerceAtLeast(24f)
+                    val liftShadowPx = with(density) { 8.dp.toPx() }
                     val rowFieldMaxWidthDp = maxOf(
                         60.dp,
                         minOf(
-                            maxTextWidthDp,
-                            maxEditorWidthDp - boxPadX * 2 - with(density) { layoutSpec.leadingDecorationWidthPx.toDp() }
+                            maxTextWidthDp - dragHandleReserveDp,
+                            maxEditorWidthDp - boxPadX * 2 - with(density) { layoutSpec.leadingDecorationWidthPx.toDp() } - dragHandleReserveDp
                         )
                     )
 
@@ -3940,157 +4348,267 @@ internal fun InlineCanvasTextNoteEditor(
                                     cached = rowFieldValues[row.id],
                                     rowText = row.text
                                 )
+                                val isRowDragging = draggingRowId == row.id
+                                val showTopIndicator = isRowDragging && rowDragOffsetY < -4f && rowIndex > 0
+                                val showBottomIndicator = isRowDragging && rowDragOffsetY > 4f && rowIndex < editableRows.lastIndex
 
-                                Row(
-                                    verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
-                                ) {
-                                    if (isChecklist) {
-                                        val rowDesc = if (row.checked) {
-                                            if (row.text.isNotBlank()) "已完成：${row.text}" else "已完成"
-                                        } else {
-                                            if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
-                                        }
-                                        val rowPitchPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier + layoutSpec.rowSpacingPx)
-                                        Box(
-                                            modifier = Modifier
-                                                .padding(top = indicatorTopOffsetDp)
-                                                .layout { measurable, _ ->
-                                                    val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
-                                                    val maxNonOverlappingH = if (editableRows.size > 1) {
-                                                        rowPitchPx.roundToInt().coerceAtLeast(visualPx)
-                                                    } else {
-                                                        48.dp.roundToPx()
-                                                    }
-                                                    val hitWPx = maxOf(visualPx, 48.dp.roundToPx())
-                                                    val hitHPx = minOf(48.dp.roundToPx(), maxNonOverlappingH).coerceAtLeast(visualPx)
-                                                    val placeable = measurable.measure(Constraints.fixed(hitWPx, hitHPx))
-                                                    layout(visualPx, visualPx) {
-                                                        placeable.place(
-                                                            x = (visualPx - hitWPx) / 2,
-                                                            y = (visualPx - hitHPx) / 2
-                                                        )
-                                                    }
-                                                }
-                                                .clip(CircleShape)
-                                                .toggleable(
-                                                    value = row.checked,
-                                                    role = Role.Checkbox,
-                                                    onValueChange = {
-                                                        editableRows = PaperNoteListEditorModel.toggleRowChecked(
-                                                            editableRows,
-                                                            rowIndex
-                                                        )
-                                                    }
-                                                )
-                                                .semantics {
-                                                    toggleableState = ToggleableState(row.checked)
-                                                    contentDescription = rowDesc
-                                                }
-                                                .testTag("inline_editor_checklist_toggle_$rowIndex"),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(circleSizeDp)
-                                                    .clip(CircleShape)
-                                                    .background(if (row.checked) TerracottaPrimary else Color.Transparent)
-                                                    .border(
-                                                        width = if (row.checked) 0.dp else circleStrokeWidthDp,
-                                                        color = if (row.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
-                                                        shape = CircleShape
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                if (row.checked) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Check,
-                                                        contentDescription = null,
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(circleSizeDp * 0.66f)
-                                                    )
-                                                }
+                                Column(
+                                    modifier = Modifier
+                                        .zIndex(if (isRowDragging) 1f else 0f)
+                                        .onSizeChanged { rowHeightsPx[row.id] = it.height }
+                                        .graphicsLayer {
+                                            if (isRowDragging) {
+                                                translationY = rowDragOffsetY
+                                                scaleX = 1.02f
+                                                scaleY = 1.02f
+                                                shadowElevation = liftShadowPx
+                                                shape = RoundedCornerShape(8.dp)
+                                                clip = false
                                             }
                                         }
-                                    } else {
+                                        .then(
+                                            if (isRowDragging) {
+                                                Modifier
+                                                    .background(StudioCardSurface.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
+                                                    .border(1.dp, TerracottaPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .testTag("inline_note_row_container_$rowIndex")
+                                ) {
+                                    if (showTopIndicator) {
                                         Box(
                                             modifier = Modifier
-                                                .padding(top = indicatorTopOffsetDp)
-                                                .size(dotSizeDp)
-                                                .clip(CircleShape)
-                                                .background(inkColor.copy(alpha = 0.88f))
+                                                .fillMaxWidth()
+                                                .padding(bottom = 3.dp)
+                                                .height(2.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(TerracottaPrimary)
+                                                .testTag("inline_note_drag_insertion_indicator")
                                         )
                                     }
-
-                                    BasicTextField(
-                                        value = fieldValue,
-                                        onValueChange = { nextTfv ->
-                                            val containsLineBreak = nextTfv.text.contains('\n') || nextTfv.text.contains('\r')
-                                            if (!containsLineBreak) {
-                                                rowFieldValues = rowFieldValues + (row.id to nextTfv)
-                                            }
-                                            if (nextTfv.text != row.text) {
-                                                val result = PaperNoteListEditorModel.applyRowTextChange(
-                                                    rows = editableRows,
-                                                    rowIndex = rowIndex,
-                                                    newText = nextTfv.text,
-                                                    blockStyle = blockStyle,
-                                                    allocateRowId = ::allocateRowId
-                                                )
-                                                applyListEditResult(result)
-                                            }
-                                        },
-                                        textStyle = TextStyle(
-                                            color = if (isChecklist && row.checked) checkedInkColor else inkColor,
-                                            fontFamily = fontFamily,
-                                            fontWeight = FontWeight.Normal,
-                                            fontSize = effectiveFontSize,
-                                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
-                                            textDecoration = if (isChecklist && row.checked) {
-                                                TextDecoration.LineThrough
+                                    Row(
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
+                                    ) {
+                                        if (isChecklist) {
+                                            val rowDesc = if (row.checked) {
+                                                if (row.text.isNotBlank()) "已完成：${row.text}" else "已完成"
                                             } else {
-                                                TextDecoration.None
+                                                if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
                                             }
-                                        ),
-                                        cursorBrush = SolidColor(TerracottaPrimary),
-                                        decorationBox = { innerTextField ->
-                                            Box {
-                                                if (row.text.isEmpty() && rowIndex == 0 && editableRows.size == 1) {
-                                                    Text(
-                                                        text = placeholderText,
-                                                        color = inkColor.copy(alpha = 0.42f),
-                                                        fontFamily = fontFamily,
-                                                        fontSize = effectiveFontSize,
-                                                        lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier
+                                            val rowPitchPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier + layoutSpec.rowSpacingPx)
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(top = indicatorTopOffsetDp)
+                                                    .layout { measurable, _ ->
+                                                        val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
+                                                        val maxNonOverlappingH = if (editableRows.size > 1) {
+                                                            rowPitchPx.roundToInt().coerceAtLeast(visualPx)
+                                                        } else {
+                                                            48.dp.roundToPx()
+                                                        }
+                                                        val hitWPx = maxOf(visualPx, 48.dp.roundToPx())
+                                                        val hitHPx = minOf(48.dp.roundToPx(), maxNonOverlappingH).coerceAtLeast(visualPx)
+                                                        val placeable = measurable.measure(Constraints.fixed(hitWPx, hitHPx))
+                                                        layout(visualPx, visualPx) {
+                                                            placeable.place(
+                                                                x = (visualPx - hitWPx) / 2,
+                                                                y = (visualPx - hitHPx) / 2
+                                                            )
+                                                        }
+                                                    }
+                                                    .clip(CircleShape)
+                                                    .toggleable(
+                                                        value = row.checked,
+                                                        role = Role.Checkbox,
+                                                        onValueChange = {
+                                                            editableRows = PaperNoteListEditorModel.toggleRowChecked(
+                                                                editableRows,
+                                                                rowIndex
+                                                            )
+                                                        }
                                                     )
-                                                }
-                                                innerTextField()
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .widthIn(min = 60.dp, max = rowFieldMaxWidthDp)
-                                            .focusRequester(rowFocusRequester)
-                                            .onPreviewKeyEvent { keyEvent ->
-                                                if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Backspace) {
-                                                    val currentTfv = reconcileListRowTextFieldValue(
-                                                        cached = rowFieldValues[row.id],
-                                                        rowText = row.text
-                                                    )
-                                                    val currentSel = currentTfv.selection
-                                                    if (currentTfv.composition == null && currentSel.collapsed && currentSel.start == 0) {
-                                                        val result = PaperNoteListEditorModel.handleBackspaceAtRowStart(
-                                                            rows = editableRows,
-                                                            rowIndex = rowIndex,
-                                                            blockStyle = blockStyle
+                                                    .semantics {
+                                                        toggleableState = ToggleableState(row.checked)
+                                                        contentDescription = rowDesc
+                                                    }
+                                                    .testTag("inline_editor_checklist_toggle_$rowIndex"),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(circleSizeDp)
+                                                        .clip(CircleShape)
+                                                        .background(if (row.checked) TerracottaPrimary else Color.Transparent)
+                                                        .border(
+                                                            width = if (row.checked) 0.dp else circleStrokeWidthDp,
+                                                            color = if (row.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
+                                                            shape = CircleShape
+                                                        ),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    if (row.checked) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(circleSizeDp * 0.66f)
                                                         )
-                                                        applyListEditResult(result)
-                                                        return@onPreviewKeyEvent true
                                                     }
                                                 }
-                                                false
                                             }
-                                            .testTag("inline_note_row_input_$rowIndex")
-                                    )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(top = indicatorTopOffsetDp)
+                                                    .size(dotSizeDp)
+                                                    .clip(CircleShape)
+                                                    .background(inkColor.copy(alpha = 0.88f))
+                                            )
+                                        }
+
+                                        BasicTextField(
+                                            value = fieldValue,
+                                            onValueChange = { nextTfv ->
+                                                val containsLineBreak = nextTfv.text.contains('\n') || nextTfv.text.contains('\r')
+                                                if (!containsLineBreak) {
+                                                    rowFieldValues = rowFieldValues + (row.id to nextTfv)
+                                                }
+                                                if (nextTfv.text != row.text) {
+                                                    val result = PaperNoteListEditorModel.applyRowTextChange(
+                                                        rows = editableRows,
+                                                        rowIndex = rowIndex,
+                                                        newText = nextTfv.text,
+                                                        blockStyle = blockStyle,
+                                                        allocateRowId = ::allocateRowId
+                                                    )
+                                                    applyListEditResult(result)
+                                                }
+                                            },
+                                            textStyle = TextStyle(
+                                                color = if (isChecklist && row.checked) checkedInkColor else inkColor,
+                                                fontFamily = fontFamily,
+                                                fontWeight = FontWeight.Normal,
+                                                fontSize = effectiveFontSize,
+                                                lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
+                                                textDecoration = if (isChecklist && row.checked) {
+                                                    TextDecoration.LineThrough
+                                                } else {
+                                                    TextDecoration.None
+                                                }
+                                            ),
+                                            cursorBrush = SolidColor(TerracottaPrimary),
+                                            decorationBox = { innerTextField ->
+                                                Box {
+                                                    if (row.text.isEmpty() && rowIndex == 0 && editableRows.size == 1) {
+                                                        Text(
+                                                            text = placeholderText,
+                                                            color = inkColor.copy(alpha = 0.42f),
+                                                            fontFamily = fontFamily,
+                                                            fontSize = effectiveFontSize,
+                                                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier
+                                                        )
+                                                    }
+                                                    innerTextField()
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .widthIn(min = 60.dp, max = rowFieldMaxWidthDp)
+                                                .focusRequester(rowFocusRequester)
+                                                .onPreviewKeyEvent { keyEvent ->
+                                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Backspace) {
+                                                        val currentTfv = reconcileListRowTextFieldValue(
+                                                            cached = rowFieldValues[row.id],
+                                                            rowText = row.text
+                                                        )
+                                                        val currentSel = currentTfv.selection
+                                                        if (currentTfv.composition == null && currentSel.collapsed && currentSel.start == 0) {
+                                                            val result = PaperNoteListEditorModel.handleBackspaceAtRowStart(
+                                                                rows = editableRows,
+                                                                rowIndex = rowIndex,
+                                                                blockStyle = blockStyle
+                                                            )
+                                                            applyListEditResult(result)
+                                                            return@onPreviewKeyEvent true
+                                                        }
+                                                    }
+                                                    false
+                                                }
+                                                .testTag("inline_note_row_input_$rowIndex")
+                                        )
+
+                                        if (canReorder) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(24.dp)
+                                                    .pointerInput(row.id) {
+                                                        detectVerticalDragGestures(
+                                                            onDragStart = {
+                                                                if (editableRows.size <= 1) return@detectVerticalDragGestures
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                preDragRows = editableRows
+                                                                draggingRowId = row.id
+                                                                rowDragOffsetY = 0f
+                                                            },
+                                                            onDragCancel = {
+                                                                preDragRows?.let { editableRows = it }
+                                                                draggingRowId = null
+                                                                rowDragOffsetY = 0f
+                                                                preDragRows = null
+                                                            },
+                                                            onDragEnd = {
+                                                                draggingRowId = null
+                                                                rowDragOffsetY = 0f
+                                                                preDragRows = null
+                                                            },
+                                                            onVerticalDrag = { change, dragAmount ->
+                                                                if (draggingRowId != row.id) return@detectVerticalDragGestures
+                                                                change.consume()
+                                                                val step = PaperNoteListEditorModel.resolveVerticalDragStep(
+                                                                    rows = editableRows,
+                                                                    draggingRowId = row.id,
+                                                                    dragOffsetY = rowDragOffsetY + dragAmount,
+                                                                    rowHeightsPx = rowHeightsPx,
+                                                                    rowSpacingPx = layoutSpec.rowSpacingPx,
+                                                                    fallbackRowHeightPx = fallbackRowHeightPx
+                                                                )
+                                                                if (step.swapped) {
+                                                                    editableRows = step.rows
+                                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                }
+                                                                rowDragOffsetY = step.adjustedDragOffsetY
+                                                            }
+                                                        )
+                                                    }
+                                                    .semantics {
+                                                        contentDescription = "拖拽重排条目"
+                                                    }
+                                                    .testTag("inline_note_row_drag_handle_$rowIndex"),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DragIndicator,
+                                                    contentDescription = null,
+                                                    tint = if (isRowDragging) TerracottaPrimary else inkColor.copy(alpha = 0.38f),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (showBottomIndicator) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 3.dp)
+                                                .height(2.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(TerracottaPrimary)
+                                                .testTag("inline_note_drag_insertion_indicator")
+                                        )
+                                    }
                                 }
                             }
                         }

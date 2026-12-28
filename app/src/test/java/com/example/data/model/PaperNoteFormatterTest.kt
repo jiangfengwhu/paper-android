@@ -296,4 +296,151 @@ class PaperNoteFormatterTest {
         assertEquals(NoteBlockStyle.BODY, exitByBackspace.blockStyle)
         assertEquals("保留纯文本", exitByBackspace.exitedToPlainText)
     }
+
+    @Test
+    fun paperNoteListEditorModel_moveRow_handlesForwardBackwardBoundsNoOpAndPreservesState() {
+        val initial = listOf(
+            NoteEditableListRow(id = 10L, text = "第一项", checked = false),
+            NoteEditableListRow(id = 20L, text = "第二项", checked = true),
+            NoteEditableListRow(id = 30L, text = "第三项", checked = false),
+            NoteEditableListRow(id = 40L, text = "第四项", checked = true)
+        )
+
+        // Move forward (0 -> 2)
+        val movedForward = PaperNoteListEditorModel.moveRow(initial, fromIndex = 0, toIndex = 2)
+        assertEquals(listOf(20L, 30L, 10L, 40L), movedForward.map { it.id })
+        assertEquals(listOf("第二项", "第三项", "第一项", "第四项"), movedForward.map { it.text })
+        assertEquals(listOf(true, false, false, true), movedForward.map { it.checked })
+
+        // Move backward (3 -> 0)
+        val movedBackward = PaperNoteListEditorModel.moveRow(initial, fromIndex = 3, toIndex = 0)
+        assertEquals(listOf(40L, 10L, 20L, 30L), movedBackward.map { it.id })
+        assertEquals(listOf(true, false, true, false), movedBackward.map { it.checked })
+
+        // Boundary move (0 -> lastIndex and lastIndex -> 0)
+        val toEnd = PaperNoteListEditorModel.moveRow(initial, fromIndex = 0, toIndex = 3)
+        assertEquals(listOf(20L, 30L, 40L, 10L), toEnd.map { it.id })
+        val backToStart = PaperNoteListEditorModel.moveRow(toEnd, fromIndex = 3, toIndex = 0)
+        assertEquals(initial, backToStart)
+
+        // Same index no-op
+        assertEquals(initial, PaperNoteListEditorModel.moveRow(initial, fromIndex = 1, toIndex = 1))
+
+        // Out-of-bounds no-op
+        assertEquals(initial, PaperNoteListEditorModel.moveRow(initial, fromIndex = -1, toIndex = 2))
+        assertEquals(initial, PaperNoteListEditorModel.moveRow(initial, fromIndex = 0, toIndex = 4))
+        assertEquals(initial, PaperNoteListEditorModel.moveRow(initial, fromIndex = 10, toIndex = -2))
+
+        // Single-row and empty-list no-op
+        val single = listOf(NoteEditableListRow(id = 1L, text = "唯一项", checked = true))
+        assertEquals(single, PaperNoteListEditorModel.moveRow(single, fromIndex = 0, toIndex = 0))
+        assertEquals(single, PaperNoteListEditorModel.moveRow(single, fromIndex = 0, toIndex = 1))
+        assertEquals(emptyList<NoteEditableListRow>(), PaperNoteListEditorModel.moveRow(emptyList(), fromIndex = 0, toIndex = 0))
+    }
+
+    @Test
+    fun paperNoteListEditorModel_reorderPersistedRows_preservesCheckedStateAndRoundTripFormat() {
+        val rawChecklist = "- [ ] 准备水彩颜料\n- [x] 绘制构图线稿\n- [ ] 上色并导出"
+        val reorderedChecklist = PaperNoteListEditorModel.reorderPersistedRows(
+            rawText = rawChecklist,
+            blockStyle = NoteBlockStyle.CHECKLIST,
+            fromIndex = 2,
+            toIndex = 0
+        )
+        assertEquals(
+            "- [ ] 上色并导出\n- [ ] 准备水彩颜料\n- [x] 绘制构图线稿",
+            reorderedChecklist
+        )
+
+        // Round-trip back to original order preserves exact serialized format and checked flags
+        val restoredChecklist = PaperNoteListEditorModel.reorderPersistedRows(
+            rawText = reorderedChecklist,
+            blockStyle = NoteBlockStyle.CHECKLIST,
+            fromIndex = 0,
+            toIndex = 2
+        )
+        assertEquals(rawChecklist, restoredChecklist)
+
+        // Bullet list reorder round-trip
+        val rawBullet = "• 灵感收集\n• 色彩搭配\n• 版式定稿"
+        val reorderedBullet = PaperNoteListEditorModel.reorderPersistedRows(
+            rawText = rawBullet,
+            blockStyle = NoteBlockStyle.BULLET,
+            fromIndex = 0,
+            toIndex = 2
+        )
+        assertEquals("• 色彩搭配\n• 版式定稿\n• 灵感收集", reorderedBullet)
+
+        // No-op cases: non-list styles, blank text, single row, same index, out of bounds
+        val plainBody = "第一段\n第二段"
+        assertEquals(plainBody, PaperNoteListEditorModel.reorderPersistedRows(plainBody, NoteBlockStyle.BODY, 0, 1))
+        assertEquals(plainBody, PaperNoteListEditorModel.reorderPersistedRows(plainBody, NoteBlockStyle.HEADING, 0, 1))
+        assertEquals("", PaperNoteListEditorModel.reorderPersistedRows("", NoteBlockStyle.CHECKLIST, 0, 1))
+        assertEquals("- [x] 单条待办", PaperNoteListEditorModel.reorderPersistedRows("- [x] 单条待办", NoteBlockStyle.CHECKLIST, 0, 1))
+        assertEquals(rawChecklist, PaperNoteListEditorModel.reorderPersistedRows(rawChecklist, NoteBlockStyle.CHECKLIST, 1, 1))
+        assertEquals(rawChecklist, PaperNoteListEditorModel.reorderPersistedRows(rawChecklist, NoteBlockStyle.CHECKLIST, -1, 2))
+        assertEquals(rawChecklist, PaperNoteListEditorModel.reorderPersistedRows(rawChecklist, NoteBlockStyle.CHECKLIST, 0, 5))
+    }
+
+    @Test
+    fun paperNoteListEditorModel_resolveVerticalDragStep_handlesVariableRowHeightsAndHysteresis() {
+        val rows = listOf(
+            NoteEditableListRow(id = 1L, text = "短行", checked = false),
+            NoteEditableListRow(id = 2L, text = "这是一段会自动折成多行的长文本条目", checked = true),
+            NoteEditableListRow(id = 3L, text = "尾行", checked = false)
+        )
+        val rowHeights = mapOf(1L to 40, 2L to 120, 3L to 40)
+        val spacing = 10f
+
+        // Below tall neighbor's midline threshold (0.52 * (120 + 10) = 67.6px) -> no swap
+        val beforeMidline = PaperNoteListEditorModel.resolveVerticalDragStep(
+            rows = rows,
+            draggingRowId = 1L,
+            dragOffsetY = 60f,
+            rowHeightsPx = rowHeights,
+            rowSpacingPx = spacing,
+            fallbackRowHeightPx = 40f
+        )
+        assertFalse(beforeMidline.swapped)
+        assertEquals(listOf(1L, 2L, 3L), beforeMidline.rows.map { it.id })
+        assertEquals(60f, beforeMidline.adjustedDragOffsetY, 0.01f)
+
+        // Crossing tall neighbor's midline (70f >= 67.6f) -> swaps past row 2 and adjusts offset by -130f
+        val crossedTallRow = PaperNoteListEditorModel.resolveVerticalDragStep(
+            rows = rows,
+            draggingRowId = 1L,
+            dragOffsetY = 70f,
+            rowHeightsPx = rowHeights,
+            rowSpacingPx = spacing,
+            fallbackRowHeightPx = 40f
+        )
+        assertTrue(crossedTallRow.swapped)
+        assertEquals(listOf(2L, 1L, 3L), crossedTallRow.rows.map { it.id })
+        assertEquals(-60f, crossedTallRow.adjustedDragOffsetY, 0.01f)
+
+        // Immediately re-evaluating at adjusted offset (-60f > -67.6f) must NOT ping-pong back
+        val hysteresisCheck = PaperNoteListEditorModel.resolveVerticalDragStep(
+            rows = crossedTallRow.rows,
+            draggingRowId = 1L,
+            dragOffsetY = crossedTallRow.adjustedDragOffsetY,
+            rowHeightsPx = rowHeights,
+            rowSpacingPx = spacing,
+            fallbackRowHeightPx = 40f
+        )
+        assertFalse(hysteresisCheck.swapped)
+        assertEquals(listOf(2L, 1L, 3L), hysteresisCheck.rows.map { it.id })
+
+        // Dragging row 3 upward across row 2 and row 1 in one large gesture
+        val multiRowJump = PaperNoteListEditorModel.resolveVerticalDragStep(
+            rows = rows,
+            draggingRowId = 3L,
+            dragOffsetY = -170f,
+            rowHeightsPx = rowHeights,
+            rowSpacingPx = spacing,
+            fallbackRowHeightPx = 40f
+        )
+        assertTrue(multiRowJump.swapped)
+        assertEquals(listOf(3L, 1L, 2L), multiRowJump.rows.map { it.id })
+        assertEquals(10f, multiRowJump.adjustedDragOffsetY, 0.01f)
+    }
 }
