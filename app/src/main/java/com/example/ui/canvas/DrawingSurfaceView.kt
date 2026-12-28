@@ -165,6 +165,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var wetInkHasContent: Boolean = false
     private val liveStrokeSession = StrokeRenderer.LiveStrokeSession()
     private val wetInkCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val instantDotPreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
     private val eraserDstOutPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
     }
@@ -312,7 +315,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
     // Live Wet-Ink stroke state
     private val activePoints = mutableListOf<StrokePoint>()
     private var isDrawingStroke = false
-    private var deferredWetInkPending = false
     private var drawingActiveNotified = false
     private var activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
     private var isActiveStrokeStylus = false
@@ -421,7 +423,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private val smartShapeRunnable = Runnable {
-        if (!isDrawingStroke || deferredWetInkPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
+        if (!isDrawingStroke || quickEyedropperPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
         if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
         val recognized = SmartShapeRecognizer.recognize(
@@ -732,7 +734,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         wetInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         wetInkCanvas = Canvas(wetInkBitmap!!)
         wetInkHasContent = false
-        if (isDrawingStroke && !deferredWetInkPending && activePoints.isNotEmpty() && usesWetInkBitmap(activeDrawingTool)) {
+        if (isDrawingStroke && activePoints.isNotEmpty() && usesWetInkBitmap(activeDrawingTool)) {
             val pts = smartShapePoints ?: activePoints
             rebuildWetInkLayer(pts, isSmartShape = smartShapeApplied)
         }
@@ -759,7 +761,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
         handler.removeCallbacks(quickEyedropperRunnable)
         isQuickEyedropperActive = false
         quickEyedropperPending = false
-        deferredWetInkPending = false
         drawingActiveNotified = false
         springBackAnimator?.cancel()
         springBackAnimator = null
@@ -874,8 +875,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getQuickEyedropperMoveSlopPxForTest(): Float = quickEyedropperMoveSlopPx()
 
     internal fun isDrawingStrokeForTest(): Boolean = isDrawingStroke
-
-    internal fun isDeferredWetInkPendingForTest(): Boolean = deferredWetInkPending
 
     internal fun hasWetInkContentForTest(): Boolean = wetInkHasContent
 
@@ -1758,7 +1757,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.restoreToCount(saveCount)
         }
 
-        if (isDrawingStroke && !deferredWetInkPending && activePoints.isNotEmpty()) {
+        if (isDrawingStroke && activePoints.isNotEmpty()) {
             val renderPts = smartShapePoints ?: activePoints
             when (activeDrawingTool) {
                 BrushTool.CUT_LASSO -> {
@@ -1857,7 +1856,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // Layer 4: Live Wet-Ink current stroke (under Spotlight so wet-to-dry commit has zero brightness jump)
         val isLiveInkStroke = isDrawingStroke &&
-            !deferredWetInkPending &&
             activePoints.isNotEmpty() &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
             activeDrawingTool != BrushTool.FILL &&
@@ -1876,6 +1874,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 includeTailPreview = !smartShapeApplied,
                 sourceInkBitmap = dryInkBitmap
             )
+            if (activeDrawingTool == BrushTool.FOUNTAIN_PEN && activePoints.size == 1 && !smartShapeApplied) {
+                val p0 = activePoints[0]
+                val vScale = (wF / 1000f).coerceAtLeast(0.001f)
+                val baseRadius = (BrushTool.FOUNTAIN_PEN.defaultSize * vScale * 0.55f).coerceAtLeast(1.1f)
+                val dotRadius = (baseRadius * (0.48f + p0.pressure.coerceIn(0.05f, 1.5f) * 0.42f)).coerceAtLeast(1.1f)
+                instantDotPreviewPaint.color = activeColorArgb.toInt()
+                canvas.drawCircle(p0.x * wF, p0.y * hF, dotRadius, instantDotPreviewPaint)
+            }
         }
 
         // Layer 4.5: Spotlight dimming & cutout overlay above paper, photos, dry ink, and live ink
@@ -2501,7 +2507,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 // Active stylus stroke always takes precedence over subsequent non-stylus contacts
                 if (isDrawingStroke && isActiveStrokeStylus) {
-                    activateDeferredStrokeIfPending()
+                    cancelPendingQuickEyedropper()
+                    notifyDrawingActiveIfPending()
                     return true
                 }
 
@@ -2969,7 +2976,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             hypot(rawHxScreen - quickEyedropperDownX, rawHyScreen - quickEyedropperDownY) >= quickSlopPx
                         ) {
                             cancelPendingQuickEyedropper()
-                            activateDeferredStrokeIfPending()
+                            notifyDrawingActiveIfPending()
                         }
                         val (hxScreen, hyScreen) = if (lockedRulerEdge != null) {
                             CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
@@ -2994,7 +3001,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     if (quickEyedropperPending) {
                         if (hypot(rawCurScreenX - quickEyedropperDownX, rawCurScreenY - quickEyedropperDownY) >= quickSlopPx) {
                             cancelPendingQuickEyedropper()
-                            activateDeferredStrokeIfPending()
+                            notifyDrawingActiveIfPending()
                         } else {
                             quickEyedropperLastX = rawCurScreenX
                             quickEyedropperLastY = rawCurScreenY
@@ -3009,10 +3016,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         useLoupeMapping = strokeStartedInLoupe
                     )
                     activePoints.add(cur)
-
-                    if (deferredWetInkPending) {
-                        return true
-                    }
 
                     if (strokeStartedInLoupe) {
                         loupeLastSampledScreenX = curScreenX
@@ -3036,7 +3039,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         lastMovementX = curScreenX
                         lastMovementY = curScreenY
                         appendWetInkPoints()
-                        if (lockedRulerEdge == null) {
+                        if (lockedRulerEdge == null && !quickEyedropperPending) {
                             scheduleSmartShapeCheck()
                         }
                     } else {
@@ -3054,7 +3057,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke) {
                     val upPointerId = getActionPointerId(event)
                     if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
-                        activateDeferredStrokeIfPending()
+                        notifyDrawingActiveIfPending()
                         commitActiveStroke()
                         cancelActiveStroke()
                         suppressRemainingPointersUntilUp = true
@@ -3297,7 +3300,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             onLassoTapStampRequested?.invoke(tapNorm.x, tapNorm.y)
                         } else {
-                            activateDeferredStrokeIfPending()
+                            notifyDrawingActiveIfPending()
                             commitActiveStroke()
                         }
                     }
@@ -3543,7 +3546,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
             !isTiltedStylus &&
             !hitsPhysicalRuler
         if (canArmQuickEyedropper) {
-            deferredWetInkPending = true
             drawingActiveNotified = false
             quickEyedropperDownX = px
             quickEyedropperDownY = py
@@ -3553,9 +3555,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
             quickEyedropperPending = true
             handler.removeCallbacks(quickEyedropperRunnable)
             handler.postDelayed(quickEyedropperRunnable, QUICK_EYEDROPPER_LONG_PRESS_MS)
+            beginWetInkStroke()
+            invalidate()
         } else {
             cancelPendingQuickEyedropper()
-            deferredWetInkPending = false
             drawingActiveNotified = true
             beginWetInkStroke()
             onDrawingActiveChanged?.invoke(true)
@@ -3566,13 +3569,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
-    private fun activateDeferredStrokeIfPending() {
-        if (!deferredWetInkPending) return
-        deferredWetInkPending = false
+    private fun notifyDrawingActiveIfPending() {
+        if (drawingActiveNotified) return
         drawingActiveNotified = true
-        beginWetInkStroke()
         onDrawingActiveChanged?.invoke(true)
-        if (activeStrokeRulerEdge == null) {
+        if (activeStrokeRulerEdge == null && !quickEyedropperPending) {
             scheduleSmartShapeCheck()
         }
     }
@@ -3638,10 +3639,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isActiveStrokeStylus = false
         activeRollerPatternId = null
         if (isDrawingStroke) {
-            val wasDeferred = deferredWetInkPending
             val wasDrawingActiveNotified = drawingActiveNotified
             isDrawingStroke = false
-            deferredWetInkPending = false
             drawingActiveNotified = false
             activePoints.clear()
             smartShapePoints = null
@@ -3652,16 +3651,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
             smartShapeSnapAnchors = emptyList()
             liveSnapPreviewAnchors = emptyList()
             smartShapeApplied = false
-            if (!wasDeferred || wetInkHasContent || liveStrokeSession.isActive) {
+            if (wetInkHasContent || liveStrokeSession.isActive) {
                 clearWetInkLayer()
                 liveStrokeSession.reset()
             }
             if (wasDrawingActiveNotified) {
                 onDrawingActiveChanged?.invoke(false)
             }
-            if (!wasDeferred) {
-                invalidate()
-            }
+            invalidate()
         }
     }
 
