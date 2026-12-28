@@ -345,6 +345,7 @@ private fun InkPaperAppRoot(
     val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
     val toolState by viewModel.toolState.collectAsStateWithLifecycle()
     val lassoClipboardStrokes by viewModel.lassoClipboardStrokes.collectAsStateWithLifecycle()
+    val lassoClipboardPhotos by viewModel.lassoClipboardPhotos.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
     val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
@@ -939,7 +940,7 @@ private fun InkPaperAppRoot(
                     },
                     onDuplicateLasso = { viewModel.stampSelectedStrokes() },
                     onDeleteLasso = { viewModel.deleteSelectedStrokes() },
-                    lassoClipboardCount = lassoClipboardStrokes.size,
+                    lassoClipboardCount = lassoClipboardStrokes.size + lassoClipboardPhotos.size,
                     onCopyLassoToClipboard = { viewModel.copySelectedStrokesToClipboard() },
                     onPasteLassoFromClipboard = { viewModel.pasteLassoClipboardStrokes() },
                     onTogglePalmRejection = { viewModel.setPalmRejection(it) },

@@ -562,7 +562,7 @@ fun CanvasScreen(
 
     fun enterPhotoEditMode(targetPhotoId: String? = null) {
         if (content.photos.isEmpty()) return
-        if (toolState.selectedLassoStrokeIds.isNotEmpty()) {
+        if (toolState.hasLassoSelection) {
             onLassoSelectionChanged(emptySet())
         }
         isEyedropperActive = false
@@ -604,7 +604,7 @@ fun CanvasScreen(
             isLoupeActive = false
         } else if (isPhotoEditMode) {
             exitPhotoEditMode()
-        } else if (toolState.selectedLassoStrokeIds.isNotEmpty()) {
+        } else if (toolState.hasLassoSelection) {
             onLassoSelectionChanged(emptySet())
         } else if (CanvasRulerSelection.current) {
             CanvasRulerSelection.setActive(false)
@@ -647,8 +647,8 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(toolState.selectedLassoStrokeIds) {
-        if (toolState.selectedLassoStrokeIds.isNotEmpty()) {
+    LaunchedEffect(toolState.selectedLassoStrokeIds, toolState.selectedLassoPhotoIds) {
+        if (toolState.hasLassoSelection) {
             if (isPhotoEditMode) {
                 exitPhotoEditMode()
             }
@@ -949,6 +949,8 @@ fun CanvasScreen(
                     barrelEraser = settings.stylusBarrelEraser,
                     preset = settings.stylusPreset,
                     selectedLassoIds = toolState.selectedLassoStrokeIds,
+                    selectedLassoPhotoIds = toolState.selectedLassoPhotoIds,
+                    selectedLassoPolygon = toolState.selectedLassoPolygon,
                     eyedropperActive = isEyedropperActive,
                     loupeActive = isLoupeActive,
                     loupeMagnification = loupeMagnification,
@@ -984,7 +986,7 @@ fun CanvasScreen(
             isQuickEyedropperActive = isQuickEyedropperActive,
             isLoupeActive = isLoupeActive,
             activeTool = toolState.activeTool,
-            hasLassoSelection = toolState.selectedLassoStrokeIds.isNotEmpty(),
+            hasLassoSelection = toolState.hasLassoSelection,
             isPhotoEditMode = isPhotoEditMode,
             isRewindActive = isRewindActive,
             isViewportTransforming = viewportState.isTransforming,
@@ -1148,7 +1150,12 @@ fun CanvasScreen(
                                 else -> "RECT"
                             }
                             previewPhotoOverride = null
-                            onUpdateCollagePhoto(selectedDisplayPhoto.copy(cropShape = nextShape))
+                            onUpdateCollagePhoto(
+                                selectedDisplayPhoto.copy(
+                                    cropShape = nextShape,
+                                    cropPolygon = null
+                                )
+                            )
                         },
                         onDelete = {
                             previewPhotoOverride = null
@@ -1233,7 +1240,7 @@ fun CanvasScreen(
         // Unified Top-Center Floating Mode Arbitration (strictly at most one banner at top = 56.dp)
         val showEyedropperBanner = isEyedropperActive || isQuickEyedropperActive
         val showPhotoEditBanner = !showEyedropperBanner && isPhotoEditMode && content.photos.isNotEmpty()
-        val showLassoBanner = !showEyedropperBanner && !showPhotoEditBanner && toolState.selectedLassoStrokeIds.isNotEmpty()
+        val showLassoBanner = !showEyedropperBanner && !showPhotoEditBanner && toolState.hasLassoSelection
         val showSmartShapeBanner = !showEyedropperBanner && !showPhotoEditBanner && !showLassoBanner && toolState.smartShapeBanner != null
 
         // Eyedropper active whisper banner
@@ -1350,8 +1357,18 @@ fun CanvasScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    val strokeSelCount = toolState.selectedLassoStrokeIds.size
+                    val photoSelCount = toolState.selectedLassoPhotoIds.size
+                    val selectionLabel = when {
+                        strokeSelCount > 0 && photoSelCount > 0 ->
+                            "已圈选 $strokeSelCount 笔 · $photoSelCount 图"
+                        photoSelCount > 0 ->
+                            "已剪裁 $photoSelCount 张照片"
+                        else ->
+                            "已圈选 $strokeSelCount 笔"
+                    }
                     Text(
-                        text = "已圈选 ${toolState.selectedLassoStrokeIds.size} 笔",
+                        text = selectionLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White,
                         modifier = Modifier.padding(start = 8.dp, end = 4.dp)
@@ -1581,7 +1598,7 @@ fun CanvasScreen(
                 exitPhotoEditMode()
                 isLoupeActive = false
                 val nextEyedropper = !isEyedropperActive
-                if (nextEyedropper && toolState.selectedLassoStrokeIds.isNotEmpty()) {
+                if (nextEyedropper && toolState.hasLassoSelection) {
                     onLassoSelectionChanged(emptySet())
                 }
                 isEyedropperActive = nextEyedropper
@@ -2462,11 +2479,30 @@ private fun PhotoEditSelectionOverlay(
         viewOffsetY = viewOffsetY
     )
 
-    val shape = when (item.cropShape) {
-        "FREEHAND_OVAL" -> GenericShape { size, _ ->
+    val shape = when {
+        CollagePhotoRenderer.hasValidFreehandPolygon(item) -> GenericShape { size, _ ->
+            val poly = item.cropPolygon.orEmpty()
+            val borderPx = transform.borderPx
+            val innerW = (size.width - borderPx * 2f).coerceAtLeast(1f)
+            val innerH = (size.height - borderPx * 3f).coerceAtLeast(1f)
+            var started = false
+            for (pt in poly) {
+                if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+                val px = borderPx + pt.x.coerceIn(0f, 1f) * innerW
+                val py = borderPx + pt.y.coerceIn(0f, 1f) * innerH
+                if (!started) {
+                    moveTo(px, py)
+                    started = true
+                } else {
+                    lineTo(px, py)
+                }
+            }
+            if (started) close()
+        }
+        item.cropShape == "FREEHAND_OVAL" -> GenericShape { size, _ ->
             addOval(Rect(0f, 0f, size.width, size.height))
         }
-        "ROUNDED" -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
+        item.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
         else -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
     }
 
