@@ -346,6 +346,12 @@ data class NoteListEditResult(
     val exitedToPlainText: String? = null
 )
 
+data class NoteListDragStepResult(
+    val rows: List<NoteEditableListRow>,
+    val adjustedDragOffsetY: Float,
+    val swapped: Boolean
+)
+
 object PaperNoteListEditorModel {
     private val checkedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
     private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[\\s?\\]\\s*(.*)$")
@@ -451,6 +457,114 @@ object PaperNoteListEditorModel {
         return rows.mapIndexed { idx, row ->
             if (idx == rowIndex) row.copy(checked = !row.checked) else row
         }
+    }
+
+    /**
+     * Moves the row at [fromIndex] to [toIndex], preserving each row's stable [NoteEditableListRow.id],
+     * text content, and [NoteEditableListRow.checked] state.
+     * Safely returns [rows] unchanged when the list has <= 1 element, [fromIndex] == [toIndex],
+     * or either index is out of bounds.
+     */
+    fun moveRow(
+        rows: List<NoteEditableListRow>,
+        fromIndex: Int,
+        toIndex: Int
+    ): List<NoteEditableListRow> {
+        if (rows.size <= 1 || fromIndex == toIndex || fromIndex !in rows.indices || toIndex !in rows.indices) {
+            return rows
+        }
+        val updated = rows.toMutableList()
+        val moved = updated.removeAt(fromIndex)
+        updated.add(toIndex, moved)
+        return updated
+    }
+
+    /**
+     * Reorders a persisted checklist or bullet note string from [fromIndex] to [toIndex]
+     * using [parseEditableRows], [moveRow], and [serializeEditableRows], preserving backward-compatible
+     * persistence format (`- [ ] `, `- [x] `, `• `).
+     * Safely returns [rawText] unchanged when [blockStyle] is not a list style, [rawText] is blank,
+     * list size <= 1, [fromIndex] == [toIndex], or either index is out of bounds.
+     */
+    fun reorderPersistedRows(
+        rawText: String,
+        blockStyle: NoteBlockStyle,
+        fromIndex: Int,
+        toIndex: Int
+    ): String {
+        if (!isListStyle(blockStyle) || rawText.isBlank() || fromIndex == toIndex) {
+            return rawText
+        }
+        val rows = parseEditableRows(rawText, blockStyle)
+        if (rows.size <= 1 || fromIndex !in rows.indices || toIndex !in rows.indices) {
+            return rawText
+        }
+        val reordered = moveRow(rows, fromIndex, toIndex)
+        if (reordered === rows) return rawText
+        return serializeEditableRows(reordered, blockStyle)
+    }
+
+    /**
+     * Evaluates whether the row with [draggingRowId] displaced by [dragOffsetY] has crossed the
+     * midline of an adjacent row using each row's measured pixel height in [rowHeightsPx] plus
+     * [rowSpacingPx]. Uses a slight hysteresis factor (0.52f) to prevent boundary flicker on
+     * multi-line wrapped rows and adjusts [dragOffsetY] by each crossed row's stride.
+     */
+    fun resolveVerticalDragStep(
+        rows: List<NoteEditableListRow>,
+        draggingRowId: Long,
+        dragOffsetY: Float,
+        rowHeightsPx: Map<Long, Int>,
+        rowSpacingPx: Float,
+        fallbackRowHeightPx: Float
+    ): NoteListDragStepResult {
+        if (rows.size <= 1) {
+            return NoteListDragStepResult(rows = rows, adjustedDragOffsetY = dragOffsetY, swapped = false)
+        }
+        var currentRows = rows
+        var currentIndex = currentRows.indexOfFirst { it.id == draggingRowId }
+        if (currentIndex == -1) {
+            return NoteListDragStepResult(rows = rows, adjustedDragOffsetY = dragOffsetY, swapped = false)
+        }
+        var remainingOffset = dragOffsetY
+        var swapped = false
+        val safeSpacing = rowSpacingPx.coerceAtLeast(0f)
+        val safeFallbackHeight = fallbackRowHeightPx.coerceAtLeast(1f)
+        val hysteresisFactor = 0.52f
+
+        while (remainingOffset > 0f && currentIndex < currentRows.lastIndex) {
+            val nextRow = currentRows[currentIndex + 1]
+            val nextHeight = (rowHeightsPx[nextRow.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
+            val stride = nextHeight + safeSpacing
+            if (remainingOffset >= stride * hysteresisFactor) {
+                currentRows = moveRow(currentRows, currentIndex, currentIndex + 1)
+                currentIndex += 1
+                remainingOffset -= stride
+                swapped = true
+            } else {
+                break
+            }
+        }
+
+        while (remainingOffset < 0f && currentIndex > 0) {
+            val prevRow = currentRows[currentIndex - 1]
+            val prevHeight = (rowHeightsPx[prevRow.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
+            val stride = prevHeight + safeSpacing
+            if (remainingOffset <= -stride * hysteresisFactor) {
+                currentRows = moveRow(currentRows, currentIndex, currentIndex - 1)
+                currentIndex -= 1
+                remainingOffset += stride
+                swapped = true
+            } else {
+                break
+            }
+        }
+
+        return NoteListDragStepResult(
+            rows = currentRows,
+            adjustedDragOffsetY = remainingOffset,
+            swapped = swapped
+        )
     }
 
     /**
