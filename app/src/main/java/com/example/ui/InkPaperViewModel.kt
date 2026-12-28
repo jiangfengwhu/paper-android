@@ -1185,16 +1185,26 @@ class InkPaperViewModel internal constructor(
     }
 
     internal fun protectedUndoMediaPaths(): Set<String> {
-        val snapshot = lastDeletedPagesSnapshot ?: return emptySet()
+        val pendingContents = synchronized(pendingSaveLock) {
+            pendingPageSaves.values.toList()
+        }
         return buildSet {
-            snapshot.deletedPages.forEach { page ->
-                repository.parsePageContent(page.contentJson).photos.forEach { photo ->
+            fun addPhotoPaths(content: PageContent) {
+                content.photos.forEach { photo ->
                     val path = photo.filePath.trim()
                     if (path.isNotEmpty()) {
                         add(path)
                     }
                 }
             }
+
+            lastDeletedPagesSnapshot?.deletedPages?.forEach { page ->
+                addPhotoPaths(repository.parsePageContent(page.contentJson))
+            }
+            addPhotoPaths(_livePageContent.value)
+            pendingContents.forEach(::addPhotoPaths)
+            _undoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
+            _redoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
         }
     }
 
