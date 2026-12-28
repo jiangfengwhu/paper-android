@@ -213,6 +213,12 @@ object ExportEngine {
                 )
             }
 
+            val paperBaseColorArgb = if (transparentBackground) {
+                PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
+            } else {
+                PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
+            }
+
             // 1. Collage photos underneath ink (with realistic paper shadow & explicit load reporting)
             val photoReport = drawCollagePhotos(canvas, content.photos, wF, hF)
 
@@ -221,7 +227,15 @@ object ExportEngine {
             try {
                 val inkCanvas = Canvas(inkBitmap)
                 for (stroke in content.strokes) {
-                    StrokeRenderer.renderStroke(inkCanvas, stroke, wF, hF, inkBitmap)
+                    StrokeRenderer.renderStroke(
+                        canvas = inkCanvas,
+                        stroke = stroke,
+                        width = wF,
+                        height = hF,
+                        sourceInkBitmap = inkBitmap,
+                        paperGrainEnabled = grainEnabled,
+                        paperBaseColorArgb = paperBaseColorArgb
+                    )
                 }
                 canvas.drawBitmap(inkBitmap, 0f, 0f, null)
             } finally {
@@ -241,11 +255,6 @@ object ExportEngine {
             }
 
             // 3. Text note boxes on top
-            val paperBaseColorArgb = if (transparentBackground) {
-                PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
-            } else {
-                PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
-            }
             drawTextNotes(context, canvas, content.notes, wF, hF, paperBaseColorArgb)
 
             return RenderedPageBitmap(bitmap = result, report = photoReport)
