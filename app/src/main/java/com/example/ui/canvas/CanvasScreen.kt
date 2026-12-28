@@ -129,8 +129,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -362,6 +365,99 @@ internal class CanvasViewportState(
     }
 }
 
+internal const val LOUPE_CUTOUT_RIM_PAD_DP = 2.0f
+
+@Stable
+internal class CanvasLoupeOverlayState(
+    initialCenterXNorm: Float = 0.5f,
+    initialCenterYNorm: Float = 0.42f,
+    initialRadiusPx: Float = 0f
+) {
+    var centerXNorm by mutableFloatStateOf(initialCenterXNorm)
+    var centerYNorm by mutableFloatStateOf(initialCenterYNorm)
+    var radiusPx by mutableFloatStateOf(initialRadiusPx)
+
+    fun update(centerXNorm: Float, centerYNorm: Float, radiusPx: Float) {
+        this.centerXNorm = centerXNorm
+        this.centerYNorm = centerYNorm
+        this.radiusPx = radiusPx
+    }
+
+    fun reset() {
+        centerXNorm = 0.5f
+        centerYNorm = 0.42f
+        radiusPx = 0f
+    }
+}
+
+/**
+ * Builds the clip [Path] for [floating_text_notes_layer]:
+ * - During pinch-out exit (< 0.995x), clips to the shrinking rounded paper sheet.
+ * - When the circular loupe is active and no inline note editor is open, applies a reverse
+ *   circular cutout ([PathOperation.Difference]) strictly synchronized with the loupe center
+ *   and radius so unmagnified Compose notes never bleed over the loupe glass while the magnified
+ *   vector notes render seamlessly inside [DrawingSurfaceView].
+ * - Otherwise returns null so the caller uses [RectangleShape] with zero extra path overhead.
+ */
+internal fun buildFloatingNotesLayerClipPath(
+    size: Size,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float,
+    density: Float,
+    loupeCutoutActive: Boolean,
+    loupeCenterXNorm: Float,
+    loupeCenterYNorm: Float,
+    loupeRadiusPx: Float
+): Path? {
+    if (size.width <= 0f || size.height <= 0f) return null
+    val safeDensity = density.coerceAtLeast(1f)
+    if (viewScale < 0.995f) {
+        val pinchProgress = ((1f - viewScale) / 0.38f).coerceIn(0f, 1f)
+        val cornerRadiusPx = 18f * safeDensity * pinchProgress * viewScale
+        val left = viewOffsetX
+        val top = viewOffsetY
+        val right = left + size.width * viewScale
+        val bottom = top + size.height * viewScale
+        return Path().apply {
+            addRoundRect(
+                RoundRect(
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                    cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                )
+            )
+        }
+    }
+    if (!loupeCutoutActive) return null
+    val baseRadius = if (loupeRadiusPx > 0f) {
+        loupeRadiusPx
+    } else {
+        CanvasZoomMath.computeLoupeRadiusPx(size.width, size.height, safeDensity)
+    }
+    val cutoutRadius = baseRadius + LOUPE_CUTOUT_RIM_PAD_DP * safeDensity
+    val cx = loupeCenterXNorm * size.width
+    val cy = loupeCenterYNorm * size.height
+    val outerPath = Path().apply {
+        addRect(Rect(0f, 0f, size.width, size.height))
+    }
+    val holePath = Path().apply {
+        addOval(
+            Rect(
+                left = cx - cutoutRadius,
+                top = cy - cutoutRadius,
+                right = cx + cutoutRadius,
+                bottom = cy + cutoutRadius
+            )
+        )
+    }
+    return Path().apply {
+        op(outerPath, holePath, PathOperation.Difference)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CanvasScreen(
@@ -506,6 +602,7 @@ fun CanvasScreen(
     }
 
     val viewportState = remember { CanvasViewportState() }
+    val loupeOverlayState = remember { CanvasLoupeOverlayState() }
 
     val drawingSurfaceViewRef = remember { arrayOfNulls<DrawingSurfaceView>(1) }
     DisposableEffect(Unit) {
@@ -517,6 +614,7 @@ fun CanvasScreen(
     LaunchedEffect(page?.id) {
         drawingSurfaceViewRef[0]?.resetViewport()
         viewportState.reset()
+        loupeOverlayState.reset()
         rewindDialAngleDeg = 0f
         isRewindActive = false
         isRewindingBack = true
@@ -702,6 +800,8 @@ fun CanvasScreen(
         val eyedropperBottomSafeInsetPx = navigationBarBottomPx + with(density) {
             (if (toolState.trayExpanded) 96.dp else 36.dp).toPx()
         }
+        val noteBottomSafeLimitPx = (containerHeightPx - eyedropperBottomSafeInsetPx - with(density) { 48.dp.toPx() })
+            .coerceAtLeast(noteTopSafeBottomPx)
 
         // Full-Bleed Physical Paper & Two-Stage Ink Surface
         AndroidView(
@@ -778,12 +878,26 @@ fun CanvasScreen(
                     this.onViewportTransformingChanged = { transforming ->
                         viewportState.isTransforming = transforming
                     }
+                    this.onLoupeMagnificationChanged = { mag ->
+                        loupeMagnification = mag
+                    }
+                    this.onLoupeClosed = {
+                        isLoupeActive = false
+                        loupeMagnification = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION
+                    }
+                    this.onLoupeGeometryChanged = { _, cxNorm, cyNorm, radiusPx ->
+                        loupeOverlayState.update(cxNorm, cyNorm, radiusPx)
+                    }
                 }
             },
             update = { view ->
                 view.updateState(
                     strokes = content.strokes,
                     photos = displayPhotos,
+                    notes = content.notes,
+                    editingNoteId = editingNote?.id,
+                    noteTopSafeBottomPx = noteTopSafeBottomPx,
+                    noteBottomSafeLimitPx = noteBottomSafeLimitPx,
                     template = template,
                     grainEnabled = grainEnabled,
                     spreadGutter = showSpreadGutter,
@@ -846,36 +960,32 @@ fun CanvasScreen(
                 viewScale = viewportState.scale,
                 viewOffsetY = viewportState.offsetY,
                 topBarSafeBottomPx = noteTopSafeBottomPx,
-                bottomSafeLimitPx = (containerHeightPx - eyedropperBottomSafeInsetPx - with(density) { 48.dp.toPx() })
-                    .coerceAtLeast(noteTopSafeBottomPx)
+                bottomSafeLimitPx = noteBottomSafeLimitPx
             )
+            val loupeCutoutActive = isLoupeActive &&
+                editingNote == null &&
+                !isEyedropperActive &&
+                !isQuickEyedropperActive
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        val scale = viewportState.scale
-                        if (scale < 0.995f && size.width > 0f && size.height > 0f) {
-                            val pinchProgress = ((1f - scale) / 0.38f).coerceIn(0f, 1f)
-                            val cornerRadiusPx = 18f * noteLayerDensity.density * pinchProgress * scale
-                            val left = viewportState.offsetX
-                            val top = viewportState.offsetY
-                            val right = left + size.width * scale
-                            val bottom = top + size.height * scale
-                            clip = true
-                            shape = GenericShape { _, _ ->
-                                addRoundRect(
-                                    RoundRect(
-                                        left = left,
-                                        top = top,
-                                        right = right,
-                                        bottom = bottom,
-                                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                                    )
-                                )
-                            }
+                        val clipPath = buildFloatingNotesLayerClipPath(
+                            size = size,
+                            viewScale = viewportState.scale,
+                            viewOffsetX = viewportState.offsetX,
+                            viewOffsetY = viewportState.offsetY,
+                            density = noteLayerDensity.density,
+                            loupeCutoutActive = loupeCutoutActive,
+                            loupeCenterXNorm = loupeOverlayState.centerXNorm,
+                            loupeCenterYNorm = loupeOverlayState.centerYNorm,
+                            loupeRadiusPx = loupeOverlayState.radiusPx
+                        )
+                        clip = true
+                        shape = if (clipPath != null) {
+                            GenericShape { _, _ -> addPath(clipPath) }
                         } else {
-                            clip = true
-                            shape = RectangleShape
+                            RectangleShape
                         }
                     }
                     .testTag("floating_text_notes_layer")

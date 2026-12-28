@@ -3,6 +3,7 @@ package com.example.ui.canvas
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Region
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -12,6 +13,8 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
@@ -22,7 +25,10 @@ import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.EraserSoftness
+import com.example.data.model.NoteBlockStyle
+import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
@@ -32,6 +38,7 @@ import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -41,7 +48,10 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -820,6 +830,563 @@ class CanvasZoomSnapAndLoupeTest {
     }
 
     // -------------------------------------------------------------------------
+    // 5. Continuous Loupe Pinch-Zoom, Dismiss, Outside Isolation & Note Rendering
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun loupePinchMath_continuousRangeCloseThresholdAndTwoFingerHitTest_areExact() {
+        // Continuous clamping and next step from continuous values
+        assertEquals(1.5f, CanvasZoomMath.clampLoupeMagnification(1.1f), 0.001f)
+        assertEquals(5.0f, CanvasZoomMath.clampLoupeMagnification(6.2f), 0.001f)
+        assertEquals(3.3f, CanvasZoomMath.clampLoupeMagnification(3.3f), 0.001f)
+        assertEquals(2.0f, CanvasZoomMath.nextLoupeMagnification(1.6f), 0.001f)
+        assertEquals(3.0f, CanvasZoomMath.nextLoupeMagnification(2.7f), 0.001f)
+        assertEquals(2.0f, CanvasZoomMath.nextLoupeMagnification(4.6f), 0.001f)
+
+        // Pinch expand up to 5.0f ceiling
+        val expand = CanvasZoomMath.computeLoupePinchStep(
+            currentMagnification = 4.0f,
+            scaleFactor = 1.5f,
+            alreadyTriggeredCloseHaptic = false
+        )
+        assertEquals(5.0f, expand.nextMagnification, 0.001f)
+        assertFalse(expand.enteredCloseThreshold)
+        assertFalse(CanvasZoomMath.shouldCloseLoupeOnPinchRelease(expand.nextMagnification))
+
+        // Pinch shrink across 1.15f close threshold triggers haptic once; expanding past 1.22f resets hysteresis
+        val shrink = CanvasZoomMath.computeLoupePinchStep(
+            currentMagnification = 1.4f,
+            scaleFactor = 0.78f,
+            alreadyTriggeredCloseHaptic = false
+        )
+        assertTrue(shrink.nextMagnification < CanvasZoomMath.LOUPE_PINCH_CLOSE_THRESHOLD)
+        assertTrue(shrink.enteredCloseThreshold)
+        assertTrue(CanvasZoomMath.shouldCloseLoupeOnPinchRelease(shrink.nextMagnification))
+
+        val recover = CanvasZoomMath.computeLoupePinchStep(
+            currentMagnification = shrink.nextMagnification,
+            scaleFactor = 1.3f,
+            alreadyTriggeredCloseHaptic = true
+        )
+        assertTrue(recover.exitedCloseThreshold)
+        assertFalse(CanvasZoomMath.shouldCloseLoupeOnPinchRelease(recover.nextMagnification))
+
+        // Two-finger hit-test: inside, outer tolerance band, midpoint hit, and far outside
+        val cx = 500f
+        val cy = 800f
+        val r = 240f
+        val density = 3f
+        assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx - 80f, cy, cx + 80f, cy, cx, cy, r, density))
+        // One finger in outer tolerance band (r + 20dp < r + 36dp)
+        assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx + r + 20f * density, cy, cx + r + 180f * density, cy, cx, cy, r, density))
+        // Both fingers outside tolerance band, but midpoint straddles loupe center
+        assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx - r - 150f, cy, cx + r + 150f, cy, cx, cy, r, density))
+        // Both fingers and midpoint clearly outside
+        assertFalse(CanvasZoomMath.isTwoFingerGestureHittingLoupe(100f, 1600f, 300f, 1600f, cx, cy, r, density))
+    }
+
+    @Test
+    fun drawingSurfaceView_twoFingerPinchOnLoupe_adjustsMagnificationContinuously_microAdjustsCenter_andPinchCloses() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val reportedMags = mutableListOf<Float>()
+        var closedCount = 0
+        surface.onLoupeMagnificationChanged = { reportedMags.add(it) }
+        surface.onLoupeClosed = { closedCount++ }
+
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+        val startCx = 500f
+        val startCy = 800f
+
+        // 1. Expand two fingers on loupe from span 160 -> 256 (1.6x -> 4.0x) while shifting midpoint (+40px, +60px)
+        dispatchTwoFingerPinchAt(
+            view = surface,
+            startCx = startCx,
+            startCy = startCy,
+            endCx = startCx + 40f,
+            endCy = startCy + 60f,
+            startSpan = 160f,
+            endSpan = 256f,
+            steps = 6
+        )
+        val afterExpand = surface.getLoupeStateForTest()
+        assertTrue("Loupe must remain active after pinch expand", afterExpand.active)
+        assertEquals(4.0f, afterExpand.magnification, 0.15f)
+        assertEquals(0.54f, afterExpand.centerXNorm, 0.015f)
+        assertEquals(0.43f, afterExpand.centerYNorm, 0.015f)
+        assertTrue("Continuous magnification updates must notify callback", reportedMags.isNotEmpty())
+        assertEquals(4.0f, reportedMags.last(), 0.15f)
+        assertEquals("Page viewport scale must remain untouched", 1.0f, getPrivateFloat(surface, "viewScale"), 0.001f)
+        assertEquals("Page viewport offsetX must remain untouched", 0f, getPrivateFloat(surface, "offsetX"), 0.5f)
+        assertEquals("Page viewport offsetY must remain untouched", 0f, getPrivateFloat(surface, "offsetY"), 0.5f)
+        assertEquals(0, closedCount)
+
+        // 2. Pinch inward below close threshold (< 1.15x) and release -> closes loupe cleanly
+        val curCx = afterExpand.centerXNorm * 1000f
+        val curCy = afterExpand.centerYNorm * 2000f
+        dispatchTwoFingerPinchAt(
+            view = surface,
+            startCx = curCx,
+            startCy = curCy,
+            endCx = curCx,
+            endCy = curCy,
+            startSpan = 320f,
+            endSpan = 70f,
+            steps = 8
+        )
+        assertFalse("Inward pinch below 1.15x on release must close loupe", surface.getLoupeStateForTest().active)
+        assertEquals(1, closedCount)
+        assertEquals("Page viewport scale must stay 1.0x on loupe pinch close", 1.0f, getPrivateFloat(surface, "viewScale"), 0.001f)
+    }
+
+    @Test
+    fun drawingSurfaceView_twoFingerOutsideLoupe_zoomsViewportAndTriggersRewindWithoutAlteringLoupe() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var undoCount = 0
+        surface.onUndoRequested = { undoCount++ }
+        // Place loupe near top-left so bottom-right is cleanly outside loupe + tolerance band
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.25f, centerYNorm = 0.20f, magnification = 2.5f)
+        )
+
+        // 1. Pinch expand outside loupe (around 760, 1650) -> zooms page viewport, leaves loupe at 2.5x
+        dispatchTwoFingerPinchAt(
+            view = surface,
+            startCx = 760f,
+            startCy = 1650f,
+            endCx = 760f,
+            endCy = 1650f,
+            startSpan = 160f,
+            endSpan = 288f,
+            steps = 6
+        )
+        assertTrue("Outside-loupe pinch must zoom page viewport", getPrivateFloat(surface, "viewScale") > 1.5f)
+        assertEquals("Loupe magnification must stay 2.5x", 2.5f, surface.getLoupeStateForTest().magnification, 0.01f)
+        assertTrue("Loupe must remain active", surface.getLoupeStateForTest().active)
+
+        // 2. Two-finger counter-clockwise rotation outside loupe -> triggers Rewind undo
+        surface.setViewportForTest(1.0f, 0f, 0f)
+        val cx = 760f
+        val cy = 1650f
+        val radius = 110f
+        val downTime = SystemClock.uptimeMillis()
+        val down0 = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx + radius, cy, 0)
+        surface.onTouchEvent(down0)
+        down0.recycle()
+        val down1 = obtainTwoPointerEvent(
+            downTime,
+            downTime + 10,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            cx + radius,
+            cy,
+            cx - radius,
+            cy
+        )
+        surface.onTouchEvent(down1)
+        down1.recycle()
+
+        val steps = 12
+        for (i in 1..steps) {
+            val angle = -(PI * 0.65 * i / steps)
+            val dx = (cos(angle) * radius).toFloat()
+            val dy = (sin(angle) * radius).toFloat()
+            val move = obtainTwoPointerEvent(
+                downTime,
+                downTime + 10 + i * 16L,
+                MotionEvent.ACTION_MOVE,
+                cx + dx,
+                cy + dy,
+                cx - dx,
+                cy - dy
+            )
+            surface.onTouchEvent(move)
+            move.recycle()
+        }
+        val up1 = obtainTwoPointerEvent(
+            downTime,
+            downTime + 260,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            cx,
+            cy - radius,
+            cx,
+            cy + radius
+        )
+        surface.onTouchEvent(up1)
+        up1.recycle()
+        val up0 = MotionEvent.obtain(downTime, downTime + 276, MotionEvent.ACTION_UP, cx, cy - radius, 0)
+        surface.onTouchEvent(up0)
+        up0.recycle()
+
+        assertTrue("Two-finger rotation outside loupe must trigger Rewind undo", undoCount >= 1)
+        assertEquals(2.5f, surface.getLoupeStateForTest().magnification, 0.01f)
+    }
+
+    @Test
+    fun drawingSurfaceView_stylusDrawingInsideLoupe_palmTouchDoesNotTriggerLoupePinchOrClose() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val committedStrokes = mutableListOf<CanvasStroke>()
+        var closedCount = 0
+        surface.onStrokeCompleted = { committedStrokes.add(it) }
+        surface.onLoupeClosed = { closedCount++ }
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+
+        val cx = 500f
+        val cy = 800f
+        val downTime = SystemClock.uptimeMillis()
+
+        // Stylus pointer 0 starts drawing inside loupe
+        val stylusDown = obtainSinglePointerEvent(
+            downTime = downTime,
+            eventTime = downTime,
+            action = MotionEvent.ACTION_DOWN,
+            pointerId = 0,
+            toolType = MotionEvent.TOOL_TYPE_STYLUS,
+            x = cx,
+            y = cy
+        )
+        surface.onTouchEvent(stylusDown)
+        stylusDown.recycle()
+        assertTrue(surface.isDrawingStrokeForTest())
+
+        // Palm/finger pointer 1 lands inside loupe and pinches inward aggressively
+        val palmDown = obtainTwoPointerEventWithToolTypes(
+            downTime = downTime,
+            eventTime = downTime + 12,
+            action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            x0 = cx + 10f,
+            y0 = cy,
+            toolType0 = MotionEvent.TOOL_TYPE_STYLUS,
+            x1 = cx + 140f,
+            y1 = cy,
+            toolType1 = MotionEvent.TOOL_TYPE_FINGER
+        )
+        surface.onTouchEvent(palmDown)
+        palmDown.recycle()
+        assertFalse("Stylus stroke must block isPinchingLoupe when palm touches", surface.isPinchingLoupeForTest())
+
+        val move = obtainTwoPointerEventWithToolTypes(
+            downTime = downTime,
+            eventTime = downTime + 28,
+            action = MotionEvent.ACTION_MOVE,
+            x0 = cx + 30f,
+            y0 = cy + 10f,
+            toolType0 = MotionEvent.TOOL_TYPE_STYLUS,
+            x1 = cx + 45f,
+            y1 = cy + 10f,
+            toolType1 = MotionEvent.TOOL_TYPE_FINGER
+        )
+        surface.onTouchEvent(move)
+        move.recycle()
+
+        val palmUp = obtainTwoPointerEventWithToolTypes(
+            downTime = downTime,
+            eventTime = downTime + 44,
+            action = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            x0 = cx + 40f,
+            y0 = cy + 12f,
+            toolType0 = MotionEvent.TOOL_TYPE_STYLUS,
+            x1 = cx + 45f,
+            y1 = cy + 10f,
+            toolType1 = MotionEvent.TOOL_TYPE_FINGER
+        )
+        surface.onTouchEvent(palmUp)
+        palmUp.recycle()
+
+        val stylusUp = obtainSinglePointerEvent(
+            downTime = downTime,
+            eventTime = downTime + 60,
+            action = MotionEvent.ACTION_UP,
+            pointerId = 0,
+            toolType = MotionEvent.TOOL_TYPE_STYLUS,
+            x = cx + 40f,
+            y = cy + 12f
+        )
+        surface.onTouchEvent(stylusUp)
+        stylusUp.recycle()
+
+        assertTrue("Loupe must remain active during stylus + palm contact", surface.getLoupeStateForTest().active)
+        assertEquals(2.5f, surface.getLoupeStateForTest().magnification, 0.001f)
+        assertEquals(0, closedCount)
+        assertEquals("Stylus stroke must commit cleanly", 1, committedStrokes.size)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun drawingSurfaceView_loupeOpticalRender_drawsTextNotesAndChecklistCardsInBothHdAndStandardPaths() {
+        val surface = createLaidOutSurfaceView(600, 800)
+        val blueCardNote = CanvasTextNote(
+            id = "note_blue",
+            text = "- [x] 核对光学放大\n- [ ] 细化文字边缘",
+            x = 0.42f,
+            y = 0.36f,
+            colorArgb = 0xFF1F1C19L,
+            backgroundTintArgb = 0xFF2B6CB0L, // Distinct cobalt blue card for pixel verification
+            fontSizeSp = 18f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        val farOffscreenNote = CanvasTextNote(
+            id = "note_far",
+            text = "远离镜面的便签",
+            x = 0.05f,
+            y = 0.90f,
+            colorArgb = 0xFF1F1C19L,
+            backgroundTintArgb = 0xFFE53E3EL
+        )
+
+        // 1. Standard path (no strokes on page, only notes)
+        surface.updateState(
+            strokes = emptyList(),
+            notes = listOf(blueCardNote, farOffscreenNote),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 3.0f
+        )
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.50f, centerYNorm = 0.40f, magnification = 3.0f)
+        )
+
+        val renderBmp = Bitmap.createBitmap(600, 800, Bitmap.Config.ARGB_8888)
+        surface.draw(Canvas(renderBmp))
+        assertFalse(surface.lastLoupeRenderUsedHdVectorForTest)
+        assertEquals("Only intersecting note should render inside loupe", 1, surface.lastLoupeRenderedNoteCountForTest)
+
+        // Sample inside the magnified blue note card inside the loupe (loupe center is 300, 320; note starts at 252, 288)
+        var bluePixelCount = 0
+        for (px in 200..380 step 6) {
+            for (py in 250..390 step 6) {
+                val c = renderBmp.getPixel(px, py)
+                if (Color.blue(c) > 140 && Color.red(c) < 90) {
+                    bluePixelCount++
+                }
+            }
+        }
+        assertTrue("Magnified note card pixels must be rendered inside loupe (found $bluePixelCount)", bluePixelCount > 20)
+
+        // 2. HD vector path (with strokes + notes) also renders notes
+        val stroke = CanvasStroke(
+            id = "s_note_bg",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+            points = listOf(StrokePoint(0.45f, 0.40f), StrokePoint(0.55f, 0.40f))
+        )
+        surface.updateState(
+            strokes = listOf(stroke),
+            notes = listOf(blueCardNote, farOffscreenNote),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 3.0f
+        )
+        surface.draw(Canvas(renderBmp))
+        assertTrue(surface.lastLoupeRenderUsedHdVectorForTest)
+        assertEquals(1, surface.lastLoupeRenderedNoteCountForTest)
+
+        // 3. Inline editing skips the edited note inside the loupe
+        surface.updateState(
+            strokes = listOf(stroke),
+            notes = listOf(blueCardNote, farOffscreenNote),
+            editingNoteId = blueCardNote.id,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 3.0f
+        )
+        surface.draw(Canvas(renderBmp))
+        assertEquals("Editing note must be skipped in loupe optical layer", 0, surface.lastLoupeRenderedNoteCountForTest)
+        renderBmp.recycle()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun floatingNotesLayerClipPath_appliesReverseCircularCutoutOnlyWhenLoupeActiveAndNotEditing() {
+        val layerSize = Size(1000f, 2000f)
+        val density = 3f
+        val loupeRadius = 300f
+
+        // Inactive loupe at 1.0x returns null (no cutout overhead)
+        assertNull(
+            buildFloatingNotesLayerClipPath(
+                size = layerSize,
+                viewScale = 1.0f,
+                viewOffsetX = 0f,
+                viewOffsetY = 0f,
+                density = density,
+                loupeCutoutActive = false,
+                loupeCenterXNorm = 0.5f,
+                loupeCenterYNorm = 0.4f,
+                loupeRadiusPx = loupeRadius
+            )
+        )
+
+        // Active loupe builds reverse circular cutout (PathOperation.Difference)
+        val cutoutPath = buildFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 1.0f,
+            viewOffsetX = 0f,
+            viewOffsetY = 0f,
+            density = density,
+            loupeCutoutActive = true,
+            loupeCenterXNorm = 0.5f,
+            loupeCenterYNorm = 0.4f,
+            loupeRadiusPx = loupeRadius
+        )
+        assertNotNull("Active loupe must build reverse circular cutout path", cutoutPath)
+        val region = Region()
+        region.setPath(cutoutPath!!.asAndroidPath(), Region(0, 0, 1000, 2000))
+        // Inside loupe circle (center 500, 800) must be carved out
+        assertFalse("Loupe center must be excluded from Compose floating notes layer", region.contains(500, 800))
+        assertFalse("Loupe glass interior must be excluded", region.contains(720, 800))
+        // Outside loupe circle must remain visible
+        assertTrue("Area outside loupe must remain included", region.contains(100, 100))
+        assertTrue("Area below loupe must remain included", region.contains(500, 1600))
+    }
+
+    @Test
+    fun canvasScreen_loupePinchUpdatesTopBarBadgeInRealTime_andPinchCloseHidesControls() {
+        val note = CanvasTextNote(
+            id = "n_loupe_sync",
+            text = "镜内便签同步测试",
+            x = 0.45f,
+            y = 0.40f
+        )
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = pageEntity("p_loupe"),
+                    pageIndexLabel = "1 / 1",
+                    content = PageContent(notes = listOf(note)),
+                    toolState = CanvasToolState(),
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        val surface = findDrawingSurfaceView(composeRule.activity.window.decorView)!!
+        assertEquals(1, surface.getNotesForTest().size)
+
+        // Activate loupe
+        composeRule.onNodeWithTag("canvas_loupe_toggle_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("loupe_magnification_button").assertTextEquals("2.5×")
+
+        // Pinch expand on the loupe -> top bar badge updates continuously (2.5x * 1.4 = 3.5x)
+        composeRule.runOnIdle {
+            val state = surface.getLoupeStateForTest()
+            val cx = state.centerXNorm * surface.width
+            val cy = state.centerYNorm * surface.height
+            dispatchTwoFingerPinchAt(
+                view = surface,
+                startCx = cx,
+                startCy = cy,
+                endCx = cx,
+                endCy = cy,
+                startSpan = 160f,
+                endSpan = 224f,
+                steps = 5
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("loupe_magnification_button").assertTextEquals("3.5×")
+
+        // Pinch shrink below dismiss threshold -> closes loupe and hides controls
+        composeRule.runOnIdle {
+            val state = surface.getLoupeStateForTest()
+            val cx = state.centerXNorm * surface.width
+            val cy = state.centerYNorm * surface.height
+            dispatchTwoFingerPinchAt(
+                view = surface,
+                startCx = cx,
+                startCy = cy,
+                endCx = cx,
+                endCy = cy,
+                startSpan = 260f,
+                endSpan = 60f,
+                steps = 6
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_loupe_controls").assertDoesNotExist()
+        assertFalse(surface.getLoupeStateForTest().active)
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -896,6 +1463,163 @@ class CanvasZoomSnapAndLoupeTest {
         val up0 = MotionEvent.obtain(downTime, endTime + 16, MotionEvent.ACTION_UP, cx - endSpan * 0.5f, cy, 0)
         view.onTouchEvent(up0)
         up0.recycle()
+    }
+
+    private fun dispatchTwoFingerPinchAt(
+        view: DrawingSurfaceView,
+        startCx: Float,
+        startCy: Float,
+        endCx: Float,
+        endCy: Float,
+        startSpan: Float,
+        endSpan: Float,
+        steps: Int
+    ) {
+        val downTime = SystemClock.uptimeMillis()
+        val down0 = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, startCx - startSpan * 0.5f, startCy, 0)
+        view.onTouchEvent(down0)
+        down0.recycle()
+
+        val down1 = obtainTwoPointerEvent(
+            downTime,
+            downTime + 10,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            startCx - startSpan * 0.5f,
+            startCy,
+            startCx + startSpan * 0.5f,
+            startCy
+        )
+        view.onTouchEvent(down1)
+        down1.recycle()
+
+        for (i in 1..steps) {
+            val t = i.toFloat() / steps.toFloat()
+            val cx = startCx + (endCx - startCx) * t
+            val cy = startCy + (endCy - startCy) * t
+            val span = startSpan + (endSpan - startSpan) * t
+            val move = obtainTwoPointerEvent(
+                downTime,
+                downTime + 10 + i * 16L,
+                MotionEvent.ACTION_MOVE,
+                cx - span * 0.5f,
+                cy,
+                cx + span * 0.5f,
+                cy
+            )
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+
+        val endTime = downTime + 10 + (steps + 1) * 16L
+        val up1 = obtainTwoPointerEvent(
+            downTime,
+            endTime,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            endCx - endSpan * 0.5f,
+            endCy,
+            endCx + endSpan * 0.5f,
+            endCy
+        )
+        view.onTouchEvent(up1)
+        up1.recycle()
+
+        val up0 = MotionEvent.obtain(downTime, endTime + 16, MotionEvent.ACTION_UP, endCx - endSpan * 0.5f, endCy, 0)
+        view.onTouchEvent(up0)
+        up0.recycle()
+    }
+
+    private fun obtainSinglePointerEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        pointerId: Int,
+        toolType: Int,
+        x: Float,
+        y: Float
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = pointerId
+                this.toolType = toolType
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0.6f
+                size = 0.2f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            0,
+            0
+        )
+    }
+
+    private fun obtainTwoPointerEventWithToolTypes(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x0: Float,
+        y0: Float,
+        toolType0: Int,
+        x1: Float,
+        y1: Float,
+        toolType1: Int
+    ): MotionEvent {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = toolType0
+            },
+            MotionEvent.PointerProperties().apply {
+                id = 1
+                toolType = toolType1
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                x = x0
+                y = y0
+                pressure = 0.6f
+                size = 0.2f
+            },
+            MotionEvent.PointerCoords().apply {
+                x = x1
+                y = y1
+                pressure = 0.5f
+                size = 0.2f
+            }
+        )
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            2,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            0,
+            0
+        )
     }
 
     private fun obtainTwoPointerEvent(

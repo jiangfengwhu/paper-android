@@ -50,6 +50,12 @@ object CanvasZoomMath {
 
     val LOUPE_MAGNIFICATION_STEPS: List<Float> = listOf(2.0f, 2.5f, 3.0f, 4.0f)
     const val DEFAULT_LOUPE_MAGNIFICATION = 2.5f
+    const val MIN_LOUPE_MAGNIFICATION = 1.5f
+    const val MAX_LOUPE_MAGNIFICATION = 5.0f
+    const val LOUPE_PINCH_CLOSE_THRESHOLD = 1.15f
+    const val LOUPE_PINCH_CLOSE_HYSTERESIS = 1.22f
+    const val MIN_LOUPE_PINCH_MAGNIFICATION = 0.90f
+    const val LOUPE_TWO_FINGER_HIT_TOLERANCE_DP = 36f
     const val LOUPE_HD_VECTOR_MIN_EFFECTIVE_SCALE = 1.5f
 
     data class CanvasBounds(
@@ -70,6 +76,12 @@ object CanvasZoomMath {
         val enteredExitThreshold: Boolean,
         val exitedExitThreshold: Boolean,
         val canExitBelowOneAfterStep: Boolean
+    )
+
+    data class LoupePinchStepResult(
+        val nextMagnification: Float,
+        val enteredCloseThreshold: Boolean,
+        val exitedCloseThreshold: Boolean
     )
 
     data class LoupeState(
@@ -203,11 +215,73 @@ object CanvasZoomMath {
 
     /**
      * Cycles circular loupe magnification through curated Paper steps: 2.0x -> 2.5x -> 3.0x -> 4.0x -> 2.0x.
+     * Supports arbitrary continuous pinch values by advancing to the next curated step above [current].
      */
     fun nextLoupeMagnification(current: Float): Float {
-        val idx = LOUPE_MAGNIFICATION_STEPS.indexOfFirst { abs(it - current) < 0.05f }
-        val nextIdx = if (idx < 0) 0 else (idx + 1) % LOUPE_MAGNIFICATION_STEPS.size
-        return LOUPE_MAGNIFICATION_STEPS[nextIdx]
+        return LOUPE_MAGNIFICATION_STEPS.firstOrNull { it > current + 0.05f }
+            ?: LOUPE_MAGNIFICATION_STEPS.first()
+    }
+
+    /**
+     * Clamps a loupe magnification value into the supported continuous optical range [1.5x..5.0x].
+     */
+    fun clampLoupeMagnification(magnification: Float): Float {
+        return magnification.coerceIn(MIN_LOUPE_MAGNIFICATION, MAX_LOUPE_MAGNIFICATION)
+    }
+
+    /**
+     * Computes the next continuous loupe magnification for a single two-finger pinch delta.
+     * Allows pinching inward below [MIN_LOUPE_MAGNIFICATION] down to [MIN_LOUPE_PINCH_MAGNIFICATION]
+     * so the user can smoothly cross [LOUPE_PINCH_CLOSE_THRESHOLD] with a haptic detent to dismiss.
+     */
+    fun computeLoupePinchStep(
+        currentMagnification: Float,
+        scaleFactor: Float,
+        alreadyTriggeredCloseHaptic: Boolean
+    ): LoupePinchStepResult {
+        val safeFactor = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
+        val nextMag = (currentMagnification * safeFactor).coerceIn(
+            MIN_LOUPE_PINCH_MAGNIFICATION,
+            MAX_LOUPE_MAGNIFICATION
+        )
+        val enteredClose = nextMag < LOUPE_PINCH_CLOSE_THRESHOLD && !alreadyTriggeredCloseHaptic
+        val exitedClose = nextMag > LOUPE_PINCH_CLOSE_HYSTERESIS && alreadyTriggeredCloseHaptic
+        return LoupePinchStepResult(
+            nextMagnification = nextMag,
+            enteredCloseThreshold = enteredClose,
+            exitedCloseThreshold = exitedClose
+        )
+    }
+
+    /**
+     * Returns true if releasing a two-finger loupe pinch should dismiss the circular loupe.
+     */
+    fun shouldCloseLoupeOnPinchRelease(magnification: Float): Boolean {
+        return magnification < LOUPE_PINCH_CLOSE_THRESHOLD
+    }
+
+    /**
+     * Returns true if a two-finger gesture should target the active circular loupe rather than the
+     * full-page viewport: either pointer OR their midpoint lies inside the loupe lens plus an outer
+     * ergonomic tolerance band ([LOUPE_TWO_FINGER_HIT_TOLERANCE_DP]).
+     */
+    fun isTwoFingerGestureHittingLoupe(
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        loupeCx: Float,
+        loupeCy: Float,
+        loupeRadius: Float,
+        density: Float
+    ): Boolean {
+        val safeDensity = density.coerceAtLeast(1f)
+        val hitRadius = loupeRadius.coerceAtLeast(0f) + LOUPE_TWO_FINGER_HIT_TOLERANCE_DP * safeDensity
+        val midX = (x0 + x1) * 0.5f
+        val midY = (y0 + y1) * 0.5f
+        return hypot(midX - loupeCx, midY - loupeCy) <= hitRadius ||
+            hypot(x0 - loupeCx, y0 - loupeCy) <= hitRadius ||
+            hypot(x1 - loupeCx, y1 - loupeCy) <= hitRadius
     }
 
     /**
