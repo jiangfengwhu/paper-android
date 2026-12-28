@@ -201,6 +201,7 @@ class InkPaperRepository(
         private val ALLOWED_BACKUP_DIR_ENTRIES = setOf("assets/", "assets/covers/", "assets/collage/")
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .followSslRedirects(false)
             .connectTimeout(WEBDAV_CONTROL_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(WEBDAV_CONTROL_IO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(WEBDAV_CONTROL_IO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -219,13 +220,16 @@ class InkPaperRepository(
             if (normalized == "localhost" || (normalized.endsWith(".local") && normalized.length > ".local".length)) {
                 return true
             }
-            if (normalized == "::1" ||
-                normalized == "0:0:0:0:0:0:0:1" ||
-                normalized.startsWith("fc") ||
-                normalized.startsWith("fd") ||
-                normalized.startsWith("fe80:")
-            ) {
+            if (normalized == "::1" || normalized == "0:0:0:0:0:0:0:1") {
                 return true
+            }
+            if (normalized.contains(':') &&
+                normalized.count { it == ':' } >= 2 &&
+                normalized.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }
+            ) {
+                val firstHextet = normalized.substringBefore(':')
+                val firstValue = if (firstHextet.length in 1..4) firstHextet.toIntOrNull(16) else null
+                return firstValue != null && (firstValue in 0xfc00..0xfdff || firstValue in 0xfe80..0xfebf)
             }
             val parts = normalized.split('.')
             if (parts.size == 4) {
