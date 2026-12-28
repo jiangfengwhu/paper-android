@@ -1,6 +1,8 @@
 package com.example.data.model
 
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 /**
  * Unified WYSIWYG layout geometry specification for Paper 3.0 text notes, shared across:
@@ -45,6 +47,11 @@ object PaperNoteLayoutSpec {
     const val BOX_PAD_Y_UNITS = 5f
     const val BOX_CORNER_RADIUS_UNITS = 10f
     const val CHECKED_TEXT_COLOR_ARGB = 0xFF8E8A84.toInt()
+    const val CHECKED_TEXT_COLOR_DARK_SURFACE_ARGB = 0xFFD6D2CA.toInt()
+    private const val CHECKED_TEXT_COLOR_SOFT_IVORY_ARGB = 0xFFF2EFEA.toInt()
+    private const val CHECKED_TEXT_COLOR_SOFT_CHARCOAL_ARGB = 0xFF2B2825.toInt()
+    private const val LIGHT_SURFACE_LUMA_THRESHOLD = 0.62f
+    private const val MIN_DARK_SURFACE_CHECKED_CONTRAST = 4.5
 
     const val CHECKLIST_BULLET_WIDTH_RATIO = 0.72f
     const val BODY_HEADING_WIDTH_RATIO = 0.76f
@@ -220,6 +227,104 @@ object PaperNoteLayoutSpec {
             maxTextWidthPx = maxTextWidthPx,
             effectiveMaxBoxWidthPx = effectiveMaxBoxWidthPx
         )
+    }
+
+    private fun redChannel(argb: Int): Int = (argb ushr 16) and 0xFF
+    private fun greenChannel(argb: Int): Int = (argb ushr 8) and 0xFF
+    private fun blueChannel(argb: Int): Int = argb and 0xFF
+
+    private fun perceivedLuma(argb: Int): Float {
+        return (0.299f * redChannel(argb) +
+            0.587f * greenChannel(argb) +
+            0.114f * blueChannel(argb)) / 255f
+    }
+
+    private fun srgbChannelToLinear(channel: Int): Double {
+        val v = channel / 255.0
+        return if (v <= 0.03928) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
+    }
+
+    private fun relativeLuminance(argb: Int): Double {
+        return 0.2126 * srgbChannelToLinear(redChannel(argb)) +
+            0.7152 * srgbChannelToLinear(greenChannel(argb)) +
+            0.0722 * srgbChannelToLinear(blueChannel(argb))
+    }
+
+    /**
+     * Computes the WCAG 2.1 contrast ratio (1.0..21.0) between two opaque ARGB colors.
+     */
+    fun computeContrastRatio(foregroundArgb: Int, backgroundArgb: Int): Double {
+        val l1 = relativeLuminance(foregroundArgb)
+        val l2 = relativeLuminance(backgroundArgb)
+        val lighter = max(l1, l2)
+        val darker = min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /**
+     * Composites a note's optional translucent [noteBackgroundTintArgb] over the opaque
+     * [paperBaseColorArgb] to obtain the effective surface color behind note text.
+     */
+    fun compositeNoteSurfaceColorArgb(
+        paperBaseColorArgb: Int,
+        noteBackgroundTintArgb: Long
+    ): Int {
+        val fg = noteBackgroundTintArgb.toInt()
+        val fgAlpha = ((fg ushr 24) and 0xFF) / 255f
+        val opaqueBg = paperBaseColorArgb or (0xFF shl 24)
+        if (fgAlpha <= 0f) return opaqueBg
+        if (fgAlpha >= 1f) return fg or (0xFF shl 24)
+        val invAlpha = 1f - fgAlpha
+        val r = (redChannel(fg) * fgAlpha + redChannel(opaqueBg) * invAlpha).toInt().coerceIn(0, 255)
+        val g = (greenChannel(fg) * fgAlpha + greenChannel(opaqueBg) * invAlpha).toInt().coerceIn(0, 255)
+        val b = (blueChannel(fg) * fgAlpha + blueChannel(opaqueBg) * invAlpha).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun blendOpaqueColors(firstArgb: Int, secondArgb: Int, firstWeight: Float): Int {
+        val w1 = firstWeight.coerceIn(0f, 1f)
+        val w2 = 1f - w1
+        val r = (redChannel(firstArgb) * w1 + redChannel(secondArgb) * w2).toInt().coerceIn(0, 255)
+        val g = (greenChannel(firstArgb) * w1 + greenChannel(secondArgb) * w2).toInt().coerceIn(0, 255)
+        val b = (blueChannel(firstArgb) * w1 + blueChannel(secondArgb) * w2).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    /**
+     * Resolves an accessible checked checklist text color for the given [inkColorArgb]
+     * and effective [surfaceBgArgb]:
+     * - On light paper/cards, preserves the classic soft warm gray [CHECKED_TEXT_COLOR_ARGB].
+     * - On medium-to-dark paper, selects a softened high-contrast light color harmonized with
+     *   [inkColorArgb] and guaranteed to stay legible against [surfaceBgArgb].
+     */
+    fun resolveCheckedNoteTextColorArgb(
+        inkColorArgb: Long,
+        surfaceBgArgb: Int
+    ): Int {
+        val opaqueSurface = surfaceBgArgb or (0xFF shl 24)
+        if (perceivedLuma(opaqueSurface) >= LIGHT_SURFACE_LUMA_THRESHOLD) {
+            return CHECKED_TEXT_COLOR_ARGB
+        }
+
+        val opaqueInk = inkColorArgb.toInt() or (0xFF shl 24)
+        if (perceivedLuma(opaqueInk) >= 0.65f) {
+            val harmonized = blendOpaqueColors(opaqueInk, opaqueSurface, firstWeight = 0.78f)
+            if (computeContrastRatio(harmonized, opaqueSurface) >= MIN_DARK_SURFACE_CHECKED_CONTRAST) {
+                return harmonized
+            }
+        }
+
+        if (computeContrastRatio(CHECKED_TEXT_COLOR_DARK_SURFACE_ARGB, opaqueSurface) >= MIN_DARK_SURFACE_CHECKED_CONTRAST) {
+            return CHECKED_TEXT_COLOR_DARK_SURFACE_ARGB
+        }
+
+        val ivoryContrast = computeContrastRatio(CHECKED_TEXT_COLOR_SOFT_IVORY_ARGB, opaqueSurface)
+        val charcoalContrast = computeContrastRatio(CHECKED_TEXT_COLOR_SOFT_CHARCOAL_ARGB, opaqueSurface)
+        return if (ivoryContrast >= charcoalContrast) {
+            CHECKED_TEXT_COLOR_SOFT_IVORY_ARGB
+        } else {
+            CHECKED_TEXT_COLOR_SOFT_CHARCOAL_ARGB
+        }
     }
 }
 
