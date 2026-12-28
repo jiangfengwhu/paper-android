@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
@@ -702,6 +703,482 @@ object StrokeRenderer {
         val adaptiveCap = max(40, (distPx / max(0.75f, minRadius * 0.45f)).toInt() + 1).coerceAtMost(512)
         return rawSteps.coerceAtMost(adaptiveCap)
     }
+
+    private const val SMUDGE_PATCH_SIZE = 24
+    private const val SMUDGE_PATCH_CELLS = SMUDGE_PATCH_SIZE * SMUDGE_PATCH_SIZE
+    private const val SMUDGE_RETAINED_SNAPSHOT_MAX_PIXELS = 512 * 512
+
+    private val SMUDGE_PATCH_OFFSETS: FloatArray = FloatArray(SMUDGE_PATCH_SIZE) { i ->
+        ((i + 0.5f) / SMUDGE_PATCH_SIZE.toFloat()) * 2f - 1f
+    }
+
+    /**
+     * Smooth C1-continuous radial feathering mask `(1 - d^2)^2` in `[0, 1]`,
+     * providing velvety soft smudge edges across all API levels (including API 24-27 hardware canvases)
+     * without relying on [BlurMaskFilter].
+     */
+    internal val SMUDGE_RADIAL_MASK: FloatArray = FloatArray(SMUDGE_PATCH_CELLS).apply {
+        for (iy in 0 until SMUDGE_PATCH_SIZE) {
+            val v = SMUDGE_PATCH_OFFSETS[iy]
+            val row = iy * SMUDGE_PATCH_SIZE
+            for (ix in 0 until SMUDGE_PATCH_SIZE) {
+                val u = SMUDGE_PATCH_OFFSETS[ix]
+                val d2 = u * u + v * v
+                this[row + ix] = if (d2 >= 1f) {
+                    0f
+                } else {
+                    val inv = 1f - d2
+                    inv * inv
+                }
+            }
+        }
+    }
+
+    internal fun computeSmudgeBaseRadiusPx(baseSize: Float, scale: Float): Float {
+        val safeBase = if (baseSize.isFinite()) baseSize.coerceAtLeast(1f) else 28f
+        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+        return (safeBase * safeScale * 0.65f).coerceIn(8f, 52f)
+    }
+
+    internal fun computeSmudgeRadiusPx(baseRadius: Float, pressure: Float): Float {
+        val safeBase = if (baseRadius.isFinite()) baseRadius.coerceIn(8f, 52f) else 12f
+        return (safeBase * (0.82f + sanitizePressure(pressure) * 0.36f)).coerceIn(6f, 60f)
+    }
+
+    internal fun computeSmudgeDepositStrength(pressure: Float, carryStrength: Float): Float {
+        val p = sanitizePressure(pressure)
+        val c = if (carryStrength.isFinite()) carryStrength.coerceIn(0f, 1f) else 0f
+        return ((0.36f + p * 0.28f) * c).coerceIn(0f, 0.72f)
+    }
+
+    internal fun computeSmudgeStepCount(distPx: Float, avgRadiusPx: Float): Int {
+        if (!distPx.isFinite() || distPx <= 0f) return 1
+        val safeR = if (avgRadiusPx.isFinite()) avgRadiusPx.coerceAtLeast(1f) else 12f
+        val spacing = max(2.2f, safeR * 0.26f)
+        return max(1, ceil((distPx / spacing).toDouble()).toInt()).coerceAtMost(24)
+    }
+
+    internal sealed class SmudgePixelSource(
+        val bmpW: Int,
+        val bmpH: Int
+    ) {
+        abstract fun samplePatch(
+            srcCx: Float,
+            srcCy: Float,
+            srcRx: Float,
+            srcRy: Float,
+            outPixels: IntArray
+        )
+
+        class SnapshotSource(
+            private val pixels: IntArray,
+            private val subW: Int,
+            private val subH: Int,
+            private val offsetX: Int,
+            private val offsetY: Int,
+            bmpW: Int,
+            bmpH: Int
+        ) : SmudgePixelSource(bmpW, bmpH) {
+            override fun samplePatch(
+                srcCx: Float,
+                srcCy: Float,
+                srcRx: Float,
+                srcRy: Float,
+                outPixels: IntArray
+            ) {
+                val maxX = bmpW - 1
+                val maxY = bmpH - 1
+                val maxLx = subW - 1
+                val maxLy = subH - 1
+                for (iy in 0 until SMUDGE_PATCH_SIZE) {
+                    val sy = (srcCy + SMUDGE_PATCH_OFFSETS[iy] * srcRy).toInt().coerceIn(0, maxY)
+                    val ly = (sy - offsetY).coerceIn(0, maxLy)
+                    val srcRow = ly * subW
+                    val dstRow = iy * SMUDGE_PATCH_SIZE
+                    for (ix in 0 until SMUDGE_PATCH_SIZE) {
+                        val sx = (srcCx + SMUDGE_PATCH_OFFSETS[ix] * srcRx).toInt().coerceIn(0, maxX)
+                        val lx = (sx - offsetX).coerceIn(0, maxLx)
+                        outPixels[dstRow + ix] = pixels[srcRow + lx]
+                    }
+                }
+            }
+        }
+
+        class BitmapSource(
+            private val bitmap: Bitmap,
+            private val kernel: SmudgePatchKernel
+        ) : SmudgePixelSource(bitmap.width, bitmap.height) {
+            override fun samplePatch(
+                srcCx: Float,
+                srcCy: Float,
+                srcRx: Float,
+                srcRy: Float,
+                outPixels: IntArray
+            ) {
+                val maxX = bmpW - 1
+                val maxY = bmpH - 1
+                val left = (srcCx - srcRx).toInt().coerceIn(0, maxX)
+                val top = (srcCy - srcRy).toInt().coerceIn(0, maxY)
+                val right = ceil((srcCx + srcRx).toDouble()).toInt().coerceIn(left, maxX)
+                val bottom = ceil((srcCy + srcRy).toDouble()).toInt().coerceIn(top, maxY)
+                val regionW = (right - left + 1).coerceAtLeast(1)
+                val regionH = (bottom - top + 1).coerceAtLeast(1)
+                val regionBuf = kernel.ensureLocalSampleBuffer(regionW * regionH)
+                bitmap.getPixels(regionBuf, 0, regionW, left, top, regionW, regionH)
+                val maxLx = regionW - 1
+                val maxLy = regionH - 1
+                for (iy in 0 until SMUDGE_PATCH_SIZE) {
+                    val sy = (srcCy + SMUDGE_PATCH_OFFSETS[iy] * srcRy).toInt().coerceIn(0, maxY)
+                    val ly = (sy - top).coerceIn(0, maxLy)
+                    val srcRow = ly * regionW
+                    val dstRow = iy * SMUDGE_PATCH_SIZE
+                    for (ix in 0 until SMUDGE_PATCH_SIZE) {
+                        val sx = (srcCx + SMUDGE_PATCH_OFFSETS[ix] * srcRx).toInt().coerceIn(0, maxX)
+                        val lx = (sx - left).coerceIn(0, maxLx)
+                        outPixels[dstRow + ix] = regionBuf[srcRow + lx]
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Reusable local pixel-patch pickup, directional carry, and radial-feathered blending kernel
+     * shared 1:1 between dry-ink [drawSmudge] and live wet-ink [LiveStrokeSession.appendSmudge].
+     *
+     * All buffers are pre-allocated and reused across frames to avoid per-frame allocations on ACTION_MOVE.
+     * Never uses [BlurMaskFilter], guaranteeing identical soft feathering on API 24-27 hardware canvases.
+     */
+    internal class SmudgePatchKernel {
+        private val carryA = FloatArray(SMUDGE_PATCH_CELLS)
+        private val carryR = FloatArray(SMUDGE_PATCH_CELLS)
+        private val carryG = FloatArray(SMUDGE_PATCH_CELLS)
+        private val carryB = FloatArray(SMUDGE_PATCH_CELLS)
+
+        private val softA = FloatArray(SMUDGE_PATCH_CELLS)
+        private val softR = FloatArray(SMUDGE_PATCH_CELLS)
+        private val softG = FloatArray(SMUDGE_PATCH_CELLS)
+        private val softB = FloatArray(SMUDGE_PATCH_CELLS)
+
+        private val samplePatchPixels = IntArray(SMUDGE_PATCH_CELLS)
+        private val stampPixels = IntArray(SMUDGE_PATCH_CELLS)
+        private var localSampleBuf = IntArray(128 * 128)
+        private var snapshotBuf = IntArray(0)
+
+        internal val stampBitmap: Bitmap = Bitmap.createBitmap(
+            SMUDGE_PATCH_SIZE,
+            SMUDGE_PATCH_SIZE,
+            Bitmap.Config.ARGB_8888
+        )
+        internal val stampPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.FILL
+            maskFilter = null
+        }
+        private val srcRect = Rect(0, 0, SMUDGE_PATCH_SIZE, SMUDGE_PATCH_SIZE)
+        private val dstRect = RectF()
+
+        var hasPickedUp: Boolean = false
+            private set
+        var carryStrength: Float = 0f
+            private set
+
+        fun reset() {
+            carryA.fill(0f)
+            carryR.fill(0f)
+            carryG.fill(0f)
+            carryB.fill(0f)
+            hasPickedUp = false
+            carryStrength = 0f
+        }
+
+        fun ensureLocalSampleBuffer(required: Int): IntArray {
+            if (localSampleBuf.size < required) {
+                localSampleBuf = IntArray(required)
+            }
+            return localSampleBuf
+        }
+
+        fun acquireSnapshotBuffer(required: Int): IntArray {
+            if (required <= SMUDGE_RETAINED_SNAPSHOT_MAX_PIXELS) {
+                if (snapshotBuf.size < required) {
+                    snapshotBuf = IntArray(required)
+                }
+                return snapshotBuf
+            }
+            return IntArray(required)
+        }
+
+        fun processSegment(
+            canvas: Canvas,
+            pixelSource: SmudgePixelSource,
+            p0: StrokePoint,
+            p1: StrokePoint,
+            width: Float,
+            height: Float,
+            baseRadius: Float
+        ) {
+            val bmpW = pixelSource.bmpW
+            val bmpH = pixelSource.bmpH
+            if (bmpW <= 0 || bmpH <= 0 || width <= 0f || height <= 0f) return
+
+            val x0 = sanitizeCoord(p0.x) * width
+            val y0 = sanitizeCoord(p0.y) * height
+            val x1 = sanitizeCoord(p1.x) * width
+            val y1 = sanitizeCoord(p1.y) * height
+            val pressure0 = sanitizePressure(p0.pressure)
+            val pressure1 = sanitizePressure(p1.pressure)
+            val r0 = computeSmudgeRadiusPx(baseRadius, pressure0)
+            val r1 = computeSmudgeRadiusPx(baseRadius, pressure1)
+            val srcScaleX = bmpW.toFloat() / width
+            val srcScaleY = bmpH.toFloat() / height
+
+            if (!hasPickedUp) {
+                initializeCarryPatch(pixelSource, x0 * srcScaleX, y0 * srcScaleY, r0 * srcScaleX, r0 * srcScaleY)
+                hasPickedUp = true
+            }
+
+            val dist = hypot(x1 - x0, y1 - y0)
+            val avgRadius = (r0 + r1) * 0.5f
+            val steps = computeSmudgeStepCount(dist, avgRadius)
+            val stepDist = dist / steps
+
+            for (s in 1..steps) {
+                val t = s.toFloat() / steps
+                val cx = x0 + (x1 - x0) * t
+                val cy = y0 + (y1 - y0) * t
+                val r = r0 + (r1 - r0) * t
+                val p = pressure0 + (pressure1 - pressure0) * t
+
+                if (carryStrength > 0.015f) {
+                    val deposit = computeSmudgeDepositStrength(p, carryStrength)
+                    if (deposit > 0.005f) {
+                        stampCarriedPatch(canvas, cx, cy, r, deposit)
+                    }
+                }
+
+                updateCarryPatch(
+                    pixelSource = pixelSource,
+                    srcCx = cx * srcScaleX,
+                    srcCy = cy * srcScaleY,
+                    srcRx = r * srcScaleX,
+                    srcRy = r * srcScaleY,
+                    stepDistPx = stepDist,
+                    radiusPx = r,
+                    pressure = p
+                )
+            }
+        }
+
+        /**
+         * Non-mutating tail preview along `[x0,y0] -> [x1,y1]` using the current carried patch
+         * with radial feathering and distance decay (zero [BlurMaskFilter] usage).
+         */
+        fun drawTailPreview(
+            canvas: Canvas,
+            x0: Float,
+            y0: Float,
+            x1: Float,
+            y1: Float,
+            pressure0: Float,
+            pressure1: Float,
+            baseRadius: Float
+        ) {
+            if (!hasPickedUp || carryStrength <= 0.015f) return
+            val p0 = sanitizePressure(pressure0)
+            val p1 = sanitizePressure(pressure1)
+            val r0 = computeSmudgeRadiusPx(baseRadius, p0)
+            val r1 = computeSmudgeRadiusPx(baseRadius, p1)
+            val dist = hypot(x1 - x0, y1 - y0)
+            val avgRadius = (r0 + r1) * 0.5f
+            val steps = computeSmudgeStepCount(dist, avgRadius)
+            val stepDist = dist / steps
+            var previewStrength = carryStrength
+            for (s in 1..steps) {
+                val t = s.toFloat() / steps
+                val cx = x0 + (x1 - x0) * t
+                val cy = y0 + (y1 - y0) * t
+                val r = r0 + (r1 - r0) * t
+                val p = p0 + (p1 - p0) * t
+                previewStrength *= computeSmudgeDistanceDecay(stepDist, r)
+                val deposit = computeSmudgeDepositStrength(p, previewStrength)
+                if (deposit > 0.005f) {
+                    stampCarriedPatch(canvas, cx, cy, r, deposit)
+                }
+            }
+        }
+
+        private fun initializeCarryPatch(
+            pixelSource: SmudgePixelSource,
+            srcCx: Float,
+            srcCy: Float,
+            srcRx: Float,
+            srcRy: Float
+        ) {
+            pixelSource.samplePatch(srcCx, srcCy, srcRx, srcRy, samplePatchPixels)
+            var maxAlpha = 0f
+            for (i in 0 until SMUDGE_PATCH_CELLS) {
+                val px = samplePatchPixels[i]
+                val a = ((px ushr 24) and 0xFF).toFloat()
+                if (a > 0f) {
+                    val aNorm = a / 255f
+                    carryA[i] = a
+                    carryR[i] = ((px ushr 16) and 0xFF) * aNorm
+                    carryG[i] = ((px ushr 8) and 0xFF) * aNorm
+                    carryB[i] = (px and 0xFF) * aNorm
+                    if (a > maxAlpha) maxAlpha = a
+                } else {
+                    carryA[i] = 0f
+                    carryR[i] = 0f
+                    carryG[i] = 0f
+                    carryB[i] = 0f
+                }
+            }
+            if (maxAlpha > 0f) {
+                softenCarryPatchInPlace()
+                carryStrength = computeMaxCarryStrength()
+            } else {
+                carryStrength = 0f
+            }
+        }
+
+        private fun updateCarryPatch(
+            pixelSource: SmudgePixelSource,
+            srcCx: Float,
+            srcCy: Float,
+            srcRx: Float,
+            srcRy: Float,
+            stepDistPx: Float,
+            radiusPx: Float,
+            pressure: Float
+        ) {
+            pixelSource.samplePatch(srcCx, srcCy, srcRx, srcRy, samplePatchPixels)
+            val decay = computeSmudgeDistanceDecay(stepDistPx, radiusPx)
+            val pickupLength = (radiusPx * (1.35f - pressure * 0.35f)).coerceAtLeast(1f)
+            val pickupRate = (1f - exp(-stepDistPx / pickupLength)).coerceIn(0.06f, 0.52f)
+            val keep = 1f - pickupRate
+
+            var maxAlpha = 0f
+            for (i in 0 until SMUDGE_PATCH_CELLS) {
+                val px = samplePatchPixels[i]
+                val srcA = ((px ushr 24) and 0xFF).toFloat()
+                if (srcA > 4f) {
+                    val aNorm = srcA / 255f
+                    val srcRPre = ((px ushr 16) and 0xFF) * aNorm
+                    val srcGPre = ((px ushr 8) and 0xFF) * aNorm
+                    val srcBPre = (px and 0xFF) * aNorm
+                    val nextA = carryA[i] * keep + srcA * pickupRate
+                    carryA[i] = nextA
+                    carryR[i] = carryR[i] * keep + srcRPre * pickupRate
+                    carryG[i] = carryG[i] * keep + srcGPre * pickupRate
+                    carryB[i] = carryB[i] * keep + srcBPre * pickupRate
+                    if (nextA > maxAlpha) maxAlpha = nextA
+                } else {
+                    val nextA = carryA[i] * decay
+                    carryA[i] = nextA
+                    carryR[i] = carryR[i] * decay
+                    carryG[i] = carryG[i] * decay
+                    carryB[i] = carryB[i] * decay
+                    if (nextA > maxAlpha) maxAlpha = nextA
+                }
+            }
+
+            if (maxAlpha < 3.5f) {
+                carryA.fill(0f)
+                carryR.fill(0f)
+                carryG.fill(0f)
+                carryB.fill(0f)
+                carryStrength = 0f
+                return
+            }
+
+            softenCarryPatchInPlace()
+            carryStrength = computeMaxCarryStrength()
+        }
+
+        /**
+         * Three-pass zero-copy separable binomial Gaussian softening (`[0.25, 0.5, 0.25]` H then V)
+         * in premultiplied space so carried sharp boundaries dissolve naturally into smooth
+         * multi-color gradients (both across and along hard edges) without dark transparent halos.
+         */
+        private fun softenCarryPatchInPlace() {
+            val n = SMUDGE_PATCH_SIZE
+            val maxIdx = n - 1
+            repeat(3) {
+                // Horizontal pass: carry -> soft
+                for (iy in 0 until n) {
+                    val row = iy * n
+                    for (ix in 0 until n) {
+                        val c = row + ix
+                        val l = row + (ix - 1).coerceAtLeast(0)
+                        val r = row + (ix + 1).coerceAtMost(maxIdx)
+                        softA[c] = carryA[c] * 0.5f + (carryA[l] + carryA[r]) * 0.25f
+                        softR[c] = carryR[c] * 0.5f + (carryR[l] + carryR[r]) * 0.25f
+                        softG[c] = carryG[c] * 0.5f + (carryG[l] + carryG[r]) * 0.25f
+                        softB[c] = carryB[c] * 0.5f + (carryB[l] + carryB[r]) * 0.25f
+                    }
+                }
+                // Vertical pass: soft -> carry (zero arraycopy)
+                for (iy in 0 until n) {
+                    val row = iy * n
+                    val rowUp = (iy - 1).coerceAtLeast(0) * n
+                    val rowDown = (iy + 1).coerceAtMost(maxIdx) * n
+                    for (ix in 0 until n) {
+                        val c = row + ix
+                        val u = rowUp + ix
+                        val d = rowDown + ix
+                        carryA[c] = softA[c] * 0.5f + (softA[u] + softA[d]) * 0.25f
+                        carryR[c] = softR[c] * 0.5f + (softR[u] + softR[d]) * 0.25f
+                        carryG[c] = softG[c] * 0.5f + (softG[u] + softG[d]) * 0.25f
+                        carryB[c] = softB[c] * 0.5f + (softB[u] + softB[d]) * 0.25f
+                    }
+                }
+            }
+        }
+
+        private fun computeMaxCarryStrength(): Float {
+            var maxAlpha = 0f
+            for (i in 0 until SMUDGE_PATCH_CELLS) {
+                val a = carryA[i]
+                if (a > maxAlpha) maxAlpha = a
+            }
+            return (maxAlpha / 255f).coerceIn(0f, 1f)
+        }
+
+        private fun stampCarriedPatch(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            depositStrength: Float
+        ) {
+            var anyVisible = false
+            for (i in 0 until SMUDGE_PATCH_CELLS) {
+                val a = carryA[i]
+                val w = SMUDGE_RADIAL_MASK[i]
+                if (a <= 0.5f || w <= 0f) {
+                    stampPixels[i] = 0
+                    continue
+                }
+                val outA = (a * w * depositStrength + 0.5f).toInt().coerceIn(0, 255)
+                if (outA <= 0) {
+                    stampPixels[i] = 0
+                    continue
+                }
+                val invA = 255f / a
+                val outR = (carryR[i] * invA + 0.5f).toInt().coerceIn(0, 255)
+                val outG = (carryG[i] * invA + 0.5f).toInt().coerceIn(0, 255)
+                val outB = (carryB[i] * invA + 0.5f).toInt().coerceIn(0, 255)
+                stampPixels[i] = (outA shl 24) or (outR shl 16) or (outG shl 8) or outB
+                anyVisible = true
+            }
+            if (!anyVisible) return
+            stampBitmap.setPixels(stampPixels, 0, SMUDGE_PATCH_SIZE, 0, 0, SMUDGE_PATCH_SIZE, SMUDGE_PATCH_SIZE)
+            dstRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
+            canvas.drawBitmap(stampBitmap, srcRect, dstRect, stampPaint)
+        }
+    }
+
+    private val drySmudgeKernelThreadLocal = ThreadLocal.withInitial { SmudgePatchKernel() }
 
     internal data class SmudgeCarryState(
         val color: Int?,
@@ -1598,7 +2075,8 @@ object StrokeRenderer {
     }
 
     /**
-     * Softly samples underlying dry ink pigments and drags/feathers them along the smudge path.
+     * Picks up local multi-pixel pigment patches from underlying dry ink and pushes/blends them
+     * along the smudge trajectory using a radial feathering kernel (no [BlurMaskFilter]).
      */
     private fun drawSmudge(
         canvas: Canvas,
@@ -1612,85 +2090,64 @@ object StrokeRenderer {
         if (pts.size < 2 || sourceInkBitmap == null || sourceInkBitmap.isRecycled) return
         val bmpW = sourceInkBitmap.width
         val bmpH = sourceInkBitmap.height
-        if (bmpW <= 0 || bmpH <= 0) return
-        val safeBase = if (stroke.baseSize.isFinite()) stroke.baseSize.coerceAtLeast(1f) else 28f
-        val baseRadius = (safeBase * scale * 0.65f).coerceIn(8f, 52f)
-        val sampleStepPx = max(1, (baseRadius * 0.18f).toInt()).coerceAtMost(4)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            maskFilter = BlurMaskFilter(max(2f, baseRadius * 0.55f), BlurMaskFilter.Blur.NORMAL)
-        }
+        if (bmpW <= 0 || bmpH <= 0 || width <= 0f || height <= 0f) return
 
-        // Snapshot pre-smudge bounding region so dry-ink replay matches live wet-ink sampling
-        // without self-sampling newly drawn smudge circles when canvas backs sourceInkBitmap.
+        val baseRadius = computeSmudgeBaseRadiusPx(stroke.baseSize, scale)
+        val srcScaleX = bmpW.toFloat() / width
+        val srcScaleY = bmpH.toFloat() / height
+
+        // Snapshot pre-smudge bounding region (padded by full brush radius) so dry-ink replay
+        // matches live wet-ink sampling 1:1 without self-sampling newly stamped patches when
+        // canvas backs sourceInkBitmap.
         var minPx = bmpW - 1
         var minPy = bmpH - 1
         var maxPx = 0
         var maxPy = 0
-        for (i in 0 until pts.size - 1) {
-            val px = (sanitizeCoord(pts[i].x) * bmpW).toInt().coerceIn(0, bmpW - 1)
-            val py = (sanitizeCoord(pts[i].y) * bmpH).toInt().coerceIn(0, bmpH - 1)
+        var maxRadiusPx = baseRadius
+        for (i in pts.indices) {
+            val pt = pts[i]
+            val px = (sanitizeCoord(pt.x) * bmpW).toInt().coerceIn(0, bmpW - 1)
+            val py = (sanitizeCoord(pt.y) * bmpH).toInt().coerceIn(0, bmpH - 1)
             if (px < minPx) minPx = px
             if (py < minPy) minPy = py
             if (px > maxPx) maxPx = px
             if (py > maxPy) maxPy = py
+            val r = computeSmudgeRadiusPx(baseRadius, pt.pressure)
+            if (r > maxRadiusPx) maxRadiusPx = r
         }
-        val left = (minPx - sampleStepPx).coerceIn(0, bmpW - 1)
-        val top = (minPy - sampleStepPx).coerceIn(0, bmpH - 1)
-        val right = (maxPx + sampleStepPx).coerceIn(left, bmpW - 1)
-        val bottom = (maxPy + sampleStepPx).coerceIn(top, bmpH - 1)
+        val padX = ceil((maxRadiusPx * srcScaleX).toDouble()).toInt() + 2
+        val padY = ceil((maxRadiusPx * srcScaleY).toDouble()).toInt() + 2
+        val left = (minPx - padX).coerceIn(0, bmpW - 1)
+        val top = (minPy - padY).coerceIn(0, bmpH - 1)
+        val right = (maxPx + padX).coerceIn(left, bmpW - 1)
+        val bottom = (maxPy + padY).coerceIn(top, bmpH - 1)
         val subW = (right - left + 1).coerceAtLeast(1)
         val subH = (bottom - top + 1).coerceAtLeast(1)
-        val snapshotPixels = IntArray(subW * subH)
+
+        val kernel = drySmudgeKernelThreadLocal.get() ?: SmudgePatchKernel()
+        kernel.reset()
+        val snapshotPixels = kernel.acquireSnapshotBuffer(subW * subH)
         sourceInkBitmap.getPixels(snapshotPixels, 0, subW, left, top, subW, subH)
+        val pixelSource = SmudgePixelSource.SnapshotSource(
+            pixels = snapshotPixels,
+            subW = subW,
+            subH = subH,
+            offsetX = left,
+            offsetY = top,
+            bmpW = bmpW,
+            bmpH = bmpH
+        )
 
-        var carryState = SmudgeCarryState(color = null, strength = 0f)
         for (i in 0 until pts.size - 1) {
-            val p0 = pts[i]
-            val p1 = pts[i + 1]
-            val nx0 = sanitizeCoord(p0.x)
-            val ny0 = sanitizeCoord(p0.y)
-            val px = (nx0 * bmpW).toInt().coerceIn(0, bmpW - 1)
-            val py = (ny0 * bmpH).toInt().coerceIn(0, bmpH - 1)
-            val x0 = nx0 * width
-            val y0 = ny0 * height
-            val x1 = sanitizeCoord(p1.x) * width
-            val y1 = sanitizeCoord(p1.y) * height
-            val radius = (baseRadius * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
-            val dist = hypot(x1 - x0, y1 - y0)
-
-            val sampled = sampleNeighborhoodColorFromPixels(
-                snapshotPixels,
-                subW,
-                subH,
-                left,
-                top,
-                px,
-                py,
-                sampleStepPx
+            kernel.processSegment(
+                canvas = canvas,
+                pixelSource = pixelSource,
+                p0 = pts[i],
+                p1 = pts[i + 1],
+                width = width,
+                height = height,
+                baseRadius = baseRadius
             )
-            carryState = advanceSmudgeCarryState(
-                prevColor = carryState.color,
-                prevStrength = carryState.strength,
-                sampledColor = sampled,
-                distPx = dist,
-                radiusPx = radius
-            )
-            val colorToStamp = carryState.color ?: continue
-            val stampAlpha = (Color.alpha(colorToStamp) * 0.28f * carryState.strength).toInt().coerceIn(0, 96)
-            if (stampAlpha < 3) continue
-
-            val steps = max(1, (dist / max(3f, radius * 0.35f)).toInt()).coerceAtMost(18)
-            paint.color = Color.argb(
-                stampAlpha,
-                Color.red(colorToStamp),
-                Color.green(colorToStamp),
-                Color.blue(colorToStamp)
-            )
-            for (s in 1..steps) {
-                val t = s.toFloat() / steps
-                canvas.drawCircle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, radius, paint)
-            }
         }
     }
 
@@ -1803,12 +2260,9 @@ object StrokeRenderer {
         private val wcPrevDirtyRect = RectF()
         private var wcHasBounds: Boolean = false
 
-        // Smudge sequential state
-        private var carriedColor: Int? = null
-        private var carriedStrength: Float = 0f
+        // Smudge sequential local-patch kernel state (reusable across frames, zero BlurMaskFilter)
         private var smudgeRadius: Float = 12f
-        private var smudgeCachedRadius: Float = -1f
-        private var smudgeSampleStepPx: Int = 2
+        internal val smudgePatchKernel = SmudgePatchKernel()
 
         // Eraser incremental mask state
         private var eraserNextQuadIndex: Int = 1
@@ -1864,9 +2318,6 @@ object StrokeRenderer {
             strokeJoin = Paint.Join.ROUND
         }
         private val wcGrainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        private val smudgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
         private val eraserMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2024,18 +2475,9 @@ object StrokeRenderer {
                     updateWatercolorWidthAndAlpha(0.5f)
                 }
                 BrushTool.SMUDGE -> {
-                    carriedColor = null
-                    carriedStrength = 0f
+                    smudgePatchKernel.reset()
                     compositeAlpha = 255
-                    smudgeRadius = (this.baseSize * scale * 0.65f).coerceIn(8f, 52f)
-                    smudgeSampleStepPx = max(1, (smudgeRadius * 0.18f).toInt()).coerceAtMost(4)
-                    if (abs(smudgeRadius - smudgeCachedRadius) > 0.5f) {
-                        smudgePaint.maskFilter = BlurMaskFilter(
-                            max(2f, smudgeRadius * 0.55f),
-                            BlurMaskFilter.Blur.NORMAL
-                        )
-                        smudgeCachedRadius = smudgeRadius
-                    }
+                    smudgeRadius = computeSmudgeBaseRadiusPx(this.baseSize, scale)
                 }
                 BrushTool.ERASER -> {
                     pressureSum = 0f
@@ -2128,8 +2570,7 @@ object StrokeRenderer {
             rollerStrokeBounds.setEmpty()
             rollerPrevDirtyRect.setEmpty()
             rollerHasBounds = false
-            carriedColor = null
-            carriedStrength = 0f
+            smudgePatchKernel.reset()
             compositeAlpha = 255
         }
 
@@ -2478,25 +2919,18 @@ object StrokeRenderer {
                     canvas.restore()
                 }
                 BrushTool.SMUDGE -> {
-                    val colorToStamp = carriedColor ?: return
                     if (sourceInkBitmap == null || sourceInkBitmap.isRecycled) return
-                    val baseR = (baseSize * vScale * 0.65f).coerceIn(8f, 52f)
-                    val r = (baseR * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
-                    val decay = computeSmudgeDistanceDecay(dist, r)
-                    val tailStrength = (carriedStrength * decay).coerceIn(0f, 1f)
-                    val stampAlpha = (Color.alpha(colorToStamp) * 0.28f * tailStrength).toInt().coerceIn(0, 96)
-                    if (stampAlpha < 3) return
-                    val steps = max(1, (dist / max(3f, r * 0.35f)).toInt()).coerceAtMost(18)
-                    smudgePaint.color = Color.argb(
-                        stampAlpha,
-                        Color.red(colorToStamp),
-                        Color.green(colorToStamp),
-                        Color.blue(colorToStamp)
+                    val baseR = computeSmudgeBaseRadiusPx(baseSize, vScale)
+                    smudgePatchKernel.drawTailPreview(
+                        canvas = canvas,
+                        x0 = x0,
+                        y0 = y0,
+                        x1 = x1,
+                        y1 = y1,
+                        pressure0 = p0.pressure,
+                        pressure1 = p1.pressure,
+                        baseRadius = baseR
                     )
-                    for (s in 1..steps) {
-                        val t = s.toFloat() / steps
-                        canvas.drawCircle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, smudgePaint)
-                    }
                 }
                 BrushTool.ERASER -> {
                     val ratioX = viewWidth / width.coerceAtLeast(1f)
@@ -3081,53 +3515,21 @@ object StrokeRenderer {
             if (bmpW <= 0 || bmpH <= 0) return
 
             val segEnd = finalizedSmoothCount - 1
+            if (nextSegmentIndex >= segEnd) return
+
+            val pixelSource = SmudgePixelSource.BitmapSource(sourceInkBitmap, smudgePatchKernel)
             while (nextSegmentIndex < segEnd) {
                 val p0 = smoothedPoints[nextSegmentIndex]
                 val p1 = smoothedPoints[nextSegmentIndex + 1]
-                val nx0 = sanitizeCoord(p0.x)
-                val ny0 = sanitizeCoord(p0.y)
-                val px = (nx0 * bmpW).toInt().coerceIn(0, bmpW - 1)
-                val py = (ny0 * bmpH).toInt().coerceIn(0, bmpH - 1)
-                val x0 = nx0 * width
-                val y0 = ny0 * height
-                val x1 = sanitizeCoord(p1.x) * width
-                val y1 = sanitizeCoord(p1.y) * height
-                val radius = (smudgeRadius * (0.82f + sanitizePressure(p0.pressure) * 0.36f)).coerceIn(6f, 60f)
-                val dist = hypot(x1 - x0, y1 - y0)
-
-                val sampled = sampleNeighborhoodColor(sourceInkBitmap, px, py, smudgeSampleStepPx)
-                val nextState = advanceSmudgeCarryState(
-                    prevColor = carriedColor,
-                    prevStrength = carriedStrength,
-                    sampledColor = sampled,
-                    distPx = dist,
-                    radiusPx = radius
+                smudgePatchKernel.processSegment(
+                    canvas = canvas,
+                    pixelSource = pixelSource,
+                    p0 = p0,
+                    p1 = p1,
+                    width = width,
+                    height = height,
+                    baseRadius = smudgeRadius
                 )
-                carriedColor = nextState.color
-                carriedStrength = nextState.strength
-
-                val colorToStamp = carriedColor
-                if (colorToStamp != null) {
-                    val stampAlpha = (Color.alpha(colorToStamp) * 0.28f * carriedStrength).toInt().coerceIn(0, 96)
-                    if (stampAlpha >= 3) {
-                        val steps = max(1, (dist / max(3f, radius * 0.35f)).toInt()).coerceAtMost(18)
-                        smudgePaint.color = Color.argb(
-                            stampAlpha,
-                            Color.red(colorToStamp),
-                            Color.green(colorToStamp),
-                            Color.blue(colorToStamp)
-                        )
-                        for (s in 1..steps) {
-                            val t = s.toFloat() / steps
-                            canvas.drawCircle(
-                                x0 + (x1 - x0) * t,
-                                y0 + (y1 - y0) * t,
-                                radius,
-                                smudgePaint
-                            )
-                        }
-                    }
-                }
                 nextSegmentIndex++
                 totalSegmentsProcessed++
             }
