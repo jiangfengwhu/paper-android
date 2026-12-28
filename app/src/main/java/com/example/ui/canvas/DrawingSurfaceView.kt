@@ -71,6 +71,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onEyedropperColorPicked: ((Long) -> Unit)? = null
     var onQuickEyedropperActiveChanged: ((Boolean) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
+    var onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null
+    var onLassoTapStampRequested: ((Float, Float) -> Unit)? = null
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
     var onViewportTransformingChanged: ((Boolean) -> Unit)? = null
@@ -107,6 +109,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var dryInkBitmap: Bitmap? = null
     private var dryInkCanvas: Canvas? = null
     private var dryInkDirty: Boolean = true
+    private var lassoSmudgeSourceBitmap: Bitmap? = null
+    private var lassoSmudgeSourceCanvas: Canvas? = null
 
     // Offscreen Paper background cache bitmap
     private var paperBitmap: Bitmap? = null
@@ -374,6 +378,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var lassoStartNormY = 0f
     private var lassoPivotX = 0.5f
     private var lassoPivotY = 0.5f
+    private var lassoTapCandidate = false
+    private var lassoTapDownScreenX = 0f
+    private var lassoTapDownScreenY = 0f
+    private var lassoTapMaxDisplacementPx = 0f
 
     private val handler = Handler(Looper.getMainLooper())
     private val quickEyedropperRunnable = Runnable {
@@ -764,6 +772,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
+        lassoSmudgeSourceBitmap?.recycle()
+        lassoSmudgeSourceBitmap = null
+        lassoSmudgeSourceCanvas = null
         wetInkBitmap?.recycle()
         wetInkBitmap = null
         wetInkCanvas = null
@@ -1573,25 +1584,62 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun drawDraggedLassoInkLayer(canvas: Canvas, wF: Float, hF: Float) {
         if (selectedLassoIds.isNotEmpty() && isDraggingLasso) {
-            val hasDraggedInkStroke = strokes.any {
+            val draggedStrokes = strokes.filter {
                 it.id in selectedLassoIds && it.tool != BrushTool.SPOTLIGHT.name
             }
-            if (hasDraggedInkStroke) {
+            if (draggedStrokes.isNotEmpty()) {
+                val aspectRatio = if (hF > 0f) wF / hF else 1f
+                val hasSmudge = draggedStrokes.any { it.tool == BrushTool.SMUDGE.name }
+                val smudgeSourceBmp = if (hasSmudge) {
+                    prepareLassoSmudgeSourceBitmap(dryInkBitmap)
+                } else {
+                    null
+                }
+                val smudgeSourceCvs = if (smudgeSourceBmp != null) lassoSmudgeSourceCanvas else null
+
                 val saveCount = canvas.saveLayer(0f, 0f, wF, hF, null)
-                val pivotPxX = lassoPivotX * wF
-                val pivotPxY = lassoPivotY * hF
-                canvas.translate(pivotPxX + lassoDragDx * wF, pivotPxY + lassoDragDy * hF)
-                canvas.rotate(Math.toDegrees(lassoRotationRad.toDouble()).toFloat())
-                canvas.scale(lassoScale, lassoScale)
-                canvas.translate(-pivotPxX, -pivotPxY)
-                for (stroke in strokes) {
-                    if (stroke.id in selectedLassoIds && stroke.tool != BrushTool.SPOTLIGHT.name) {
-                        StrokeRenderer.renderStroke(canvas, stroke, wF, hF, dryInkBitmap)
+                for (stroke in draggedStrokes) {
+                    val transformed = LassoStrokeGeometry.transformStroke(
+                        stroke = stroke,
+                        dxNorm = lassoDragDx,
+                        dyNorm = lassoDragDy,
+                        scaleFactor = lassoScale,
+                        rotationRad = lassoRotationRad,
+                        pivotX = lassoPivotX,
+                        pivotY = lassoPivotY,
+                        aspectRatio = aspectRatio
+                    )
+                    val sourceForStroke = smudgeSourceBmp ?: dryInkBitmap
+                    StrokeRenderer.renderStroke(canvas, transformed, wF, hF, sourceForStroke)
+                    if (smudgeSourceCvs != null) {
+                        StrokeRenderer.renderStroke(smudgeSourceCvs, transformed, wF, hF, smudgeSourceBmp)
                     }
                 }
                 canvas.restoreToCount(saveCount)
             }
         }
+    }
+
+    private fun prepareLassoSmudgeSourceBitmap(baseDryInk: Bitmap?): Bitmap? {
+        if (baseDryInk == null || baseDryInk.isRecycled || baseDryInk.width <= 0 || baseDryInk.height <= 0) {
+            return null
+        }
+        val targetW = baseDryInk.width
+        val targetH = baseDryInk.height
+        val existing = lassoSmudgeSourceBitmap
+        val bmp = if (existing != null && !existing.isRecycled && existing.width == targetW && existing.height == targetH) {
+            existing
+        } else {
+            existing?.let { if (!it.isRecycled) it.recycle() }
+            val created = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            lassoSmudgeSourceBitmap = created
+            lassoSmudgeSourceCanvas = Canvas(created)
+            created
+        }
+        val c = lassoSmudgeSourceCanvas ?: Canvas(bmp).also { lassoSmudgeSourceCanvas = it }
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        c.drawBitmap(baseDryInk, 0f, 0f, null)
+        return bmp
     }
 
     private fun drawSpotlightOverlayLayer(canvas: Canvas, wF: Float, hF: Float) {
@@ -2336,6 +2384,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
                 isMultiTouchTransforming = false
                 isTwoFingerLassoTransforming = false
+                lassoTapCandidate = false
+                lassoTapMaxDisplacementPx = 0f
                 resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
                 activeStrokeRulerEdge = null
@@ -2413,6 +2463,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                lassoTapCandidate = false
                 cancelPendingQuickEyedropper()
                 if (isQuickEyedropperActive) {
                     cancelQuickEyedropper(notify = true)
@@ -2670,6 +2721,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         0
                     }
                     if (dragIndex < 0) return true
+                    val dragScreenX = event.getX(dragIndex)
+                    val dragScreenY = event.getY(dragIndex)
+                    if (lassoTapCandidate) {
+                        val disp = hypot(dragScreenX - lassoTapDownScreenX, dragScreenY - lassoTapDownScreenY)
+                        if (disp > lassoTapMaxDisplacementPx) lassoTapMaxDisplacementPx = disp
+                        if (lassoTapMaxDisplacementPx > lassoTapSlopPx()) {
+                            lassoTapCandidate = false
+                        }
+                    }
                     val normPt = toNormalizedPoint(event, dragIndex, isStylusAtIndex(event, dragIndex))
                     val nextDx = normPt.x - lassoStartNormX
                     val nextDy = normPt.y - lassoStartNormY
@@ -2832,6 +2892,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                     val rawCurScreenX = event.getX(strokeIndex)
                     val rawCurScreenY = event.getY(strokeIndex)
+                    if (lassoTapCandidate && activeDrawingTool == BrushTool.CUT_LASSO) {
+                        val disp = hypot(rawCurScreenX - lassoTapDownScreenX, rawCurScreenY - lassoTapDownScreenY)
+                        if (disp > lassoTapMaxDisplacementPx) lassoTapMaxDisplacementPx = disp
+                        if (lassoTapMaxDisplacementPx > lassoTapSlopPx()) {
+                            lassoTapCandidate = false
+                            gestureMoved = true
+                        }
+                    }
                     val (curScreenX, curScreenY) = if (lockedRulerEdge != null) {
                         CanvasRulerMath.projectPointToEdge(rawCurScreenX, rawCurScreenY, rulerState, lockedRulerEdge)
                     } else {
@@ -3101,6 +3169,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val dy = lassoDragDy
                     val scale = lassoScale
                     val rot = lassoRotationRad
+                    val wasTwoFingerLasso = isTwoFingerLassoTransforming
+                    val wasTapStampCandidate = lassoTapCandidate &&
+                        !wasTwoFingerLasso &&
+                        maxPointersInGesture == 1 &&
+                        !gestureMoved &&
+                        lassoTapMaxDisplacementPx <= lassoTapSlopPx()
                     resetLassoTransformState()
                     dryInkDirty = true
                     invalidate()
@@ -3123,6 +3197,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                     lassoPivotY,
                                     aspectRatio
                                 )
+                            } else if (wasTapStampCandidate && selectedLassoIds.isNotEmpty()) {
+                                val upIndex = event.actionIndex.takeIf { it in 0 until pointerCount } ?: 0
+                                val tapNorm = toNormalizedPoint(event, upIndex, isStylusAtIndex(event, upIndex), strokeStartedInLoupe)
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                onLassoTapStampRequested?.invoke(tapNorm.x, tapNorm.y)
                             }
                         }
                         resetGestureFlags()
@@ -3178,8 +3257,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
                     val upPointerId = getActionPointerId(event)
                     if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
-                        activateDeferredStrokeIfPending()
-                        commitActiveStroke()
+                        val isOutsideLassoTapStamp = activeDrawingTool == BrushTool.CUT_LASSO &&
+                            selectedLassoIds.isNotEmpty() &&
+                            lassoTapCandidate &&
+                            maxPointersInGesture == 1 &&
+                            !gestureMoved &&
+                            lassoTapMaxDisplacementPx <= lassoTapSlopPx()
+                        if (isOutsideLassoTapStamp) {
+                            val upIndex = event.actionIndex.takeIf { it in 0 until pointerCount } ?: 0
+                            val tapNorm = toNormalizedPoint(event, upIndex, isStylusAtIndex(event, upIndex), strokeStartedInLoupe)
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onLassoTapStampRequested?.invoke(tapNorm.x, tapNorm.y)
+                        } else {
+                            activateDeferredStrokeIfPending()
+                            commitActiveStroke()
+                        }
                     }
                 }
 
@@ -3247,6 +3339,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             resetLassoTransformState()
             dryInkDirty = true
         }
+        lassoTapCandidate = false
+        lassoTapMaxDisplacementPx = 0f
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
         activeStrokeRulerEdge = null
@@ -3306,6 +3400,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (activeTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty() && isNearSelectedLasso(normPt.x, normPt.y)) {
             isDraggingLasso = true
             isTwoFingerLassoTransforming = false
+            lassoTapCandidate = event.pointerCount == 1 && maxPointersInGesture == 1
+            lassoTapDownScreenX = px
+            lassoTapDownScreenY = py
+            lassoTapMaxDisplacementPx = 0f
             activeStrokePointerId = event.getPointerId(pointerIndex)
             lassoStartNormX = normPt.x
             lassoStartNormY = normPt.y
@@ -3320,6 +3418,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val barrelPressed = isBarrelEraserForIndex(event, pointerIndex)
         activeDrawingTool = if (barrelPressed) BrushTool.ERASER else activeTool
+        if (activeDrawingTool == BrushTool.CUT_LASSO && selectedLassoIds.isNotEmpty()) {
+            lassoTapCandidate = event.pointerCount == 1 && maxPointersInGesture == 1
+            lassoTapDownScreenX = px
+            lassoTapDownScreenY = py
+            lassoTapMaxDisplacementPx = 0f
+        } else {
+            lassoTapCandidate = false
+            lassoTapMaxDisplacementPx = 0f
+        }
         activeRollerPatternId = if (activeDrawingTool == BrushTool.ROLLER) {
             RollerPatternSelection.current.id
         } else {
@@ -3459,11 +3566,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val finalPts = smartShapePoints ?: activePoints.toList()
         if (finalPts.isEmpty()) return
         if (activeDrawingTool == BrushTool.CUT_LASSO) {
-            val selected = strokes.filter { s ->
-                s.tool != BrushTool.ERASER.name &&
-                    s.points.any { pt -> StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, finalPts) }
-            }.map { it.id }.toSet()
-            onLassoSelectionChanged?.invoke(selected)
+            val wF = width.toFloat().coerceAtLeast(1f)
+            val hF = height.toFloat().coerceAtLeast(1f)
+            val polygonHandler = onLassoPolygonCommitted
+            if (polygonHandler != null) {
+                polygonHandler.invoke(finalPts, wF, hF)
+            } else {
+                val clipResult = LassoStrokeGeometry.clipStrokesForLassoPolygon(
+                    strokes = strokes,
+                    lassoPolygon = finalPts,
+                    canvasWidth = wF,
+                    canvasHeight = hF
+                )
+                onLassoSelectionChanged?.invoke(clipResult.hitOriginalStrokeIds)
+            }
         } else {
             val committed = CanvasStroke(
                 id = "s_${UUID.randomUUID()}",
@@ -3536,6 +3652,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isMultiTouchTransforming = false
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
+        lassoTapCandidate = false
+        lassoTapMaxDisplacementPx = 0f
         activeStrokeRulerEdge = null
         isRewinding = false
         isViewportZoomPanLocked = false
@@ -3755,6 +3873,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val clamped = raw.coerceIn(0.01f, 1.0f)
         val curved = clamped.pow(stylusPreset.gamma)
         return curved.coerceIn(stylusPreset.minPressure, 1.0f)
+    }
+
+    private fun lassoTapSlopPx(): Float {
+        return maxOf(12f, 10f * resources.displayMetrics.density.coerceAtLeast(1f))
     }
 
     private fun resetLassoTransformState() {

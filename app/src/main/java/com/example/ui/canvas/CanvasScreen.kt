@@ -184,6 +184,7 @@ import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.PaperNoteListEditorModel
 import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
 import com.example.engine.CollagePhotoRenderer
 import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
@@ -413,6 +414,8 @@ fun CanvasScreen(
     lassoClipboardCount: Int = 0,
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
+    onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null,
+    onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null
 ) {
@@ -737,6 +740,19 @@ fun CanvasScreen(
                             isEyedropperActive = false
                         }
                         onLassoSelectionChanged(ids)
+                    }
+                    this.onLassoPolygonCommitted = onLassoPolygonCommitted?.let { handler ->
+                        { polygon, wF, hF ->
+                            exitPhotoEditMode()
+                            isEyedropperActive = false
+                            handler(polygon, wF, hF)
+                        }
+                    }
+                    this.onLassoTapStampRequested = onTapStampLassoAt?.let { handler ->
+                        { nx, ny ->
+                            gestureHintController.onEditCompleted()
+                            handler(nx, ny)
+                        }
                     }
                     this.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
                         gestureHintController.onEditCompleted()
