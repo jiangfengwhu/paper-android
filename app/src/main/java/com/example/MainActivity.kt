@@ -315,6 +315,7 @@ private fun InkPaperAppRoot(
     var shelfCoverMenuToken by remember { mutableStateOf(0) }
     var renderErrorMessage by remember { mutableStateOf<String?>(null) }
     var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
+    val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
     var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
@@ -644,10 +645,14 @@ private fun InkPaperAppRoot(
                     },
                     editingJournalPages = editingJournalPages,
                     onRequestJournalPages = { jId ->
-                        editingJournalPages = emptyList()
-                        viewModel.loadPagesForJournalOnce(jId) { loaded ->
-                            editingJournalPages = loaded
-                        }
+                        editingJournalPagesCoordinator.request(
+                            journalId = jId,
+                            clearPages = { editingJournalPages = emptyList() },
+                            loader = { targetId, onLoaded ->
+                                viewModel.loadPagesForJournalOnce(targetId, onLoaded)
+                            },
+                            applyPages = { loaded -> editingJournalPages = loaded }
+                        )
                     },
                     onRenderPageAsCover = { page, onSaved ->
                         viewModel.renderPageAsCover(page, onSaved)
@@ -1395,5 +1400,24 @@ internal fun WebDavOverwriteDialog(
             }
         }
     )
+}
+
+internal class EditingJournalPagesRequestCoordinator {
+    private var editingJournalPagesRequestId: Long = 0L
+
+    fun request(
+        journalId: String,
+        clearPages: () -> Unit,
+        loader: (String, (List<PageEntity>) -> Unit) -> Unit,
+        applyPages: (List<PageEntity>) -> Unit
+    ) {
+        val requestId = ++editingJournalPagesRequestId
+        clearPages()
+        loader(journalId) { loaded ->
+            if (requestId == editingJournalPagesRequestId) {
+                applyPages(loaded)
+            }
+        }
+    }
 }
 

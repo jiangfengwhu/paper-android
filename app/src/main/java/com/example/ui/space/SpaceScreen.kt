@@ -1354,7 +1354,7 @@ internal fun JournalCoverStudioSheet(
     onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
     onConfirm: (String, String, String, PaperTemplate) -> Unit,
     journalPages: List<PageEntity> = emptyList(),
-    onSelectPageAsCover: ((PageEntity, (String) -> Unit) -> Unit)? = null,
+    onSelectPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
     pageThumbnailRenderer: suspend (Context, PageEntity) -> Bitmap? = { ctx, page ->
         defaultRenderCoverStudioPageThumbnail(ctx, page)
     },
@@ -1375,6 +1375,7 @@ internal fun JournalCoverStudioSheet(
     var coverValue by remember(initialCoverValue) { mutableStateOf(initialCoverValue) }
     var template by remember(initialTemplate) { mutableStateOf(initialTemplate) }
     var renderingPageCoverId by remember { mutableStateOf<String?>(null) }
+    var selectionRequestId by remember { mutableStateOf(0L) }
     var resolvedSpineColor by remember {
         mutableStateOf(Color(CoverBitmapFactory.FALLBACK_CUSTOM_SPINE_COLOR))
     }
@@ -1420,9 +1421,12 @@ internal fun JournalCoverStudioSheet(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
+            val requestId = ++selectionRequestId
             onImportCustomCover(uri) { savedPath ->
-                coverType = "CUSTOM_PHOTO"
-                coverValue = savedPath
+                if (requestId == selectionRequestId && savedPath.isNotBlank()) {
+                    coverType = "CUSTOM_PHOTO"
+                    coverValue = savedPath
+                }
             }
         }
     }
@@ -1718,6 +1722,7 @@ internal fun JournalCoverStudioSheet(
                                 shape = RoundedCornerShape(10.dp)
                             )
                             .clickable {
+                                selectionRequestId++
                                 coverType = "BUILTIN"
                                 coverValue = cover.id
                             }
@@ -1802,11 +1807,16 @@ internal fun JournalCoverStudioSheet(
                             isSelectingAsCover = isRendering,
                             onClick = {
                                 if (renderingPageCoverId == null) {
+                                    val requestId = ++selectionRequestId
                                     renderingPageCoverId = page.id
                                     onSelectPageAsCover(page) { savedPath ->
-                                        renderingPageCoverId = null
-                                        coverType = "CUSTOM_PHOTO"
-                                        coverValue = savedPath
+                                        if (renderingPageCoverId == page.id) {
+                                            renderingPageCoverId = null
+                                        }
+                                        if (requestId == selectionRequestId && !savedPath.isNullOrBlank()) {
+                                            coverType = "CUSTOM_PHOTO"
+                                            coverValue = savedPath
+                                        }
                                     }
                                 }
                             },
