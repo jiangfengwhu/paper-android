@@ -629,6 +629,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 cancelActiveStroke()
             }
         }
+        if (eyedropperActive && isMultiTouchTransforming) {
+            isMultiTouchTransforming = false
+            onViewportTransformingChanged?.invoke(false)
+        }
         if (eyedropperActive || tool == BrushTool.CUT_LASSO || loupeActive) {
             cancelQuickEyedropper(notify = true)
         }
@@ -786,6 +790,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getPaperBitmapForTest(): Bitmap? = paperBitmap
 
     internal fun getDryInkBitmapForTest(): Bitmap? = dryInkBitmap
+
+    internal fun getLassoSmudgeSourceBitmapForTest(): Bitmap? = lassoSmudgeSourceBitmap
 
     internal fun getDryInkCheckpointStrokeCountsForTest(): List<Int> =
         dryInkCheckpoints.map { it.strokeCount }
@@ -1611,8 +1617,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     )
                     val sourceForStroke = smudgeSourceBmp ?: dryInkBitmap
                     StrokeRenderer.renderStroke(canvas, transformed, wF, hF, sourceForStroke)
-                    if (smudgeSourceCvs != null) {
-                        StrokeRenderer.renderStroke(smudgeSourceCvs, transformed, wF, hF, smudgeSourceBmp)
+                    if (smudgeSourceCvs != null && smudgeSourceBmp != null) {
+                        StrokeRenderer.renderStroke(
+                            smudgeSourceCvs,
+                            transformed,
+                            smudgeSourceBmp.width.toFloat(),
+                            smudgeSourceBmp.height.toFloat(),
+                            smudgeSourceBmp
+                        )
                     }
                 }
                 canvas.restoreToCount(saveCount)
@@ -2355,6 +2367,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 MotionEvent.ACTION_UP -> {
                     val finalColor = sampleCompositedColorAt(event.x, event.y)
                     eyedropperPoint = null
+                    if (isMultiTouchTransforming) {
+                        isMultiTouchTransforming = false
+                        onViewportTransformingChanged?.invoke(false)
+                    }
                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     onEyedropperColorPicked?.invoke(finalColor.toLong() and 0xFFFFFFFFL)
                     invalidate()
@@ -2362,9 +2378,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     eyedropperPoint = null
+                    if (isMultiTouchTransforming) {
+                        isMultiTouchTransforming = false
+                        onViewportTransformingChanged?.invoke(false)
+                    }
                     invalidate()
                     return true
                 }
+                else -> return true
             }
         }
 
@@ -2730,7 +2751,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             lassoTapCandidate = false
                         }
                     }
-                    val normPt = toNormalizedPoint(event, dragIndex, isStylusAtIndex(event, dragIndex))
+                    val normPt = toNormalizedPoint(
+                        event,
+                        dragIndex,
+                        isStylusAtIndex(event, dragIndex),
+                        useLoupeMapping = strokeStartedInLoupe
+                    )
                     val nextDx = normPt.x - lassoStartNormX
                     val nextDy = normPt.y - lassoStartNormY
                     if (abs(nextDx - lassoDragDx) > 0.002f || abs(nextDy - lassoDragDy) > 0.002f) {
@@ -3047,7 +3073,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isTwoFingerRulerTransforming) {
                     if (pointerCount <= 2) {
                         isTwoFingerRulerTransforming = false
-                        suppressRemainingPointersUntilUp = true
+                        if (gestureMoved) {
+                            suppressRemainingPointersUntilUp = true
+                        }
                     } else {
                         val upIdx = event.actionIndex
                         val p0 = if (upIdx == 0) 1 else 0
