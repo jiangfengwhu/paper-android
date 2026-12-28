@@ -74,6 +74,7 @@ class Unified3DSceneController(
     private val onRequestFrame: () -> Unit,
     private val onFocusedCoverBadgeTapped: (journalId: String) -> Unit = {},
     private val onGridPageReordered: (journalId: String, pageId: String, targetIndex: Int) -> Unit = { _, _, _ -> },
+    private val onGridPagesOrderCommitted: (journalId: String, orderedPageIds: List<String>) -> Unit = { _, _ -> },
     private val onShelfJournalReordered: (journalId: String, targetIndex: Int) -> Unit = { _, _ -> },
     private val onRequestCreateNewPage: (journalId: String, insertAfterIndex: Int?) -> Unit = { _, _ -> },
     private val onJournalLastPageChanged: (journalId: String, pageIndex: Int) -> Unit = { _, _ -> },
@@ -388,7 +389,9 @@ class Unified3DSceneController(
             if (draggingPageId == null) {
                 pages = newPages.toList()
             }
-            activeJournalId = currentJournalId
+            if (mode != SceneMode.SHELF || isCrossJournalShelfDrag) {
+                activeJournalId = currentJournalId
+            }
             if (pageCounts.isNotEmpty()) {
                 journalPageCounts = pageCounts
             }
@@ -1047,6 +1050,17 @@ class Unified3DSceneController(
 
             // 3D Grid drag-and-drop card lift spring, displaced card glide offsets, & edge auto-scroll
             keepAnimating = dragLiftSpring.step(dtSec) or keepAnimating
+            if (mode == SceneMode.SHELF &&
+                !isCrossJournalShelfDrag &&
+                !isPinching &&
+                !bookOpenAnimActive &&
+                bookOpenSpring.target <= 0.001f &&
+                bookOpenSpring.value <= 0.001f &&
+                abs(bookOpenSpring.velocity) <= 0.001f &&
+                activeJournalId != null
+            ) {
+                activeJournalId = null
+            }
             if (mode != SceneMode.SHELF) settlingDragJournalId = null
             if (mode != SceneMode.GRID) {
                 settlingDragPageId = null
@@ -2797,6 +2811,7 @@ class Unified3DSceneController(
 
     fun onReorderDragEnd(cancelled: Boolean = false) {
         val commitGridTriples = mutableListOf<Triple<String, String, Int>>()
+        var commitGridOrder: Pair<String, List<String>>? = null
         var commitShelfPair: Pair<String, Int>? = null
         var commitCrossJournalDrop: Triple<String, List<String>, String>? = null
         var reopenSourceJournalId: String? = null
@@ -2910,9 +2925,7 @@ class Unified3DSceneController(
                             if (stackIds.size <= 1) {
                                 commitGridTriples.add(Triple(jId, dragPageId, finalIdx))
                             } else if (initialIds.size == finalIds.size && initialIds != finalIds) {
-                                computeSequentialMoveOperations(initialIds, finalIds).forEach { (pageId, targetIdx) ->
-                                    commitGridTriples.add(Triple(jId, pageId, targetIdx))
-                                }
+                                commitGridOrder = jId to finalIds
                             }
                         }
 
@@ -2941,6 +2954,9 @@ class Unified3DSceneController(
         }
         commitGridTriples.forEach { (jId, pId, idx) ->
             onGridPageReordered(jId, pId, idx)
+        }
+        commitGridOrder?.let { (jId, orderedPageIds) ->
+            onGridPagesOrderCommitted(jId, orderedPageIds)
         }
         commitCrossJournalDrop?.let { (srcId, pageIds, targetId) ->
             onCrossJournalPagesDropped(srcId, pageIds, targetId)

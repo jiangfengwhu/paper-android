@@ -882,4 +882,33 @@ class InkPaperViewModelPageCoordinationTest {
                 pageTemplates
             )
         }
+
+    @Test
+    fun reorderPages_atomicallyPersistsFinalOrderWithoutStaleReadRace() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val journal = vm.repository.createJournal(
+            title = "Atomic Reorder Test",
+            coverType = "BUILTIN",
+            coverValue = "terracotta_linen",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        while (vm.repository.getPagesOnce(journal.id).size < 5) {
+            vm.repository.createPage(journal.id, PaperTemplate.PURE_WHITE)
+        }
+        val initial = vm.repository.getPagesOnce(journal.id)
+        assertEquals(5, initial.size)
+
+        val expectedOrder = listOf(initial[1].id, initial[3].id, initial[0].id, initial[2].id, initial[4].id)
+        vm.reorderPages(journal.id, expectedOrder)
+        runCurrent()
+
+        var persisted = vm.repository.getPagesOnce(journal.id)
+        val deadlineMs = System.currentTimeMillis() + 3_000L
+        while (persisted.map { it.id } != expectedOrder && System.currentTimeMillis() < deadlineMs) {
+            Thread.sleep(20L)
+            persisted = vm.repository.getPagesOnce(journal.id)
+        }
+        assertEquals(expectedOrder, persisted.map { it.id })
+        assertEquals(listOf(0, 1, 2, 3, 4), persisted.map { it.pageIndex })
+    }
 }
