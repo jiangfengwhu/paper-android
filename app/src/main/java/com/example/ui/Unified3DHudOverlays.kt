@@ -114,7 +114,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -190,6 +192,7 @@ private fun computePagesChromeAlpha(hud: SceneHudSnapshot): Float {
 fun SpaceHudOverlay(
     hud: SceneHudSnapshot,
     coverMenuRequestToken: Int = 0,
+    onCoverMenuRequestConsumed: (Int) -> Unit = {},
     journals: List<JournalEntity>,
     trashedJournals: List<JournalEntity>,
     journalPageCounts: Map<String, Int>,
@@ -230,6 +233,7 @@ fun SpaceHudOverlay(
     SpaceHudOverlay(
         hudProvider = remember(latestHud) { { latestHud.value } },
         coverMenuRequestToken = coverMenuRequestToken,
+        onCoverMenuRequestConsumed = onCoverMenuRequestConsumed,
         journals = journals,
         trashedJournals = trashedJournals,
         journalPageCounts = journalPageCounts,
@@ -273,6 +277,7 @@ fun SpaceHudOverlay(
 fun SpaceHudOverlay(
     hudProvider: () -> SceneHudSnapshot,
     coverMenuRequestToken: Int = 0,
+    onCoverMenuRequestConsumed: (Int) -> Unit = {},
     journals: List<JournalEntity>,
     trashedJournals: List<JournalEntity>,
     journalPageCounts: Map<String, Int>,
@@ -331,10 +336,32 @@ fun SpaceHudOverlay(
     val focusedJournal = journals.getOrNull(focusedJournalIndex)
     val focusedPageCount = focusedJournal?.let { journalPageCounts[it.id] ?: 0 } ?: 0
 
+    val latestOnCoverMenuRequestConsumed by rememberUpdatedState(onCoverMenuRequestConsumed)
+
     LaunchedEffect(coverMenuRequestToken) {
-        if (coverMenuRequestToken > 0 && focusedJournal != null) {
-            showJournalMenu = true
+        if (coverMenuRequestToken > 0) {
+            val snap = hudProvider()
+            val canShowOnShelf = snap.mode == SceneMode.SHELF && computeSpaceChromeAlpha(snap) > 0.08f
+            if (canShowOnShelf && focusedJournal != null) {
+                showTopUtilityMenu = false
+                showJournalMenu = true
+            }
+            latestOnCoverMenuRequestConsumed(coverMenuRequestToken)
         }
+    }
+
+    LaunchedEffect(hudProvider) {
+        snapshotFlow {
+            val snap = hudProvider()
+            snap.mode == SceneMode.SHELF && computeSpaceChromeAlpha(snap) > 0.08f
+        }
+            .distinctUntilChanged()
+            .collect { isInteractive ->
+                if (!isInteractive) {
+                    if (showJournalMenu) showJournalMenu = false
+                    if (showTopUtilityMenu) showTopUtilityMenu = false
+                }
+            }
     }
 
     val shelfPhotoPicker = rememberLauncherForActivityResult(
@@ -433,7 +460,10 @@ fun SpaceHudOverlay(
 
                 Box {
                     IconButton(
-                        onClick = { showTopUtilityMenu = true },
+                        onClick = {
+                            showJournalMenu = false
+                            showTopUtilityMenu = true
+                        },
                         modifier = Modifier.testTag("space_settings_button")
                     ) {
                         BadgedBox(
@@ -598,7 +628,11 @@ fun SpaceHudOverlay(
                 testTag = "space_grid_open_button",
                 enabled = hasFocusedJournal,
                 onClick = {
-                    if (focusedJournal != null) onOpenFocusedJournalGrid(focusedJournal.id)
+                    if (focusedJournal != null) {
+                        showJournalMenu = false
+                        showTopUtilityMenu = false
+                        onOpenFocusedJournalGrid(focusedJournal.id)
+                    }
                 }
             )
 
@@ -656,10 +690,14 @@ fun SpaceHudOverlay(
             onDismiss = { showSearchDialog = false },
             onSelectJournal = { jId ->
                 showSearchDialog = false
+                showJournalMenu = false
+                showTopUtilityMenu = false
                 onSelectJournalFromSearch(jId)
             },
             onSelectPage = { jId, pId ->
                 showSearchDialog = false
+                showJournalMenu = false
+                showTopUtilityMenu = false
                 onOpenPageDirect(jId, pId)
             }
         )
@@ -927,7 +965,8 @@ private fun SpaceCoverBadgeMenuAnchor(
     ) {
         DropdownMenu(
             expanded = true,
-            onDismissRequest = onDismiss
+            onDismissRequest = onDismiss,
+            modifier = Modifier.testTag("space_cover_badge_menu")
         ) {
             DropdownMenuItem(
                 text = { Text("自定义封面与名称") },
