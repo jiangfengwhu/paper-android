@@ -3,17 +3,23 @@ package com.example.ui
 import android.app.Application
 import android.graphics.BitmapFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.PageEntity
+import com.example.data.local.PreferencesRepository
 import com.example.data.model.PaperTemplate
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -216,5 +222,187 @@ class CoverStudioAndColdStartViewModelTest {
         assertEquals(firstPage.pageIndex + 1, createdIdx)
         val allPages = vm.repository.getPagesOnce(journal.id)
         assertTrue(allPages.any { it.id == createdId })
+    }
+
+    @Test
+    fun coldStartRestore_isNotBlockedByDeferredOrphanMediaCleanupAndRunsCleanupAfterward() = runTest(testDispatcher) {
+        val prefs = PreferencesRepository(application)
+        prefs.markInitialSeedCompleted()
+        prefs.markShowcaseJournalSeeded()
+
+        val setupVm = createViewModel()
+        val journal = setupVm.repository.createJournal(
+            title = "冷启动延迟清理测试本",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = setupVm.repository.getPagesOnce(journal.id).first()
+
+        val cleanupStarted = CompletableDeferred<Unit>()
+        val cleanupGate = CompletableDeferred<Unit>()
+        var cleanupInvocations = 0
+
+        val vm = InkPaperViewModel(
+            application = application,
+            autoSeed = true,
+            preferencesRepository = prefs
+        ).apply {
+            lastLocationReader = { journal.id to page.id }
+            lastLocationSaver = { _, _ -> }
+            lastLocationClearer = { }
+            journalLastPageSaver = { _, _ -> }
+            deferredMediaCleanupDelayMillis = 1_500L
+            mediaCleanupDispatcher = testDispatcher
+            orphanMediaPruner = {
+                cleanupInvocations++
+                cleanupStarted.complete(Unit)
+                cleanupGate.await()
+                0
+            }
+        }
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < deadline && vm.tier.value !is AppTier.Canvas) {
+            runCurrent()
+            Thread.sleep(20)
+        }
+        runCurrent()
+
+        assertEquals(
+            "Cold-start restore must reach AppTier.Canvas before deferred media cleanup runs",
+            AppTier.Canvas(journal.id, page.id),
+            vm.tier.value
+        )
+        assertFalse(
+            "Orphan media cleanup must not start before its post-restore delay elapses",
+            cleanupStarted.isCompleted
+        )
+
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertTrue("Deferred orphan media cleanup should start after delay", cleanupStarted.isCompleted)
+        assertEquals(1, cleanupInvocations)
+
+        cleanupGate.complete(Unit)
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun backToPages_clearsLastLocationAnchorAndNextColdStartStaysInSpace() = runTest(testDispatcher) {
+        val prefs = PreferencesRepository(application)
+        prefs.clearLastLocationForTest()
+
+        val vm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs
+        )
+        val journal = vm.repository.createJournal(
+            title = "退回页览测试本",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = vm.repository.getPagesOnce(journal.id).first()
+        prefs.saveJournalLastPageIndex(journal.id, 4)
+
+        vm.openPageCanvas(journal.id, page.id)
+        waitUntil { prefs.getLastLocation() == (journal.id to page.id) }
+        assertEquals(journal.id to page.id, prefs.getLastLocation())
+
+        vm.backToPages()
+        waitUntil { prefs.getLastLocation() == ("" to "") }
+
+        assertEquals(AppTier.Pages(journal.id), vm.tier.value)
+        assertEquals("" to "", prefs.getLastLocation())
+        assertEquals(
+            "Per-journal last page index must be preserved after exiting canvas",
+            4,
+            prefs.getJournalLastPageIndices()[journal.id]
+        )
+
+        val nextColdStartVm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs
+        )
+        val restored = nextColdStartVm.attemptColdStartRestoreIfNeeded()
+        advanceUntilIdle()
+
+        assertFalse("Cold start after backToPages must not resume canvas", restored)
+        assertEquals(AppTier.Space, nextColdStartVm.tier.value)
+    }
+
+    @Test
+    fun backToSpace_clearsLastLocationAnchorAndNextColdStartStaysInSpace() = runTest(testDispatcher) {
+        val prefs = PreferencesRepository(application)
+        prefs.clearLastLocationForTest()
+
+        val vm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs
+        )
+        val journal = vm.repository.createJournal(
+            title = "退回书架测试本",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = vm.repository.getPagesOnce(journal.id).first()
+        prefs.saveJournalLastPageIndex(journal.id, 2)
+
+        vm.openPageCanvas(journal.id, page.id)
+        waitUntil { prefs.getLastLocation() == (journal.id to page.id) }
+
+        vm.backToSpace()
+        waitUntil { prefs.getLastLocation() == ("" to "") }
+
+        assertEquals(AppTier.Space, vm.tier.value)
+        assertEquals("" to "", prefs.getLastLocation())
+        assertEquals(2, prefs.getJournalLastPageIndices()[journal.id])
+
+        val nextColdStartVm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs
+        )
+        val restored = nextColdStartVm.attemptColdStartRestoreIfNeeded()
+        advanceUntilIdle()
+
+        assertFalse("Cold start after backToSpace must not resume canvas", restored)
+        assertEquals(AppTier.Space, nextColdStartVm.tier.value)
+    }
+
+    @Test
+    fun openPageCanvas_rapidExitBeforeLoadFinishesDoesNotWriteStaleLastLocation() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val journal = vm.repository.createJournal(
+            title = "快速退出竞态测试本",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = vm.repository.getPagesOnce(journal.id).first()
+
+        val loadGate = CompletableDeferred<PageEntity?>()
+        val savedLocations = mutableListOf<Pair<String, String>>()
+        var clearCount = 0
+        vm.pageLoader = { loadGate.await() }
+        vm.lastLocationSaver = { jId, pId -> savedLocations += (jId to pId) }
+        vm.lastLocationClearer = { clearCount++ }
+
+        vm.openPageCanvas(journal.id, page.id)
+        runCurrent()
+
+        // User exits back to Space before page load finishes
+        vm.backToSpace()
+        loadGate.complete(page)
+        advanceUntilIdle()
+
+        assertEquals(AppTier.Space, vm.tier.value)
+        assertTrue("Cancelled openPageCanvas must not write a stale canvas anchor", savedLocations.isEmpty())
+        assertEquals(1, clearCount)
     }
 }

@@ -279,6 +279,7 @@ class InkPaperViewModel internal constructor(
         internal const val DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS = 350L
         internal const val DEFAULT_PAGE_SAVE_RETRY_DELAY_MILLIS = 250L
         internal const val DEFAULT_PAGE_SAVE_ERROR_COOLDOWN_MILLIS = 10_000L
+        internal const val DEFAULT_DEFERRED_MEDIA_CLEANUP_DELAY_MILLIS = 3_000L
         internal const val PAGE_SAVE_FAILURE_MESSAGE = "画页自动保存失败，请检查设备存储空间并及时备份"
         internal const val BUSY_SYNC_OR_EXPORT_MESSAGE = "已有导出或同步任务正在进行，请稍候"
         internal const val LASSO_STAMP_OFFSET_X = 0.04f
@@ -290,6 +291,8 @@ class InkPaperViewModel internal constructor(
     }
 
     private var pageLoadJob: Job? = null
+    private var lastLocationClearJob: Job? = null
+    private var deferredMediaCleanupJob: Job? = null
     private val pageWriteChannel = Channel<PageWriteCommand>(Channel.UNLIMITED)
     private val pendingSaveLock = Any()
     private val pendingPageSaves = LinkedHashMap<String, PageContent>()
@@ -324,8 +327,16 @@ class InkPaperViewModel internal constructor(
     internal var lastLocationReader: suspend () -> Pair<String, String> = {
         preferencesRepository.getLastLocation()
     }
+    internal var lastLocationClearer: suspend () -> Unit = {
+        preferencesRepository.clearLastLocation()
+    }
     internal var journalLastPageSaver: suspend (String, Int) -> Unit = { journalId, pageIndex ->
         preferencesRepository.saveJournalLastPageIndex(journalId, pageIndex)
+    }
+    internal var deferredMediaCleanupDelayMillis: Long = DEFAULT_DEFERRED_MEDIA_CLEANUP_DELAY_MILLIS
+    internal var mediaCleanupDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var orphanMediaPruner: suspend () -> Int = {
+        repository.pruneOrphanedMediaFiles()
     }
     internal var enableColdStartRestore: Boolean = autoSeed
     private var coldStartRestoreAttempted: Boolean = false
@@ -492,6 +503,10 @@ class InkPaperViewModel internal constructor(
         lastDeletedPagesSnapshot = null
         pageLoadJob?.cancel()
         pageLoadJob = null
+        lastLocationClearJob?.cancel()
+        lastLocationClearJob = null
+        deferredMediaCleanupJob?.cancel()
+        deferredMediaCleanupJob = null
         activeHttpCall.getAndSet(null)?.cancel()
         activeSyncJob?.cancel()
         activeExportJob?.cancel()
@@ -524,6 +539,30 @@ class InkPaperViewModel internal constructor(
                 repository.ensureSeededAndPurgeTrash()
                 if (enableColdStartRestore) {
                     attemptColdStartRestoreIfNeeded()
+                }
+                scheduleDeferredOrphanMediaCleanup()
+            }
+        }
+    }
+
+    internal fun scheduleDeferredOrphanMediaCleanup() {
+        deferredMediaCleanupJob?.cancel()
+        deferredMediaCleanupJob = viewModelScope.launch {
+            if (deferredMediaCleanupDelayMillis > 0L) {
+                delay(deferredMediaCleanupDelayMillis)
+            }
+            withContext(mediaCleanupDispatcher) {
+                runCatching { orphanMediaPruner() }
+            }
+        }
+    }
+
+    private fun clearLastLocationAsync() {
+        lastLocationClearJob?.cancel()
+        lastLocationClearJob = viewModelScope.launch {
+            runCatching {
+                if (_tier.value !is AppTier.Canvas) {
+                    lastLocationClearer()
                 }
             }
         }
@@ -783,6 +822,8 @@ class InkPaperViewModel internal constructor(
 
     fun openPageCanvas(journalId: String, pageId: String) {
         flushPendingPageSave()
+        lastLocationClearJob?.cancel()
+        lastLocationClearJob = null
         pageLoadJob?.cancel()
         _loadedPageId.value = null
         _isPageLoading.value = true
@@ -811,7 +852,14 @@ class InkPaperViewModel internal constructor(
             _undoStack.value = emptyList()
             _redoStack.value = emptyList()
             updateUndoRedoFlags()
-            lastLocationSaver(journalId, pageId)
+            val currentTier = _tier.value
+            if (isActive &&
+                currentTier is AppTier.Canvas &&
+                currentTier.journalId == journalId &&
+                currentTier.pageId == pageId
+            ) {
+                lastLocationSaver(journalId, pageId)
+            }
         }
     }
 
@@ -827,6 +875,7 @@ class InkPaperViewModel internal constructor(
             _livePageContent.value = PageContent()
             _toolState.update { it.copy(selectedLassoStrokeIds = emptySet(), isDrawingActive = false) }
             _tier.value = AppTier.Pages(current.journalId)
+            clearLastLocationAsync()
         }
     }
 
@@ -839,6 +888,7 @@ class InkPaperViewModel internal constructor(
         _activePageId.value = null
         _livePageContent.value = PageContent()
         _tier.value = AppTier.Space
+        clearLastLocationAsync()
     }
 
     fun navigateToAdjacentPage(delta: Int) {

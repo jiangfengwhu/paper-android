@@ -209,10 +209,43 @@ class MediaOrphanCleanupAndBackupTest {
 
         repo.ensureSeededAndPurgeTrash()
 
-        assertFalse("Expired trash cover should be pruned", expiredCover.exists())
-        assertFalse("Expired trash collage should be pruned", expiredCollage.exists())
+        assertTrue(
+            "Expired trash journal should be purged from DB",
+            dao.getAllJournalsOnce().none { it.id == expiredJournal.id }
+        )
+        assertTrue(
+            "Non-expired trash journal must remain in DB",
+            dao.getAllJournalsOnce().any { it.id == recentJournal.id }
+        )
+        assertTrue(
+            "Cold-start ensureSeededAndPurgeTrash must NOT synchronously delete media files",
+            expiredCover.exists() && expiredCollage.exists()
+        )
+
+        val deletedCount = repo.pruneOrphanedMediaFiles()
+        assertEquals(2, deletedCount)
+        assertFalse("Expired trash cover should be pruned by background maintenance", expiredCover.exists())
+        assertFalse("Expired trash collage should be pruned by background maintenance", expiredCollage.exists())
         assertTrue("Non-expired trash cover must remain", recentTrashCover.exists())
         assertTrue("Non-expired trash collage must remain", recentTrashCollage.exists())
+    }
+
+    @Test
+    fun clearLastLocation_removesCanvasAnchorWhilePreservingJournalLastPageIndices() = runBlocking {
+        prefs.clearLastLocationForTest()
+        prefs.saveLastLocation("journal_a", "page_a")
+        prefs.saveJournalLastPageIndex("journal_a", 3)
+        prefs.saveJournalLastPageIndex("journal_b", 7)
+
+        assertEquals("journal_a" to "page_a", prefs.getLastLocation())
+
+        prefs.clearLastLocation()
+
+        assertEquals("" to "", prefs.getLastLocation())
+        assertEquals(
+            mapOf("journal_a" to 3, "journal_b" to 7),
+            prefs.getJournalLastPageIndices()
+        )
     }
 
     @Test
