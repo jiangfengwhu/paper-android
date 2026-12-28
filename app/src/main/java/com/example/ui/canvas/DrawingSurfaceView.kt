@@ -68,18 +68,25 @@ import kotlin.math.sin
  * - 0.4s Smart Shape hold recognition
  * - Freehand Lasso selection & live drag
  */
+enum class RewindBoundaryState {
+    NONE,
+    AT_EARLIEST,
+    AT_LATEST
+}
+
 class DrawingSurfaceView(context: Context) : View(context) {
 
     // Callbacks wired from Compose
     var onStrokeCompleted: ((CanvasStroke) -> Unit)? = null
-    var onUndoRequested: (() -> Unit)? = null
-    var onRedoRequested: (() -> Unit)? = null
+    var onUndoRequested: (() -> Boolean)? = null
+    var onRedoRequested: (() -> Boolean)? = null
     var onPinchExitRequested: (() -> Unit)? = null
     var onDrawingActiveChanged: ((Boolean) -> Unit)? = null
     var onSmartShapeRecognized: ((String?) -> Unit)? = null
     var onRewindDeltaChanged: ((Int) -> Unit)? = null
     var onRewindAngleChanged: ((Float) -> Unit)? = null
     var onRewindActiveChanged: ((active: Boolean, isRewindingBack: Boolean) -> Unit)? = null
+    var onRewindBoundaryChanged: ((RewindBoundaryState) -> Unit)? = null
     var onEyedropperColorPicked: ((Long) -> Unit)? = null
     var onQuickEyedropperActiveChanged: ((Boolean) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
@@ -111,6 +118,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var eraserSoftness: EraserSoftness = EraserSoftness.SOFT
     private var palmRejectionEnabled: Boolean = false
     private var rewindGestureEnabled: Boolean = true
+    private var canUndoHistory: Boolean = true
+    private var canRedoHistory: Boolean = true
     private var smartShapeEnabled: Boolean = true
     private var stylusBarrelEraser: Boolean = true
     private var stylusPreset: StylusPreset = StylusPreset.STANDARD
@@ -156,6 +165,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         private set
     internal val isDryInkDirtyForTest: Boolean
         get() = dryInkDirty
+    internal var hapticObserverForTest: ((Int) -> Unit)? = null
+
+    override fun performHapticFeedback(feedbackConstant: Int): Boolean {
+        hapticObserverForTest?.invoke(feedbackConstant)
+        return super.performHapticFeedback(feedbackConstant)
+    }
 
     // Bounded in-memory collage photo bitmap cache & background async decoder
     private data class PhotoBitmapEntry(
@@ -407,11 +422,34 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var gestureStartSpan = 0f
     private var gestureStartFocusX = 0f
     private var gestureStartFocusY = 0f
+    private var gestureStartViewScale = 1f
+    private var gestureStartOffsetX = 0f
+    private var gestureStartOffsetY = 0f
     private var totalGestureAngle = 0f
-    private var isViewportZoomPanLocked = false
+    private var isPinchZoomLocked = false
+    private var orbitAnchorX = 0f
+    private var orbitAnchorY = 0f
+    private var orbitPrevDirX = 0f
+    private var orbitPrevDirY = 0f
+    private var orbitHasPrevDir = false
+    private var orbitArcLength = 0f
+    private var orbitSignedTurnAngle = 0f
+    private var orbitAbsTurnAngle = 0f
+    private var orbitConsistentTurnAngle = 0f
+    private var orbitConsistentArcLength = 0f
+    private var orbitConsistentSegments = 0
+    private var orbitDominantSign = 0
+    private var orbitStraightRunPx = 0f
+    private var rewindMode = REWIND_MODE_NONE
     private var cumulativeRewindAngle = 0f
+    private var rewindBaseDialDeg = 0f
+    private var rewindDampingOffsetDeg = 0f
+    private var rewindOvertravelRad = 0f
     private var visualRewindDialDeg = 0f
     private var isRewinding = false
+    private var rewindBoundaryState: RewindBoundaryState = RewindBoundaryState.NONE
+    private var lastNotifiedRewindBoundary: RewindBoundaryState = RewindBoundaryState.NONE
+    private var hasTriggeredBoundaryStopHaptic = false
     private var lastNotifiedRewindActive = false
     private var lastNotifiedRewindBack = true
     private var suppressRemainingPointersUntilUp = false
@@ -622,7 +660,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeMagnification: Float = CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION,
         photoEditMode: Boolean = false,
         eyedropperTopSafeInsetPx: Float = 0f,
-        eyedropperBottomSafeInsetPx: Float = 0f
+        eyedropperBottomSafeInsetPx: Float = 0f,
+        canUndo: Boolean = canUndoHistory,
+        canRedo: Boolean = canRedoHistory
     ) {
         updateStateCallCountForTest++
         if (strokes !== this.strokes) {
@@ -687,6 +727,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.eraserSoftness = eraserSoftness
         this.palmRejectionEnabled = palmRejection
         this.rewindGestureEnabled = rewindEnabled
+        this.canUndoHistory = canUndo
+        this.canRedoHistory = canRedo
         this.smartShapeEnabled = smartShape
         this.stylusBarrelEraser = barrelEraser
         this.stylusPreset = preset
@@ -2859,13 +2901,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 strokeStartedInLoupe = false
                 hasTriggeredPinchExitHaptic = false
                 hasTriggeredSnapToOneHaptic = false
-                isViewportZoomPanLocked = false
+                isPinchZoomLocked = false
                 suppressRemainingPointersUntilUp = false
                 gestureStartSpan = 0f
                 gestureStartFocusX = 0f
                 gestureStartFocusY = 0f
+                gestureStartViewScale = viewScale
+                gestureStartOffsetX = offsetX
+                gestureStartOffsetY = offsetY
                 totalGestureAngle = 0f
                 cumulativeRewindAngle = 0f
+                rewindMode = REWIND_MODE_NONE
+                resetRewindOrbitTracking(0f, 0f)
+                resetRewindBoundaryState(notify = true)
                 activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
                 isActiveStrokeStylus = false
                 cancelQuickEyedropper(notify = true)
@@ -3055,7 +3103,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     isMultiTouchTransforming = true
                     isRewinding = false
-                    isViewportZoomPanLocked = false
+                    isPinchZoomLocked = false
                     pinchCanExitBelowOne = viewScale <= CanvasZoomMath.ZOOM_EXIT_ELIGIBLE_THRESHOLD
                     hasTriggeredSnapToOneHaptic = false
                     onViewportTransformingChanged?.invoke(true)
@@ -3066,8 +3114,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     gestureStartSpan = prevSpan
                     gestureStartFocusX = prevFocusX
                     gestureStartFocusY = prevFocusY
+                    gestureStartViewScale = viewScale
+                    gestureStartOffsetX = offsetX
+                    gestureStartOffsetY = offsetY
                     totalGestureAngle = 0f
                     cumulativeRewindAngle = 0f
+                    rewindMode = REWIND_MODE_NONE
+                    resetRewindOrbitTracking(prevFocusX, prevFocusY)
+                    resetRewindBoundaryState(notify = true)
                 }
                 return true
             }
@@ -3322,57 +3376,131 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val safeStartSpan = gestureStartSpan.coerceAtLeast(10f)
                     val spanChangeRatio = abs(span - gestureStartSpan) / safeStartSpan
                     val totalFocusShift = hypot(focusX - gestureStartFocusX, focusY - gestureStartFocusY)
-                    val panLockThreshold = maxOf(64f, gestureStartSpan * 0.28f)
 
-                    if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f || abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD) {
+                    // Pure incremental zero-allocation midpoint orbital curvature & signed sweep tracker
+                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                    val minChordPx = if (isRewinding && rewindMode == REWIND_MODE_ORBIT) {
+                        maxOf(5f, 2.0f * density)
+                    } else {
+                        maxOf(8f, 3.5f * density)
+                    }
+                    var orbitStepDeltaRad = 0f
+                    val segDx = focusX - orbitAnchorX
+                    val segDy = focusY - orbitAnchorY
+                    val segLen = hypot(segDx, segDy)
+                    if (segLen >= minChordPx) {
+                        val ux = segDx / segLen
+                        val uy = segDy / segLen
+                        if (orbitHasPrevDir) {
+                            val cross = orbitPrevDirX * uy - orbitPrevDirY * ux
+                            val dot = orbitPrevDirX * ux + orbitPrevDirY * uy
+                            val rawTurn = atan2(cross.toDouble(), dot.toDouble()).toFloat()
+                            if (abs(rawTurn) <= REWIND_ORBIT_UTURN_GUARD_RAD) {
+                                orbitStepDeltaRad = rawTurn
+                                orbitArcLength += segLen
+                                orbitSignedTurnAngle += rawTurn
+                                orbitAbsTurnAngle += abs(rawTurn)
+                                if (abs(rawTurn) >= REWIND_ORBIT_MIN_SEGMENT_TURN_RAD) {
+                                    val turnSign = if (rawTurn > 0f) 1 else -1
+                                    if (orbitDominantSign == 0 || orbitDominantSign == turnSign) {
+                                        orbitDominantSign = turnSign
+                                        orbitConsistentTurnAngle += abs(rawTurn)
+                                        orbitConsistentArcLength += segLen
+                                        orbitConsistentSegments++
+                                        orbitStraightRunPx = 0f
+                                    } else {
+                                        orbitDominantSign = turnSign
+                                        orbitConsistentTurnAngle = abs(rawTurn)
+                                        orbitConsistentArcLength = segLen
+                                        orbitConsistentSegments = 1
+                                        orbitStraightRunPx = 0f
+                                    }
+                                } else {
+                                    orbitStraightRunPx += segLen
+                                    if (orbitStraightRunPx >= REWIND_ORBIT_STRAIGHT_RESET_PX) {
+                                        orbitDominantSign = 0
+                                        orbitConsistentTurnAngle = 0f
+                                        orbitConsistentArcLength = 0f
+                                        orbitConsistentSegments = 0
+                                    }
+                                }
+                            } else {
+                                // Sharp U-turn reversal: reset tangent without injecting a +/-PI spike
+                                orbitDominantSign = 0
+                                orbitConsistentTurnAngle = 0f
+                                orbitConsistentArcLength = 0f
+                                orbitConsistentSegments = 0
+                                orbitStraightRunPx = 0f
+                            }
+                        }
+                        orbitPrevDirX = ux
+                        orbitPrevDirY = uy
+                        orbitHasPrevDir = true
+                        orbitAnchorX = focusX
+                        orbitAnchorY = focusY
+                    }
+
+                    if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f ||
+                        abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD ||
+                        orbitArcLength > 12f
+                    ) {
                         gestureMoved = true
                     }
 
                     var justEnteredRewind = false
-                    if (!isRewinding && rewindGestureEnabled && !isViewportZoomPanLocked) {
-                        if (spanChangeRatio > REWIND_LOCK_OUT_SPAN_RATIO || totalFocusShift > panLockThreshold) {
-                            isViewportZoomPanLocked = true
-                        } else if (abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD && spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO) {
-                            isRewinding = true
-                            justEnteredRewind = true
-                            gestureMoved = true
-                            cumulativeRewindAngle = totalGestureAngle
-                            visualRewindDialDeg += Math.toDegrees(totalGestureAngle.toDouble()).toFloat()
-                            notifyRewindActive(active = true, isBack = totalGestureAngle < 0f)
-                            onRewindAngleChanged?.invoke(visualRewindDialDeg)
+                    if (!isRewinding && rewindGestureEnabled && !isPinchZoomLocked) {
+                        if (spanChangeRatio > REWIND_LOCK_OUT_SPAN_RATIO) {
+                            // Explicit pinch zoom takes priority and locks out Rewind for this gesture
+                            isPinchZoomLocked = true
+                        } else if (spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO) {
+                            val twistTriggered = abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD
+                            val orbitCurvature = if (orbitConsistentArcLength > 0f) {
+                                orbitConsistentTurnAngle / orbitConsistentArcLength
+                            } else {
+                                0f
+                            }
+                            val orbitMonotonicity = if (orbitAbsTurnAngle > 0f) {
+                                abs(orbitSignedTurnAngle) / orbitAbsTurnAngle
+                            } else {
+                                0f
+                            }
+                            val orbitTriggered = orbitDominantSign != 0 &&
+                                orbitConsistentSegments >= REWIND_ORBIT_MIN_SEGMENTS &&
+                                orbitConsistentTurnAngle >= REWIND_ORBIT_ENTER_ANGLE_RAD &&
+                                orbitCurvature >= REWIND_ORBIT_MIN_CURVATURE_RAD_PER_PX &&
+                                (orbitMonotonicity >= REWIND_ORBIT_MIN_MONOTONICITY ||
+                                    orbitConsistentTurnAngle >= REWIND_ORBIT_ENTER_ANGLE_RAD * 1.25f)
+
+                            if (twistTriggered) {
+                                enterRewindMode(REWIND_MODE_TWIST, totalGestureAngle)
+                                justEnteredRewind = true
+                            } else if (orbitTriggered) {
+                                val initialOrbitRad = orbitConsistentTurnAngle * orbitDominantSign.toFloat()
+                                enterRewindMode(REWIND_MODE_ORBIT, initialOrbitRad)
+                                justEnteredRewind = true
+                            }
                         }
                     }
 
                     if (isRewinding && rewindGestureEnabled) {
                         if (!justEnteredRewind) {
-                            cumulativeRewindAngle += angleDelta
-                            visualRewindDialDeg += Math.toDegrees(angleDelta.toDouble()).toFloat()
-                            onRewindAngleChanged?.invoke(visualRewindDialDeg)
-                            if (angleDelta < -REWIND_DIRECTION_EPSILON) {
-                                notifyRewindActive(active = true, isBack = true)
-                            } else if (angleDelta > REWIND_DIRECTION_EPSILON) {
-                                notifyRewindActive(active = true, isBack = false)
+                            val activeDeltaRad = if (rewindMode == REWIND_MODE_ORBIT) {
+                                orbitStepDeltaRad
+                            } else {
+                                angleDelta
                             }
-                        }
-
-                        while (cumulativeRewindAngle <= -REWIND_STEP_THRESHOLD_RAD) {
-                            cumulativeRewindAngle += REWIND_STEP_THRESHOLD_RAD
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onUndoRequested?.invoke()
-                            onRewindDeltaChanged?.invoke(-1)
-                        }
-                        while (cumulativeRewindAngle >= REWIND_STEP_THRESHOLD_RAD) {
-                            cumulativeRewindAngle -= REWIND_STEP_THRESHOLD_RAD
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onRedoRequested?.invoke()
-                            onRewindDeltaChanged?.invoke(1)
+                            if (activeDeltaRad != 0f) {
+                                processRewindDeltaRad(activeDeltaRad)
+                            }
                         }
                     } else if (!isRewinding) {
                         val isPotentialRewindArming = rewindGestureEnabled &&
-                            !isViewportZoomPanLocked &&
-                            abs(totalGestureAngle) > 0.03f &&
+                            !isPinchZoomLocked &&
                             spanChangeRatio < 0.08f &&
-                            totalFocusShift < 20f
+                            (
+                                (abs(totalGestureAngle) > 0.03f && totalFocusShift < 20f) ||
+                                    (orbitConsistentSegments >= 2 && orbitConsistentTurnAngle > 0.16f)
+                                )
                         if (!isPotentialRewindArming && prevSpan > 10f && span > 10f) {
                             val scaleFactor = span / prevSpan
                             val step = CanvasZoomMath.computePinchZoomStep(
@@ -3665,7 +3793,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 if (isRewinding) {
                     isRewinding = false
+                    rewindMode = REWIND_MODE_NONE
                     cumulativeRewindAngle = 0f
+                    resetRewindBoundaryState(notify = true)
                     notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
                     onRewindDeltaChanged?.invoke(0)
                     if (isMultiTouchTransforming) {
@@ -3799,13 +3929,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 if (canTriggerMultiFingerTap) {
                     if (maxPointersInGesture == 2) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onUndoRequested?.invoke()
+                        val performed = onUndoRequested?.invoke() ?: false
+                        if (performed) {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
                         resetGestureFlags()
                         return true
                     } else if (maxPointersInGesture >= 3) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onRedoRequested?.invoke()
+                        val performed = onRedoRequested?.invoke() ?: false
+                        if (performed) {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
                         resetGestureFlags()
                         return true
                     }
@@ -3939,14 +4073,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isPinchingLoupe = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
-        isViewportZoomPanLocked = false
+        isPinchZoomLocked = false
         suppressRemainingPointersUntilUp = false
         hasTriggeredPinchExitHaptic = false
         hasTriggeredSnapToOneHaptic = false
         gestureStartSpan = 0f
         gestureStartFocusX = 0f
         gestureStartFocusY = 0f
+        gestureStartViewScale = viewScale
+        gestureStartOffsetX = offsetX
+        gestureStartOffsetY = offsetY
         totalGestureAngle = 0f
+        rewindMode = REWIND_MODE_NONE
+        resetRewindOrbitTracking(0f, 0f)
+        resetRewindBoundaryState(notify = true)
         maxPointersInGesture = 1
         gestureMoved = true
     }
@@ -4150,6 +4290,158 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
+    private fun notifyRewindBoundary(boundary: RewindBoundaryState) {
+        if (lastNotifiedRewindBoundary != boundary) {
+            lastNotifiedRewindBoundary = boundary
+            onRewindBoundaryChanged?.invoke(boundary)
+        }
+    }
+
+    private fun resetRewindOrbitTracking(anchorX: Float, anchorY: Float) {
+        orbitAnchorX = anchorX
+        orbitAnchorY = anchorY
+        orbitPrevDirX = 0f
+        orbitPrevDirY = 0f
+        orbitHasPrevDir = false
+        orbitArcLength = 0f
+        orbitSignedTurnAngle = 0f
+        orbitAbsTurnAngle = 0f
+        orbitConsistentTurnAngle = 0f
+        orbitConsistentArcLength = 0f
+        orbitConsistentSegments = 0
+        orbitDominantSign = 0
+        orbitStraightRunPx = 0f
+    }
+
+    private fun resetRewindBoundaryState(notify: Boolean) {
+        rewindBoundaryState = RewindBoundaryState.NONE
+        rewindOvertravelRad = 0f
+        rewindDampingOffsetDeg = 0f
+        visualRewindDialDeg = rewindBaseDialDeg
+        hasTriggeredBoundaryStopHaptic = false
+        if (notify) {
+            notifyRewindBoundary(RewindBoundaryState.NONE)
+        }
+    }
+
+    private fun restoreViewportSnapshotIfNeeded() {
+        val changed = abs(viewScale - gestureStartViewScale) > 0.0001f ||
+            abs(offsetX - gestureStartOffsetX) > 0.01f ||
+            abs(offsetY - gestureStartOffsetY) > 0.01f
+        if (changed) {
+            viewScale = gestureStartViewScale
+            offsetX = gestureStartOffsetX
+            offsetY = gestureStartOffsetY
+            clampOffsets()
+            onViewportChanged?.invoke(viewScale, offsetX, offsetY)
+            invalidate()
+        }
+    }
+
+    private fun enterRewindMode(mode: Int, initialDeltaRad: Float) {
+        restoreViewportSnapshotIfNeeded()
+        isRewinding = true
+        rewindMode = mode
+        gestureMoved = true
+        cumulativeRewindAngle = 0f
+        rewindBoundaryState = RewindBoundaryState.NONE
+        rewindOvertravelRad = 0f
+        rewindDampingOffsetDeg = 0f
+        hasTriggeredBoundaryStopHaptic = false
+        notifyRewindBoundary(RewindBoundaryState.NONE)
+        notifyRewindActive(active = true, isBack = initialDeltaRad < 0f)
+        processRewindDeltaRad(initialDeltaRad)
+    }
+
+    private fun enterRewindBoundary(boundary: RewindBoundaryState, overtravelDeltaRad: Float) {
+        val isFirstImpact = rewindBoundaryState != boundary
+        rewindBoundaryState = boundary
+        cumulativeRewindAngle = 0f
+        if (isFirstImpact) {
+            rewindOvertravelRad = overtravelDeltaRad
+            if (!hasTriggeredBoundaryStopHaptic) {
+                hasTriggeredBoundaryStopHaptic = true
+                performHapticFeedback(REWIND_BOUNDARY_STOP_HAPTIC)
+            }
+        } else {
+            rewindOvertravelRad += overtravelDeltaRad
+        }
+        rewindDampingOffsetDeg = computeBoundaryDampingDeg(rewindOvertravelRad)
+        visualRewindDialDeg = rewindBaseDialDeg + rewindDampingOffsetDeg
+        notifyRewindBoundary(boundary)
+        onRewindAngleChanged?.invoke(visualRewindDialDeg)
+    }
+
+    private fun processRewindDeltaRad(deltaRad: Float) {
+        if (deltaRad < -REWIND_DIRECTION_EPSILON) {
+            notifyRewindActive(active = true, isBack = true)
+        } else if (deltaRad > REWIND_DIRECTION_EPSILON) {
+            notifyRewindActive(active = true, isBack = false)
+        }
+
+        // Handle active boundary stop: damp continued same-direction push, release immediately on reverse
+        if (rewindBoundaryState == RewindBoundaryState.AT_EARLIEST) {
+            if (deltaRad <= 0f) {
+                enterRewindBoundary(RewindBoundaryState.AT_EARLIEST, deltaRad)
+                return
+            } else if (deltaRad > REWIND_DIRECTION_EPSILON) {
+                resetRewindBoundaryState(notify = true)
+                cumulativeRewindAngle = 0f
+            } else {
+                return
+            }
+        } else if (rewindBoundaryState == RewindBoundaryState.AT_LATEST) {
+            if (deltaRad >= 0f) {
+                enterRewindBoundary(RewindBoundaryState.AT_LATEST, deltaRad)
+                return
+            } else if (deltaRad < -REWIND_DIRECTION_EPSILON) {
+                resetRewindBoundaryState(notify = true)
+                cumulativeRewindAngle = 0f
+            } else {
+                return
+            }
+        }
+
+        // Fast-path boundary check against synced canUndo/canRedo state
+        if (deltaRad < -REWIND_DIRECTION_EPSILON && !canUndoHistory) {
+            enterRewindBoundary(RewindBoundaryState.AT_EARLIEST, deltaRad)
+            return
+        }
+        if (deltaRad > REWIND_DIRECTION_EPSILON && !canRedoHistory) {
+            enterRewindBoundary(RewindBoundaryState.AT_LATEST, deltaRad)
+            return
+        }
+
+        cumulativeRewindAngle += deltaRad
+        val deltaDeg = Math.toDegrees(deltaRad.toDouble()).toFloat()
+        rewindBaseDialDeg += deltaDeg
+        visualRewindDialDeg = rewindBaseDialDeg
+        onRewindAngleChanged?.invoke(visualRewindDialDeg)
+
+        while (cumulativeRewindAngle <= -REWIND_STEP_THRESHOLD_RAD) {
+            val performed = onUndoRequested?.invoke() ?: false
+            if (performed) {
+                cumulativeRewindAngle += REWIND_STEP_THRESHOLD_RAD
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                onRewindDeltaChanged?.invoke(-1)
+            } else {
+                enterRewindBoundary(RewindBoundaryState.AT_EARLIEST, cumulativeRewindAngle)
+                break
+            }
+        }
+        while (cumulativeRewindAngle >= REWIND_STEP_THRESHOLD_RAD) {
+            val performed = onRedoRequested?.invoke() ?: false
+            if (performed) {
+                cumulativeRewindAngle -= REWIND_STEP_THRESHOLD_RAD
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                onRewindDeltaChanged?.invoke(1)
+            } else {
+                enterRewindBoundary(RewindBoundaryState.AT_LATEST, cumulativeRewindAngle)
+                break
+            }
+        }
+    }
+
     private fun commitActiveStroke() {
         val finalPts = smartShapePoints ?: activePoints.toList()
         if (finalPts.isEmpty()) return
@@ -4233,6 +4525,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             onViewportTransformingChanged?.invoke(false)
         }
         notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
+        resetRewindBoundaryState(notify = true)
         isMultiTouchTransforming = false
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
@@ -4240,7 +4533,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lassoTapMaxDisplacementPx = 0f
         activeStrokeRulerEdge = null
         isRewinding = false
-        isViewportZoomPanLocked = false
+        rewindMode = REWIND_MODE_NONE
+        isPinchZoomLocked = false
         suppressRemainingPointersUntilUp = false
         isDraggingLoupe = false
         isPinchingLoupe = false
@@ -4254,8 +4548,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         gestureStartSpan = 0f
         gestureStartFocusX = 0f
         gestureStartFocusY = 0f
+        gestureStartViewScale = viewScale
+        gestureStartOffsetX = offsetX
+        gestureStartOffsetY = offsetY
         totalGestureAngle = 0f
         cumulativeRewindAngle = 0f
+        resetRewindOrbitTracking(0f, 0f)
         hasTriggeredPinchExitHaptic = false
         hasTriggeredSnapToOneHaptic = false
         pinchCanExitBelowOne = true
@@ -4599,6 +4897,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val REWIND_MAX_ENTER_SPAN_RATIO = 0.15f
         internal const val REWIND_LOCK_OUT_SPAN_RATIO = 0.18f
         internal const val REWIND_STEP_THRESHOLD_RAD = 0.34f
+        internal const val REWIND_ORBIT_ENTER_ANGLE_RAD = 0.42f
+        internal const val REWIND_ORBIT_MIN_SEGMENTS = 3
+        internal const val REWIND_ORBIT_MIN_MONOTONICITY = 0.78f
+        internal const val REWIND_ORBIT_MIN_CURVATURE_RAD_PER_PX = 0.0015f
+        internal const val REWIND_BOUNDARY_MAX_DAMPING_DEG = 14f
+        internal const val REWIND_BOUNDARY_DAMPING_RAD_SCALE = 0.85f
+        internal const val REWIND_BOUNDARY_STOP_HAPTIC = HapticFeedbackConstants.CONTEXT_CLICK
         internal const val SMART_SHAPE_HOLD_TOLERANCE_DP = 8f
         internal const val LOUPE_AUTO_FOLLOW_TRIGGER_RATIO = 0.78f
         internal const val LOUPE_STATIONARY_SLOP_PX = 1.0f
@@ -4607,6 +4912,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
         private const val LOUPE_AUTO_FOLLOW_INNER_DAMPING = 0.35f
         private const val LOUPE_AUTO_FOLLOW_TARGET_EDGE_RATIO = 0.88f
         private const val REWIND_DIRECTION_EPSILON = 0.0005f
+        private const val REWIND_MODE_NONE = 0
+        private const val REWIND_MODE_TWIST = 1
+        private const val REWIND_MODE_ORBIT = 2
+        private const val REWIND_ORBIT_UTURN_GUARD_RAD = 2.2f
+        private const val REWIND_ORBIT_MIN_SEGMENT_TURN_RAD = 0.012f
+        private const val REWIND_ORBIT_STRAIGHT_RESET_PX = 48f
+
+        internal fun computeBoundaryDampingDeg(overtravelRad: Float): Float {
+            if (overtravelRad == 0f || !overtravelRad.isFinite()) return 0f
+            val sign = if (overtravelRad > 0f) 1f else -1f
+            val magnitude = REWIND_BOUNDARY_MAX_DAMPING_DEG *
+                (1f - 1f / (1f + abs(overtravelRad) / REWIND_BOUNDARY_DAMPING_RAD_SCALE))
+            return sign * magnitude
+        }
 
         internal fun computeStrokeBoundsPaddingPx(stroke: CanvasStroke, canvasWidth: Float): Float {
             val scale = (canvasWidth / 1000f).coerceAtLeast(0.001f)

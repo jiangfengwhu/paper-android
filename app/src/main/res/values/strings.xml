@@ -24,6 +24,8 @@
     <string name="rewind_dial_title">时光倒流</string>
     <string name="rewind_dial_undo">撤回</string>
     <string name="rewind_dial_redo">重做</string>
+    <string name="rewind_dial_earliest">已到最早</string>
+    <string name="rewind_dial_latest">已到最新</string>
     <string name="setting_rewind_gesture">双指画圈时光倒流</string>
     <string name="hint_gesture_rewind">双指逆时针画圈可时光倒流撤销</string>
     <string name="hint_gesture_pinch_exit">双指捏合可退回画册视图</string>

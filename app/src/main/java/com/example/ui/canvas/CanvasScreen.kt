@@ -471,8 +471,8 @@ fun CanvasScreen(
     onBackToPages: () -> Unit,
     onFlipPage: (Int) -> Unit,
     onStrokeCompleted: (com.example.data.model.CanvasStroke) -> Unit,
-    onUndo: () -> Unit,
-    onRedo: () -> Unit,
+    onUndo: () -> Boolean,
+    onRedo: () -> Boolean,
     onClearCanvas: () -> Unit,
     onSelectTool: (com.example.data.model.BrushTool) -> Unit,
     onToggleEraserSoftness: () -> Unit,
@@ -525,6 +525,8 @@ fun CanvasScreen(
     val activePrefsRepository = preferencesRepository ?: fallbackPrefsRepository
     val gestureHintController = remember(activePrefsRepository) { ContextualGestureHintController() }
     val latestRewindGestureEnabled by rememberUpdatedState(settings.rewindGestureEnabled)
+    val latestOnUndo by rememberUpdatedState(onUndo)
+    val latestOnRedo by rememberUpdatedState(onRedo)
     val template = remember(page?.paperTemplate) {
         PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
@@ -547,6 +549,7 @@ fun CanvasScreen(
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
     var isRewindActive by remember { mutableStateOf(false) }
     var isRewindingBack by remember { mutableStateOf(true) }
+    var rewindBoundaryState by remember { mutableStateOf(RewindBoundaryState.NONE) }
 
     fun enterPhotoEditMode(targetPhotoId: String? = null) {
         if (content.photos.isEmpty()) return
@@ -618,6 +621,7 @@ fun CanvasScreen(
         rewindDialAngleDeg = 0f
         isRewindActive = false
         isRewindingBack = true
+        rewindBoundaryState = RewindBoundaryState.NONE
         exitPhotoEditMode()
         showPhotoSourceDialog = false
         editingNote = null
@@ -815,8 +819,8 @@ fun CanvasScreen(
                         gestureHintController.onStrokeCompleted(latestRewindGestureEnabled)
                         onStrokeCompleted(stroke)
                     }
-                    this.onUndoRequested = { onUndo() }
-                    this.onRedoRequested = { onRedo() }
+                    this.onUndoRequested = { latestOnUndo() }
+                    this.onRedoRequested = { latestOnRedo() }
                     this.onPinchExitRequested = {
                         markGestureHintPerformed(GestureHintType.PINCH_EXIT)
                         onBackToPages()
@@ -838,7 +842,12 @@ fun CanvasScreen(
                         if (active) {
                             isRewindingBack = rewindingBack
                             markGestureHintPerformed(GestureHintType.REWIND)
+                        } else {
+                            rewindBoundaryState = RewindBoundaryState.NONE
                         }
+                    }
+                    this.onRewindBoundaryChanged = { boundary ->
+                        rewindBoundaryState = boundary
                     }
                     this.onEyedropperColorPicked = { argb ->
                         isEyedropperActive = false
@@ -916,7 +925,9 @@ fun CanvasScreen(
                     loupeMagnification = loupeMagnification,
                     photoEditMode = isPhotoEditMode,
                     eyedropperTopSafeInsetPx = eyedropperTopSafeInsetPx,
-                    eyedropperBottomSafeInsetPx = eyedropperBottomSafeInsetPx
+                    eyedropperBottomSafeInsetPx = eyedropperBottomSafeInsetPx,
+                    canUndo = canUndo,
+                    canRedo = canRedo
                 )
             }
         )
@@ -1175,8 +1186,8 @@ fun CanvasScreen(
                 }
                 isLoupeActive = !isLoupeActive
             },
-            onUndo = onUndo,
-            onRedo = onRedo,
+            onUndo = { onUndo() },
+            onRedo = { onRedo() },
             modifier = Modifier.onGloballyPositioned { coords ->
                 val bottomPx = coords.positionInParent().y + coords.size.height
                 if (bottomPx > 0f && abs(measuredTopBarBottomPx - bottomPx) > 0.5f) {
@@ -1279,7 +1290,8 @@ fun CanvasScreen(
             PaperRewindClockDial(
                 dialAngleDeg = rewindDialAngleDeg,
                 isRewindingBack = dialRewindingBack,
-                hasStepped = toolState.rewindIndicatorDelta != 0
+                hasStepped = toolState.rewindIndicatorDelta != 0,
+                boundaryState = if (isRewindActive) rewindBoundaryState else RewindBoundaryState.NONE
             )
         }
 
@@ -2233,23 +2245,35 @@ private fun CanvasZoomResetPill(
  * and a live rotating indicator needle matching your two-finger rotation angle.
  */
 @Composable
-private fun PaperRewindClockDial(
+internal fun PaperRewindClockDial(
     dialAngleDeg: Float,
     isRewindingBack: Boolean,
-    hasStepped: Boolean
+    hasStepped: Boolean,
+    boundaryState: RewindBoundaryState = RewindBoundaryState.NONE
 ) {
+    val isAtBoundary = boundaryState != RewindBoundaryState.NONE
     val label = when {
+        boundaryState == RewindBoundaryState.AT_EARLIEST -> stringResource(R.string.rewind_dial_earliest)
+        boundaryState == RewindBoundaryState.AT_LATEST -> stringResource(R.string.rewind_dial_latest)
         !hasStepped -> stringResource(R.string.rewind_dial_title)
         isRewindingBack -> stringResource(R.string.rewind_dial_undo)
         else -> stringResource(R.string.rewind_dial_redo)
     }
+    val dialBgColor = if (isAtBoundary) Color(0xE8F3EFE8) else Color(0xE8F8F6F1)
+    val dialBorderColor = if (isAtBoundary) TerracottaPrimary.copy(alpha = 0.42f) else Color(0xFFDAD6CC)
+    val handColor = if (isAtBoundary) TerracottaPrimary.copy(alpha = 0.58f) else TerracottaPrimary
+    val outerRingColor = if (isAtBoundary) TerracottaPrimary.copy(alpha = 0.30f) else InkCharcoal.copy(alpha = 0.14f)
+    val tickQuarterAlpha = if (isAtBoundary) 0.38f else 0.55f
+    val tickMinorAlpha = if (isAtBoundary) 0.18f else 0.25f
+    val labelColor = if (isAtBoundary) TerracottaPrimary.copy(alpha = 0.88f) else InkCharcoal.copy(alpha = 0.72f)
+
     Box(
         modifier = Modifier
             .size(124.dp)
             .shadow(14.dp, CircleShape, ambientColor = Color(0x33000000))
             .clip(CircleShape)
-            .background(Color(0xE8F8F6F1))
-            .border(1.dp, Color(0xFFDAD6CC), CircleShape)
+            .background(dialBgColor)
+            .border(if (isAtBoundary) 1.5.dp else 1.dp, dialBorderColor, CircleShape)
             .testTag("paper_rewind_clock_dial"),
         contentAlignment = Alignment.Center
     ) {
@@ -2257,12 +2281,12 @@ private fun PaperRewindClockDial(
             val r = size.minDimension * 0.5f
             val center = Offset(size.width * 0.5f, size.height * 0.5f)
 
-            // Outer fine ring
+            // Outer fine ring (softly accented when resting against history boundary stop)
             drawCircle(
-                color = InkCharcoal.copy(alpha = 0.14f),
+                color = outerRingColor,
                 radius = r - 4f,
                 center = center,
-                style = Stroke(width = 1.5f)
+                style = Stroke(width = if (isAtBoundary) 2.2f else 1.5f)
             )
 
             // 24 radial vintage clock ticks
@@ -2272,7 +2296,7 @@ private fun PaperRewindClockDial(
                 val inner = r - if (isQuarter) 16f else 10f
                 val outer = r - 5f
                 drawLine(
-                    color = InkCharcoal.copy(alpha = if (isQuarter) 0.55f else 0.25f),
+                    color = InkCharcoal.copy(alpha = if (isQuarter) tickQuarterAlpha else tickMinorAlpha),
                     start = Offset(center.x + (cos(a) * inner).toFloat(), center.y + (sin(a) * inner).toFloat()),
                     end = Offset(center.x + (cos(a) * outer).toFloat(), center.y + (sin(a) * outer).toFloat()),
                     strokeWidth = if (isQuarter) 2.2f else 1.2f,
@@ -2280,25 +2304,30 @@ private fun PaperRewindClockDial(
                 )
             }
 
-            // Live rotating Rewind clock hand
+            // Live rotating Rewind clock hand (reflects elastic damping offset at boundary)
             val rad = Math.toRadians((dialAngleDeg - 90f).toDouble())
+            val handEnd = Offset(
+                center.x + (cos(rad) * (r - 18f)).toFloat(),
+                center.y + (sin(rad) * (r - 18f)).toFloat()
+            )
             drawLine(
-                color = TerracottaPrimary,
+                color = handColor,
                 start = center,
-                end = Offset(
-                    center.x + (cos(rad) * (r - 18f)).toFloat(),
-                    center.y + (sin(rad) * (r - 18f)).toFloat()
-                ),
+                end = handEnd,
                 strokeWidth = 3.2f,
                 cap = StrokeCap.Round
             )
-            drawCircle(TerracottaPrimary, radius = 4.5f, center = center)
+            if (isAtBoundary) {
+                // Tactile mechanical stop cap at the needle tip
+                drawCircle(handColor.copy(alpha = 0.35f), radius = 5.5f, center = handEnd)
+            }
+            drawCircle(handColor, radius = 4.5f, center = center)
         }
 
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = InkCharcoal.copy(alpha = 0.72f),
+            color = labelColor,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 22.dp)

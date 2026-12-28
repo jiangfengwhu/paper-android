@@ -717,8 +717,8 @@ class LassoVisibleClipAndTapStampTest {
         var redoCount = 0
         var lastSelection: Set<String>? = null
         view.onLassoTapStampRequested = { _, _ -> tapStampCount++ }
-        view.onUndoRequested = { undoCount++ }
-        view.onRedoRequested = { redoCount++ }
+        view.onUndoRequested = { undoCount++; true }
+        view.onRedoRequested = { redoCount++; true }
         view.onLassoSelectionChanged = { lastSelection = it }
 
         // 1. Two-finger quick tap -> Undo, NOT tap-stamp

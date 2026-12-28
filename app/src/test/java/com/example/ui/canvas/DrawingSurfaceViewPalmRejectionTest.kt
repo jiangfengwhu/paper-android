@@ -41,7 +41,7 @@ class DrawingSurfaceViewPalmRejectionTest {
             surface.onStrokeCompleted = { committed.add(it) }
             surface.onViewportTransformingChanged = { if (it) viewportTransforming = true }
             surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
-            surface.onUndoRequested = { undoCount++ }
+            surface.onUndoRequested = { undoCount++; true }
 
             val t0 = SystemClock.uptimeMillis()
 
@@ -132,8 +132,8 @@ class DrawingSurfaceViewPalmRejectionTest {
         var redoCount = 0
         surface.onStrokeCompleted = { committed.add(it) }
         surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
-        surface.onUndoRequested = { undoCount++ }
-        surface.onRedoRequested = { redoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
 
         val t0 = SystemClock.uptimeMillis()
 
@@ -286,8 +286,8 @@ class DrawingSurfaceViewPalmRejectionTest {
             var undoCount = 0
             var redoCount = 0
             var rewindActivated = false
-            surface.onUndoRequested = { undoCount++ }
-            surface.onRedoRequested = { redoCount++ }
+            surface.onUndoRequested = { undoCount++; true }
+            surface.onRedoRequested = { redoCount++; true }
             surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
 
             val t0 = SystemClock.uptimeMillis()
@@ -376,7 +376,7 @@ class DrawingSurfaceViewPalmRejectionTest {
         var undoCount = 0
         var rewindActivated = false
         val committed = mutableListOf<CanvasStroke>()
-        surface.onUndoRequested = { undoCount++ }
+        surface.onUndoRequested = { undoCount++; true }
         surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
         surface.onStrokeCompleted = { committed.add(it) }
 
