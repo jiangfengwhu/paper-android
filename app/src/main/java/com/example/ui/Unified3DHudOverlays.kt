@@ -154,6 +154,7 @@ import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.engine.PaperRenderer
+import com.example.engine3d.CrossJournalDropRequest
 import com.example.engine3d.FanBoundaryAction
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
@@ -173,6 +174,71 @@ import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 
 internal val LocalHudRecompositionTracker = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+/**
+ * Lightweight in-process bridge connecting [PagesHudOverlay]'s existing cross-journal move callbacks
+ * with [SpaceHudOverlay] when a 3D page/stack drag transitions across the top hotzone onto the Shelf.
+ */
+internal object CrossJournalDragDropBridge {
+    private val lock = Any()
+    private var registeredPages: List<PageEntity> = emptyList()
+    private var registeredJournals: List<JournalEntity> = emptyList()
+    private var registeredOnMoveSingle: ((PageEntity, JournalEntity) -> Unit)? = null
+    private var registeredOnMoveBatch: ((List<PageEntity>, JournalEntity) -> Unit)? = null
+    private var lastHandledToken: Long = 0L
+
+    fun register(
+        pages: List<PageEntity>,
+        journals: List<JournalEntity>,
+        onMovePageToJournal: (PageEntity, JournalEntity) -> Unit,
+        onMovePagesToJournal: (List<PageEntity>, JournalEntity) -> Unit
+    ) {
+        synchronized(lock) {
+            registeredPages = pages
+            registeredJournals = journals
+            registeredOnMoveSingle = onMovePageToJournal
+            registeredOnMoveBatch = onMovePagesToJournal
+        }
+    }
+
+    fun dispatchIfNew(
+        request: CrossJournalDropRequest,
+        journalsFallback: List<JournalEntity> = emptyList()
+    ): Boolean {
+        val singleCb: ((PageEntity, JournalEntity) -> Unit)?
+        val batchCb: ((List<PageEntity>, JournalEntity) -> Unit)?
+        val matchedPages: List<PageEntity>
+        val dest: JournalEntity
+        synchronized(lock) {
+            if (request.token <= lastHandledToken) return false
+            val candidateJournals = journalsFallback.ifEmpty { registeredJournals }
+            dest = candidateJournals.firstOrNull { it.id == request.targetJournalId } ?: return false
+            matchedPages = request.pageIds.mapNotNull { id ->
+                registeredPages.firstOrNull { it.id == id }
+            }
+            if (matchedPages.isEmpty()) return false
+            lastHandledToken = request.token
+            singleCb = registeredOnMoveSingle
+            batchCb = registeredOnMoveBatch
+        }
+        if (matchedPages.size == 1) {
+            singleCb?.invoke(matchedPages.first(), dest)
+        } else {
+            batchCb?.invoke(matchedPages, dest)
+        }
+        return true
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            registeredPages = emptyList()
+            registeredJournals = emptyList()
+            registeredOnMoveSingle = null
+            registeredOnMoveBatch = null
+            lastHandledToken = 0L
+        }
+    }
+}
 
 private fun computeSpaceChromeAlpha(hud: SceneHudSnapshot): Float =
     (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
@@ -349,6 +415,17 @@ fun SpaceHudOverlay(
             }
             latestOnCoverMenuRequestConsumed(coverMenuRequestToken)
         }
+    }
+
+    val latestJournalsForBridge by rememberUpdatedState(journals)
+    LaunchedEffect(hudProvider) {
+        snapshotFlow { hudProvider().crossJournalDropRequest }
+            .distinctUntilChanged()
+            .collect { req ->
+                if (req != null) {
+                    CrossJournalDragDropBridge.dispatchIfNew(req, latestJournalsForBridge)
+                }
+            }
     }
 
     LaunchedEffect(hudProvider) {
@@ -597,6 +674,16 @@ fun SpaceHudOverlay(
                 onTrash = { confirmingTrashJournal = focusedJournal }
             )
         }
+
+        // CROSS-JOURNAL DRAG-AND-DROP TARGET FEEDBACK & STACK COUNT BADGE OVER SHELF
+        SpaceCrossJournalDropOverlay(
+            hudProvider = hudProvider,
+            journals = journals,
+            isCompactLandscape = isCompactLandscape,
+            maxWidthPx = with(density) { maxWidth.toPx() },
+            maxHeightPx = with(density) { maxHeight.toPx() },
+            modifier = Modifier.fillMaxSize()
+        )
 
         // EMPTY SHELF GUIDANCE PILL
         if (focusedJournal == null) {
@@ -1341,8 +1428,33 @@ fun PagesHudOverlay(
         }
     }
 
+    val latestOnMoveSingle by rememberUpdatedState(onMovePageToJournal)
+    val latestOnMoveBatch by rememberUpdatedState(onMovePagesToJournal)
+    val latestPagesForBridge by rememberUpdatedState(pages)
+    val latestAllJournalsForBridge by rememberUpdatedState(allJournals)
+
+    LaunchedEffect(pages, allJournals) {
+        CrossJournalDragDropBridge.register(
+            pages = latestPagesForBridge,
+            journals = latestAllJournalsForBridge,
+            onMovePageToJournal = { pg, dest -> latestOnMoveSingle(pg, dest) },
+            onMovePagesToJournal = { list, dest -> latestOnMoveBatch(list, dest) }
+        )
+    }
+
+    LaunchedEffect(hudProvider) {
+        snapshotFlow { hudProvider().crossJournalDropRequest }
+            .distinctUntilChanged()
+            .collect { req ->
+                if (req != null) {
+                    CrossJournalDragDropBridge.dispatchIfNew(req, latestAllJournalsForBridge)
+                }
+            }
+    }
+
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val density = LocalDensity.current
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         // Collapse top title & page count into ONE single inline bar in Landscape OR Accordion mode!
@@ -1597,6 +1709,15 @@ fun PagesHudOverlay(
             isCompactHeader = isCompactHeader,
             hudProvider = hudProvider,
             modifier = Modifier.align(Alignment.TopCenter)
+        )
+
+        // DRAG STACK COUNT BADGE & TOP CROSS-JOURNAL HOTZONE FEEDBACK
+        PagesDragStackFeedbackOverlay(
+            isCompactHeader = isCompactHeader,
+            hudProvider = hudProvider,
+            maxWidthPx = with(density) { maxWidth.toPx() },
+            maxHeightPx = with(density) { maxHeight.toPx() },
+            modifier = Modifier.fillMaxSize()
         )
 
         // EMPTY JOURNAL GUIDANCE CARD (Centered in viewport when pages.isEmpty() in FAN_SPREAD or GRID)
@@ -2344,6 +2465,235 @@ fun PagesHudOverlay(
                 ) { Text("双页装订 PDF") }
             }
         }
+    }
+}
+
+@Composable
+private fun PagesDragStackFeedbackOverlay(
+    isCompactHeader: Boolean,
+    hudProvider: () -> SceneHudSnapshot,
+    maxWidthPx: Float,
+    maxHeightPx: Float,
+    modifier: Modifier = Modifier
+) {
+    val showHotzonePill by remember(hudProvider) {
+        derivedStateOf {
+            val hud = hudProvider()
+            hud.draggingPageCount > 0 &&
+                hud.topCrossJournalHotzoneEligible &&
+                !hud.isCrossJournalShelfDrag &&
+                computePagesChromeAlpha(hud) > 0.1f
+        }
+    }
+    val showStackBadge by remember(hudProvider) {
+        derivedStateOf {
+            val hud = hudProvider()
+            hud.draggingPageCount >= 2 && !hud.isCrossJournalShelfDrag
+        }
+    }
+
+    Box(modifier = modifier) {
+        AnimatedVisibility(
+            visible = showHotzonePill,
+            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
+            exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = if (isCompactHeader) 58.dp else 104.dp)
+                .testTag("pages_cross_journal_hotzone_pill")
+        ) {
+            val isHover by remember(hudProvider) {
+                derivedStateOf { hudProvider().topCrossJournalHotzoneHover }
+            }
+            val progress by remember(hudProvider) {
+                derivedStateOf { hudProvider().topCrossJournalHotzoneProgress }
+            }
+            val dragCount by remember(hudProvider) {
+                derivedStateOf { hudProvider().draggingPageCount.coerceAtLeast(1) }
+            }
+            val label = when {
+                isHover && progress >= 0.7f -> "即将返回书架移入其他画册…"
+                isHover -> "继续停留返回书架（${dragCount} 页）"
+                else -> "拖至顶部热区可跨本移至其他画册"
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (isHover) Color(0xF2252C40) else Color(0xD81D2335),
+                border = BorderStroke(
+                    width = if (isHover) 1.5.dp else 1.dp,
+                    color = if (isHover) TerracottaPrimary.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.22f)
+                ),
+                shadowElevation = 8.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.DriveFileMove,
+                        contentDescription = null,
+                        tint = if (isHover) TerracottaPrimary else Color.White.copy(alpha = 0.86f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = label,
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = if (isHover) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = if (isHover) 0.98f else 0.88f)
+                    )
+                }
+            }
+        }
+
+        if (showStackBadge) {
+            val count by remember(hudProvider) {
+                derivedStateOf { hudProvider().draggingPageCount }
+            }
+            DragStackCountPill(
+                count = count,
+                hudProvider = hudProvider,
+                maxWidthPx = maxWidthPx,
+                maxHeightPx = maxHeightPx,
+                testTag = "drag_stack_count_badge"
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpaceCrossJournalDropOverlay(
+    hudProvider: () -> SceneHudSnapshot,
+    journals: List<JournalEntity>,
+    isCompactLandscape: Boolean,
+    maxWidthPx: Float,
+    maxHeightPx: Float,
+    modifier: Modifier = Modifier
+) {
+    val isCrossJournalDrag by remember(hudProvider) {
+        derivedStateOf {
+            val hud = hudProvider()
+            hud.isCrossJournalShelfDrag && hud.draggingPageCount > 0
+        }
+    }
+    val showStackBadge by remember(hudProvider) {
+        derivedStateOf {
+            val hud = hudProvider()
+            hud.isCrossJournalShelfDrag && hud.draggingPageCount >= 2
+        }
+    }
+
+    Box(modifier = modifier) {
+        AnimatedVisibility(
+            visible = isCrossJournalDrag,
+            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.94f, animationSpec = tween(140)),
+            exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = if (isCompactLandscape) 56.dp else 108.dp)
+                .testTag("space_cross_journal_drop_banner")
+        ) {
+            val dragCount by remember(hudProvider) {
+                derivedStateOf { hudProvider().draggingPageCount.coerceAtLeast(1) }
+            }
+            val hoveredId by remember(hudProvider) {
+                derivedStateOf { hudProvider().crossJournalHoveredJournalId }
+            }
+            val sourceId by remember(hudProvider) {
+                derivedStateOf { hudProvider().crossJournalSourceJournalId }
+            }
+            val hoveredJournal = journals.firstOrNull { it.id == hoveredId }
+            val isValidDestination = hoveredJournal != null && hoveredJournal.id != sourceId
+            val isReturningToSource = hoveredJournal != null && hoveredJournal.id == sourceId
+            val label = when {
+                isValidDestination -> "松手将 ${dragCount} 页移入《${hoveredJournal.title}》"
+                isReturningToSource -> "松手返回原画册《${hoveredJournal.title}》（不修改）"
+                else -> "拖至目标画册封面松手移入（共 ${dragCount} 页）"
+            }
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = if (isValidDestination) Color(0xF5252C40) else Color(0xDC1D2335),
+                border = BorderStroke(
+                    width = if (isValidDestination) 1.6.dp else 1.dp,
+                    color = if (isValidDestination) TerracottaPrimary else Color.White.copy(alpha = 0.24f)
+                ),
+                shadowElevation = 10.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.DriveFileMove,
+                        contentDescription = null,
+                        tint = if (isValidDestination) TerracottaPrimary else Color.White.copy(alpha = 0.86f),
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = label,
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = if (isValidDestination) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 13.5.sp,
+                        color = Color.White.copy(alpha = if (isValidDestination) 0.98f else 0.88f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        if (showStackBadge) {
+            val count by remember(hudProvider) {
+                derivedStateOf { hudProvider().draggingPageCount }
+            }
+            DragStackCountPill(
+                count = count,
+                hudProvider = hudProvider,
+                maxWidthPx = maxWidthPx,
+                maxHeightPx = maxHeightPx,
+                testTag = "space_drag_stack_count_badge"
+            )
+        }
+    }
+}
+
+@Composable
+private fun DragStackCountPill(
+    count: Int,
+    hudProvider: () -> SceneHudSnapshot,
+    maxWidthPx: Float,
+    maxHeightPx: Float,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = TerracottaPrimary,
+        border = BorderStroke(1.2.dp, Color.White.copy(alpha = 0.88f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .offset {
+                val hud = hudProvider()
+                val xPx = (hud.dragCardNormX * maxWidthPx + 22f).roundToInt()
+                    .coerceIn(12, (maxWidthPx - 92f).roundToInt().coerceAtLeast(12))
+                val yPx = (hud.dragCardNormY * maxHeightPx - 58f).roundToInt()
+                    .coerceIn(12, (maxHeightPx - 48f).roundToInt().coerceAtLeast(12))
+                IntOffset(xPx, yPx)
+            }
+            .testTag(testTag)
+    ) {
+        Text(
+            text = "$count 页",
+            fontFamily = PlusJakartaSansFont,
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp,
+            color = Color.White,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
     }
 }
 
