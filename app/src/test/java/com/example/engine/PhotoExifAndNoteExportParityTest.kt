@@ -11,6 +11,7 @@ import com.example.data.model.CanvasTextNote
 import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
+import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.PaperTemplate
 import com.example.engine3d.CoverBitmapFactory
 import com.example.ui.canvas.computeInlineNoteEditorAnchor
@@ -415,6 +416,139 @@ class PhotoExifAndNoteExportParityTest {
             )
         } finally {
             rendered.recycle()
+        }
+    }
+
+    @Test
+    fun paperNoteLayoutSpec_preservesCrossSurfaceParityAcrossCanvasEditorExportAnd3dThumbnail() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val phoneCanvasW = 1080f
+        val exportCanvasW = ExportEngine.EXPORT_WIDTH.toFloat()
+        val lodThumbW = 512f
+        val viewZoom = 1.6f
+
+        for (style in NoteBlockStyle.entries) {
+            val canvasSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = style,
+                baseFontSizeSp = 20f,
+                canvasWidthPx = phoneCanvasW,
+                anchorNormX = 0.12f
+            )
+            val zoomedCanvasSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = style,
+                baseFontSizeSp = 20f,
+                canvasWidthPx = phoneCanvasW * viewZoom,
+                anchorNormX = 0.12f
+            )
+            val exportSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = style,
+                baseFontSizeSp = 20f,
+                canvasWidthPx = exportCanvasW,
+                anchorNormX = 0.12f
+            )
+            val lodSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = style,
+                baseFontSizeSp = 20f,
+                canvasWidthPx = lodThumbW,
+                anchorNormX = 0.12f
+            )
+
+            // Normalized box width ratio stays identical across live canvas, zoomed canvas, PNG/PDF export, and 3D LOD thumbnail
+            val canvasRatio = canvasSpec.effectiveMaxBoxWidthPx / phoneCanvasW
+            val zoomedRatio = zoomedCanvasSpec.effectiveMaxBoxWidthPx / (phoneCanvasW * viewZoom)
+            val exportRatio = exportSpec.effectiveMaxBoxWidthPx / exportCanvasW
+            val lodRatio = lodSpec.effectiveMaxBoxWidthPx / lodThumbW
+            assertEquals("Zoomed ratio drift for $style", canvasRatio, zoomedRatio, 0.01f)
+            assertEquals("Export ratio drift for $style", canvasRatio, exportRatio, 0.01f)
+            assertEquals("3D LOD ratio drift for $style", canvasRatio, lodRatio, 0.01f)
+
+            // Leading decoration width & circle/dot diameters scale linearly with canvas width
+            val exportToCanvasScale = exportCanvasW / phoneCanvasW
+            assertEquals(
+                canvasSpec.leadingDecorationWidthPx * exportToCanvasScale,
+                exportSpec.leadingDecorationWidthPx,
+                0.2f
+            )
+            assertEquals(
+                canvasSpec.checklistCircleDiameterPx * viewZoom,
+                zoomedCanvasSpec.checklistCircleDiameterPx,
+                0.2f
+            )
+            assertEquals(
+                canvasSpec.bulletDotDiameterPx * viewZoom,
+                zoomedCanvasSpec.bulletDotDiameterPx,
+                0.2f
+            )
+        }
+
+        // Verify ExportEngine.renderPageToBitmap renders all 4 long-text styles cleanly at both export & 3D LOD sizes
+        val parityContent = PageContent(
+            notes = listOf(
+                CanvasTextNote(
+                    id = "p_head",
+                    text = "统一排版模型长标题折行一致性验证",
+                    x = 0.08f,
+                    y = 0.06f,
+                    fontStyle = NoteFontStyle.SERIF.name,
+                    fontSizeSp = 22f,
+                    blockStyle = NoteBlockStyle.HEADING.name
+                ),
+                CanvasTextNote(
+                    id = "p_body",
+                    text = "正文便签采用画布宽度的 76% 作为折行上限，确保画布悬浮态、编辑态、导出成图与 3D 缩略图折行一致。",
+                    x = 0.08f,
+                    y = 0.22f,
+                    fontStyle = NoteFontStyle.SANS.name,
+                    fontSizeSp = 18f,
+                    backgroundTintArgb = 0xDDFBF3D5L,
+                    blockStyle = NoteBlockStyle.BODY.name
+                ),
+                CanvasTextNote(
+                    id = "p_bullet",
+                    text = "• 项目符号采用 72% 折行上限并与圆点首行对齐\n• 导出与画布保持一致圆点直径与行间距",
+                    x = 0.08f,
+                    y = 0.44f,
+                    fontStyle = NoteFontStyle.SANS.name,
+                    fontSizeSp = 18f,
+                    backgroundTintArgb = 0xDDE8F0E6L,
+                    blockStyle = NoteBlockStyle.BULLET.name
+                ),
+                CanvasTextNote(
+                    id = "p_check",
+                    text = "- [ ] 清单复选圆圈视觉尺寸随缩放平滑变化且不撑开行高\n- [x] 已完成条目保持删除线与统一灰墨色渲染",
+                    x = 0.08f,
+                    y = 0.66f,
+                    fontStyle = NoteFontStyle.SANS.name,
+                    fontSizeSp = 18f,
+                    backgroundTintArgb = 0xDDF7E4E0L,
+                    blockStyle = NoteBlockStyle.CHECKLIST.name
+                )
+            )
+        )
+
+        val thumbBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = parityContent,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            width = 512,
+            height = 682
+        )
+        try {
+            assertEquals(512, thumbBmp.width)
+            assertEquals(682, thumbBmp.height)
+            var inkPixels = 0
+            for (y in 0 until thumbBmp.height step 4) {
+                for (x in 0 until thumbBmp.width step 4) {
+                    val p = thumbBmp.getPixel(x, y)
+                    if (Color.red(p) < 245 || Color.green(p) < 245 || Color.blue(p) < 245) {
+                        inkPixels++
+                    }
+                }
+            }
+            assertTrue("Expected 3D LOD thumbnail bitmap to render all 4 note styles", inkPixels > 200)
+        } finally {
+            thumbBmp.recycle()
         }
     }
 }

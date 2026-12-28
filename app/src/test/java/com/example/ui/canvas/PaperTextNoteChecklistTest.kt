@@ -5,16 +5,28 @@ import android.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
@@ -648,5 +660,259 @@ class PaperTextNoteChecklistTest {
         }
         assertTrue("Expected exported bitmap to contain rendered bullet note pixels", nonPaperPixels > 40)
         bmp.recycle()
+    }
+
+    @Test
+    fun floatingChecklistNote_decouplesVisualCircleSizeFrom48dpTouchTargetAndPreservesSemantics() {
+        var toggledLine: Int? = null
+        var content by mutableStateOf(
+            PageContent(
+                notes = listOf(
+                    CanvasTextNote(
+                        id = "todo_compact",
+                        text = "- [ ] 第一条紧凑待办\n- [x] 第二条紧凑待办",
+                        x = 0.10f,
+                        y = 0.20f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        fontSizeSp = 18f,
+                        blockStyle = NoteBlockStyle.CHECKLIST.name
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1 / 1",
+                    content = content,
+                    toolState = CanvasToolState(),
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = {},
+                    onRedo = {},
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> },
+                    onToggleChecklistItem = { noteId, lineIndex ->
+                        toggledLine = lineIndex
+                        content = content.copy(
+                            notes = content.notes.map { n ->
+                                if (n.id == noteId) {
+                                    n.copy(text = PaperNoteFormatter.toggleChecklistItem(n.text, lineIndex))
+                                } else n
+                            }
+                        )
+                    }
+                )
+            }
+        }
+
+        val toggle0 = composeRule.onNodeWithTag("checklist_toggle_todo_compact_0", useUnmergedTree = true)
+        val visual0 = composeRule.onNodeWithTag("checklist_visual_circle_todo_compact_0", useUnmergedTree = true)
+        val text0 = composeRule.onNodeWithTag("checklist_item_text_todo_compact_0", useUnmergedTree = true)
+        val text1 = composeRule.onNodeWithTag("checklist_item_text_todo_compact_1", useUnmergedTree = true)
+
+        // Expanded touch target stays >= 48dp for accessibility
+        val hitBounds = toggle0.getUnclippedBoundsInRoot()
+        assertTrue("Expected touch target >= 48dp, got ${hitBounds.right - hitBounds.left}", (hitBounds.right - hitBounds.left) >= 47.5.dp)
+        assertTrue("Expected touch target >= 48dp, got ${hitBounds.bottom - hitBounds.top}", (hitBounds.bottom - hitBounds.top) >= 47.5.dp)
+
+        // Visual circle stays compact (< 26dp at 18sp) and does NOT inflate row pitch to 48dp
+        val visualBounds = visual0.getUnclippedBoundsInRoot()
+        assertTrue("Expected compact visual circle < 26dp, got ${visualBounds.right - visualBounds.left}", (visualBounds.right - visualBounds.left) < 26.dp)
+        val row0Bounds = text0.getUnclippedBoundsInRoot()
+        val row1Bounds = text1.getUnclippedBoundsInRoot()
+        val rowPitch = row1Bounds.top - row0Bounds.top
+        assertTrue("Expected compact row pitch < 44dp (not inflated by 48dp), got $rowPitch", rowPitch < 44.dp)
+
+        // Semantics and click toggle remain intact
+        toggle0.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
+        toggle0.assert(SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.Off))
+        toggle0.performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, toggledLine)
+        toggle0.assert(SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.On))
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun inlineCanvasTextNoteEditor_editsChecklistLineByLineWithoutRawSyntaxAndSupportsEnterToggleAndBackspace() {
+        var savedText: String? = null
+        var savedStyle: NoteBlockStyle? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = CanvasTextNote(
+                        id = "wysiwyg_check",
+                        text = "- [ ] 准备画纸\n- [x] 调试水彩",
+                        x = 0.12f,
+                        y = 0.18f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.CHECKLIST.name
+                    ),
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = 1080f,
+                    containerHeightPx = 1920f,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, blockStyle ->
+                        savedText = text
+                        savedStyle = blockStyle
+                    },
+                    onDelete = null
+                )
+            }
+        }
+
+        // Row inputs must show pure text without exposing `- [ ] ` or `- [x] `
+        val row0 = composeRule.onNodeWithTag("inline_note_row_input_0")
+        val row1 = composeRule.onNodeWithTag("inline_note_row_input_1")
+        row0.assertIsDisplayed().assertTextContains("准备画纸")
+        row1.assertIsDisplayed().assertTextContains("调试水彩")
+        assertFalse(
+            "Checklist row 0 should not expose raw markdown prefix",
+            row0.fetchSemanticsNode().config.getOrElse(SemanticsProperties.EditableText) {
+                androidx.compose.ui.text.AnnotatedString("")
+            }.text.contains("- [")
+        )
+
+        // Toggle row 0 checkbox directly in edit mode
+        composeRule.onNodeWithTag("inline_editor_checklist_toggle_0", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+
+        // Press Enter on row 1 to auto-continue next checklist item
+        row1.performTextReplacement("调试水彩\n导出高清图")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_2").assertIsDisplayed().assertTextContains("导出高清图")
+
+        // Save serializes back into backward-compatible `- [x] ` / `- [ ] ` format
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(NoteBlockStyle.CHECKLIST, savedStyle)
+        assertEquals("- [x] 准备画纸\n- [x] 调试水彩\n- [ ] 导出高清图", savedText)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun inlineCanvasTextNoteEditor_backspaceOnSoleBlankChecklistRowExitsToBody() {
+        var savedStyle: NoteBlockStyle? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = CanvasTextNote(
+                        id = "blank_check_exit",
+                        text = "",
+                        x = 0.12f,
+                        y = 0.18f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.CHECKLIST.name
+                    ),
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = 1080f,
+                    containerHeightPx = 1920f,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { _, _, _, _, _, blockStyle ->
+                        savedStyle = blockStyle
+                    },
+                    onDelete = null
+                )
+            }
+        }
+
+        val row0 = composeRule.onNodeWithTag("inline_note_row_input_0")
+        row0.assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        row0.performKeyInput { pressKey(Key.Backspace) }
+        composeRule.waitForIdle()
+
+        // Exited checklist mode back to plain BODY input
+        composeRule.onNodeWithTag("inline_note_text_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_note_text_input").performTextInput("普通正文")
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(NoteBlockStyle.BODY, savedStyle)
+    }
+
+    @Test
+    fun inlineCanvasTextNoteEditor_horizontalDragInTextDoesNotSwitchStyle_topHandleSwitchesStyle() {
+        var savedStyle: NoteBlockStyle? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = CanvasTextNote(
+                        id = "gesture_isolation",
+                        text = "在这里横向拖动光标不应触发样式切换",
+                        x = 0.12f,
+                        y = 0.18f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.BODY.name
+                    ),
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = 1080f,
+                    containerHeightPx = 1920f,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { _, _, _, _, _, blockStyle ->
+                        savedStyle = blockStyle
+                    },
+                    onDelete = null
+                )
+            }
+        }
+
+        // Swiping horizontally inside the text editor block must NOT switch blockStyle
+        composeRule.onNodeWithTag("inline_note_text_input").performTouchInput {
+            swipeRight(startX = left + 10f, endX = right - 10f)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals("Horizontal drag inside text field must not switch block style", NoteBlockStyle.BODY, savedStyle)
+
+        // Swiping horizontally on the dedicated top style handle DOES cycle blockStyle (BODY -> HEADING)
+        composeRule.onNodeWithTag("inline_note_style_swipe_handle").performTouchInput {
+            swipeRight(startX = centerX, endX = centerX + 200f)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals("Horizontal swipe on dedicated top handle should cycle style to HEADING", NoteBlockStyle.HEADING, savedStyle)
     }
 }

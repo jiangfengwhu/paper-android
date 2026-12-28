@@ -104,7 +104,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -131,8 +133,14 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -144,9 +152,12 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -160,10 +171,13 @@ import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NoteBlockStyle
+import com.example.data.model.NoteEditableListRow
 import com.example.data.model.NoteFontStyle
 import com.example.data.model.PageContent
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperNoteFormatter
+import com.example.data.model.PaperNoteLayoutSpec
+import com.example.data.model.PaperNoteListEditorModel
 import com.example.data.model.PaperTemplate
 import com.example.engine.CollagePhotoRenderer
 import com.example.engine.ExportEngine
@@ -2718,23 +2732,32 @@ private fun FloatingTextNoteItem(
     val referenceWidthPx = if (containerWidthPx > 0f) {
         containerWidthPx
     } else {
-        ExportEngine.NOTE_REFERENCE_CANVAS_WIDTH * density.density
+        PaperNoteLayoutSpec.REFERENCE_CANVAS_WIDTH * density.density
     }
-    val noteScalePx = ExportEngine.computeNoteCanvasScale(referenceWidthPx) * clampedScale
-    val effectiveSizePx = PaperNoteFormatter.effectiveFontSizeSp(note.fontSizeSp, blockStyle) * noteScalePx
+    val scaledCanvasWidthPx = referenceWidthPx * clampedScale
+    val layoutSpec = PaperNoteLayoutSpec.compute(
+        blockStyle = blockStyle,
+        baseFontSizeSp = note.fontSizeSp,
+        canvasWidthPx = scaledCanvasWidthPx,
+        anchorNormX = nx
+    )
+    val effectiveSizePx = layoutSpec.effectiveFontSizePx
     val effectiveFontSize = with(density) { effectiveSizePx.toSp() }
-    val boxCornerRadius = with(density) { (ExportEngine.NOTE_BOX_CORNER_RADIUS_UNITS * noteScalePx).toDp() }
-    val boxPadX = with(density) { (ExportEngine.NOTE_BOX_PAD_X_UNITS * noteScalePx).toDp() }
-    val boxPadY = with(density) { (ExportEngine.NOTE_BOX_PAD_Y_UNITS * noteScalePx).toDp() }
+    val boxCornerRadius = with(density) { layoutSpec.cornerRadiusPx.toDp() }
+    val boxPadX = with(density) { layoutSpec.padXPx.toDp() }
+    val boxPadY = with(density) { layoutSpec.padYPx.toDp() }
+    val maxBoxWidthDp = with(density) { layoutSpec.effectiveMaxBoxWidthPx.toDp() }
+    val maxTextWidthDp = with(density) { layoutSpec.maxTextWidthPx.toDp() }
     val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
     val yPx = (ny * containerHeightPx * viewScale + viewOffsetY).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
     val inkColor = Color(note.colorArgb)
-    val checkedInkColor = Color(ExportEngine.CHECKED_TEXT_COLOR_ARGB)
+    val checkedInkColor = Color(PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB)
 
     Box(
         modifier = Modifier
             .offset { IntOffset(xPx, yPx) }
+            .widthIn(max = maxBoxWidthDp)
             .pointerInput(note.id) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -2810,22 +2833,24 @@ private fun FloatingTextNoteItem(
                 translationX = dragPreviewDx
                 translationY = dragPreviewDy
             }
-            .clip(RoundedCornerShape(boxCornerRadius))
-            .background(bgTint)
+            .background(bgTint, RoundedCornerShape(boxCornerRadius))
             .padding(horizontal = boxPadX, vertical = boxPadY)
             .testTag("floating_text_note_${note.id}")
     ) {
         if (blockStyle == NoteBlockStyle.CHECKLIST) {
             val checklistItems = remember(note.text) { PaperNoteFormatter.parseChecklistItems(note.text) }
-            Column(verticalArrangement = Arrangement.spacedBy(with(density) { (6f * noteScalePx).toDp() })) {
+            val circleDiameterPx = layoutSpec.checklistCircleDiameterPx
+            val circleSize = with(density) { circleDiameterPx.toDp() }
+            val circleStrokeWidth = with(density) { layoutSpec.checklistCircleStrokeWidthPx.toDp() }
+            val circleTopOffset = with(density) { layoutSpec.indicatorTopOffsetPx.toDp() }
+            val prefixGapDp = with(density) { layoutSpec.checklistPrefixGapPx.toDp() }
+            val rowSpacingDp = with(density) { layoutSpec.checklistRowSpacingPx.toDp() }
+            Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
                 checklistItems.forEach { item ->
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(with(density) { (8f * noteScalePx).toDp() })
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
                     ) {
-                        val circleSize = with(density) {
-                            (effectiveSizePx * 0.68f).coerceIn(10f * noteScalePx, 22f * noteScalePx).toDp()
-                        }
                         val checklistDescription = if (item.checked) {
                             if (item.text.isNotBlank()) "已完成：${item.text}" else "已完成"
                         } else {
@@ -2833,8 +2858,18 @@ private fun FloatingTextNoteItem(
                         }
                         Box(
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .padding(top = circleTopOffset)
+                                .layout { measurable, _ ->
+                                    val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
+                                    val hitPx = maxOf(visualPx, 48.dp.roundToPx())
+                                    val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
+                                    layout(visualPx, visualPx) {
+                                        placeable.place(
+                                            x = (visualPx - hitPx) / 2,
+                                            y = (visualPx - hitPx) / 2
+                                        )
+                                    }
+                                }
                                 .clip(CircleShape)
                                 .toggleable(
                                     value = item.checked,
@@ -2854,10 +2889,11 @@ private fun FloatingTextNoteItem(
                                     .clip(CircleShape)
                                     .background(if (item.checked) TerracottaPrimary else Color.Transparent)
                                     .border(
-                                        width = if (item.checked) 0.dp else 1.6.dp,
+                                        width = if (item.checked) 0.dp else circleStrokeWidth,
                                         color = if (item.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
                                         shape = CircleShape
-                                    ),
+                                    )
+                                    .testTag("checklist_visual_circle_${note.id}_${item.lineIndex}"),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (item.checked) {
@@ -2875,26 +2911,26 @@ private fun FloatingTextNoteItem(
                             color = if (item.checked) checkedInkColor else inkColor,
                             fontFamily = fontFamily,
                             fontSize = effectiveFontSize,
-                            lineHeight = effectiveFontSize * 1.26f,
+                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
                             textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
-                            modifier = Modifier.testTag("checklist_item_text_${note.id}_${item.lineIndex}")
+                            modifier = Modifier
+                                .widthIn(max = maxTextWidthDp)
+                                .testTag("checklist_item_text_${note.id}_${item.lineIndex}")
                         )
                     }
                 }
             }
         } else if (blockStyle == NoteBlockStyle.BULLET) {
             val bulletItems = remember(note.text) { PaperNoteFormatter.parseBulletItems(note.text) }
-            val dotSize = with(density) {
-                (effectiveSizePx * 0.32f).coerceIn(5.2f * noteScalePx, 10.4f * noteScalePx).toDp()
-            }
-            val dotTopPadding = with(density) {
-                (effectiveSizePx * 0.44f).coerceIn(5f * noteScalePx, 16f * noteScalePx).toDp()
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(with(density) { (5f * noteScalePx).toDp() })) {
+            val dotSize = with(density) { layoutSpec.bulletDotDiameterPx.toDp() }
+            val dotTopPadding = with(density) { layoutSpec.indicatorTopOffsetPx.toDp() }
+            val prefixGapDp = with(density) { layoutSpec.bulletPrefixGapPx.toDp() }
+            val rowSpacingDp = with(density) { layoutSpec.bulletRowSpacingPx.toDp() }
+            Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
                 bulletItems.forEach { item ->
                     Row(
                         verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(with(density) { (8f * noteScalePx).toDp() })
+                        horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -2908,8 +2944,10 @@ private fun FloatingTextNoteItem(
                             color = inkColor,
                             fontFamily = fontFamily,
                             fontSize = effectiveFontSize,
-                            lineHeight = effectiveFontSize * 1.28f,
-                            modifier = Modifier.testTag("bullet_item_text_${note.id}_${item.lineIndex}")
+                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
+                            modifier = Modifier
+                                .widthIn(max = maxTextWidthDp)
+                                .testTag("bullet_item_text_${note.id}_${item.lineIndex}")
                         )
                     }
                 }
@@ -2922,7 +2960,8 @@ private fun FloatingTextNoteItem(
                 fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
                 fontSize = effectiveFontSize,
                 letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) (-0.3).sp else 0.sp,
-                lineHeight = effectiveFontSize * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f
+                lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
+                modifier = Modifier.widthIn(max = maxTextWidthDp)
             )
         }
     }
@@ -2973,10 +3012,28 @@ internal fun InlineCanvasTextNoteEditor(
     onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
     onDelete: (() -> Unit)?
 ) {
-    var text by remember(initial?.id) { mutableStateOf(initial?.text ?: "") }
-    var blockStyle by remember(initial?.id) {
-        mutableStateOf(PaperNoteFormatter.resolveBlockStyle(initial?.blockStyle))
+    val initialBlockStyle = remember(initial?.id) {
+        PaperNoteFormatter.resolveBlockStyle(initial?.blockStyle)
     }
+    var blockStyle by remember(initial?.id) { mutableStateOf(initialBlockStyle) }
+    var text by remember(initial?.id) { mutableStateOf(initial?.text ?: "") }
+    var editableRows by remember(initial?.id) {
+        mutableStateOf(
+            if (PaperNoteListEditorModel.isListStyle(initialBlockStyle)) {
+                PaperNoteListEditorModel.parseEditableRows(initial?.text ?: "", initialBlockStyle)
+            } else {
+                emptyList()
+            }
+        )
+    }
+    var nextRowId by remember(initial?.id) {
+        mutableLongStateOf((editableRows.maxOfOrNull { it.id } ?: 0L) + 1L)
+    }
+    var rowSelections by remember(initial?.id) { mutableStateOf<Map<Long, TextRange>>(emptyMap()) }
+    val rowFocusRequesters = remember(initial?.id) { mutableMapOf<Long, FocusRequester>() }
+    var pendingFocusRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
+    var pendingPlainFocus by remember(initial?.id) { mutableStateOf(false) }
+
     var fontStyle by remember(initial?.id) {
         mutableStateOf(
             NoteFontStyle.entries.firstOrNull { it.name == initial?.fontStyle } ?: NoteFontStyle.HANDWRITING
@@ -2991,6 +3048,7 @@ internal fun InlineCanvasTextNoteEditor(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 44.dp.toPx() }
+    val currentBlockStyle by rememberUpdatedState(blockStyle)
 
     val bgOptions = remember {
         listOf(
@@ -3001,20 +3059,80 @@ internal fun InlineCanvasTextNoteEditor(
         )
     }
 
+    fun allocateRowId(): Long {
+        val allocated = nextRowId
+        nextRowId += 1L
+        return allocated
+    }
+
+    fun currentSerializedText(): String {
+        return if (PaperNoteListEditorModel.isListStyle(blockStyle)) {
+            PaperNoteListEditorModel.serializeEditableRows(editableRows, blockStyle)
+        } else {
+            text
+        }
+    }
+
     fun commitAndExit() {
-        if (initial == null && text.isBlank()) {
+        val finalText = currentSerializedText()
+        if (initial == null && finalText.isBlank()) {
             onDismiss()
         } else {
-            onSave(text, fontStyle, colorArgb, fontSize, bgTintArgb, blockStyle)
+            onSave(finalText, fontStyle, colorArgb, fontSize, bgTintArgb, blockStyle)
         }
     }
 
     fun applyBlockStyle(nextStyle: NoteBlockStyle, withHaptic: Boolean = false) {
         if (blockStyle != nextStyle) {
-            text = PaperNoteFormatter.convertTextForBlockStyle(text, nextStyle)
+            val wasList = PaperNoteListEditorModel.isListStyle(blockStyle)
+            val willBeList = PaperNoteListEditorModel.isListStyle(nextStyle)
+            when {
+                !wasList && willBeList -> {
+                    val parsed = PaperNoteListEditorModel.parseEditableRows(
+                        rawText = text,
+                        blockStyle = nextStyle,
+                        startId = allocateRowId()
+                    )
+                    nextRowId = maxOf(nextRowId, (parsed.maxOfOrNull { it.id } ?: 0L) + 1L)
+                    editableRows = parsed
+                    pendingFocusRowId = parsed.lastOrNull()?.id
+                }
+                wasList && willBeList -> {
+                    if (nextStyle == NoteBlockStyle.BULLET) {
+                        editableRows = editableRows.map { it.copy(checked = false) }
+                    }
+                }
+                wasList && !willBeList -> {
+                    text = PaperNoteListEditorModel.toPlainText(editableRows)
+                    pendingPlainFocus = true
+                }
+                else -> {
+                    text = PaperNoteFormatter.convertTextForBlockStyle(text, nextStyle)
+                }
+            }
             blockStyle = nextStyle
             if (withHaptic) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+
+    fun applyListEditResult(result: com.example.data.model.NoteListEditResult) {
+        if (result.exitedToPlainText != null) {
+            text = result.exitedToPlainText
+            blockStyle = result.blockStyle
+            editableRows = emptyList()
+            pendingPlainFocus = true
+        } else {
+            editableRows = result.rows
+            val targetIdx = result.focusedRowIndex
+            if (targetIdx != null && targetIdx in result.rows.indices) {
+                val targetRow = result.rows[targetIdx]
+                result.focusedCursorOffset?.let { offset ->
+                    val clamped = offset.coerceIn(0, targetRow.text.length)
+                    rowSelections = rowSelections + (targetRow.id to TextRange(clamped))
+                }
+                pendingFocusRowId = targetRow.id
             }
         }
     }
@@ -3024,7 +3142,30 @@ internal fun InlineCanvasTextNoteEditor(
     }
 
     LaunchedEffect(initial?.id) {
-        runCatching { focusRequester.requestFocus() }
+        if (PaperNoteListEditorModel.isListStyle(blockStyle)) {
+            pendingFocusRowId = editableRows.firstOrNull()?.id
+        } else {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(pendingFocusRowId, editableRows.size, blockStyle) {
+        val targetId = pendingFocusRowId ?: return@LaunchedEffect
+        if (PaperNoteListEditorModel.isListStyle(blockStyle)) {
+            kotlinx.coroutines.yield()
+            rowFocusRequesters[targetId]?.let { requester ->
+                runCatching { requester.requestFocus() }
+            }
+        }
+        pendingFocusRowId = null
+    }
+
+    LaunchedEffect(pendingPlainFocus, blockStyle) {
+        if (pendingPlainFocus && !PaperNoteListEditorModel.isListStyle(blockStyle)) {
+            kotlinx.coroutines.yield()
+            runCatching { focusRequester.requestFocus() }
+            pendingPlainFocus = false
+        }
     }
 
     val viewScale = viewportState.scale
@@ -3034,25 +3175,33 @@ internal fun InlineCanvasTextNoteEditor(
     val referenceWidthPx = if (containerWidthPx > 0f) {
         containerWidthPx
     } else {
-        ExportEngine.NOTE_REFERENCE_CANVAS_WIDTH * density.density
+        PaperNoteLayoutSpec.REFERENCE_CANVAS_WIDTH * density.density
     }
-    val noteScalePx = ExportEngine.computeNoteCanvasScale(referenceWidthPx) * clampedScale
-    val effectiveSizePx = PaperNoteFormatter.effectiveFontSizeSp(fontSize, blockStyle) * noteScalePx
-    val effectiveFontSize = with(density) { effectiveSizePx.toSp() }
-    val boxCornerRadius = with(density) { (ExportEngine.NOTE_BOX_CORNER_RADIUS_UNITS * noteScalePx).toDp() }
-    val boxPadX = with(density) { (ExportEngine.NOTE_BOX_PAD_X_UNITS * noteScalePx).toDp() }
-    val boxPadY = with(density) { (ExportEngine.NOTE_BOX_PAD_Y_UNITS * noteScalePx).toDp() }
-    val fontFamily = resolveNoteFontFamily(fontStyle)
-    val inkColor = Color(colorArgb)
-
+    val scaledCanvasWidthPx = referenceWidthPx * clampedScale
     val anchorNormX = initial?.x ?: 0.16f
     val anchorNormY = initial?.y ?: 0.28f
+    val layoutSpec = PaperNoteLayoutSpec.compute(
+        blockStyle = blockStyle,
+        baseFontSizeSp = fontSize,
+        canvasWidthPx = scaledCanvasWidthPx,
+        anchorNormX = anchorNormX
+    )
+    val effectiveSizePx = layoutSpec.effectiveFontSizePx
+    val effectiveFontSize = with(density) { effectiveSizePx.toSp() }
+    val boxCornerRadius = with(density) { layoutSpec.cornerRadiusPx.toDp() }
+    val boxPadX = with(density) { layoutSpec.padXPx.toDp() }
+    val boxPadY = with(density) { layoutSpec.padYPx.toDp() }
+    val unifiedMaxBoxWidthDp = with(density) { layoutSpec.effectiveMaxBoxWidthPx.toDp() }
+    val maxTextWidthDp = with(density) { layoutSpec.maxTextWidthPx.toDp() }
+    val fontFamily = resolveNoteFontFamily(fontStyle)
+    val inkColor = Color(colorArgb)
+    val checkedInkColor = Color(PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB)
 
     val placeholderText = when (blockStyle) {
         NoteBlockStyle.HEADING -> "输入醒目手帐标题…"
-        NoteBlockStyle.BULLET -> "• 每行输入一条要点…"
-        NoteBlockStyle.CHECKLIST -> "- [ ] 每行输入一项待办…"
-        NoteBlockStyle.BODY -> "轻触直接书写，左右滑切换样式…"
+        NoteBlockStyle.BULLET -> "输入要点，回车自动续行…"
+        NoteBlockStyle.CHECKLIST -> "输入待办，回车自动续行…"
+        NoteBlockStyle.BODY -> "轻触直接书写…"
     }
 
     BoxWithConstraints(
@@ -3085,9 +3234,11 @@ internal fun InlineCanvasTextNoteEditor(
         )
         val clampedXPx = anchor.xPx
         val clampedYPx = anchor.yPx
-        val maxEditorWidthDp = with(density) {
+        val maxViewportEditorWidthDp = with(density) {
             ((availableWidthPx - clampedXPx - minX).coerceAtLeast(180f * density.density)).toDp()
         }
+        val maxEditorWidthDp = minOf(maxViewportEditorWidthDp, unifiedMaxBoxWidthDp).coerceAtLeast(120.dp)
+        val minEditorWidthDp = minOf(140.dp, maxEditorWidthDp)
         val maxEditorHeightDp = (maxHeight - with(density) { clampedYPx.toDp() } - toolbarReserveDp - 12.dp)
             .coerceAtLeast(48.dp)
 
@@ -3103,74 +3254,296 @@ internal fun InlineCanvasTextNoteEditor(
                 .testTag("inline_note_backdrop")
         )
 
-        // Frameless in-place BasicTextField positioned right on the canvas with compact-height scroll
-        Box(
+        // Editor column: dedicated top style swipe handle + conflict-free text input container
+        Column(
             modifier = Modifier
                 .offset { IntOffset(clampedXPx, clampedYPx) }
-                .widthIn(min = 140.dp, max = maxEditorWidthDp)
-                .heightIn(max = maxEditorHeightDp)
-                .clip(RoundedCornerShape(boxCornerRadius))
-                .background(Color(bgTintArgb))
-                .border(
-                    width = 1.dp,
-                    color = inkColor.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(boxCornerRadius)
-                )
-                .pointerInput(initial?.id) {
-                    var horizontalAccumulator = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { horizontalAccumulator = 0f },
-                        onDragCancel = { horizontalAccumulator = 0f },
-                        onDragEnd = {
-                            if (abs(horizontalAccumulator) >= swipeThresholdPx) {
-                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(
-                                    current = blockStyle,
-                                    forward = horizontalAccumulator > 0f
-                                )
-                                applyBlockStyle(nextStyle, withHaptic = true)
+                .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            // Dedicated top style handle: horizontal swipe cycles block style without conflicting with text cursor/selection
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = StudioCardSurface.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, inkColor.copy(alpha = 0.16f)),
+                modifier = Modifier
+                    .widthIn(min = 120.dp)
+                    .pointerInput(initial?.id) {
+                        var horizontalAccumulator = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { horizontalAccumulator = 0f },
+                            onDragCancel = { horizontalAccumulator = 0f },
+                            onDragEnd = {
+                                if (abs(horizontalAccumulator) >= swipeThresholdPx) {
+                                    val nextStyle = PaperNoteFormatter.cycleBlockStyle(
+                                        current = currentBlockStyle,
+                                        forward = horizontalAccumulator > 0f
+                                    )
+                                    applyBlockStyle(nextStyle, withHaptic = true)
+                                }
+                                horizontalAccumulator = 0f
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                horizontalAccumulator += dragAmount
                             }
-                            horizontalAccumulator = 0f
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            horizontalAccumulator += dragAmount
-                        }
+                        )
+                    }
+                    .semantics {
+                        contentDescription = "左右滑动切换便签样式：当前${blockStyle.label}"
+                    }
+                    .testTag("inline_note_style_swipe_handle")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(18.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(inkColor.copy(alpha = 0.28f))
+                    )
+                    Text(
+                        text = "‹ ${blockStyle.label} ›",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkMuted
                     )
                 }
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = boxPadX, vertical = boxPadY)
-                .testTag("inline_note_editor_block")
-        ) {
-            BasicTextField(
-                value = text,
-                onValueChange = { text = it },
-                textStyle = TextStyle(
-                    color = inkColor,
-                    fontFamily = fontFamily,
-                    fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
-                    fontSize = effectiveFontSize,
-                    letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) (-0.3).sp else 0.sp,
-                    lineHeight = effectiveFontSize * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f
-                ),
-                cursorBrush = SolidColor(TerracottaPrimary),
-                decorationBox = { innerTextField ->
-                    Box {
-                        if (text.isEmpty()) {
-                            Text(
-                                text = placeholderText,
-                                color = inkColor.copy(alpha = 0.42f),
-                                fontFamily = fontFamily,
-                                fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
-                                fontSize = effectiveFontSize,
-                                lineHeight = effectiveFontSize * if (blockStyle == NoteBlockStyle.HEADING) 1.18f else 1.32f
-                            )
-                        }
-                        innerTextField()
-                    }
-                },
+            }
+
+            // Frameless in-place editor positioned right on the canvas with unified layout spec & no horizontal swipe hijack
+            Box(
                 modifier = Modifier
-                    .focusRequester(focusRequester)
-                    .testTag("inline_note_text_input")
-            )
+                    .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp)
+                    .heightIn(max = (maxEditorHeightDp - 28.dp).coerceAtLeast(48.dp))
+                    .background(Color(bgTintArgb), RoundedCornerShape(boxCornerRadius))
+                    .border(
+                        width = 1.dp,
+                        color = inkColor.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(boxCornerRadius)
+                    )
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = boxPadX, vertical = boxPadY)
+                    .testTag("inline_note_editor_block")
+            ) {
+                if (PaperNoteListEditorModel.isListStyle(blockStyle)) {
+                    val isChecklist = blockStyle == NoteBlockStyle.CHECKLIST
+                    val rowSpacingDp = with(density) { layoutSpec.rowSpacingPx.toDp() }
+                    val prefixGapDp = with(density) {
+                        if (isChecklist) layoutSpec.checklistPrefixGapPx.toDp() else layoutSpec.bulletPrefixGapPx.toDp()
+                    }
+                    val indicatorTopOffsetDp = with(density) { layoutSpec.indicatorTopOffsetPx.toDp() }
+                    val circleDiameterPx = layoutSpec.checklistCircleDiameterPx
+                    val circleSizeDp = with(density) { circleDiameterPx.toDp() }
+                    val circleStrokeWidthDp = with(density) { layoutSpec.checklistCircleStrokeWidthPx.toDp() }
+                    val dotSizeDp = with(density) { layoutSpec.bulletDotDiameterPx.toDp() }
+                    val rowFieldMaxWidthDp = maxOf(
+                        60.dp,
+                        minOf(
+                            maxTextWidthDp,
+                            maxEditorWidthDp - boxPadX * 2 - with(density) { layoutSpec.leadingDecorationWidthPx.toDp() }
+                        )
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
+                        editableRows.forEachIndexed { rowIndex, row ->
+                            key(row.id) {
+                                val rowFocusRequester = remember(row.id) {
+                                    rowFocusRequesters.getOrPut(row.id) { FocusRequester() }
+                                }
+                                val selection = rowSelections[row.id] ?: TextRange(row.text.length)
+                                val clampedSel = TextRange(
+                                    selection.start.coerceIn(0, row.text.length),
+                                    selection.end.coerceIn(0, row.text.length)
+                                )
+                                val fieldValue = TextFieldValue(text = row.text, selection = clampedSel)
+
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
+                                ) {
+                                    if (isChecklist) {
+                                        val rowDesc = if (row.checked) {
+                                            if (row.text.isNotBlank()) "已完成：${row.text}" else "已完成"
+                                        } else {
+                                            if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
+                                        }
+                                        val rowPitchPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier + layoutSpec.rowSpacingPx)
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = indicatorTopOffsetDp)
+                                                .layout { measurable, _ ->
+                                                    val visualPx = circleDiameterPx.roundToInt().coerceAtLeast(1)
+                                                    val maxNonOverlappingH = if (editableRows.size > 1) {
+                                                        rowPitchPx.roundToInt().coerceAtLeast(visualPx)
+                                                    } else {
+                                                        48.dp.roundToPx()
+                                                    }
+                                                    val hitWPx = maxOf(visualPx, 48.dp.roundToPx())
+                                                    val hitHPx = minOf(48.dp.roundToPx(), maxNonOverlappingH).coerceAtLeast(visualPx)
+                                                    val placeable = measurable.measure(Constraints.fixed(hitWPx, hitHPx))
+                                                    layout(visualPx, visualPx) {
+                                                        placeable.place(
+                                                            x = (visualPx - hitWPx) / 2,
+                                                            y = (visualPx - hitHPx) / 2
+                                                        )
+                                                    }
+                                                }
+                                                .clip(CircleShape)
+                                                .toggleable(
+                                                    value = row.checked,
+                                                    role = Role.Checkbox,
+                                                    onValueChange = {
+                                                        editableRows = PaperNoteListEditorModel.toggleRowChecked(
+                                                            editableRows,
+                                                            rowIndex
+                                                        )
+                                                    }
+                                                )
+                                                .semantics {
+                                                    toggleableState = ToggleableState(row.checked)
+                                                    contentDescription = rowDesc
+                                                }
+                                                .testTag("inline_editor_checklist_toggle_$rowIndex"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(circleSizeDp)
+                                                    .clip(CircleShape)
+                                                    .background(if (row.checked) TerracottaPrimary else Color.Transparent)
+                                                    .border(
+                                                        width = if (row.checked) 0.dp else circleStrokeWidthDp,
+                                                        color = if (row.checked) Color.Transparent else inkColor.copy(alpha = 0.65f),
+                                                        shape = CircleShape
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (row.checked) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = null,
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(circleSizeDp * 0.66f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = indicatorTopOffsetDp)
+                                                .size(dotSizeDp)
+                                                .clip(CircleShape)
+                                                .background(inkColor.copy(alpha = 0.88f))
+                                        )
+                                    }
+
+                                    BasicTextField(
+                                        value = fieldValue,
+                                        onValueChange = { nextTfv ->
+                                            rowSelections = rowSelections + (row.id to nextTfv.selection)
+                                            if (nextTfv.text != row.text) {
+                                                val result = PaperNoteListEditorModel.applyRowTextChange(
+                                                    rows = editableRows,
+                                                    rowIndex = rowIndex,
+                                                    newText = nextTfv.text,
+                                                    blockStyle = blockStyle,
+                                                    allocateRowId = ::allocateRowId
+                                                )
+                                                applyListEditResult(result)
+                                            }
+                                        },
+                                        textStyle = TextStyle(
+                                            color = if (isChecklist && row.checked) checkedInkColor else inkColor,
+                                            fontFamily = fontFamily,
+                                            fontWeight = FontWeight.Normal,
+                                            fontSize = effectiveFontSize,
+                                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier,
+                                            textDecoration = if (isChecklist && row.checked) {
+                                                TextDecoration.LineThrough
+                                            } else {
+                                                TextDecoration.None
+                                            }
+                                        ),
+                                        cursorBrush = SolidColor(TerracottaPrimary),
+                                        decorationBox = { innerTextField ->
+                                            Box {
+                                                if (row.text.isEmpty() && rowIndex == 0 && editableRows.size == 1) {
+                                                    Text(
+                                                        text = placeholderText,
+                                                        color = inkColor.copy(alpha = 0.42f),
+                                                        fontFamily = fontFamily,
+                                                        fontSize = effectiveFontSize,
+                                                        lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier
+                                                    )
+                                                }
+                                                innerTextField()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .widthIn(min = 60.dp, max = rowFieldMaxWidthDp)
+                                            .focusRequester(rowFocusRequester)
+                                            .onPreviewKeyEvent { keyEvent ->
+                                                if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.Backspace) {
+                                                    val currentSel = rowSelections[row.id] ?: TextRange(row.text.length)
+                                                    if (currentSel.collapsed && currentSel.start == 0) {
+                                                        val result = PaperNoteListEditorModel.handleBackspaceAtRowStart(
+                                                            rows = editableRows,
+                                                            rowIndex = rowIndex,
+                                                            blockStyle = blockStyle
+                                                        )
+                                                        applyListEditResult(result)
+                                                        return@onPreviewKeyEvent true
+                                                    }
+                                                }
+                                                false
+                                            }
+                                            .testTag("inline_note_row_input_$rowIndex")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    BasicTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        textStyle = TextStyle(
+                            color = inkColor,
+                            fontFamily = fontFamily,
+                            fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
+                            fontSize = effectiveFontSize,
+                            letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) (-0.3).sp else 0.sp,
+                            lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier
+                        ),
+                        cursorBrush = SolidColor(TerracottaPrimary),
+                        decorationBox = { innerTextField ->
+                            Box {
+                                if (text.isEmpty()) {
+                                    Text(
+                                        text = placeholderText,
+                                        color = inkColor.copy(alpha = 0.42f),
+                                        fontFamily = fontFamily,
+                                        fontWeight = if (PaperNoteFormatter.isBold(blockStyle)) FontWeight.Bold else FontWeight.Normal,
+                                        fontSize = effectiveFontSize,
+                                        lineHeight = effectiveFontSize * layoutSpec.composeLineHeightMultiplier
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = maxTextWidthDp)
+                            .focusRequester(focusRequester)
+                            .testTag("inline_note_text_input")
+                    )
+                }
+            }
         }
 
         // Compact single-row keyboard-docked formatting bar (+ optional single-row sub-tray)
