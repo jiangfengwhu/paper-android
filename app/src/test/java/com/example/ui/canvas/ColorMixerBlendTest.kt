@@ -190,26 +190,37 @@ class ColorMixerBlendTest {
         activeColor = eyedropperPicked
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#00A896 · 0%")
+        composeRule.onNodeWithTag("mixer_readout_text").assertDoesNotExist()
+        val bowlState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue("Expected bowl stateDescription to contain #00A896 · 0%, got $bowlState", bowlState.contains("#00A896 · 0%"))
     }
 
     @Test
-    fun inlineColorMixer_swirlingWithoutSecondaryPigmentShowsPromptHint() {
+    fun inlineColorMixer_swirlingWithoutSecondaryPigmentImmediatelyAdjustsToneAndSupportsUndo() {
+        val initialColor = 0xFF264653L
+        var activeColor by mutableStateOf(initialColor)
+
         composeRule.setContent {
             InkPaperTheme {
                 InlineColorMixerPanel(
-                    initialColorArgb = 0xFF264653L,
+                    initialColorArgb = activeColor,
                     favoriteColors = listOf(0xFFE76F51L),
-                    onColorChanged = {},
+                    onColorChanged = { activeColor = it },
                     onSaveFavorite = {},
                     onClose = {}
                 )
             }
         }
 
-        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        // Visual hex readout capsule is removed; bowl semantics remain readable
+        composeRule.onNodeWithTag("mixer_readout_text").assertDoesNotExist()
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内揉搓调明暗", substring = true)
+        val initialBowlState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue(initialBowlState.contains("#264653"))
 
-        // Swirl in the bowl with targetColorB == null -> triggers prompt hint & swatch strip pulse
+        // Swirl in the bowl with targetColorB == null -> immediately adjusts single pigment tone & records undo
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             val radius = minOf(width, height) * 0.42f
             down(Offset(centerX + radius, centerY))
@@ -222,10 +233,17 @@ class ColorMixerBlendTest {
         }
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("mixer_hint_text")
-            .assertTextContains("请先点选或拖入第二种颜料", substring = true)
+        assertNotEquals("Expected single-color swirling to adjust color immediately", initialColor, activeColor)
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsEnabled()
 
-        // Selecting a secondary pigment clears the prompt hint and enters mixing mode
+        // Undo restores the exact initial single color
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialColor, activeColor)
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
+
+        // Selecting a secondary pigment seamlessly enters dual-color mixing mode
         composeRule.onNodeWithTag("mixer_swatch_E76F51").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("mixer_hint_text")
@@ -662,7 +680,7 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_undo_button").assertIsDisplayed().assertIsNotEnabled()
         composeRule.onNodeWithTag("mixer_reset_button").assertIsDisplayed().assertIsNotEnabled()
 
-        // Swirling without secondary pigment must NOT create redundant snapshots
+        // Swirling without secondary pigment immediately adjusts tone and records an undo snapshot
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             val radius = minOf(width, height) * 0.42f
             down(Offset(centerX + radius, centerY))
@@ -674,6 +692,14 @@ class ColorMixerBlendTest {
             up()
         }
         composeRule.waitForIdle()
+        assertNotEquals("Expected single-color swirl to adjust tone", initialBlue, activeColor)
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsEnabled()
+
+        // Undoing single-color swirl restores exact initial state
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
         composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
 
@@ -706,26 +732,28 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_swatch_$redHex").performClick()
         composeRule.waitForIdle()
         val greenHex = String.format("#%06X", greenAfterSwirl and 0xFFFFFFL)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("$greenHex · 0%")
+        fun currentBowlState(): String = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue(currentBowlState().contains("$greenHex · 0%"))
 
         // Undo 1: Restores pre-red mixed green state (mixRatio > 0%)
         composeRule.onNodeWithTag("mixer_undo_button").performClick()
         composeRule.waitForIdle()
         assertEquals(greenAfterSwirl, activeColor)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains(greenHex, substring = true)
+        assertTrue(currentBowlState().contains(greenHex))
 
         // Undo 2: Restores pre-swirl state (pure blue at 0%, yellow still loaded as B)
         composeRule.onNodeWithTag("mixer_undo_button").performClick()
         composeRule.waitForIdle()
         assertEquals(initialBlue, activeColor)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
+        assertTrue(currentBowlState().contains("#0000FF · 0%"))
         composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
 
         // Undo 3: Restores initial single-color state (no redundant snapshot from repeated yellow tap)
         composeRule.onNodeWithTag("mixer_undo_button").performClick()
         composeRule.waitForIdle()
         assertEquals(initialBlue, activeColor)
-        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内揉搓调明暗", substring = true)
         composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
 
@@ -754,8 +782,8 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_reset_button").performClick()
         composeRule.waitForIdle()
         assertEquals(initialBlue, activeColor)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
-        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        assertTrue(currentBowlState().contains("#0000FF"))
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内揉搓调明暗", substring = true)
         composeRule.onNodeWithTag("mixer_reset_feedback_badge").assertIsDisplayed()
         composeRule.onNodeWithTag("mixer_reset_feedback_badge").onChild().assertTextContains("已重置，可撤销")
         composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
@@ -766,7 +794,7 @@ class ColorMixerBlendTest {
         composeRule.waitForIdle()
         assertEquals(preResetColor, activeColor)
         val preResetHex = String.format("#%06X", preResetColor and 0xFFFFFFL)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("$preResetHex · 0%")
+        assertTrue(currentBowlState().contains("$preResetHex · 0%"))
         composeRule.onNodeWithTag("mixer_reset_button").assertIsEnabled()
         composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
 
@@ -774,13 +802,13 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_undo_button").performClick()
         composeRule.waitForIdle()
         assertEquals(mixedBeforeRed, activeColor)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains(preResetHex, substring = true)
+        assertTrue(currentBowlState().contains(preResetHex))
 
         // Third Undo restores pre-swirl state (pure blue at 0% with yellow loaded as B)
         composeRule.onNodeWithTag("mixer_undo_button").performClick()
         composeRule.waitForIdle()
         assertEquals(initialBlue, activeColor)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
+        assertTrue(currentBowlState().contains("#0000FF · 0%"))
         composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
 
         // Fourth Undo restores initial clean state
@@ -967,7 +995,7 @@ class ColorMixerBlendTest {
         assertEquals("选用此颜色", onClickAction.label)
 
         // Executing accessibility OnClick action loads the pigment into the bowl
-        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内揉搓调明暗 · 拖入辅色可双色融合")
         swatchNode.performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)

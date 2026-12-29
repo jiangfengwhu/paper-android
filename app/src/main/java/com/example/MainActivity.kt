@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -66,11 +67,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -98,6 +101,7 @@ import com.example.ui.ExportResultEvent
 import com.example.ui.InkPaperViewModel
 import com.example.ui.LocalHudRecompositionTracker
 import com.example.ui.PagesHudOverlay
+import com.example.ui.ScrollableHudDialog
 import com.example.ui.SpaceHudOverlay
 import com.example.ui.hudHorizontalSafePadding
 import com.example.ui.canvas.resolveHighContrastNoteInkColor
@@ -186,7 +190,8 @@ internal data class MainCanvasCustomPaletteBindings(
     val onReplaceCustomPaletteColor: (Int, Int, Long) -> Unit,
     val onRemoveCustomPaletteColor: (Int, Int) -> Unit,
     val onCreateCustomPalettePage: () -> Unit,
-    val onDeleteCustomPalettePage: (Int) -> Unit
+    val onDeleteCustomPalettePage: (Int) -> Unit,
+    val onMoveCustomPaletteSlotAcrossPages: (Int, Int, Int, Int) -> Boolean
 )
 
 internal fun createMainCanvasCustomPaletteBindings(
@@ -204,6 +209,9 @@ internal fun createMainCanvasCustomPaletteBindings(
     onCreateCustomPalettePage = { viewModel.createCustomPalettePage() },
     onDeleteCustomPalettePage = { customPageIdx ->
         viewModel.deleteCustomPalettePage(customPageIdx)
+    },
+    onMoveCustomPaletteSlotAcrossPages = { fromPage, fromSlot, toPage, toSlot ->
+        viewModel.moveCustomPaletteSlotAcrossPages(fromPage, fromSlot, toPage, toSlot)
     }
 )
 
@@ -1120,6 +1128,7 @@ internal fun CanvasLayerHost(
         onRemoveCustomPaletteColor = customPaletteBindings.onRemoveCustomPaletteColor,
         onCreateCustomPalettePage = customPaletteBindings.onCreateCustomPalettePage,
         onDeleteCustomPalettePage = customPaletteBindings.onDeleteCustomPalettePage,
+        onMoveCustomPaletteSlotAcrossPages = customPaletteBindings.onMoveCustomPaletteSlotAcrossPages,
         onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
         onRewindDelta = { viewModel.updateRewindIndicator(it) },
         onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
@@ -1608,48 +1617,15 @@ internal fun RestoreConfirmationDialog(
 ) {
     var selectedStrategy by remember { mutableStateOf(RestoreConflictStrategy.KEEP_NEWER) }
 
-    AlertDialog(
+    ScrollableHudDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("restore_confirmation_dialog"),
         title = {
             Text(
                 text = "确认恢复$sourceLabel",
                 style = MaterialTheme.typography.titleLarge,
                 color = InkCharcoal
             )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "待导入手帐：${summary.journalCount} 本，画页：${summary.pageCount} 页，检测到冲突：${summary.totalConflictCount} 项（手帐 ${summary.conflictJournalCount} 本 / 画页 ${summary.conflictPageCount} 页）。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = InkCharcoal
-                )
-                if (summary.localNewerJournalCount + summary.localNewerPageCount > 0) {
-                    Text(
-                        text = "其中本地有 ${summary.localNewerJournalCount} 本手帐与 ${summary.localNewerPageCount} 页画页的修改时间更新于备份。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = InkMuted
-                    )
-                }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "冲突处理策略",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = InkCharcoal
-                )
-                RestoreStrategyOption(
-                    title = "按更新时间保留较新版本（默认）",
-                    subtitle = "仅导入新增或比本地更新的内容，避免覆盖近期修改",
-                    selected = selectedStrategy == RestoreConflictStrategy.KEEP_NEWER,
-                    onClick = { selectedStrategy = RestoreConflictStrategy.KEEP_NEWER }
-                )
-                RestoreStrategyOption(
-                    title = "全部覆盖恢复",
-                    subtitle = "使用备份包完整覆盖同 ID 的本地手帐与画页",
-                    selected = selectedStrategy == RestoreConflictStrategy.OVERWRITE_ALL,
-                    onClick = { selectedStrategy = RestoreConflictStrategy.OVERWRITE_ALL }
-                )
-            }
         },
         confirmButton = {
             Button(
@@ -1666,8 +1642,40 @@ internal fun RestoreConfirmationDialog(
             TextButton(onClick = onDismiss) {
                 Text("取消", color = InkCharcoal)
             }
+        },
+        contentSpacing = 10.dp
+    ) {
+        Text(
+            text = "待导入手帐：${summary.journalCount} 本，画页：${summary.pageCount} 页，检测到冲突：${summary.totalConflictCount} 项（手帐 ${summary.conflictJournalCount} 本 / 画页 ${summary.conflictPageCount} 页）。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = InkCharcoal
+        )
+        if (summary.localNewerJournalCount + summary.localNewerPageCount > 0) {
+            Text(
+                text = "其中本地有 ${summary.localNewerJournalCount} 本手帐与 ${summary.localNewerPageCount} 页画页的修改时间更新于备份。",
+                style = MaterialTheme.typography.bodySmall,
+                color = InkMuted
+            )
         }
-    )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = "冲突处理策略",
+            style = MaterialTheme.typography.titleSmall,
+            color = InkCharcoal
+        )
+        RestoreStrategyOption(
+            title = "按更新时间保留较新版本（默认）",
+            subtitle = "仅导入新增或比本地更新的内容，避免覆盖近期修改",
+            selected = selectedStrategy == RestoreConflictStrategy.KEEP_NEWER,
+            onClick = { selectedStrategy = RestoreConflictStrategy.KEEP_NEWER }
+        )
+        RestoreStrategyOption(
+            title = "全部覆盖恢复",
+            subtitle = "使用备份包完整覆盖同 ID 的本地手帐与画页",
+            selected = selectedStrategy == RestoreConflictStrategy.OVERWRITE_ALL,
+            onClick = { selectedStrategy = RestoreConflictStrategy.OVERWRITE_ALL }
+        )
+    }
 }
 
 @Composable
@@ -1678,14 +1686,20 @@ private fun RestoreStrategyOption(
     onClick: () -> Unit
 ) {
     Surface(
-        onClick = onClick,
         shape = RoundedCornerShape(12.dp),
         color = if (selected) TerracottaPrimary.copy(alpha = 0.10f) else Color.Transparent,
         border = BorderStroke(
             width = if (selected) 1.5.dp else 1.dp,
             color = if (selected) TerracottaPrimary else StudioTrayBorder
         ),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick
+            )
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1693,7 +1707,7 @@ private fun RestoreStrategyOption(
         ) {
             RadioButton(
                 selected = selected,
-                onClick = onClick,
+                onClick = null,
                 colors = RadioButtonDefaults.colors(selectedColor = TerracottaPrimary)
             )
             Spacer(modifier = Modifier.width(6.dp))

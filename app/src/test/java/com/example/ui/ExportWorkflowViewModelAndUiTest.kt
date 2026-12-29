@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -335,5 +336,83 @@ class ExportWorkflowViewModelAndUiTest {
         assertEquals(1, saveLocalClicks)
         assertEquals(1, retryClicks)
         assertEquals(1, dismissClicks)
+    }
+
+    @Test
+    fun canvasExportSheet_displaysDynamicResolutionAndAccessibleSwitchRow() {
+        val landscapeRatio = 16f / 9f
+        val (expectedW, expectedH) = ExportEngine.computeSinglePageExportSize(landscapeRatio)
+        var exportedAsPng: Boolean? = null
+        var exportedTransparentBg: Boolean? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                com.example.ui.canvas.CanvasExportSheet(
+                    canvasAspectRatio = landscapeRatio,
+                    onDismiss = {},
+                    onExportImage = { asPng, transparentBg ->
+                        exportedAsPng = asPng
+                        exportedTransparentBg = transparentBg
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("canvas_export_resolution_text")
+            .assertIsDisplayed()
+            .assertTextEquals("$expectedW × $expectedH 高清分辨率输出")
+
+        val switchRow = composeRule.onNodeWithTag("canvas_export_transparent_bg_row")
+        switchRow.assertIsDisplayed()
+        switchRow.assert(
+            androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.Role,
+                androidx.compose.ui.semantics.Role.Switch
+            )
+        )
+        switchRow.assert(
+            androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.ToggleableState,
+                androidx.compose.ui.state.ToggleableState.Off
+            )
+        )
+
+        val allSwitchNodes = composeRule.onAllNodes(
+            androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.Role,
+                androidx.compose.ui.semantics.Role.Switch
+            )
+        ).fetchSemanticsNodes()
+        assertEquals("Expected single merged Switch node for transparent background row", 1, allSwitchNodes.size)
+
+        switchRow.performClick()
+        composeRule.waitForIdle()
+        switchRow.assert(
+            androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.ToggleableState,
+                androidx.compose.ui.state.ToggleableState.On
+            )
+        )
+
+        composeRule.onNodeWithTag("canvas_export_png_button").performClick()
+        assertEquals(true, exportedAsPng)
+        assertEquals(true, exportedTransparentBg)
+    }
+
+    @Test
+    fun canvasExportSheet_nullAspectRatioFallsBackToDefaultResolution() {
+        val (defaultW, defaultH) = ExportEngine.computeSinglePageExportSize(null)
+        composeRule.setContent {
+            InkPaperTheme {
+                com.example.ui.canvas.CanvasExportSheet(
+                    onDismiss = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("canvas_export_resolution_text")
+            .assertIsDisplayed()
+            .assertTextEquals("$defaultW × $defaultH 高清分辨率输出")
     }
 }

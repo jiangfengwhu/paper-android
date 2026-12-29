@@ -515,6 +515,7 @@ fun CanvasScreen(
     onRemoveCustomPaletteColor: ((Int, Int) -> Unit)? = null,
     onCreateCustomPalettePage: (() -> Unit)? = null,
     onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
+    onMoveCustomPaletteSlotAcrossPages: ((Int, Int, Int, Int) -> Boolean)? = null,
     onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
     onToggleChecklistItem: ((String, Int) -> Unit)? = null,
     onBringCollagePhotoToFront: ((String) -> Unit)? = null,
@@ -578,6 +579,7 @@ fun CanvasScreen(
         onRemoveCustomPaletteColor = onRemoveCustomPaletteColor,
         onCreateCustomPalettePage = onCreateCustomPalettePage,
         onDeleteCustomPalettePage = onDeleteCustomPalettePage,
+        onMoveCustomPaletteSlotAcrossPages = onMoveCustomPaletteSlotAcrossPages,
         onSaveTextNoteWithStyle = onSaveTextNoteWithStyle,
         onToggleChecklistItem = onToggleChecklistItem,
         onBringCollagePhotoToFront = onBringCollagePhotoToFront,
@@ -645,6 +647,7 @@ fun CanvasScreen(
     onRemoveCustomPaletteColor: ((Int, Int) -> Unit)? = null,
     onCreateCustomPalettePage: (() -> Unit)? = null,
     onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
+    onMoveCustomPaletteSlotAcrossPages: ((Int, Int, Int, Int) -> Boolean)? = null,
     onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
     onToggleChecklistItem: ((String, Int) -> Unit)? = null,
     onBringCollagePhotoToFront: ((String) -> Unit)? = null,
@@ -1471,6 +1474,11 @@ fun CanvasScreen(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                    val deleteContentDescription = when {
+                        strokeSelCount > 0 && photoSelCount > 0 -> "删除所选内容"
+                        photoSelCount > 0 -> "删除所选照片"
+                        else -> "删除所选笔迹"
+                    }
                     IconButton(
                         onClick = onDeleteLasso,
                         modifier = Modifier
@@ -1480,7 +1488,7 @@ fun CanvasScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "删除所选笔迹",
+                            contentDescription = deleteContentDescription,
                             tint = Color(0xFFFFA599),
                             modifier = Modifier.size(19.dp)
                         )
@@ -1744,6 +1752,7 @@ fun CanvasScreen(
                     }
                 }
             },
+            onMoveCustomPaletteSlotAcrossPages = onMoveCustomPaletteSlotAcrossPages,
             onSetTrayExpanded = { expanded ->
                 if (!expanded) {
                     markGestureHintPerformed(GestureHintType.TRAY_SWIPE)
@@ -1864,6 +1873,7 @@ fun CanvasScreen(
 
     if (showExportSheet) {
         CanvasExportSheet(
+            canvasAspectRatio = content.canvasAspectRatio,
             onDismiss = { showExportSheet = false },
             onExportImage = { asPng, transparentBg ->
                 showExportSheet = false
@@ -1935,9 +1945,13 @@ private fun CanvasGestureHintOverlay(
 @Composable
 internal fun CanvasExportSheet(
     onDismiss: () -> Unit,
-    onExportImage: (asPng: Boolean, transparentBackground: Boolean) -> Unit
+    onExportImage: (asPng: Boolean, transparentBackground: Boolean) -> Unit,
+    canvasAspectRatio: Float? = null
 ) {
     var transparentBg by remember { mutableStateOf(false) }
+    val (exportWidth, exportHeight) = remember(canvasAspectRatio) {
+        ExportEngine.computeSinglePageExportSize(canvasAspectRatio)
+    }
     val exportSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1953,19 +1967,38 @@ internal fun CanvasExportSheet(
                 .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
             Text("导出当前高清画页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
-            Text("1536 × 2048 高清分辨率输出", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+            Text(
+                text = "$exportWidth × $exportHeight 高清分辨率输出",
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkMuted,
+                modifier = Modifier.testTag("canvas_export_resolution_text")
+            )
             Spacer(modifier = Modifier.height(14.dp))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(10.dp))
+                    .toggleable(
+                        value = transparentBg,
+                        role = Role.Switch,
+                        onValueChange = { transparentBg = it }
+                    )
+                    .padding(vertical = 4.dp)
+                    .testTag("canvas_export_transparent_bg_row"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text("透明背景（仅 PNG）", style = MaterialTheme.typography.titleSmall)
                     Text("关闭则保留真实纸张底纹与肌理", style = MaterialTheme.typography.labelMedium, color = InkMuted)
                 }
-                Switch(checked = transparentBg, onCheckedChange = { transparentBg = it })
+                Switch(checked = transparentBg, onCheckedChange = null)
             }
 
             Spacer(modifier = Modifier.height(16.dp))

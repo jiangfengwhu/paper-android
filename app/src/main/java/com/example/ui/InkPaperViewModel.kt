@@ -6,6 +6,8 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.CUSTOM_PALETTE_SLOTS_PER_PAGE
+import com.example.data.local.CustomPaletteWriteResult
 import com.example.data.local.DeletedPagesSnapshot
 import com.example.data.local.InkPaperDatabase
 import com.example.data.local.InkPaperRepository
@@ -20,6 +22,7 @@ import com.example.data.local.StagedBackupRestore
 import com.example.data.local.StudioSettings
 import com.example.data.local.WebDavPasswordReadResult
 import com.example.data.local.WebDavUploadOutcome
+import com.example.data.local.applyCustomPaletteSlotSwap
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasAspectRatioSpec
 import com.example.data.model.CanvasStroke
@@ -2948,6 +2951,65 @@ class InkPaperViewModel internal constructor(
         val total = maxOf(1, settings.value.customPalettePages.size)
         val title = customPaletteTitle(customPageIndex.coerceIn(0, total - 1), total)
         showSnackbar("已从「$title」移除色球")
+    }
+
+    fun moveCustomPaletteSlotAcrossPages(
+        fromPageIndex: Int,
+        fromSlotIndex: Int,
+        toPageIndex: Int,
+        toSlotIndex: Int
+    ): Boolean {
+        val pages = settings.value.customPaletteSlotPages
+        if (fromPageIndex !in pages.indices || toPageIndex !in pages.indices) return false
+        if (fromSlotIndex !in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE ||
+            toSlotIndex !in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE
+        ) return false
+        if (fromPageIndex == toPageIndex) {
+            val (_, moved) = applyCustomPaletteSlotSwap(pages, fromPageIndex, fromSlotIndex, toSlotIndex)
+            if (moved) {
+                viewModelScope.launch {
+                    preferencesRepository.reorderCustomPaletteColor(fromPageIndex, fromSlotIndex, toSlotIndex)
+                }
+            }
+            return moved
+        }
+        val sourceColor = pages[fromPageIndex].getOrNull(fromSlotIndex) ?: return false
+        val targetColor = pages[toPageIndex].getOrNull(toSlotIndex)
+        val duplicateInTarget = pages[toPageIndex].withIndex().any { (idx, existing) ->
+            idx != toSlotIndex && existing == sourceColor
+        }
+        val duplicateInSource = targetColor != null && pages[fromPageIndex].withIndex().any { (idx, existing) ->
+            idx != fromSlotIndex && existing == targetColor
+        }
+        if (duplicateInTarget || duplicateInSource) return false
+
+        viewModelScope.launch {
+            if (targetColor == null) {
+                val assignResult = preferencesRepository.assignCustomPaletteSlot(toPageIndex, toSlotIndex, sourceColor)
+                if (assignResult is CustomPaletteWriteResult.SavedToSlot ||
+                    assignResult is CustomPaletteWriteResult.ReplacedSlot
+                ) {
+                    preferencesRepository.removeCustomPaletteColor(fromPageIndex, fromSlotIndex)
+                }
+            } else {
+                preferencesRepository.removeCustomPaletteColor(fromPageIndex, fromSlotIndex)
+                val assignTarget = preferencesRepository.assignCustomPaletteSlot(toPageIndex, toSlotIndex, sourceColor)
+                if (assignTarget is CustomPaletteWriteResult.SavedToSlot ||
+                    assignTarget is CustomPaletteWriteResult.ReplacedSlot
+                ) {
+                    val assignSource = preferencesRepository.assignCustomPaletteSlot(fromPageIndex, fromSlotIndex, targetColor)
+                    if (assignSource !is CustomPaletteWriteResult.SavedToSlot &&
+                        assignSource !is CustomPaletteWriteResult.ReplacedSlot
+                    ) {
+                        preferencesRepository.assignCustomPaletteSlot(toPageIndex, toSlotIndex, targetColor)
+                        preferencesRepository.assignCustomPaletteSlot(fromPageIndex, fromSlotIndex, sourceColor)
+                    }
+                } else {
+                    preferencesRepository.assignCustomPaletteSlot(fromPageIndex, fromSlotIndex, sourceColor)
+                }
+            }
+        }
+        return true
     }
 
     fun createCustomPalettePage() = viewModelScope.launch {

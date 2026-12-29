@@ -88,6 +88,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -323,6 +324,53 @@ internal fun blendPigments(colorA: Color, colorB: Color?, mixRatio: Float): Colo
     )
 }
 
+internal fun adjustSinglePigmentTone(
+    baseColor: Color,
+    deltaRadians: Float
+): Color {
+    if (abs(deltaRadians) < 1e-5f) return baseColor
+    val r = baseColor.red.coerceIn(0f, 1f)
+    val g = baseColor.green.coerceIn(0f, 1f)
+    val b = baseColor.blue.coerceIn(0f, 1f)
+    val maxC = max(r, max(g, b))
+    val minC = min(r, min(g, b))
+    val delta = maxC - minC
+    val l = (maxC + minC) * 0.5f
+    val s = if (delta < 1e-5f) {
+        0f
+    } else {
+        delta / (1f - abs(2f * l - 1f))
+    }
+    val h = when {
+        delta < 1e-5f -> 0f
+        maxC == r -> 60f * (((g - b) / delta) % 6f)
+        maxC == g -> 60f * (((b - r) / delta) + 2f)
+        else -> 60f * (((r - g) / delta) + 4f)
+    }.let { if (it < 0f) it + 360f else it }
+
+    val nextL = (l + deltaRadians * 0.09f).coerceIn(0.06f, 0.94f)
+    val satDelta = if (deltaRadians > 0f) deltaRadians * 0.025f else -deltaRadians * 0.015f
+    val nextS = if (s < 1e-4f) 0f else (s + satDelta).coerceIn(0.08f, 0.96f)
+
+    val c = (1f - abs(2f * nextL - 1f)) * nextS
+    val x = c * (1f - abs(((h / 60f) % 2f) - 1f))
+    val m = nextL - c * 0.5f
+    val (r1, g1, b1) = when {
+        h < 60f -> Triple(c, x, 0f)
+        h < 120f -> Triple(x, c, 0f)
+        h < 180f -> Triple(0f, c, x)
+        h < 240f -> Triple(0f, x, c)
+        h < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    return Color(
+        red = (r1 + m).coerceIn(0f, 1f),
+        green = (g1 + m).coerceIn(0f, 1f),
+        blue = (b1 + m).coerceIn(0f, 1f),
+        alpha = 1f
+    )
+}
+
 internal const val MAX_MIXER_HISTORY_STEPS = 20
 
 internal data class SubtractiveSwirlAnchors(
@@ -425,7 +473,9 @@ fun InlineColorMixerPanel(
     selectedCustomPageIndex: Int = 0,
     onSelectCustomPageIndex: ((Int) -> Unit)? = null,
     onSaveFavoriteWithResult: ((pageIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null,
-    onAssignColorToSlotWithResult: ((pageIndex: Int, slotIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null
+    onAssignColorToSlotWithResult: ((pageIndex: Int, slotIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null,
+    onBowlBoundsChanged: ((Rect) -> Unit)? = null,
+    externalInjectedColor: Pair<Int, Long>? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -844,6 +894,14 @@ fun InlineColorMixerPanel(
     val currentTriggerSave by rememberUpdatedState(::triggerSaveFavorite)
     val currentTriggerAssignToSlot by rememberUpdatedState(::triggerAssignToSlot)
     val currentMixedArgb by rememberUpdatedState(mixedArgb)
+    val currentOnBowlBoundsChanged by rememberUpdatedState(onBowlBoundsChanged)
+
+    LaunchedEffect(externalInjectedColor) {
+        val event = externalInjectedColor ?: return@LaunchedEffect
+        if (event.first > 0) {
+            currentDropIntoBowl(event.second)
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -886,10 +944,8 @@ fun InlineColorMixerPanel(
             label = "mixerHintColor"
         )
         val hintText = when {
-            targetColorB == null && (highlightSwatchStrip || showSecondaryPromptHint) ->
-                "请先点选或拖入第二种颜料，再揉搓混色"
-            targetColorB == null -> "拖入或点选辅色开始揉搓"
             hoveredPaletteSlotIndex != null -> "松手存入槽位 ${hoveredPaletteSlotIndex + 1}"
+            targetColorB == null -> "碗内揉搓调明暗 · 拖入辅色可双色融合"
             else -> "碗内打圈揉搓 · 拖中心色球入槽收藏"
         }
 
@@ -1103,10 +1159,19 @@ fun InlineColorMixerPanel(
 
         @Composable
         fun MixingBowlContent() {
+            val bowlStateDescription = if (targetColorB != null) {
+                "当前色值 $hexLabel · ${(mixRatio * 100).toInt()}%"
+            } else {
+                "当前色值 $hexLabel · 单色明暗微调"
+            }
             Box(
                 modifier = Modifier
                     .size(bowlOuterSize)
-                    .onGloballyPositioned { bowlBoundsInRoot = it.boundsInRoot() }
+                    .onGloballyPositioned { coords ->
+                        val rect = coords.boundsInRoot()
+                        bowlBoundsInRoot = rect
+                        currentOnBowlBoundsChanged?.invoke(rect)
+                    }
                     .graphicsLayer {
                         scaleX = bowlScale
                         scaleY = bowlScale
@@ -1124,10 +1189,13 @@ fun InlineColorMixerPanel(
                         shape = CircleShape
                     )
                     .testTag("color_mixer_bowl")
+                    .semantics {
+                        contentDescription = "物理调色碗，$bowlStateDescription"
+                        stateDescription = bowlStateDescription
+                    }
                     .pointerInput(targetColorB) {
                         var prevAngle: Float? = null
                         var tickAccum = 0f
-                        var missingBAccum = 0f
                         var dragStartSnapshot: MixerBowlSnapshot? = null
                         var dragSnapshotPushed = false
                         fun finishSwirlDrag() {
@@ -1141,7 +1209,6 @@ fun InlineColorMixerPanel(
                                 }
                             }
                             prevAngle = null
-                            missingBAccum = 0f
                             dragStartSnapshot = null
                             dragSnapshotPushed = false
                         }
@@ -1149,8 +1216,7 @@ fun InlineColorMixerPanel(
                             onDragStart = {
                                 prevAngle = null
                                 tickAccum = 0f
-                                missingBAccum = 0f
-                                dragStartSnapshot = if (targetColorB != null) currentBowlSnapshot() else null
+                                dragStartSnapshot = currentBowlSnapshot()
                                 dragSnapshotPushed = false
                             },
                             onDragEnd = {
@@ -1182,20 +1248,20 @@ fun InlineColorMixerPanel(
                                         }
                                         mixRatio = nextRatio
                                     }
-                                    tickAccum += abs(delta)
-                                    if (tickAccum > 0.55f) {
-                                        tickAccum = 0f
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
                                 } else {
-                                    missingBAccum += abs(delta)
-                                    if (missingBAccum > 0.45f) {
-                                        missingBAccum = 0f
-                                        highlightSwatchStrip = true
-                                        showSecondaryPromptHint = true
-                                        needSecondaryHintPulse += 1
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val nextColor = adjustSinglePigmentTone(targetColorA, delta)
+                                    if (nextColor.toArgb() != targetColorA.toArgb()) {
+                                        if (!dragSnapshotPushed) {
+                                            dragStartSnapshot?.let { mixerHistory.pushBoundedSnapshot(it) }
+                                            dragSnapshotPushed = true
+                                        }
+                                        targetColorA = nextColor
                                     }
+                                }
+                                tickAccum += abs(delta)
+                                if (tickAccum > 0.55f) {
+                                    tickAccum = 0f
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
                             }
                             prevAngle = angle
@@ -1398,28 +1464,6 @@ fun InlineColorMixerPanel(
                                 )
                             )
                         }
-                    }
-
-                    // Compact hex & mix readout pill tucked at the lower edge of the basin
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xCC1B1B20),
-                        border = BorderStroke(0.6.dp, Color.White.copy(alpha = 0.20f)),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = if (layoutSpec.isCompactHeight) 4.dp else 8.dp)
-                    ) {
-                        Text(
-                            text = "$hexLabel · ${(mixRatio * 100).toInt()}%",
-                            fontSize = if (layoutSpec.isCompactHeight) 9.sp else 10.sp,
-                            color = Color.White,
-                            modifier = Modifier
-                                .padding(
-                                    horizontal = if (layoutSpec.isCompactHeight) 5.dp else 7.dp,
-                                    vertical = 1.5.dp
-                                )
-                                .testTag("mixer_readout_text")
-                        )
                     }
                 }
             }
