@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -97,6 +98,7 @@ import com.example.ui.InkPaperViewModel
 import com.example.ui.LocalHudRecompositionTracker
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
+import com.example.ui.hudHorizontalSafePadding
 import com.example.ui.canvas.resolveHighContrastNoteInkColor
 import com.example.ui.SyncOperationState
 import com.example.ui.canvas.CanvasScreen
@@ -213,18 +215,27 @@ internal fun resolveFocusedShelfJournalId(
     }
 }
 
+internal fun shouldRequestSceneFrameOnDataUpdate(
+    tier: AppTier,
+    isLiveCanvasPinchExitActive: Boolean
+): Boolean = tier !is AppTier.Canvas || isLiveCanvasPinchExitActive
+
 internal class MainCanvasLivePinchExitCoordinator(
     private val invalidatePageTexture: (String) -> Unit,
     private val resume3DRendering: () -> Unit,
     private val pause3DRendering: () -> Unit,
     private val sceneController: Unified3DSceneController,
     private val onSkipExitFadeChanged: (Boolean) -> Unit,
-    private val onBackToPages: () -> Unit
+    private val onBackToPages: () -> Unit,
+    private val flushPendingPageSave: () -> Unit = {},
+    private val onLivePinchExitActiveChanged: (Boolean) -> Unit = {}
 ) {
     private var activeSession = false
 
     fun onStart(journalId: String, pageId: String) {
         activeSession = true
+        onLivePinchExitActiveChanged(true)
+        flushPendingPageSave()
         invalidatePageTexture(pageId)
         sceneController.beginLiveCanvasPinchExit(journalId, pageId)
         resume3DRendering()
@@ -239,6 +250,7 @@ internal class MainCanvasLivePinchExitCoordinator(
     fun onEnd(committed: Boolean, releaseZoomVelocity: Float) {
         if (!activeSession && !committed) return
         activeSession = false
+        onLivePinchExitActiveChanged(false)
         if (committed) {
             onSkipExitFadeChanged(true)
             sceneController.finishLiveCanvasPinchExit(
@@ -375,6 +387,7 @@ private fun InkPaperAppRoot(
     val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
     var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
     var skipCanvasExitFade by remember { mutableStateOf(false) }
+    var isLiveCanvasPinchExitActive by remember { mutableStateOf(false) }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
@@ -496,13 +509,20 @@ private fun InkPaperAppRoot(
         sceneController.seedRememberedPageIndices(settings.journalLastPageIndices)
     }
 
-    LaunchedEffect(tier, journals, currentTargetPages, currentTargetJournalId, journalPageCounts) {
+    LaunchedEffect(
+        tier,
+        isLiveCanvasPinchExitActive,
+        journals,
+        currentTargetPages,
+        currentTargetJournalId,
+        journalPageCounts
+    ) {
         sceneController.updateData(
             newJournals = journals,
             newPages = currentTargetPages,
             currentJournalId = currentTargetJournalId,
             pageCounts = journalPageCounts,
-            requestFrame = tier !is AppTier.Canvas
+            requestFrame = shouldRequestSceneFrameOnDataUpdate(tier, isLiveCanvasPinchExitActive)
         )
     }
 
@@ -513,6 +533,7 @@ private fun InkPaperAppRoot(
             is AppTier.Canvas -> {
                 shelfCoverMenuToken = 0
                 skipCanvasExitFade = false
+                isLiveCanvasPinchExitActive = false
                 paper3DView.pauseRendering()
                 sceneController.syncToCanvasSession(t.journalId, t.pageId)
             }
@@ -888,7 +909,9 @@ private fun InkPaperAppRoot(
                         pause3DRendering = { paper3DView.pauseRendering() },
                         sceneController = sceneController,
                         onSkipExitFadeChanged = { skip -> skipCanvasExitFade = skip },
-                        onBackToPages = { viewModel.backToPages() }
+                        onBackToPages = { viewModel.backToPages() },
+                        flushPendingPageSave = { viewModel.flushPendingPageSave() },
+                        onLivePinchExitActiveChanged = { active -> isLiveCanvasPinchExitActive = active }
                     )
                 }
                 CanvasScreen(
@@ -903,6 +926,9 @@ private fun InkPaperAppRoot(
                     onBackToPages = {
                         // Explicit close button / system back: retain smooth 110ms fade-out + 1f -> 0f zoom-out
                         skipCanvasExitFade = false
+                        isLiveCanvasPinchExitActive = false
+                        // Flush 350ms debounced save queue immediately before invalidating 3D LOD textures
+                        viewModel.flushPendingPageSave()
                         // Writeback invalidation: re-bake updated strokes/notes/photos into 3D LOD GPU texture
                         paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
                         sceneController.returnFromCanvas(canvasTier.journalId, canvasTier.pageId)
@@ -1010,6 +1036,7 @@ private fun InkPaperAppRoot(
             RenderErrorRecoveryOverlay(
                 errorMessage = activeRenderError,
                 onRetry = { paper3DView.retryInitialization() },
+                onExit = { (context as? Activity)?.finish() },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -1073,6 +1100,7 @@ private fun InkPaperAppRoot(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(bottom = 12.dp)
         )
     }
@@ -1082,10 +1110,11 @@ private fun InkPaperAppRoot(
 internal fun RenderErrorRecoveryOverlay(
     errorMessage: String,
     onRetry: () -> Unit,
+    onExit: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler {
-        // Consume system back while 3D recovery overlay is active
+        onExit()
     }
     Box(
         modifier = modifier
@@ -1102,7 +1131,10 @@ internal fun RenderErrorRecoveryOverlay(
             shape = RoundedCornerShape(22.dp),
             color = InkCharcoal.copy(alpha = 0.94f),
             shadowElevation = 12.dp,
-            modifier = Modifier.widthIn(max = 360.dp)
+            modifier = Modifier
+                .safeDrawingPadding()
+                .widthIn(max = 360.dp)
+                .testTag("render_error_recovery_card")
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
@@ -1131,15 +1163,32 @@ internal fun RenderErrorRecoveryOverlay(
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(18.dp))
-                Button(
-                    onClick = onRetry,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = TerracottaPrimary,
-                        contentColor = Color.White
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(text = "重试", fontWeight = FontWeight.Medium)
+                    OutlinedButton(
+                        onClick = onExit,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, InkWarmSilver.copy(alpha = 0.45f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = InkIvory
+                        ),
+                        modifier = Modifier.testTag("render_error_exit_button")
+                    ) {
+                        Text(text = "退出应用", fontWeight = FontWeight.Medium)
+                    }
+                    Button(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TerracottaPrimary,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("render_error_retry_button")
+                    ) {
+                        Text(text = "重试", fontWeight = FontWeight.Medium)
+                    }
                 }
             }
         }

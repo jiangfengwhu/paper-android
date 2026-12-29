@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.isActive
@@ -203,6 +204,7 @@ class LodTextureManager internal constructor(
 
     private val pendingUploads = ConcurrentLinkedDeque<PendingUpload>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightPageJobs = ConcurrentHashMap<String, MutableSet<Job>>()
     private val latestRequestedSignatures = ConcurrentHashMap<String, String>()
     private val cachedL1Signatures = ConcurrentHashMap<String, String>()
     private val invalidationGenerations = ConcurrentHashMap<String, Long>()
@@ -314,6 +316,15 @@ class LodTextureManager internal constructor(
             scope.coroutineContext.cancelChildren()
         }
         inFlightKeys.clear()
+        inFlightPageJobs.clear()
+    }
+
+    private fun trackPageJob(pageId: String, job: Job) {
+        val jobs = inFlightPageJobs.computeIfAbsent(pageId) { ConcurrentHashMap.newKeySet() }
+        jobs.add(job)
+        job.invokeOnCompletion {
+            jobs.remove(job)
+        }
     }
 
     private fun activeScopeOrNull(): CoroutineScope? = synchronized(scopeLock) {
@@ -512,7 +523,7 @@ class LodTextureManager internal constructor(
         val activeScope = activeScopeOrNull() ?: return
         val flightKey = buildInFlightKey(l1Key, l1Sig, gen)
         if (inFlightKeys.add(flightKey)) {
-            activeScope.launch {
+            val job = activeScope.launch {
                 try {
                     val content = parsePageContent(page.contentJson)
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
@@ -537,6 +548,7 @@ class LodTextureManager internal constructor(
                     inFlightKeys.remove(flightKey)
                 }
             }
+            trackPageJob(page.id, job)
         }
     }
 
@@ -607,7 +619,7 @@ class LodTextureManager internal constructor(
                 val l0FlightKey = buildInFlightKey(l0Key, l0Sig, gen)
                 if (activeScope != null && inFlightKeys.add(l1FlightKey)) {
                     val deriveL0 = !l0Fresh && inFlightKeys.add(l0FlightKey)
-                    activeScope.launch {
+                    val job = activeScope.launch {
                         var l1Bmp: Bitmap? = null
                         var l0Bmp: Bitmap? = null
                         try {
@@ -669,6 +681,7 @@ class LodTextureManager internal constructor(
                             if (deriveL0) inFlightKeys.remove(l0FlightKey)
                         }
                     }
+                    trackPageJob(page.id, job)
                 }
                 return when {
                     cachedL1 != null -> ResolvedPageTexture(cachedL1.texId, l1Aspect)
@@ -679,7 +692,7 @@ class LodTextureManager internal constructor(
 
             val l1FlightKey = buildInFlightKey(l1Key, l1Sig, gen)
             if (activeScope != null && inFlightKeys.add(l1FlightKey)) {
-                activeScope.launch {
+                val job = activeScope.launch {
                     var bmp: Bitmap? = null
                     try {
                         val content = parsePageContent(page.contentJson)
@@ -709,6 +722,7 @@ class LodTextureManager internal constructor(
                         inFlightKeys.remove(l1FlightKey)
                     }
                 }
+                trackPageJob(page.id, job)
             }
             // Reuse stale viewport L1 only when its orientation aspect bucket still matches;
             // never reuse a portrait L1 texture after rotating to landscape (or vice versa).
@@ -730,7 +744,7 @@ class LodTextureManager internal constructor(
         val activeScope = activeScopeOrNull()
         val l0FlightKey = buildInFlightKey(l0Key, l0Sig, gen)
         if (activeScope != null && inFlightKeys.add(l0FlightKey)) {
-            activeScope.launch {
+            val job = activeScope.launch {
                 try {
                     val content = parsePageContent(page.contentJson)
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
@@ -754,17 +768,26 @@ class LodTextureManager internal constructor(
                     inFlightKeys.remove(l0FlightKey)
                 }
             }
+            trackPageJob(page.id, job)
         }
 
-        return ResolvedPageTexture(cachedL0?.texId ?: whiteFallbackTex, DEFAULT_L0_ASPECT)
+        return ResolvedPageTexture(
+            cachedL0?.texId
+                ?: l1Textures[buildL1Key(page.id, matchViewportAspect = false)]?.texId
+                ?: whiteFallbackTex,
+            DEFAULT_L0_ASPECT
+        )
     }
 
     /**
      * L2 -> L1/L0 writeback invalidation when returning from the 2D Drawing Canvas or editing page styling.
-     * Safe to call from the UI thread: queues cached GPU textures for deletion on the GL thread.
+     * Uses stale-retain-until-replacement: bumps the page's invalidation generation and cancels superseded
+     * in-flight rasterization jobs while keeping resident GPU textures visible until the fresh generation
+     * uploads and atomically replaces/deletes the old handles on the GL thread (zero white-card flash).
      */
     fun invalidatePage(pageId: String) {
         invalidationGenerations.compute(pageId) { _, prev -> (prev ?: 0L) + 1L }
+        inFlightPageJobs.remove(pageId)?.forEach { it.cancel() }
         val l0Prefix = "${buildL0PageKey(pageId)}#"
         val l143Prefix = "${buildL1Key(pageId, matchViewportAspect = false)}#"
         val l1VpPrefix = "${buildL1Key(pageId, matchViewportAspect = true)}#"
@@ -775,7 +798,6 @@ class LodTextureManager internal constructor(
         }
         cachedL1Signatures.remove(buildL1Key(pageId, matchViewportAspect = false))
         cachedL1Signatures.remove(buildL1Key(pageId, matchViewportAspect = true))
-        pendingInvalidatedPageIds.offer(pageId)
     }
 
     fun invalidateCover(journalId: String) {
@@ -794,13 +816,9 @@ class LodTextureManager internal constructor(
     }
 
     private fun drainInvalidatedPagesOnGlThread() {
-        while (true) {
-            val pageId = pendingInvalidatedPageIds.poll() ?: break
-            val currentGen = invalidationGenerations[pageId] ?: 0L
-            removeInvalidatedEntry(l0PageTextures, buildL0PageKey(pageId), currentGen)
-            removeInvalidatedEntry(l1Textures, buildL1Key(pageId, matchViewportAspect = false), currentGen, trackL1Signatures = true)
-            removeInvalidatedEntry(l1Textures, buildL1Key(pageId, matchViewportAspect = true), currentGen, trackL1Signatures = true)
-        }
+        // Stale-retain-until-replacement policy: keep resident stale L0/L1 GPU textures
+        // visible until the newer generation's PendingUpload atomically replaces and deletes them.
+        pendingInvalidatedPageIds.clear()
     }
 
     private fun removeInvalidatedEntry(
@@ -880,6 +898,7 @@ class LodTextureManager internal constructor(
             if (!item.bitmap.isRecycled) item.bitmap.recycle()
         }
         inFlightKeys.clear()
+        inFlightPageJobs.clear()
         latestRequestedSignatures.clear()
         cachedL1Signatures.clear()
         pendingInvalidatedPageIds.clear()

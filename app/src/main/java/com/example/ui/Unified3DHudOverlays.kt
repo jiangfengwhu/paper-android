@@ -35,7 +35,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,13 +46,16 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -479,6 +484,7 @@ fun SpaceHudOverlay(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .hudHorizontalSafePadding()
                 .graphicsLayer {
                     val chromeAlpha = computeSpaceChromeAlpha(hudProvider())
                     alpha = chromeAlpha
@@ -705,6 +711,7 @@ fun SpaceHudOverlay(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(bottom = if (isCompactLandscape) 12.dp else 20.dp, top = 6.dp)
                 .graphicsLayer {
                     val chromeAlpha = computeSpaceChromeAlpha(hudProvider())
@@ -1509,6 +1516,7 @@ fun PagesHudOverlay(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .hudHorizontalSafePadding()
                 .graphicsLayer {
                     val chromeAlpha = computePagesChromeAlpha(hudProvider())
                     alpha = chromeAlpha
@@ -1764,6 +1772,7 @@ fun PagesHudOverlay(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(bottom = if (isCompactHeader) 12.dp else 20.dp, top = 4.dp)
                 .graphicsLayer {
                     val chromeAlpha = computePagesChromeAlpha(hudProvider())
@@ -2516,6 +2525,7 @@ private fun PagesDragStackFeedbackOverlay(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(top = if (isCompactHeader) 58.dp else 104.dp)
                 .testTag("pages_cross_journal_hotzone_pill")
         ) {
@@ -2609,6 +2619,7 @@ private fun SpaceCrossJournalDropOverlay(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(top = if (isCompactLandscape) 56.dp else 108.dp)
                 .testTag("space_cross_journal_drop_banner")
         ) {
@@ -2738,6 +2749,7 @@ private fun PagesFanBoundaryHintPill(
         exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
         modifier = modifier
             .statusBarsPadding()
+            .hudHorizontalSafePadding()
             .padding(top = if (isCompactHeader) 58.dp else 104.dp)
             .testTag("fan_boundary_hint_pill")
     ) {
@@ -2856,6 +2868,13 @@ internal fun formatTrashRetentionRemaining(
     return "剩余 $remainingDays 天自动清理"
 }
 
+@Composable
+internal fun Modifier.hudHorizontalSafePadding(): Modifier = this.windowInsetsPadding(
+    WindowInsets.displayCutout
+        .union(WindowInsets.navigationBars)
+        .only(WindowInsetsSides.Horizontal)
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ScrollableHudBottomSheet(
@@ -2874,6 +2893,7 @@ internal fun ScrollableHudBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(contentSpacing)
@@ -2910,6 +2930,7 @@ internal fun ScrollableHudListBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .hudHorizontalSafePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
