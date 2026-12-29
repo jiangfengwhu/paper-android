@@ -710,4 +710,79 @@ class BackupRestoreSecurityTest {
             oldOrphanCover.exists()
         )
     }
+
+    @Test
+    fun pageEditsRefreshOwningJournalUpdatedAtTimestamp() = runBlocking {
+        var now = System.currentTimeMillis() + 10_000L
+        val clockedRepo = InkPaperRepository(
+            context = context,
+            dao = dao,
+            preferences = prefs,
+            database = db,
+            clock = { now }
+        )
+        val journal = clockedRepo.createJournal("时间戳手帐", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val page = dao.getPagesForJournalOnce(journal.id).single()
+        val initialUpdatedAt = dao.getJournalById(journal.id)!!.updatedAt
+
+        now = initialUpdatedAt + 20_000L
+        clockedRepo.savePageContent(page.id, PageContent())
+        assertEquals("savePageContent must refresh journal.updatedAt", now, dao.getJournalById(journal.id)?.updatedAt)
+
+        now = initialUpdatedAt + 30_000L
+        clockedRepo.setPageTemplate(page.id, PaperTemplate.DOT_GRID, applyToJournalId = null)
+        assertEquals("Single-page setPageTemplate must refresh journal.updatedAt", now, dao.getJournalById(journal.id)?.updatedAt)
+
+        now = initialUpdatedAt + 40_000L
+        clockedRepo.setPageGrain(page.id, false)
+        assertEquals("setPageGrain must refresh journal.updatedAt", now, dao.getJournalById(journal.id)?.updatedAt)
+    }
+
+    @Test
+    fun applyStagedBackup_keepNewerPageOnlyUpdateReportsAccurateSummary_andSkipsOrphanPagesWithoutFkCrash() = runBlocking {
+        // Seed local journal j1 at updatedAt=5000 and page p1 at updatedAt=5000
+        dao.upsertJournals(
+            listOf(
+                JournalEntity("j1", "本地手帐", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE.name, 0, 1000L, 5000L)
+            )
+        )
+        dao.upsertPages(
+            listOf(
+                PageEntity(
+                    id = "p1",
+                    journalId = "j1",
+                    pageIndex = 0,
+                    title = "旧画页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    paperGrainEnabled = true,
+                    contentJson = repo.serializePageContent(PageContent()),
+                    noteSearchText = "",
+                    updatedAt = 5000L
+                )
+            )
+        )
+
+        // Backup has j1 with SAME updatedAt=5000 (not newer), p1 with NEWER updatedAt=9000,
+        // plus an orphan page referencing missing journal "j_missing"
+        val backupJson = serializePayload(
+            journals = listOf(
+                BackupJournalDto("j1", "本地手帐", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE.name, 0, 1000L, 5000L)
+            ),
+            pages = listOf(
+                BackupPageDto("p1", "j1", 0, "新画页内容", PaperTemplate.PURE_WHITE.name, true, repo.serializePageContent(PageContent()), 9000L),
+                BackupPageDto("p_orphan", "j_missing", 0, "孤立画页", PaperTemplate.PURE_WHITE.name, true, repo.serializePageContent(PageContent()), 9000L)
+            )
+        )
+        val zipBytes = buildZipBytes(backupJson)
+
+        val staged = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        val applyResult = repo.applyStagedBackup(staged, RestoreConflictStrategy.KEEP_NEWER).getOrThrow()
+
+        assertEquals(0, applyResult.appliedJournalCount)
+        assertEquals(1, applyResult.appliedPageCount)
+        assertEquals(1, applyResult.affectedJournalCount)
+        assertEquals(1, applyResult.skippedOrphanPageCount)
+        assertEquals("新画页内容", dao.getPageById("p1")?.title)
+        org.junit.Assert.assertNull("Orphan page must be skipped rather than inserted", dao.getPageById("p_orphan"))
+    }
 }

@@ -216,4 +216,95 @@ class CrossJournalMovePageTest {
         )
         assertTrue(snackbars.last().message.contains("画册乙"))
     }
+
+    @Test
+    fun viewModelMovePagesToJournalByIds_flushesPendingSaveAndMovesBatchWithoutUiPageList() = runBlocking {
+        val vm = InkPaperViewModel(app, autoSeed = false, parseDispatcher = Dispatchers.Unconfined)
+        val j1 = vm.repository.createJournal("源画册", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val j2 = vm.repository.createJournal("目标画册", "BUILTIN", "cloth_sage", PaperTemplate.PLANNER)
+        val p1 = vm.repository.getPagesOnce(j1.id).first()
+        val p2 = vm.repository.createPage(j1.id)
+
+        vm.openPageCanvas(j1.id, p1.id)
+        withTimeout(3_000L) {
+            while (vm.isPageLoading.value) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        vm.addStroke(
+            CanvasStroke(
+                id = "batch_unsaved",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFF1F1C19L,
+                baseSize = 4f,
+                points = listOf(StrokePoint(0.2f, 0.2f), StrokePoint(0.4f, 0.4f))
+            )
+        )
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collectJob = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars.add(it) }
+        }
+
+        val invalidatedCovers = mutableListOf<String>()
+        var renderRequested = 0
+        com.example.dispatchCrossJournalPagesDropped(
+            viewModel = vm,
+            sourceJournalId = j1.id,
+            pageIds = listOf(p1.id, p2.id),
+            targetJournalId = j2.id,
+            invalidateCover = { invalidatedCovers.add(it) },
+            requestRender = { renderRequested++ }
+        )
+
+        withTimeout(3_000L) {
+            while (snackbars.isEmpty()) {
+                kotlinx.coroutines.delay(15)
+            }
+        }
+        collectJob.cancel()
+
+        assertEquals(listOf(j1.id, j2.id), invalidatedCovers)
+        assertEquals(1, renderRequested)
+        assertEquals(j2.id, vm.repository.getPageOnce(p1.id)?.journalId)
+        assertEquals(j2.id, vm.repository.getPageOnce(p2.id)?.journalId)
+        val persisted = vm.repository.parsePageContent(vm.repository.getPageOnce(p1.id)!!.contentJson)
+        assertEquals(listOf("batch_unsaved"), persisted.strokes.map { it.id })
+        assertTrue(snackbars.last().message.contains("已将 2 张画页移动至《目标画册》"))
+    }
+
+    @Test
+    fun viewModelMovePageAndBatchByIds_emitExplicitSnackbarOnInvalidOrSameJournal() = runBlocking {
+        val vm = InkPaperViewModel(app, autoSeed = false, parseDispatcher = Dispatchers.Unconfined)
+        val j1 = vm.repository.createJournal("唯一画册", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val p1 = vm.repository.getPagesOnce(j1.id).first()
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collectJob = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars.add(it) }
+        }
+
+        // 1. Missing target journal
+        vm.movePageToJournal(p1.id, "non_existent_journal")
+        withTimeout(3_000L) {
+            while (snackbars.size < 1) kotlinx.coroutines.delay(10)
+        }
+        assertTrue(snackbars.last().message.contains("目标画册不存在"))
+
+        // 2. Missing source page
+        vm.movePagesToJournalByIds(listOf("missing_page_1", "missing_page_2"), j1.id)
+        withTimeout(3_000L) {
+            while (snackbars.size < 2) kotlinx.coroutines.delay(10)
+        }
+        assertTrue(snackbars.last().message.contains("未找到对应画页"))
+
+        // 3. Same journal
+        vm.movePagesToJournalByIds(listOf(p1.id), j1.id)
+        withTimeout(3_000L) {
+            while (snackbars.size < 3) kotlinx.coroutines.delay(10)
+        }
+        assertTrue(snackbars.last().message.contains("已在《唯一画册》中"))
+
+        collectJob.cancel()
+    }
 }

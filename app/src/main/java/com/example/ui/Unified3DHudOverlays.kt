@@ -159,7 +159,6 @@ import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
 import com.example.engine.PaperRenderer
-import com.example.engine3d.CrossJournalDropRequest
 import com.example.engine3d.FanBoundaryAction
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
@@ -179,71 +178,6 @@ import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 
 internal val LocalHudRecompositionTracker = staticCompositionLocalOf<((String) -> Unit)?> { null }
-
-/**
- * Lightweight in-process bridge connecting [PagesHudOverlay]'s existing cross-journal move callbacks
- * with [SpaceHudOverlay] when a 3D page/stack drag transitions across the top hotzone onto the Shelf.
- */
-internal object CrossJournalDragDropBridge {
-    private val lock = Any()
-    private var registeredPages: List<PageEntity> = emptyList()
-    private var registeredJournals: List<JournalEntity> = emptyList()
-    private var registeredOnMoveSingle: ((PageEntity, JournalEntity) -> Unit)? = null
-    private var registeredOnMoveBatch: ((List<PageEntity>, JournalEntity) -> Unit)? = null
-    private var lastHandledToken: Long = 0L
-
-    fun register(
-        pages: List<PageEntity>,
-        journals: List<JournalEntity>,
-        onMovePageToJournal: (PageEntity, JournalEntity) -> Unit,
-        onMovePagesToJournal: (List<PageEntity>, JournalEntity) -> Unit
-    ) {
-        synchronized(lock) {
-            registeredPages = pages
-            registeredJournals = journals
-            registeredOnMoveSingle = onMovePageToJournal
-            registeredOnMoveBatch = onMovePagesToJournal
-        }
-    }
-
-    fun dispatchIfNew(
-        request: CrossJournalDropRequest,
-        journalsFallback: List<JournalEntity> = emptyList()
-    ): Boolean {
-        val singleCb: ((PageEntity, JournalEntity) -> Unit)?
-        val batchCb: ((List<PageEntity>, JournalEntity) -> Unit)?
-        val matchedPages: List<PageEntity>
-        val dest: JournalEntity
-        synchronized(lock) {
-            if (request.token <= lastHandledToken) return false
-            val candidateJournals = journalsFallback.ifEmpty { registeredJournals }
-            dest = candidateJournals.firstOrNull { it.id == request.targetJournalId } ?: return false
-            matchedPages = request.pageIds.mapNotNull { id ->
-                registeredPages.firstOrNull { it.id == id }
-            }
-            if (matchedPages.isEmpty()) return false
-            lastHandledToken = request.token
-            singleCb = registeredOnMoveSingle
-            batchCb = registeredOnMoveBatch
-        }
-        if (matchedPages.size == 1) {
-            singleCb?.invoke(matchedPages.first(), dest)
-        } else {
-            batchCb?.invoke(matchedPages, dest)
-        }
-        return true
-    }
-
-    internal fun resetForTest() {
-        synchronized(lock) {
-            registeredPages = emptyList()
-            registeredJournals = emptyList()
-            registeredOnMoveSingle = null
-            registeredOnMoveBatch = null
-            lastHandledToken = 0L
-        }
-    }
-}
 
 private fun computeSpaceChromeAlpha(hud: SceneHudSnapshot): Float =
     (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
@@ -426,17 +360,6 @@ fun SpaceHudOverlay(
             }
             latestOnCoverMenuRequestConsumed(coverMenuRequestToken)
         }
-    }
-
-    val latestJournalsForBridge by rememberUpdatedState(journals)
-    LaunchedEffect(hudProvider) {
-        snapshotFlow { hudProvider().crossJournalDropRequest }
-            .distinctUntilChanged()
-            .collect { req ->
-                if (req != null) {
-                    CrossJournalDragDropBridge.dispatchIfNew(req, latestJournalsForBridge)
-                }
-            }
     }
 
     LaunchedEffect(hudProvider) {
@@ -1447,30 +1370,6 @@ fun PagesHudOverlay(
         } else {
             onBackToShelf()
         }
-    }
-
-    val latestOnMoveSingle by rememberUpdatedState(onMovePageToJournal)
-    val latestOnMoveBatch by rememberUpdatedState(onMovePagesToJournal)
-    val latestPagesForBridge by rememberUpdatedState(pages)
-    val latestAllJournalsForBridge by rememberUpdatedState(allJournals)
-
-    LaunchedEffect(pages, allJournals) {
-        CrossJournalDragDropBridge.register(
-            pages = latestPagesForBridge,
-            journals = latestAllJournalsForBridge,
-            onMovePageToJournal = { pg, dest -> latestOnMoveSingle(pg, dest) },
-            onMovePagesToJournal = { list, dest -> latestOnMoveBatch(list, dest) }
-        )
-    }
-
-    LaunchedEffect(hudProvider) {
-        snapshotFlow { hudProvider().crossJournalDropRequest }
-            .distinctUntilChanged()
-            .collect { req ->
-                if (req != null) {
-                    CrossJournalDragDropBridge.dispatchIfNew(req, latestAllJournalsForBridge)
-                }
-            }
     }
 
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()

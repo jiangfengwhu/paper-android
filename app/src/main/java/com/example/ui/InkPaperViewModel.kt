@@ -1633,6 +1633,12 @@ class InkPaperViewModel internal constructor(
             inFlightContents.forEach(::addPhotoPaths)
             _undoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
             _redoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
+            _lassoClipboardPhotos.value.forEach { photo ->
+                val path = photo.filePath.trim()
+                if (path.isNotEmpty()) {
+                    add(path)
+                }
+            }
         }
     }
 
@@ -1698,31 +1704,33 @@ class InkPaperViewModel internal constructor(
     }
 
     fun movePageToJournal(pageId: String, targetJournalId: String) {
-        if (pageId.isBlank() || targetJournalId.isBlank()) return
+        if (pageId.isBlank() || targetJournalId.isBlank()) {
+            showSnackbar("移动画页失败：画页或目标画册无效")
+            return
+        }
         viewModelScope.launch {
             flushPendingPageSaveAndAwait()
-            val moved = repository.movePageToJournal(pageId, targetJournalId)
-            if (!moved) return@launch
-            if (_activePageId.value == pageId) {
-                _activeJournalId.value = targetJournalId
-                updateActivePageMetadataIfMatches(pageId) { it.copy(journalId = targetJournalId) }
-                if (_tier.value is AppTier.Canvas) {
-                    val destIds = runCatching { journalPagesLoader(targetJournalId) }
-                        .getOrDefault(emptyList())
-                        .map { it.id }
-                        .let { ids -> if (pageId in ids) ids else ids + pageId }
-                    _canvasPageOrder.value = CanvasPageOrderSnapshot(
-                        journalId = targetJournalId,
-                        pageIds = destIds,
-                        currentPageId = pageId
-                    )
-                    _tier.value = AppTier.Canvas(targetJournalId, pageId)
-                }
+            val targetJournal = repository.getJournalOnce(targetJournalId)?.takeIf { it.deletedAt == null }
+            if (targetJournal == null) {
+                showSnackbar("移动画页失败：目标画册不存在")
+                return@launch
             }
-            val targetTitle = activeJournals.value.firstOrNull { it.id == targetJournalId }?.title
-                ?: repository.getJournalOnce(targetJournalId)?.title
-                ?: "目标画册"
-            showSnackbar("已移动至《$targetTitle》")
+            val sourcePage = repository.getPageOnce(pageId)
+            if (sourcePage == null) {
+                showSnackbar("移动画页失败：未找到对应画页")
+                return@launch
+            }
+            if (sourcePage.journalId == targetJournalId) {
+                showSnackbar("画页已在《${targetJournal.title}》中")
+                return@launch
+            }
+            val moved = repository.movePageToJournal(pageId, targetJournalId)
+            if (!moved) {
+                showSnackbar("移动画页失败，请重试")
+                return@launch
+            }
+            syncActivePageMovedToJournal(setOf(pageId), targetJournalId)
+            showSnackbar("已移动至《${targetJournal.title}》")
         }
     }
 
@@ -1730,33 +1738,83 @@ class InkPaperViewModel internal constructor(
         movePageToJournal(page.id, targetJournal.id)
     }
 
-    fun movePagesToJournal(pages: List<PageEntity>, targetJournal: JournalEntity) {
-        if (pages.isEmpty()) return
+    fun movePagesToJournalByIds(pageIds: List<String>, targetJournalId: String) {
+        val distinctIds = pageIds.filter { it.isNotBlank() }.distinct()
+        if (distinctIds.isEmpty() || targetJournalId.isBlank()) {
+            showSnackbar("移动画页失败：画页或目标画册无效")
+            return
+        }
         viewModelScope.launch {
             flushPendingPageSaveAndAwait()
-            val movedResult = repository.movePagesToJournalInternal(pages, targetJournal.id) ?: return@launch
-            val activeId = _activePageId.value
-            if (activeId != null && activeId in movedResult.movedPageIds) {
-                _activeJournalId.value = targetJournal.id
-                updateActivePageMetadataIfMatches(activeId) { it.copy(journalId = targetJournal.id) }
-                if (_tier.value is AppTier.Canvas) {
-                    val destIds = runCatching { journalPagesLoader(targetJournal.id) }
-                        .getOrDefault(emptyList())
-                        .map { it.id }
-                        .let { ids -> if (activeId in ids) ids else ids + activeId }
-                    _canvasPageOrder.value = CanvasPageOrderSnapshot(
-                        journalId = targetJournal.id,
-                        pageIds = destIds,
-                        currentPageId = activeId
-                    )
-                    _tier.value = AppTier.Canvas(targetJournal.id, activeId)
-                }
+            val targetJournal = repository.getJournalOnce(targetJournalId)?.takeIf { it.deletedAt == null }
+            if (targetJournal == null) {
+                showSnackbar("移动画页失败：目标画册不存在")
+                return@launch
             }
+            val resolvedPages = distinctIds.mapNotNull { id -> repository.getPageOnce(id) }
+            if (resolvedPages.isEmpty()) {
+                showSnackbar("移动画页失败：未找到对应画页")
+                return@launch
+            }
+            if (resolvedPages.all { it.journalId == targetJournalId }) {
+                showSnackbar("画页已在《${targetJournal.title}》中")
+                return@launch
+            }
+            val movedResult = repository.movePagesToJournalInternal(resolvedPages, targetJournalId)
+            if (movedResult == null || movedResult.movedPageIds.isEmpty()) {
+                showSnackbar("移动画页失败，请重试")
+                return@launch
+            }
+            syncActivePageMovedToJournal(movedResult.movedPageIds.toSet(), targetJournalId)
             val count = movedResult.movedPageIds.size
             showSnackbar(
                 if (count == 1) "已移动至《${targetJournal.title}》"
                 else "已将 $count 张画页移动至《${targetJournal.title}》"
             )
+        }
+    }
+
+    fun movePagesToJournal(pages: List<PageEntity>, targetJournal: JournalEntity) {
+        if (pages.isEmpty()) {
+            showSnackbar("移动画页失败：未选择画页")
+            return
+        }
+        viewModelScope.launch {
+            flushPendingPageSaveAndAwait()
+            if (pages.all { it.journalId == targetJournal.id }) {
+                showSnackbar("画页已在《${targetJournal.title}》中")
+                return@launch
+            }
+            val movedResult = repository.movePagesToJournalInternal(pages, targetJournal.id)
+            if (movedResult == null || movedResult.movedPageIds.isEmpty()) {
+                showSnackbar("移动画页失败，请重试")
+                return@launch
+            }
+            syncActivePageMovedToJournal(movedResult.movedPageIds.toSet(), targetJournal.id)
+            val count = movedResult.movedPageIds.size
+            showSnackbar(
+                if (count == 1) "已移动至《${targetJournal.title}》"
+                else "已将 $count 张画页移动至《${targetJournal.title}》"
+            )
+        }
+    }
+
+    private suspend fun syncActivePageMovedToJournal(movedPageIds: Set<String>, targetJournalId: String) {
+        val activeId = _activePageId.value ?: return
+        if (activeId !in movedPageIds) return
+        _activeJournalId.value = targetJournalId
+        updateActivePageMetadataIfMatches(activeId) { it.copy(journalId = targetJournalId) }
+        if (_tier.value is AppTier.Canvas) {
+            val destIds = runCatching { journalPagesLoader(targetJournalId) }
+                .getOrDefault(emptyList())
+                .map { it.id }
+                .let { ids -> if (activeId in ids) ids else ids + activeId }
+            _canvasPageOrder.value = CanvasPageOrderSnapshot(
+                journalId = targetJournalId,
+                pageIds = destIds,
+                currentPageId = activeId
+            )
+            _tier.value = AppTier.Canvas(targetJournalId, activeId)
         }
     }
 
@@ -3172,8 +3230,12 @@ class InkPaperViewModel internal constructor(
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在恢复数据", cancellable = false)
                 flushPendingPageSaveAndAwait()
-                val res = repository.applyStagedBackup(pending.staged, strategy)
-                res.onSuccess { count ->
+                val res = repository.applyStagedBackup(
+                    staged = pending.staged,
+                    strategy = strategy,
+                    protectedMediaPaths = protectedUndoMediaPaths()
+                )
+                res.onSuccess { applyResult ->
                     if (!pending.staged.remoteTargetUrl.isNullOrBlank()) {
                         preferencesRepository.saveWebDavSyncMetadata(
                             targetUrl = pending.staged.remoteTargetUrl,
@@ -3181,7 +3243,8 @@ class InkPaperViewModel internal constructor(
                             syncedAt = System.currentTimeMillis()
                         )
                     }
-                    showSnackbar("已恢复备份（更新/导入 $count 本笔记本）")
+                    syncActiveStateAfterRestore()
+                    showSnackbar(formatBackupRestoreMessage(applyResult))
                 }.onFailure {
                     showSnackbar("备份恢复失败：${InkPaperRepository.sanitizeSensitiveText(it.message)}")
                 }
@@ -3191,6 +3254,86 @@ class InkPaperViewModel internal constructor(
                 clearSyncOperation()
                 activeSyncJob = null
             }
+        }
+    }
+
+    private suspend fun syncActiveStateAfterRestore() {
+        _undoStack.value = emptyList()
+        _redoStack.value = emptyList()
+        updateUndoRedoFlags()
+        synchronized(deletedPagesSnapshotLock) {
+            lastDeletedPagesSnapshot = null
+        }
+
+        val currentTier = _tier.value
+        val currentJournalId = _activeJournalId.value
+            ?: (currentTier as? AppTier.Canvas)?.journalId
+            ?: (currentTier as? AppTier.Pages)?.journalId
+            ?: return
+
+        val journal = runCatching { repository.getJournalOnce(currentJournalId) }.getOrNull()
+        if (journal == null || journal.deletedAt != null) {
+            backToSpace()
+            _activeJournalId.value = null
+            return
+        }
+
+        val currentPageId = _activePageId.value ?: (currentTier as? AppTier.Canvas)?.pageId
+        if (currentPageId != null) {
+            val refreshedPage = runCatching { pageLoader(currentPageId) }.getOrNull()
+            if (refreshedPage == null || refreshedPage.journalId != currentJournalId) {
+                if (currentTier is AppTier.Canvas) {
+                    backToPages()
+                } else {
+                    _activePageId.value = null
+                    _loadedPageId.value = null
+                    _activePageMetadata.value = null
+                    _livePageContent.value = PageContent()
+                }
+                return
+            }
+            val parsed = repository.parsePageContentAsync(refreshedPage.contentJson)
+            currentPageTemplate = PaperTemplate.entries.firstOrNull { it.name == refreshedPage.paperTemplate }
+                ?: PaperTemplate.PURE_WHITE
+            currentPageGrainEnabled = refreshedPage.paperGrainEnabled
+            _activePageMetadata.value = refreshedPage.toActivePageMetadata()
+            _livePageContent.value = parsed
+            _loadedPageId.value = refreshedPage.id
+            _isPageLoading.value = false
+            if (currentTier is AppTier.Canvas) {
+                val refreshedOrder = runCatching { canvasPageOrderLoader(currentJournalId) }
+                    .getOrDefault(emptyList())
+                    .let { ids ->
+                        when {
+                            ids.isEmpty() -> listOf(refreshedPage.id)
+                            refreshedPage.id in ids -> ids
+                            else -> ids + refreshedPage.id
+                        }
+                    }
+                _canvasPageOrder.value = CanvasPageOrderSnapshot(
+                    journalId = currentJournalId,
+                    pageIds = refreshedOrder,
+                    currentPageId = refreshedPage.id
+                )
+            }
+        }
+    }
+
+    private fun formatBackupRestoreMessage(result: com.example.data.local.BackupApplyResult): String {
+        val base = when {
+            result.appliedJournalCount > 0 && result.appliedPageCount > 0 ->
+                "已恢复备份：更新 ${result.appliedJournalCount} 本笔记本、${result.appliedPageCount} 张画页"
+            result.appliedJournalCount > 0 ->
+                "已恢复备份：更新 ${result.appliedJournalCount} 本笔记本"
+            result.appliedPageCount > 0 ->
+                "已恢复备份：更新 ${result.appliedPageCount} 张画页"
+            else ->
+                "当前本地数据已是最新，无需更新"
+        }
+        return if (result.skippedOrphanPageCount > 0) {
+            "$base（已跳过 ${result.skippedOrphanPageCount} 张缺失父级笔记本的孤立画页）"
+        } else {
+            base
         }
     }
 

@@ -12,16 +12,13 @@ import com.example.data.local.StudioSettings
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.resolveFocusedShelfJournalId
-import com.example.ui.CrossJournalDragDropBridge
 import com.example.ui.PagesHudOverlay
 import com.example.ui.SpaceHudOverlay
 import com.example.ui.theme.InkPaperTheme
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,16 +32,6 @@ class GridStackDragAndCrossJournalDropTest {
 
     @get:Rule
     val composeRule = createComposeRule()
-
-    @Before
-    fun setUp() {
-        CrossJournalDragDropBridge.resetForTest()
-    }
-
-    @After
-    fun tearDown() {
-        CrossJournalDragDropBridge.resetForTest()
-    }
 
     private fun sampleJournals(count: Int): List<JournalEntity> =
         (0 until count).map { idx ->
@@ -526,8 +513,55 @@ class GridStackDragAndCrossJournalDropTest {
         composeRule.onNodeWithTag("space_cross_journal_drop_banner").assertIsDisplayed()
         composeRule.onNodeWithText("松手将 2 页移入《手账 1》").assertIsDisplayed()
         assertEquals(2, composeRule.onAllNodesWithTag("space_drag_stack_count_badge").fetchSemanticsNodes().size.coerceAtLeast(1) + 1)
-        assertEquals(listOf("j-0-p-0", "j-0-p-2"), movedBatch?.first?.map { it.id })
-        assertEquals("j-1", movedBatch?.second?.id)
+        assertNull("HUD overlay must remain read-only and never trigger cross-journal DB writes", movedBatch)
+    }
+
+    @Test
+    fun nativeCrossJournalDropCallbackFiresCleanlyAcrossRecreatedControllers() {
+        val journals = sampleJournals(3)
+        val j0Pages = samplePages("j-0", 3)
+        val receivedDrops = mutableListOf<Triple<String, List<String>, String>>()
+
+        repeat(2) { runIdx ->
+            var latestHud = SceneHudSnapshot()
+            val controller = Unified3DSceneController(
+                onHudSnapshotChanged = { latestHud = it },
+                onJournalOpened = {},
+                onReturnedToShelf = {},
+                onCanvasAligned = { _, _ -> },
+                onHapticTick = {},
+                onRequestFrame = {},
+                onCrossJournalPagesDropped = { src, ids, dst ->
+                    receivedDrops.add(Triple(src, ids, dst))
+                }
+            )
+            controller.setViewport(1080, 1920)
+            controller.updateData(
+                newJournals = journals,
+                newPages = j0Pages,
+                currentJournalId = "j-0",
+                pageCounts = mapOf("j-0" to 3, "j-1" to 2, "j-2" to 2)
+            )
+            controller.openJournal("j-0", preferGrid = true)
+            settlePhysics(controller)
+
+            val p0 = screenPointOfGridSlot(controller, 0)
+            controller.onLongPress(p0.first, p0.second)
+            controller.onReorderDragMove(540f, 120f)
+            repeat(35) { controller.stepPhysics(0.016f) }
+            assertTrue("Run $runIdx must enter cross-journal shelf drag", latestHud.isCrossJournalShelfDrag)
+
+            controller.shelfScroll.snapTo(1f)
+            controller.stepPhysics(0.016f)
+            val destSlot = screenPointOfShelfSlot(controller, 1)
+            controller.onReorderDragMove(destSlot.first, destSlot.second)
+            controller.onReorderDragEnd(cancelled = false)
+            assertEquals("Each recreated controller starts token from 1", 1L, latestHud.crossJournalDropRequest?.token)
+        }
+
+        assertEquals(2, receivedDrops.size)
+        assertEquals(Triple("j-0", listOf("j-0-p-0"), "j-1"), receivedDrops[0])
+        assertEquals(Triple("j-0", listOf("j-0-p-0"), "j-1"), receivedDrops[1])
     }
 
     @Test

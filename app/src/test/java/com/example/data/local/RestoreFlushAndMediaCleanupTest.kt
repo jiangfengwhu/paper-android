@@ -528,4 +528,215 @@ class RestoreFlushAndMediaCleanupTest {
         assertNotNull(firstVm)
         assertNotNull(secondVm)
     }
+
+    @Test
+    fun confirmPendingRestore_protectsLassoClipboardPhotos_clearsUndoAndFallsBackWhenActiveJournalSoftDeleted() = runBlocking {
+        val vm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs,
+            parseDispatcher = Dispatchers.Unconfined
+        ).apply {
+            lastLocationSaver = { _, _ -> }
+        }
+
+        val journal = vm.repository.createJournal(
+            title = "将被软删除的手帐",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = vm.repository.getPagesOnce(journal.id).single()
+        val extraPage = vm.repository.createPage(journal.id)
+
+        // Create an aged collage photo that lives ONLY in _lassoClipboardPhotos (not in DB)
+        val collageDir = File(context.filesDir, "collage").apply { mkdirs() }
+        val clipboardPhotoFile = File(collageDir, "clipboard_protected.jpg").apply {
+            writeText("CLIPBOARD_PHOTO")
+            assertTrue(setLastModified(System.currentTimeMillis() - pastGraceDeltaMs))
+        }
+
+        // Seed a collage photo on the page, open it, then cut via lasso so it lives ONLY in _lassoClipboardPhotos
+        val photoItem = CollagePhotoItem(
+            id = "ph_clip",
+            filePath = clipboardPhotoFile.absolutePath,
+            centerX = 0.5f,
+            centerY = 0.5f
+        )
+        vm.repository.savePageContent(page.id, PageContent(photos = listOf(photoItem)))
+
+        vm.openPageCanvas(journal.id, page.id)
+        withTimeout(3_000) {
+            while (vm.loadedPageId.value != page.id) {
+                delay(10)
+            }
+        }
+
+        vm.selectStrokesByLassoPolygon(
+            polygon = listOf(
+                StrokePoint(0.1f, 0.1f),
+                StrokePoint(0.9f, 0.1f),
+                StrokePoint(0.9f, 0.9f),
+                StrokePoint(0.1f, 0.9f)
+            ),
+            canvasWidth = 1000f,
+            canvasHeight = 1400f
+        )
+        assertTrue("Lasso cut must move collage photo into clipboard", vm.cutSelectedStrokesToClipboard())
+        vm.flushPendingPageSaveAndAwait()
+        vm.addStroke(sampleStroke("local_undoable_stroke"))
+        assertTrue("Undo stack should be non-empty before restore", vm.canUndo.value)
+        assertTrue(
+            "Clipboard photo path must be included in protectedUndoMediaPaths",
+            clipboardPhotoFile.absolutePath in vm.protectedUndoMediaPaths()
+        )
+
+        // Also delete extraPage so lastDeletedPagesSnapshot is populated
+        vm.deletePage(extraPage)
+        // Enter Pages tier of this journal (simulating restoring from Pages settings)
+        vm.backToPages()
+        assertTrue(vm.tier.value is com.example.ui.AppTier.Pages)
+
+        // Stage a backup where this active journal is soft-deleted (deletedAt != null) and strictly newer than local
+        val newerUpdatedAt = System.currentTimeMillis() + 120_000L
+        val zipBytes = buildBackupZip(
+            serializerRepo = vm.repository,
+            journals = listOf(
+                BackupJournalDto(
+                    id = journal.id,
+                    title = journal.title,
+                    coverType = journal.coverType,
+                    coverValue = journal.coverValue,
+                    defaultTemplate = journal.defaultTemplate,
+                    sortOrder = journal.sortOrder,
+                    createdAt = journal.createdAt,
+                    updatedAt = newerUpdatedAt,
+                    deletedAt = newerUpdatedAt - 10_000L
+                )
+            ),
+            pages = listOf(
+                BackupPageDto(
+                    id = page.id,
+                    journalId = journal.id,
+                    pageIndex = 0,
+                    title = page.title,
+                    paperTemplate = page.paperTemplate,
+                    paperGrainEnabled = page.paperGrainEnabled,
+                    contentJson = vm.repository.serializePageContent(PageContent()),
+                    updatedAt = newerUpdatedAt
+                )
+            )
+        )
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collectJob = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars.add(it) }
+        }
+
+        vm.importInkPaperBackup(ByteArrayInputStream(zipBytes))
+        withTimeout(3_000) {
+            while (vm.pendingRestore.value == null) {
+                delay(10)
+            }
+        }
+        vm.confirmPendingRestore(RestoreConflictStrategy.KEEP_NEWER)
+        withTimeout(5_000) {
+            while (vm.isBusy.value || snackbars.none { it.message.contains("已恢复备份") }) {
+                delay(15)
+            }
+        }
+        collectJob.cancel()
+
+        assertTrue("Clipboard photo must survive restore orphan media cleanup", clipboardPhotoFile.exists())
+        assertEquals("Soft-deleted active journal must fall back to AppTier.Space", com.example.ui.AppTier.Space, vm.tier.value)
+        assertFalse("Undo stack must be cleared after restore", vm.canUndo.value)
+        assertFalse("Redo stack must be cleared after restore", vm.canRedo.value)
+        assertTrue(
+            "Snackbar should report both updated journals and pages",
+            snackbars.last { it.message.contains("已恢复备份") }.message.contains("1 本笔记本") &&
+                snackbars.last { it.message.contains("已恢复备份") }.message.contains("1 张画页")
+        )
+    }
+
+    @Test
+    fun confirmPendingRestore_reloadsActiveCanvasPageContentWhenJournalRemainsActive() = runBlocking {
+        val vm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs,
+            parseDispatcher = Dispatchers.Unconfined
+        ).apply {
+            lastLocationSaver = { _, _ -> }
+        }
+
+        val journal = vm.repository.createJournal(
+            title = "活跃手帐",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = vm.repository.getPagesOnce(journal.id).single()
+
+        vm.openPageCanvas(journal.id, page.id)
+        withTimeout(3_000) {
+            while (vm.loadedPageId.value != page.id) {
+                delay(10)
+            }
+        }
+        vm.addStroke(sampleStroke("old_stroke"))
+        vm.flushPendingPageSaveAndAwait()
+        assertEquals(listOf("old_stroke"), vm.livePageContent.value.strokes.map { it.id })
+
+        val restoredJson = vm.repository.serializePageContent(
+            PageContent(strokes = listOf(sampleStroke("fresh_restored_stroke")))
+        )
+        val zipBytes = buildBackupZip(
+            serializerRepo = vm.repository,
+            journals = listOf(
+                BackupJournalDto(
+                    id = journal.id,
+                    title = journal.title,
+                    coverType = journal.coverType,
+                    coverValue = journal.coverValue,
+                    defaultTemplate = journal.defaultTemplate,
+                    sortOrder = journal.sortOrder,
+                    createdAt = journal.createdAt,
+                    updatedAt = fakeNowMs + 60_000L
+                )
+            ),
+            pages = listOf(
+                BackupPageDto(
+                    id = page.id,
+                    journalId = journal.id,
+                    pageIndex = 0,
+                    title = page.title,
+                    paperTemplate = PaperTemplate.DOT_GRID.name,
+                    paperGrainEnabled = false,
+                    contentJson = restoredJson,
+                    updatedAt = fakeNowMs + 60_000L
+                )
+            )
+        )
+
+        vm.importInkPaperBackup(ByteArrayInputStream(zipBytes))
+        withTimeout(3_000) {
+            while (vm.pendingRestore.value == null) {
+                delay(10)
+            }
+        }
+        vm.confirmPendingRestore(RestoreConflictStrategy.OVERWRITE_ALL)
+        withTimeout(5_000) {
+            while (vm.isBusy.value) {
+                delay(15)
+            }
+        }
+
+        assertEquals(
+            "Active Canvas page must reload latest restored strokes",
+            listOf("fresh_restored_stroke"),
+            vm.livePageContent.value.strokes.map { it.id }
+        )
+        assertFalse("Undo stack must be cleared after restore reload", vm.canUndo.value)
+        assertFalse("Redo stack must be cleared after restore reload", vm.canRedo.value)
+    }
 }
