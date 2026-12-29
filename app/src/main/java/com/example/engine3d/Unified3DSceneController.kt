@@ -238,6 +238,8 @@ class Unified3DSceneController(
     private var accordionFlipInitSlope = 0f
     private var boundaryThresholdHapticFired = false
     private var pendingFocusPageId: String? = null
+    private var pendingAutoZoomJournalId: String? = null
+    private var pendingAutoZoomPageId: String? = null
     private var pendingAutoFlipNewPageFromCount: Int = -1
     private var lastBadgeNormX = 0.68f
     private var lastBadgeNormY = 0.28f
@@ -485,6 +487,26 @@ class Unified3DSceneController(
                     pendingAutoFlipNewPageFromCount = -1
                     applyFocusToPageIndexLocked(newPages.lastIndex, pageChangesToNotify)
                 }
+
+                val autoZoomJId = pendingAutoZoomJournalId
+                val autoZoomPId = pendingAutoZoomPageId
+                if (autoZoomJId != null && autoZoomPId != null && newPages.firstOrNull()?.journalId == autoZoomJId) {
+                    val zoomIdx = newPages.indexOfFirst { it.id == autoZoomPId }
+                    if (zoomIdx >= 0) {
+                        accordionFlipActive = false
+                        fanPageSpring.snapTo(zoomIdx.toFloat())
+                        gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(zoomIdx))
+                        lastHapticPageIndex = zoomIdx
+                        recordRememberedPageIndexLocked(autoZoomJId, zoomIdx, pageChangesToNotify)
+                        pendingRestoreJournalId = null
+                        if (bookOpenSpring.value >= 0.88f) {
+                            startAutoZoomIntoPageLocked(autoZoomJId, autoZoomPId, zoomIdx)
+                        }
+                    } else {
+                        pendingAutoZoomJournalId = null
+                        pendingAutoZoomPageId = null
+                    }
+                }
                 if (!(isDragging && isDraggingFan)) {
                     fanPageSpring.target = fanPageSpring.target.coerceIn(0f, (newPages.size - 1).toFloat())
                     fanPageSpring.value = fanPageSpring.value.coerceIn(0f, (newPages.size - 1).toFloat())
@@ -493,6 +515,14 @@ class Unified3DSceneController(
                     accordionFlipTarget = accordionFlipTarget.coerceIn(0f, (newPages.size - 1).toFloat())
                 }
             } else {
+                val autoZoomJId = pendingAutoZoomJournalId
+                if (autoZoomJId != null &&
+                    currentJournalId == autoZoomJId &&
+                    (journalPageCounts[autoZoomJId] ?: -1) == 0
+                ) {
+                    pendingAutoZoomJournalId = null
+                    pendingAutoZoomPageId = null
+                }
                 accordionFlipActive = false
                 fanPageSpring.snapTo(0f)
             }
@@ -556,6 +586,8 @@ class Unified3DSceneController(
             accordionFlipInitSlope = 0f
             boundaryThresholdHapticFired = false
             pendingFocusPageId = null
+            pendingAutoZoomJournalId = null
+            pendingAutoZoomPageId = null
             pendingAutoFlipNewPageFromCount = -1
 
             val rememberedRaw = rememberedPageIndexByJournal[journalId] ?: 0
@@ -617,6 +649,8 @@ class Unified3DSceneController(
         accordionFlipInitSlope = 0f
         boundaryThresholdHapticFired = false
         pendingFocusPageId = null
+        pendingAutoZoomJournalId = null
+        pendingAutoZoomPageId = null
         pendingAutoFlipNewPageFromCount = -1
         pendingRestoreJournalId = null
         fanDragTargetPage = fanPageSpring.value.coerceIn(0f, (pages.size - 1).coerceAtLeast(0).toFloat())
@@ -764,6 +798,159 @@ class Unified3DSceneController(
         fanPageSpring.target = targetPage
     }
 
+    private fun startAutoZoomIntoPageLocked(journalId: String, pageId: String, pageIdx: Int) {
+        pendingAutoZoomJournalId = null
+        pendingAutoZoomPageId = null
+        activeJournalId = journalId
+        isMultiSelectMode = false
+        selectedPageIds = emptySet()
+        zoomingPageId = pageId
+        canvasAlignedNotified = false
+        isLiveCanvasPinchExiting = false
+        accordionFlipActive = false
+        if (pageIdx >= 0) {
+            fanPageSpring.snapTo(pageIdx.toFloat())
+            gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(pageIdx))
+            lastHapticPageIndex = pageIdx
+        }
+        mode = SceneMode.CANVAS_HANDOFF
+        bookOpenAnimActive = false
+        bookOpenSpring.target = 1f
+        canvasZoomSpring.target = 1f
+    }
+
+    /**
+     * Opens [journalId] (if not already open) and smoothly chains a 3D zoom into [pageId]
+     * so global search jumps transition through the unified 3D space before handing off to Canvas.
+     */
+    fun openJournalAndZoomToPage(journalId: String, pageId: String) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        var shouldNotifyJournalOpened = false
+        synchronized(lock) {
+            val idx = journals.indexOfFirst { it.id == journalId }
+            if (idx >= 0) {
+                shelfScroll.target = idx.toFloat()
+            }
+            val alreadyOpenSameJournal =
+                (mode == SceneMode.GRID || mode == SceneMode.FAN_SPREAD) &&
+                    activeJournalId == journalId
+            val pagesMatchJournal = pages.isNotEmpty() && pages.first().journalId == journalId
+
+            if (alreadyOpenSameJournal) {
+                pendingFocusPageId = null
+                pendingAutoFlipNewPageFromCount = -1
+                if (pagesMatchJournal) {
+                    val pIdx = pages.indexOfFirst { it.id == pageId }
+                    if (pIdx >= 0) {
+                        recordRememberedPageIndexLocked(journalId, pIdx, pageChangesToNotify)
+                        startAutoZoomIntoPageLocked(journalId, pageId, pIdx)
+                    } else {
+                        pendingAutoZoomJournalId = null
+                        pendingAutoZoomPageId = null
+                    }
+                } else {
+                    pendingAutoZoomJournalId = journalId
+                    pendingAutoZoomPageId = pageId
+                }
+                emitHudIfChanged(force = true)
+            } else {
+                activeJournalId = journalId
+                isMultiSelectMode = false
+                selectedPageIds = emptySet()
+                canvasAlignedNotified = false
+                isLiveCanvasPinchExiting = false
+                zoomingPageId = null
+                canvasZoomSpring.snapTo(0f)
+                accordionFlipActive = false
+                accordionFlipInitSlope = 0f
+                boundaryThresholdHapticFired = false
+                pendingFocusPageId = null
+                pendingAutoFlipNewPageFromCount = -1
+                mode = SceneMode.FAN_SPREAD
+                gridFanSpring.snapTo(0f)
+                launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
+                shouldNotifyJournalOpened = true
+
+                if (pagesMatchJournal) {
+                    val pIdx = pages.indexOfFirst { it.id == pageId }
+                    if (pIdx >= 0) {
+                        fanPageSpring.snapTo(pIdx.toFloat())
+                        gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(pIdx))
+                        lastHapticPageIndex = pIdx
+                        recordRememberedPageIndexLocked(journalId, pIdx, pageChangesToNotify)
+                        pendingRestoreJournalId = null
+                        if (bookOpenSpring.value >= 0.88f) {
+                            startAutoZoomIntoPageLocked(journalId, pageId, pIdx)
+                        } else {
+                            pendingAutoZoomJournalId = journalId
+                            pendingAutoZoomPageId = pageId
+                        }
+                    } else {
+                        val restoredIdx = (rememberedPageIndexByJournal[journalId] ?: 0).coerceIn(0, pages.lastIndex)
+                        fanPageSpring.snapTo(restoredIdx.toFloat())
+                        gridScrollSpring.snapTo(computeGridScrollToCenterPageLocked(restoredIdx))
+                        lastHapticPageIndex = restoredIdx
+                        pendingRestoreJournalId = null
+                        pendingAutoZoomJournalId = null
+                        pendingAutoZoomPageId = null
+                    }
+                } else {
+                    fanPageSpring.snapTo(0f)
+                    gridScrollSpring.snapTo(0f)
+                    lastHapticPageIndex = 0
+                    pendingRestoreJournalId = journalId
+                    if ((journalPageCounts[journalId] ?: -1) == 0) {
+                        pendingAutoZoomJournalId = null
+                        pendingAutoZoomPageId = null
+                    } else {
+                        pendingAutoZoomJournalId = journalId
+                        pendingAutoZoomPageId = pageId
+                    }
+                }
+                emitHudIfChanged(force = true)
+            }
+        }
+        if (shouldNotifyJournalOpened) {
+            onJournalOpened(journalId)
+        }
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        onRequestFrame()
+    }
+
+    private fun commitShelfPinchToCanvas(journalId: String, pageId: String) {
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        synchronized(lock) {
+            val idx = journals.indexOfFirst { it.id == journalId }
+            if (idx >= 0) {
+                shelfScroll.target = idx.toFloat()
+            }
+            activeJournalId = journalId
+            isMultiSelectMode = false
+            selectedPageIds = emptySet()
+            pendingAutoZoomJournalId = null
+            pendingAutoZoomPageId = null
+            zoomingPageId = pageId
+            canvasAlignedNotified = false
+            isLiveCanvasPinchExiting = false
+            val pIdx = pages.indexOfFirst { it.id == pageId }
+            if (pIdx >= 0) {
+                recordRememberedPageIndexLocked(journalId, pIdx, pageChangesToNotify)
+                accordionFlipActive = false
+                fanPageSpring.snapTo(pIdx.toFloat())
+                lastHapticPageIndex = pIdx
+            }
+            mode = SceneMode.CANVAS_HANDOFF
+            bookOpenAnimActive = false
+            bookOpenSpring.target = 1f
+            gridFanSpring.target = 0f
+            canvasZoomSpring.target = 1f
+            emitHudIfChanged(force = true)
+        }
+        onJournalOpened(journalId)
+        pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        onRequestFrame()
+    }
+
     fun zoomIntoPage(pageId: String) {
         val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
@@ -771,6 +958,8 @@ class Unified3DSceneController(
             activeJournalId = jId
             isMultiSelectMode = false
             selectedPageIds = emptySet()
+            pendingAutoZoomJournalId = null
+            pendingAutoZoomPageId = null
             zoomingPageId = pageId
             canvasAlignedNotified = false
             isLiveCanvasPinchExiting = false
@@ -808,6 +997,8 @@ class Unified3DSceneController(
                 didInitialFocus = true
             }
             zoomingPageId = pageId
+            pendingAutoZoomJournalId = null
+            pendingAutoZoomPageId = null
             canvasAlignedNotified = true
             isLiveCanvasPinchExiting = false
             bookOpenAnimActive = false
@@ -898,6 +1089,8 @@ class Unified3DSceneController(
                 }
             }
             canvasAlignedNotified = false
+            pendingAutoZoomJournalId = null
+            pendingAutoZoomPageId = null
             isLiveCanvasPinchExiting = false
             mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
             bookOpenAnimActive = false
@@ -1191,6 +1384,30 @@ class Unified3DSceneController(
             if (mode == SceneMode.FAN_SPREAD && pageIdx != lastHapticPageIndex && pages.isNotEmpty()) {
                 lastHapticPageIndex = pageIdx
                 onHapticTick()
+            }
+
+            // Auto-chain book-open into 3D page zoom for global search direct handoff
+            val autoZoomJId = pendingAutoZoomJournalId
+            val autoZoomPId = pendingAutoZoomPageId
+            if (autoZoomJId != null &&
+                autoZoomPId != null &&
+                !isPinching &&
+                activeJournalId == autoZoomJId &&
+                bookOpenSpring.value >= 0.88f
+            ) {
+                if (pages.isNotEmpty() && pages.first().journalId == autoZoomJId) {
+                    val zoomIdx = pages.indexOfFirst { it.id == autoZoomPId }
+                    if (zoomIdx >= 0) {
+                        startAutoZoomIntoPageLocked(autoZoomJId, autoZoomPId, zoomIdx)
+                        keepAnimating = true
+                    } else {
+                        pendingAutoZoomJournalId = null
+                        pendingAutoZoomPageId = null
+                    }
+                } else if (pages.isEmpty() && !bookOpenAnimActive && (journalPageCounts[autoZoomJId] ?: -1) == 0) {
+                    pendingAutoZoomJournalId = null
+                    pendingAutoZoomPageId = null
+                }
             }
 
             // Check 1:1 pixel alignment convergence for 3D -> 2D Canvas handoff (crisp, zero frozen tail)
@@ -3403,12 +3620,17 @@ class Unified3DSceneController(
             pinchTargetPageId = when (mode) {
                 SceneMode.SHELF -> {
                     updateShelfRaycastObbsLocked()
-                    val focused = focusedJournal()
                     val hit = pickClosest(ray, shelfObbList)
-                    if (focused != null) {
-                        val hitFocused = hit != null && hit.id == focused.id
-                        val inValidArea = hit == null && isPointInFocusedShelfPinchRegionLocked(focusX, focusY, ray)
-                        if (hitFocused || inValidArea) {
+                    if (hit != null) {
+                        pinchTargetJournalId = hit.id
+                        val hitIdx = journals.indexOfFirst { it.id == hit.id }
+                        if (hitIdx >= 0) {
+                            shelfScroll.target = hitIdx.toFloat()
+                        }
+                        syncFanPageToRememberedLocked(hit.id)
+                    } else {
+                        val focused = focusedJournal()
+                        if (focused != null && isPointInFocusedShelfPinchRegionLocked(focusX, focusY, ray)) {
                             pinchTargetJournalId = focused.id
                             syncFanPageToRememberedLocked(focused.id)
                         }
@@ -3441,13 +3663,35 @@ class Unified3DSceneController(
                 SceneMode.SHELF -> {
                     val targetJournalId = pinchTargetJournalId
                     if (targetJournalId != null) {
+                        val shelfBookOpenGain = 1.1f
+                        val shelfCanvasZoomGain = 1.15f
                         if (delta > 0f) {
-                            val p = (pinchStartOpen + delta * 1.1f).coerceIn(0f, 1f)
-                            bookOpenSpring.snapTo(p)
                             gridFanSpring.snapTo(0f)
                             activeJournalId = targetJournalId
                             syncFanPageToRememberedLocked(targetJournalId)
+                            val rawOpen = pinchStartOpen + delta * shelfBookOpenGain
+                            if (rawOpen <= 1f) {
+                                bookOpenSpring.snapTo(rawOpen.coerceIn(0f, 1f))
+                                canvasZoomSpring.snapTo(0f)
+                                zoomingPageId = null
+                            } else {
+                                bookOpenSpring.snapTo(1f)
+                                val targetPagesLoaded = pages.isNotEmpty() && pages.first().journalId == targetJournalId
+                                if (targetPagesLoaded) {
+                                    val deltaToReachOpen = (1f - pinchStartOpen).coerceIn(0f, 1f) / shelfBookOpenGain
+                                    val remainingPosDelta = (delta - deltaToReachOpen).coerceAtLeast(0f)
+                                    val pageIdx = fanPageSpring.value.roundToInt().coerceIn(0, pages.lastIndex)
+                                    zoomingPageId = pages[pageIdx].id
+                                    val z = (pinchStartZoom + remainingPosDelta * shelfCanvasZoomGain).coerceIn(0f, 1f)
+                                    canvasZoomSpring.snapTo(z)
+                                } else {
+                                    canvasZoomSpring.snapTo(0f)
+                                    zoomingPageId = null
+                                }
+                            }
                         } else {
+                            canvasZoomSpring.snapTo(0f)
+                            zoomingPageId = null
                             bookOpenSpring.snapTo(0f)
                         }
                     }
@@ -3531,6 +3775,7 @@ class Unified3DSceneController(
     fun onPinchEnd() {
         val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         var pendingOpenJournalId: String? = null
+        var pendingShelfZoomPair: Pair<String, String>? = null
         var shouldBackToShelf = false
         var pendingZoomPageId: String? = null
         synchronized(lock) {
@@ -3541,10 +3786,19 @@ class Unified3DSceneController(
 
             when (pinchStartMode) {
                 SceneMode.SHELF -> {
-                    if (bookOpenSpring.value > 0.34f && targetShelfJournalId != null) {
+                    val zoomPageId = zoomingPageId
+                    if (canvasZoomSpring.value > 0.34f && targetShelfJournalId != null && zoomPageId != null) {
+                        pendingShelfZoomPair = targetShelfJournalId to zoomPageId
+                    } else if (bookOpenSpring.value > 0.34f && targetShelfJournalId != null) {
+                        canvasZoomSpring.target = 0f
+                        zoomingPageId = null
                         pendingOpenJournalId = targetShelfJournalId
-                    } else if (bookOpenSpring.value > 0.001f) {
-                        launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
+                    } else {
+                        canvasZoomSpring.target = 0f
+                        zoomingPageId = null
+                        if (bookOpenSpring.value > 0.001f) {
+                            launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
+                        }
                     }
                 }
                 SceneMode.GRID -> {
@@ -3622,11 +3876,12 @@ class Unified3DSceneController(
                 }
                 SceneMode.CANVAS_HANDOFF -> Unit
             }
-            if (pendingOpenJournalId == null && !shouldBackToShelf && pendingZoomPageId == null) {
+            if (pendingShelfZoomPair == null && pendingOpenJournalId == null && !shouldBackToShelf && pendingZoomPageId == null) {
                 emitHudIfChanged(force = true)
             }
         }
         when {
+            pendingShelfZoomPair != null -> commitShelfPinchToCanvas(pendingShelfZoomPair.first, pendingShelfZoomPair.second)
             pendingOpenJournalId != null -> openJournal(pendingOpenJournalId, preferGrid = false)
             shouldBackToShelf -> backToShelf()
             pendingZoomPageId != null -> zoomIntoPage(pendingZoomPageId)

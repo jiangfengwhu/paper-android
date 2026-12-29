@@ -2486,4 +2486,184 @@ class Unified3DSceneControllerTest {
         settlePhysics(controller, 90)
         assertEquals(0f, controller.shelfScroll.value, 0.01f)
     }
+
+    @Test
+    fun `shelf pinch on side visible book switches focus and opens that journal`() {
+        var openedId: String? = null
+        val controller = createController(onOpened = { openedId = it })
+        // Focus book 1 so book 0 (left) and book 2 (right) are visible on shelf
+        controller.shelfScroll.snapTo(1f)
+        settlePhysics(controller, 20)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        // Find screen X of right-side book (index 2) by projecting its shelf slot center
+        val sideSlot = controller.computeShelfSlot(2)
+        val screenPt = projectWorldPointToScreen(
+            controller = controller,
+            wx = sideSlot.centerX,
+            wy = sideSlot.bottomY + sideSlot.height * sideSlot.scale * 0.5f,
+            wz = sideSlot.z
+        )
+
+        controller.onPinchBegin(screenPt.first, screenPt.second)
+        assertEquals("Pinching side book must target its shelf index", 2f, controller.shelfScroll.target, 1e-4f)
+        repeat(5) { controller.onPinchScale(1.12f) }
+        assertTrue("bookOpenSpring must advance for pinched side book", controller.bookOpenSpring.value > 0.34f)
+        assertEquals(
+            "Side book whose pages are not yet loaded must not advance canvasZoomSpring",
+            0f,
+            controller.canvasZoomSpring.value,
+            1e-4f
+        )
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals("j-2", openedId)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+    }
+
+    @Test
+    fun `shelf deep pinch chains bookOpenSpring into canvasZoomSpring with clean reversal and off-lock commit`() {
+        lateinit var controller: Unified3DSceneController
+        var openedId: String? = null
+        var openCallbackRanOffLock = false
+        var alignedPair: Pair<String, String>? = null
+
+        fun verifyLockIsFree(): Boolean {
+            var acquired = false
+            val t = Thread {
+                controller.getRememberedPageIndex("j-0")
+                acquired = true
+            }
+            t.start()
+            t.join(1000L)
+            return acquired
+        }
+
+        controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = { jId ->
+                openedId = jId
+                openCallbackRanOffLock = verifyLockIsFree()
+            },
+            onReturnedToShelf = {},
+            onCanvasAligned = { jId, pId -> alignedPair = jId to pId },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        val journals = sampleJournals(3)
+        val pages = samplePages("j-0", 4)
+        controller.updateData(
+            newJournals = journals,
+            newPages = pages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 2)
+        )
+        controller.seedRememberedPageIndices(mapOf("j-0" to 2))
+        controller.shelfScroll.snapTo(0f)
+        settlePhysics(controller, 30)
+
+        // Start pinch on focused book 0 -> Stage 1 drives bookOpenSpring -> Stage 2 chains canvasZoomSpring
+        controller.onPinchBegin(540f, 960f)
+        controller.onPinchScale(1.50f) // delta = 0.50 -> rawOpen = 0.55 <= 1f
+        assertEquals(0.55f, controller.bookOpenSpring.value, 0.01f)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+
+        controller.onPinchScale(1.80f) // accum = 2.70 -> delta = 1.70 -> bookOpen=1f, canvasZoom > 0.34f
+        assertEquals(1f, controller.bookOpenSpring.value, 1e-4f)
+        assertTrue("Deep shelf pinch must chain into canvasZoomSpring", controller.canvasZoomSpring.value > 0.5f)
+        assertEquals("j-0-p-2", controller.zoomingPageId)
+
+        // Reversal back into Stage 1 zeroes canvasZoomSpring first, then recedes bookOpenSpring
+        controller.onPinchScale(0.55f) // accum = 1.485 -> delta = 0.485 -> rawOpen = 0.5335
+        assertEquals("Reversing into Stage 1 must zero canvasZoomSpring", 0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals(null, controller.zoomingPageId)
+        assertTrue("Reversing into Stage 1 must recede bookOpenSpring", controller.bookOpenSpring.value < 0.7f)
+
+        // Expand deeply again and release -> commits straight to CANVAS_HANDOFF and invokes onJournalOpened off-lock
+        controller.onPinchScale(1.85f) // accum = 2.747 -> canvasZoom > 0.5f
+        assertTrue(controller.canvasZoomSpring.value > 0.34f)
+        controller.onPinchEnd()
+        assertEquals("j-0", openedId)
+        assertTrue("onJournalOpened must be invoked outside synchronized(lock)", openCallbackRanOffLock)
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+
+        settlePhysics(controller, 120)
+        assertEquals("j-0" to "j-0-p-2", alignedPair)
+    }
+
+    @Test
+    fun `openJournalAndZoomToPage handles same-journal, cross-journal, and missing page gracefully`() {
+        var openedId: String? = null
+        var alignedPair: Pair<String, String>? = null
+        val controller = createController(
+            onOpened = { openedId = it },
+            onCanvasAligned = { jId, pId -> alignedPair = jId to pId }
+        )
+
+        // 1. Same-journal GRID -> zooms directly into target page and fires onCanvasAligned
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+        assertEquals(SceneMode.GRID, controller.mode)
+
+        controller.openJournalAndZoomToPage("j-0", "j-0-p-3")
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertEquals("j-0-p-3", controller.zoomingPageId)
+        settlePhysics(controller, 120)
+        assertEquals("j-0" to "j-0-p-3", alignedPair)
+
+        // 2. Cross-journal from SHELF -> opens target journal, waits for updateData, chains 3D zoom -> onCanvasAligned
+        alignedPair = null
+        openedId = null
+        controller.backToShelf()
+        settlePhysics(controller, 120)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        controller.openJournalAndZoomToPage("j-1", "j-1-p-2")
+        assertEquals("j-1", openedId)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        org.junit.Assert.assertNull("Must not fire onCanvasAligned before target journal pages arrive", alignedPair)
+
+        // Simulate Room delivering j-1's pages mid-open
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-1", 4),
+            currentJournalId = "j-1",
+            pageCounts = mapOf("j-0" to 5, "j-1" to 4, "j-2" to 2)
+        )
+        settlePhysics(controller, 180)
+        assertEquals("j-1" to "j-1-p-2", alignedPair)
+
+        // 3. Missing target page -> clears pending zoom and stays cleanly in target journal FAN_SPREAD
+        alignedPair = null
+        controller.backToShelf()
+        settlePhysics(controller, 120)
+        controller.openJournalAndZoomToPage("j-2", "non_existent_page")
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-2", 2),
+            currentJournalId = "j-2",
+            pageCounts = mapOf("j-0" to 5, "j-1" to 4, "j-2" to 2)
+        )
+        settlePhysics(controller, 150)
+        org.junit.Assert.assertNull("Missing page must not trigger onCanvasAligned", alignedPair)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals("j-2", controller.activeJournalId)
+    }
+
+    private fun projectWorldPointToScreen(
+        controller: Unified3DSceneController,
+        wx: Float,
+        wy: Float,
+        wz: Float
+    ): Pair<Float, Float> {
+        val v = floatArrayOf(wx, wy, wz, 1f)
+        val out = FloatArray(4)
+        android.opengl.Matrix.multiplyMV(out, 0, controller.viewProjMatrix, 0, v, 0)
+        val ndcX = out[0] / out[3]
+        val ndcY = out[1] / out[3]
+        val sx = (ndcX + 1f) * 0.5f * controller.viewportW
+        val sy = (1f - ndcY) * 0.5f * controller.viewportH
+        return sx to sy
+    }
 }

@@ -102,6 +102,13 @@ data class BackupRestoreSummary(
         get() = conflictJournalCount + conflictPageCount
 }
 
+data class BackupApplyResult(
+    val appliedJournalCount: Int,
+    val appliedPageCount: Int,
+    val skippedOrphanPageCount: Int = 0,
+    val affectedJournalCount: Int = appliedJournalCount
+)
+
 data class StagedBackupRestore(
     val stagingDir: File,
     val payload: InkPaperBackupPayload,
@@ -883,7 +890,15 @@ class InkPaperRepository(
                 if (sequence < state.latestSequence.get()) {
                     return@withLock
                 }
-                dao.updatePageContent(pageId, json, noteSearchText, System.currentTimeMillis())
+                val now = clock()
+                inTransaction {
+                    dao.updatePageContent(pageId, json, noteSearchText, now)
+                    dao.getPageById(pageId)?.journalId?.let { jId ->
+                        dao.getJournalById(jId)?.let { journal ->
+                            dao.updateJournal(journal.copy(updatedAt = now))
+                        }
+                    }
+                }
             }
         }
     }
@@ -938,12 +953,27 @@ class InkPaperRepository(
                     }
                 }
             } else {
-                dao.updatePageTemplate(pageId, template.name, now)
+                inTransaction {
+                    dao.updatePageTemplate(pageId, template.name, now)
+                    dao.getPageById(pageId)?.journalId?.let { jId ->
+                        dao.getJournalById(jId)?.let { journal ->
+                            dao.updateJournal(journal.copy(updatedAt = now))
+                        }
+                    }
+                }
             }
         }
 
     suspend fun setPageGrain(pageId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
-        dao.updatePageGrain(pageId, enabled, System.currentTimeMillis())
+        val now = clock()
+        inTransaction {
+            dao.updatePageGrain(pageId, enabled, now)
+            dao.getPageById(pageId)?.journalId?.let { jId ->
+                dao.getJournalById(jId)?.let { journal ->
+                    dao.updateJournal(journal.copy(updatedAt = now))
+                }
+            }
+        }
     }
 
     /**
@@ -1589,8 +1619,9 @@ class InkPaperRepository(
      */
     suspend fun applyStagedBackup(
         staged: StagedBackupRestore,
-        strategy: RestoreConflictStrategy = RestoreConflictStrategy.KEEP_NEWER
-    ): Result<Int> = withContext(Dispatchers.IO) {
+        strategy: RestoreConflictStrategy = RestoreConflictStrategy.KEEP_NEWER,
+        protectedMediaPaths: Set<String> = emptySet()
+    ): Result<BackupApplyResult> = withContext(Dispatchers.IO) {
         try {
             if (!staged.stagingDir.exists()) {
                 error("恢复暂存文件已失效，请重新选择备份")
@@ -1744,11 +1775,13 @@ class InkPaperRepository(
                 ) to pageReferencedRelPaths
             }
 
-            val (appliedCount, relPathsToMigrate) = inTransaction {
+            val (applyResult, relPathsToMigrate) = inTransaction {
+                val existingLocalJournals = dao.getAllJournalsOnce()
+                val existingLocalJournalIds = existingLocalJournals.mapTo(HashSet()) { it.id }
                 val survivingJournals: List<Pair<JournalEntity, String?>>
                 val survivingPages: List<Pair<PageEntity, Set<String>>>
                 if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
-                    val latestLocalJournalUpdatedAt = dao.getAllJournalsOnce().associate { it.id to it.updatedAt }
+                    val latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
                     val latestLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
                     survivingJournals = preparedJournals.filter { (entity, _) ->
                         val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
@@ -1764,7 +1797,20 @@ class InkPaperRepository(
                 }
 
                 val journalsToUpsert = survivingJournals.map { it.first }
-                val pagesToUpsert = survivingPages.map { it.first }
+                val validJournalIds = buildSet(existingLocalJournalIds.size + journalsToUpsert.size) {
+                    addAll(existingLocalJournalIds)
+                    journalsToUpsert.forEach { add(it.id) }
+                }
+                val validSurvivingPages = ArrayList<Pair<PageEntity, Set<String>>>(survivingPages.size)
+                var skippedOrphanPageCount = 0
+                survivingPages.forEach { pair ->
+                    if (pair.first.journalId in validJournalIds) {
+                        validSurvivingPages.add(pair)
+                    } else {
+                        skippedOrphanPageCount++
+                    }
+                }
+                val pagesToUpsert = validSurvivingPages.map { it.first }
                 if (journalsToUpsert.isNotEmpty()) {
                     dao.upsertJournals(journalsToUpsert)
                 }
@@ -1779,12 +1825,21 @@ class InkPaperRepository(
                         survivingJournals.forEach { (_, coverRel) ->
                             if (coverRel != null) add(coverRel)
                         }
-                        survivingPages.forEach { (_, collageRels) ->
+                        validSurvivingPages.forEach { (_, collageRels) ->
                             addAll(collageRels)
                         }
                     }.toList()
                 }
-                journalsToUpsert.size to relPaths
+                val affectedJournalIds = buildSet {
+                    journalsToUpsert.forEach { add(it.id) }
+                    pagesToUpsert.forEach { add(it.journalId) }
+                }
+                BackupApplyResult(
+                    appliedJournalCount = journalsToUpsert.size,
+                    appliedPageCount = pagesToUpsert.size,
+                    skippedOrphanPageCount = skippedOrphanPageCount,
+                    affectedJournalCount = affectedJournalIds.size
+                ) to relPaths
             }
 
             relPathsToMigrate.forEach { rel ->
@@ -1795,8 +1850,8 @@ class InkPaperRepository(
                 }
             }
 
-            pruneOrphanedMediaFiles()
-            Result.success(appliedCount)
+            pruneOrphanedMediaFiles(protectedPaths = protectedMediaPaths)
+            Result.success(applyResult)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -1847,7 +1902,7 @@ class InkPaperRepository(
     ): Result<Int> {
         val stagedResult = stageBackupForRestore(inputStream)
         val staged = stagedResult.getOrElse { return Result.failure(it) }
-        return applyStagedBackup(staged, strategy)
+        return applyStagedBackup(staged, strategy).map { it.appliedJournalCount }
     }
 
     internal fun resolveWebDavTargetUrl(url: String): String {
@@ -2228,6 +2283,6 @@ class InkPaperRepository(
     ): Result<Int> {
         val staged = downloadBackupFromWebDavForStaging(url, username, password)
             .getOrElse { return Result.failure(it) }
-        return applyStagedBackup(staged, strategy)
+        return applyStagedBackup(staged, strategy).map { it.appliedJournalCount }
     }
 }

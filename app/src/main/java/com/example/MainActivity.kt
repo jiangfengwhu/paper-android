@@ -223,6 +223,28 @@ internal fun shouldRequestSceneFrameOnDataUpdate(
     isLiveCanvasPinchExitActive: Boolean
 ): Boolean = tier !is AppTier.Canvas || isLiveCanvasPinchExitActive
 
+internal fun dispatchCrossJournalPagesDropped(
+    viewModel: InkPaperViewModel,
+    sourceJournalId: String,
+    pageIds: List<String>,
+    targetJournalId: String,
+    invalidateCover: (String) -> Unit = {},
+    requestRender: () -> Unit = {}
+) {
+    if (pageIds.size == 1) {
+        viewModel.movePageToJournal(pageIds.first(), targetJournalId)
+    } else {
+        viewModel.movePagesToJournalByIds(pageIds, targetJournalId)
+    }
+    if (sourceJournalId.isNotBlank()) {
+        invalidateCover(sourceJournalId)
+    }
+    if (targetJournalId.isNotBlank()) {
+        invalidateCover(targetJournalId)
+    }
+    requestRender()
+}
+
 internal class MainCanvasLivePinchExitCoordinator(
     private val invalidatePageTexture: (String) -> Unit,
     private val resume3DRendering: () -> Unit,
@@ -439,6 +461,18 @@ private fun InkPaperAppRoot(
             onJournalLastPageChanged = { journalId, pageIndex ->
                 mainHandler.post {
                     viewModel.rememberJournalLastPage(journalId, pageIndex)
+                }
+            },
+            onCrossJournalPagesDropped = { sourceJournalId, pageIds, targetJournalId ->
+                mainHandler.post {
+                    dispatchCrossJournalPagesDropped(
+                        viewModel = viewModel,
+                        sourceJournalId = sourceJournalId,
+                        pageIds = pageIds,
+                        targetJournalId = targetJournalId,
+                        invalidateCover = { journalId -> paper3DViewRef?.lodTextures?.invalidateCover(journalId) },
+                        requestRender = { paper3DViewRef?.requestRender() }
+                    )
                 }
             },
             onHapticTick = {
@@ -775,8 +809,8 @@ internal fun SpaceHudHost(
             sceneController.openJournal(jId, preferGrid = true)
         },
         onOpenPageDirect = { jId, pId ->
-            paper3DView.pauseRendering()
-            viewModel.openPageCanvas(jId, pId)
+            paper3DView.resumeRendering()
+            sceneController.openJournalAndZoomToPage(jId, pId)
         },
         onCreateJournal = { t, ct, cv, tmpl ->
             viewModel.createJournal(t, ct, cv, tmpl)
@@ -883,8 +917,8 @@ internal fun PagesHudHost(
         onScrollToFanPage = { idx -> sceneController.scrollToFanPage(idx) },
         onOpenJournal = { jId -> sceneController.openJournal(jId, preferGrid = false) },
         onOpenPageDirect = { jId, pId ->
-            paper3DView.pauseRendering()
-            viewModel.openPageCanvas(jId, pId)
+            paper3DView.resumeRendering()
+            sceneController.openJournalAndZoomToPage(jId, pId)
         },
         onCreatePageAfter = { insertIdx, onCreated ->
             viewModel.createNewPage(
