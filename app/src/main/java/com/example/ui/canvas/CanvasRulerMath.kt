@@ -27,9 +27,99 @@ object CanvasRulerMath {
     const val SNAP_THRESHOLD_DEG = 3.0f
     const val EDGE_LOCK_THRESHOLD_DP = 24f
     const val RULER_HALF_THICKNESS_DP = 26f
+    const val MIN_RULER_HALF_THICKNESS_DP = 18f
+    const val MAX_RULER_HALF_THICKNESS_DP = 36f
+    const val MIN_RULER_HALF_LENGTH_DP = 96f
+    const val MAX_RULER_HALF_LENGTH_VIEWPORT_RATIO = 2.5f
+    const val MIN_VIEWPORT_SCALE = 0.01f
     const val TWO_FINGER_HIT_PADDING_DP = 28f
 
     val SNAP_TARGETS_DEG: FloatArray = floatArrayOf(0f, 45f, 90f, 135f, 180f)
+
+    /**
+     * Maps a paper/world-space point (canvasX, canvasY) to screen-space coordinates under
+     * the active canvas viewport transform (viewScale, offsetX, offsetY).
+     */
+    fun canvasToScreenPoint(
+        canvasX: Float,
+        canvasY: Float,
+        viewScale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): Pair<Float, Float> {
+        val safeScale = if (viewScale.isFinite()) viewScale.coerceAtLeast(MIN_VIEWPORT_SCALE) else 1f
+        val safeOx = if (offsetX.isFinite()) offsetX else 0f
+        val safeOy = if (offsetY.isFinite()) offsetY else 0f
+        return (canvasX * safeScale + safeOx) to (canvasY * safeScale + safeOy)
+    }
+
+    /**
+     * Inverse mapping from screen-space coordinates (screenX, screenY) back to paper/world-space
+     * coordinates under the active canvas viewport transform (viewScale, offsetX, offsetY).
+     */
+    fun screenToCanvasPoint(
+        screenX: Float,
+        screenY: Float,
+        viewScale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): Pair<Float, Float> {
+        val safeScale = if (viewScale.isFinite()) viewScale.coerceAtLeast(MIN_VIEWPORT_SCALE) else 1f
+        val safeOx = if (offsetX.isFinite()) offsetX else 0f
+        val safeOy = if (offsetY.isFinite()) offsetY else 0f
+        return ((screenX - safeOx) / safeScale) to ((screenY - safeOy) / safeScale)
+    }
+
+    /**
+     * Projects a paper/world-anchored [CanvasRulerState] into screen-space coordinates for
+     * overlay rendering, hit-testing, and edge snapping. The center anchor tracks the canvas
+     * viewport transform deterministically while half-thickness and half-length are clamped
+     * in screen density at extreme zoom factors so the ruler stays readable and grabbable.
+     */
+    fun projectStateToScreen(
+        worldState: CanvasRulerState,
+        viewScale: Float,
+        offsetX: Float,
+        offsetY: Float,
+        density: Float,
+        viewWidth: Float = 0f,
+        viewHeight: Float = 0f
+    ): CanvasRulerState {
+        val safeScale = if (viewScale.isFinite()) viewScale.coerceAtLeast(MIN_VIEWPORT_SCALE) else 1f
+        val safeDensity = if (density.isFinite()) density.coerceAtLeast(1f) else 1f
+        val (screenCx, screenCy) = canvasToScreenPoint(
+            canvasX = worldState.centerX,
+            canvasY = worldState.centerY,
+            viewScale = safeScale,
+            offsetX = offsetX,
+            offsetY = offsetY
+        )
+        if (worldState.halfLengthPx <= 0f || worldState.halfThicknessPx <= 0f) {
+            return worldState.copy(centerX = screenCx, centerY = screenCy)
+        }
+        if (abs(safeScale - 1f) < 1e-4f) {
+            return worldState.copy(centerX = screenCx, centerY = screenCy)
+        }
+        val minHalfThick = minOf(worldState.halfThicknessPx, MIN_RULER_HALF_THICKNESS_DP * safeDensity)
+        val maxHalfThick = maxOf(worldState.halfThicknessPx, MAX_RULER_HALF_THICKNESS_DP * safeDensity)
+        val screenHalfThick = (worldState.halfThicknessPx * safeScale).coerceIn(minHalfThick, maxHalfThick)
+
+        val minHalfLen = minOf(worldState.halfLengthPx, MIN_RULER_HALF_LENGTH_DP * safeDensity)
+        val viewportMaxLen = if (viewWidth > 0f && viewHeight > 0f) {
+            maxOf(viewWidth, viewHeight) * MAX_RULER_HALF_LENGTH_VIEWPORT_RATIO
+        } else {
+            worldState.halfLengthPx * MAX_RULER_HALF_LENGTH_VIEWPORT_RATIO
+        }
+        val maxHalfLen = maxOf(worldState.halfLengthPx, viewportMaxLen)
+        val screenHalfLen = (worldState.halfLengthPx * safeScale).coerceIn(minHalfLen, maxHalfLen)
+
+        return worldState.copy(
+            centerX = screenCx,
+            centerY = screenCy,
+            halfLengthPx = screenHalfLen,
+            halfThicknessPx = screenHalfThick
+        )
+    }
 
     enum class RulerEdge(val normalSign: Float) {
         POSITIVE(1f),

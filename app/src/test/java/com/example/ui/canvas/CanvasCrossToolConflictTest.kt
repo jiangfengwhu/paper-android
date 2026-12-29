@@ -135,7 +135,7 @@ class CanvasCrossToolConflictTest {
     }
 
     @Test
-    fun rulerWithCircularLoupe_suppressesRulerAndDrawsInLoupeWithoutEdgeLock() {
+    fun rulerWithCircularLoupe_keepsRulerEffectiveAndLocksEdgeForPrecisionStrokes() {
         val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
         CanvasRulerSelection.setActive(true)
         assertTrue("Ruler should be effective before loupe is enabled", view.isRulerEffective())
@@ -152,7 +152,7 @@ class CanvasCrossToolConflictTest {
                 magnification = 2.5f
             )
         )
-        assertFalse("isRulerEffective() must return false while circular loupe is active", view.isRulerEffective())
+        assertTrue("isRulerEffective() must remain true while circular loupe is active", view.isRulerEffective())
 
         var committed: CanvasStroke? = null
         view.onStrokeCompleted = { committed = it }
@@ -160,13 +160,17 @@ class CanvasCrossToolConflictTest {
         val t0 = SystemClock.uptimeMillis()
         val down = singleTouch(t0, t0, MotionEvent.ACTION_DOWN, ruler.centerX - 30f, nearTopEdgeY)
         view.onTouchEvent(down)
-        assertNull("Loupe stroke must not lock to suppressed physical ruler edge", view.getActiveStrokeRulerEdgeForTest())
+        assertEquals(
+            "Loupe stroke near ruler edge should lock to NEGATIVE ruler edge",
+            CanvasRulerMath.RulerEdge.NEGATIVE,
+            view.getActiveStrokeRulerEdgeForTest()
+        )
 
-        val move1 = singleTouch(t0, t0 + 16, MotionEvent.ACTION_MOVE, ruler.centerX, nearTopEdgeY + 25f)
+        val move1 = singleTouch(t0, t0 + 16, MotionEvent.ACTION_MOVE, ruler.centerX, nearTopEdgeY - 12f)
         view.onTouchEvent(move1)
-        val move2 = singleTouch(t0, t0 + 32, MotionEvent.ACTION_MOVE, ruler.centerX + 30f, nearTopEdgeY + 55f)
+        val move2 = singleTouch(t0, t0 + 32, MotionEvent.ACTION_MOVE, ruler.centerX + 30f, nearTopEdgeY + 8f)
         view.onTouchEvent(move2)
-        val up = singleTouch(t0, t0 + 48, MotionEvent.ACTION_UP, ruler.centerX + 30f, nearTopEdgeY + 55f)
+        val up = singleTouch(t0, t0 + 48, MotionEvent.ACTION_UP, ruler.centerX + 30f, nearTopEdgeY + 8f)
         view.onTouchEvent(up)
 
         down.recycle()
@@ -175,10 +179,10 @@ class CanvasCrossToolConflictTest {
         up.recycle()
 
         val stroke = committed
-        assertNotNull("Stroke drawn inside loupe should commit cleanly", stroke)
+        assertNotNull("Stroke drawn inside loupe along ruler should commit cleanly", stroke)
         val minY = stroke!!.points.minOf { it.y }
         val maxY = stroke.points.maxOf { it.y }
-        assertTrue("Stroke inside loupe should preserve vertical movement instead of clamping to ruler edge", (maxY - minY) > 0.01f)
+        assertTrue("Ruler-guided stroke inside loupe should remain straight along edge", (maxY - minY) < 0.005f)
     }
 
     @Test
@@ -247,7 +251,7 @@ class CanvasCrossToolConflictTest {
     }
 
     @Test
-    fun fillToolNearActiveRuler_isExemptFromEdgeLockAndPreserves2DPolygon() {
+    fun fillToolNearActiveRuler_locksToEdgeAndProjectsStraightBoundary() {
         val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FILL)
         CanvasRulerSelection.setActive(true)
         assertTrue(view.isRulerEffective())
@@ -255,6 +259,7 @@ class CanvasCrossToolConflictTest {
         val ruler = view.getRulerStateForTest()
         val startX = ruler.centerX - 120f
         val startY = ruler.centerY - ruler.halfThicknessPx - 6f
+        val expectedEdgeNormY = (ruler.centerY - ruler.halfThicknessPx) / 1000f
 
         var committedFill: CanvasStroke? = null
         view.onStrokeCompleted = { committedFill = it }
@@ -262,26 +267,29 @@ class CanvasCrossToolConflictTest {
         val t0 = SystemClock.uptimeMillis()
         val e0 = singleTouch(t0, t0, MotionEvent.ACTION_DOWN, startX, startY)
         view.onTouchEvent(e0)
-        assertNull("BrushTool.FILL must not lock to ruler edge", view.getActiveStrokeRulerEdgeForTest())
+        assertEquals(
+            "BrushTool.FILL near ruler edge should lock to NEGATIVE ruler edge",
+            CanvasRulerMath.RulerEdge.NEGATIVE,
+            view.getActiveStrokeRulerEdgeForTest()
+        )
 
-        val e1 = singleTouch(t0, t0 + 16, MotionEvent.ACTION_MOVE, startX + 200f, startY)
+        val e1 = singleTouch(t0, t0 + 16, MotionEvent.ACTION_MOVE, startX + 200f, startY - 24f)
         view.onTouchEvent(e1)
-        val e2 = singleTouch(t0, t0 + 32, MotionEvent.ACTION_MOVE, startX + 200f, startY - 140f)
+        val e2 = singleTouch(t0, t0 + 32, MotionEvent.ACTION_UP, startX + 260f, startY + 12f)
         view.onTouchEvent(e2)
-        val e3 = singleTouch(t0, t0 + 48, MotionEvent.ACTION_MOVE, startX, startY - 140f)
-        view.onTouchEvent(e3)
-        val e4 = singleTouch(t0, t0 + 64, MotionEvent.ACTION_UP, startX, startY)
-        view.onTouchEvent(e4)
-        listOf(e0, e1, e2, e3, e4).forEach { it.recycle() }
+        listOf(e0, e1, e2).forEach { it.recycle() }
 
         val fillStroke = committedFill
         assertNotNull("FILL stroke should commit", fillStroke)
         assertEquals(BrushTool.FILL.name, fillStroke!!.tool)
-        val area = polygonArea(fillStroke.points)
-        assertTrue(
-            "FILL stroke near ruler should retain non-zero 2D polygon area, got $area",
-            area > 0.01f
-        )
+        for (pt in fillStroke.points) {
+            assertEquals(
+                "FILL stroke near ruler edge should project cleanly onto straight edge",
+                expectedEdgeNormY,
+                pt.y,
+                0.002f
+            )
+        }
 
         // Regression guard: normal line drawing tool (FOUNTAIN_PEN) still locks to ruler edge
         view.updateState(

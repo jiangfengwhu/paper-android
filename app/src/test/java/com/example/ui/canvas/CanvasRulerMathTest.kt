@@ -224,4 +224,94 @@ class CanvasRulerMathTest {
             CanvasRulerMath.isTwoFingerGestureHittingRuler(420f, 500f, 580f, 500f, state.copy(active = false), padding)
         )
     }
+
+    @Test
+    fun viewportCoordinateMapping_roundTripsDeterministicallyAcrossZoomAndPan() {
+        val cases = listOf(
+            Triple(1.0f, 0f, 0f),
+            Triple(2.5f, -320f, 140f),
+            Triple(0.5f, 200f, -80f),
+            Triple(5.0f, -1200f, -900f)
+        )
+        for ((scale, ox, oy) in cases) {
+            val worldX = 412.5f
+            val worldY = 638.25f
+            val (sx, sy) = CanvasRulerMath.canvasToScreenPoint(worldX, worldY, scale, ox, oy)
+            assertEquals(worldX * scale + ox, sx, 0.001f)
+            assertEquals(worldY * scale + oy, sy, 0.001f)
+
+            val (roundX, roundY) = CanvasRulerMath.screenToCanvasPoint(sx, sy, scale, ox, oy)
+            assertEquals(worldX, roundX, 0.01f)
+            assertEquals(worldY, roundY, 0.01f)
+        }
+    }
+
+    @Test
+    fun projectStateToScreen_alignsCenterToViewportAndClampsDimensionsAtExtremeZoom() {
+        val density = 3.0f
+        val world = CanvasRulerMath.createDefaultState(
+            viewWidth = 800f,
+            viewHeight = 1000f,
+            density = density,
+            active = true
+        )
+
+        // 1. Identity viewport preserves world geometry exactly
+        val identity = CanvasRulerMath.projectStateToScreen(
+            worldState = world,
+            viewScale = 1f,
+            offsetX = 0f,
+            offsetY = 0f,
+            density = density,
+            viewWidth = 800f,
+            viewHeight = 1000f
+        )
+        assertEquals(world, identity)
+
+        // 2. Extreme zoom-in (8x) projects center accurately and clamps thickness & halfLength
+        val zoomedIn = CanvasRulerMath.projectStateToScreen(
+            worldState = world,
+            viewScale = 8.0f,
+            offsetX = -1200f,
+            offsetY = -1500f,
+            density = density,
+            viewWidth = 800f,
+            viewHeight = 1000f
+        )
+        assertEquals(world.centerX * 8.0f - 1200f, zoomedIn.centerX, 0.01f)
+        assertEquals(world.centerY * 8.0f - 1500f, zoomedIn.centerY, 0.01f)
+        assertEquals(
+            CanvasRulerMath.MAX_RULER_HALF_THICKNESS_DP * density,
+            zoomedIn.halfThicknessPx,
+            0.01f
+        )
+        assertEquals(
+            1000f * CanvasRulerMath.MAX_RULER_HALF_LENGTH_VIEWPORT_RATIO,
+            zoomedIn.halfLengthPx,
+            0.01f
+        )
+
+        // 3. Extreme zoom-out (0.15x) clamps thickness & halfLength to minimum readable/grabbable bounds
+        val zoomedOut = CanvasRulerMath.projectStateToScreen(
+            worldState = world,
+            viewScale = 0.15f,
+            offsetX = 320f,
+            offsetY = 410f,
+            density = density,
+            viewWidth = 800f,
+            viewHeight = 1000f
+        )
+        assertEquals(world.centerX * 0.15f + 320f, zoomedOut.centerX, 0.01f)
+        assertEquals(world.centerY * 0.15f + 410f, zoomedOut.centerY, 0.01f)
+        assertEquals(
+            CanvasRulerMath.MIN_RULER_HALF_THICKNESS_DP * density,
+            zoomedOut.halfThicknessPx,
+            0.01f
+        )
+        assertEquals(
+            CanvasRulerMath.MIN_RULER_HALF_LENGTH_DP * density,
+            zoomedOut.halfLengthPx,
+            0.01f
+        )
+    }
 }

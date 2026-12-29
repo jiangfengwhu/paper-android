@@ -168,22 +168,24 @@ class CanvasRulerInteractionAndTrayTest {
             }
         }
 
-        // Open auxiliary studio drawer and verify Chinese ruler label & accessibility
-        composeRule.onNodeWithTag("canvas_add_photo_button").performClick()
-        composeRule.onNodeWithTag("drawer_ruler_toggle").performScrollTo().assertIsDisplayed()
+        // Main toolbar ruler toggle is directly displayed with Chinese accessibility semantics
+        composeRule.onNodeWithTag("canvas_ruler_toggle_button").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("显示实体直尺").assertExists()
 
-        // Tap ruler toggle -> activates ruler in StateFlow and DrawingSurfaceView
-        composeRule.onNodeWithTag("drawer_ruler_toggle").performClick()
+        // Tap main toolbar ruler toggle -> activates ruler in StateFlow and DrawingSurfaceView
+        composeRule.onNodeWithTag("canvas_ruler_toggle_button").performClick()
         assertTrue(CanvasRulerSelection.current)
         assertTrue(view.getRulerStateForTest().active)
 
-        // Re-open drawer -> accessibility updates to "收起实体直尺", tapping hides ruler
-        composeRule.onNodeWithTag("canvas_add_photo_button").performClick()
+        // Accessibility updates to "收起实体直尺", tapping again hides ruler
         composeRule.onNodeWithContentDescription("收起实体直尺").assertExists()
-        composeRule.onNodeWithTag("drawer_ruler_toggle").performScrollTo().performClick()
+        composeRule.onNodeWithTag("canvas_ruler_toggle_button").performClick()
         assertFalse(CanvasRulerSelection.current)
         assertFalse(view.getRulerStateForTest().active)
+
+        // Photo drawer no longer contains duplicate ruler toggle
+        composeRule.onNodeWithTag("canvas_add_photo_button").performClick()
+        composeRule.onNodeWithTag("drawer_ruler_toggle").assertDoesNotExist()
     }
 
     @Test
@@ -808,5 +810,210 @@ class CanvasRulerInteractionAndTrayTest {
             assertTrue("Projected X must not precede visible ruler left end 0.30", pt.x >= 0.298f)
         }
         assertEquals("Last point should clamp to visible right end 0.80", 0.80f, stroke.points.last().x, 0.002f)
+    }
+
+    @Test
+    fun viewportZoomAndPan_keepsRulerAlignedToPaperAnchorAndProjectsGuidedStroke() {
+        val view = createMeasuredView(800, 1000)
+        var committed: CanvasStroke? = null
+        view.onStrokeCompleted = { committed = it }
+
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 40f
+            )
+        )
+
+        // Zoom in 2x and pan viewport
+        val scale = 2.0f
+        val ox = -200f
+        val oy = -300f
+        view.setViewportForTest(scale, ox, oy)
+
+        // World anchor stays locked to paper (400, 500), while screen projection tracks viewport
+        val worldState = view.getRulerStateForTest()
+        assertEquals(400f, worldState.centerX, 0.01f)
+        assertEquals(500f, worldState.centerY, 0.01f)
+
+        val screenState = view.getScreenRulerStateForTest()
+        assertEquals(400f * scale + ox, screenState.centerX, 0.01f)
+        assertEquals(500f * scale + oy, screenState.centerY, 0.01f)
+
+        val (mappedBackX, mappedBackY) = CanvasRulerMath.screenToCanvasPoint(
+            screenState.centerX,
+            screenState.centerY,
+            scale,
+            ox,
+            oy
+        )
+        assertEquals(400f, mappedBackX, 0.01f)
+        assertEquals(500f, mappedBackY, 0.01f)
+
+        // Draw along the screen-projected POSITIVE edge (screenY = screenCenterY + screenHalfThick + 12px)
+        val expectedScreenEdgeY = screenState.centerY + screenState.halfThicknessPx
+        val expectedNormY = ((expectedScreenEdgeY - oy) / scale) / 1000f
+        val t0 = SystemClock.uptimeMillis()
+        val down = buildPointerEvent(
+            t0, t0, MotionEvent.ACTION_DOWN,
+            listOf(350f to (expectedScreenEdgeY + 12f)),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val move = buildPointerEvent(
+            t0, t0 + 16, MotionEvent.ACTION_MOVE,
+            listOf(550f to (expectedScreenEdgeY + 26f)),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val up = buildPointerEvent(
+            t0, t0 + 32, MotionEvent.ACTION_UP,
+            listOf(700f to (expectedScreenEdgeY - 8f)),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+
+        view.onTouchEvent(down)
+        assertEquals(CanvasRulerMath.RulerEdge.POSITIVE, view.getActiveStrokeRulerEdgeForTest())
+        view.onTouchEvent(move)
+        view.onTouchEvent(up)
+        down.recycle(); move.recycle(); up.recycle()
+
+        assertNotNull("Guided stroke under zoomed viewport should commit", committed)
+        for (pt in committed!!.points) {
+            assertEquals("All points must align to zoomed ruler edge", expectedNormY, pt.y, 0.002f)
+        }
+    }
+
+    @Test
+    fun zoomLoupeActive_keepsRulerEffectiveAndAllowsEdgeLocking() {
+        val view = createMeasuredView(800, 1000)
+        var committed: CanvasStroke? = null
+        view.onStrokeCompleted = { committed = it }
+
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 40f
+            )
+        )
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.25f,
+                centerYNorm = 0.2f,
+                magnification = 3.0f
+            )
+        )
+
+        assertTrue("Ruler must remain effective while zoom loupe is active", view.isRulerEffective())
+
+        val t0 = SystemClock.uptimeMillis()
+        val down = buildPointerEvent(
+            t0, t0, MotionEvent.ACTION_DOWN,
+            listOf(260f to 555f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val move = buildPointerEvent(
+            t0, t0 + 16, MotionEvent.ACTION_MOVE,
+            listOf(460f to 570f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val up = buildPointerEvent(
+            t0, t0 + 32, MotionEvent.ACTION_UP,
+            listOf(560f to 525f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+
+        view.onTouchEvent(down)
+        assertEquals(
+            "Edge locking must stay active when zoom loupe is open",
+            CanvasRulerMath.RulerEdge.POSITIVE,
+            view.getActiveStrokeRulerEdgeForTest()
+        )
+        view.onTouchEvent(move)
+        view.onTouchEvent(up)
+        down.recycle(); move.recycle(); up.recycle()
+
+        assertNotNull(committed)
+        for (pt in committed!!.points) {
+            assertEquals(0.54f, pt.y, 0.002f)
+        }
+    }
+
+    @Test
+    fun fillToolNearRulerEdge_locksAndProjectsCleanStraightBoundary() {
+        val view = createMeasuredView(800, 1000)
+        var committed: CanvasStroke? = null
+        view.onStrokeCompleted = { committed = it }
+
+        view.updateState(
+            strokes = emptyList(),
+            photos = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FILL,
+            colorArgb = 0xFF2B6CB0L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+
+        // Horizontal ruler at y=500, halfThickness=40 -> POSITIVE edge at y=540
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 40f
+            )
+        )
+
+        val t0 = SystemClock.uptimeMillis()
+        val down = buildPointerEvent(
+            t0, t0, MotionEvent.ACTION_DOWN,
+            listOf(220f to 554f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val move = buildPointerEvent(
+            t0, t0 + 16, MotionEvent.ACTION_MOVE,
+            listOf(420f to 575f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val up = buildPointerEvent(
+            t0, t0 + 32, MotionEvent.ACTION_UP,
+            listOf(580f to 515f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+
+        view.onTouchEvent(down)
+        assertEquals(
+            "BrushTool.FILL should lock to ruler edge",
+            CanvasRulerMath.RulerEdge.POSITIVE,
+            view.getActiveStrokeRulerEdgeForTest()
+        )
+        view.onTouchEvent(move)
+        view.onTouchEvent(up)
+        down.recycle(); move.recycle(); up.recycle()
+
+        assertNotNull("Expected guided FILL stroke to commit", committed)
+        assertEquals(BrushTool.FILL.name, committed!!.tool)
+        for (pt in committed!!.points) {
+            assertEquals("FILL boundary points must project onto ruler edge y=0.54", 0.54f, pt.y, 0.002f)
+        }
     }
 }
