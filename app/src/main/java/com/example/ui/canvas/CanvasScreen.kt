@@ -145,6 +145,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -2601,29 +2602,28 @@ private fun PhotoEditSelectionOverlay(
     )
 
     val shape = when {
-        CollagePhotoRenderer.hasValidFreehandPolygon(item) -> GenericShape { size, _ ->
-            val poly = item.cropPolygon.orEmpty()
+        CollagePhotoRenderer.hasValidFreehandPolygon(previewItem) -> GenericShape { size, _ ->
             val borderPx = transform.borderPx
             val innerW = (size.width - borderPx * 2f).coerceAtLeast(1f)
-            val innerH = (size.height - borderPx * 3f).coerceAtLeast(1f)
-            var started = false
-            for (pt in poly) {
-                if (!pt.x.isFinite() || !pt.y.isFinite()) continue
-                val px = borderPx + pt.x.coerceIn(0f, 1f) * innerW
-                val py = borderPx + pt.y.coerceIn(0f, 1f) * innerH
-                if (!started) {
-                    moveTo(px, py)
-                    started = true
-                } else {
-                    lineTo(px, py)
-                }
+            val innerH = (size.height - borderPx * 2f).coerceAtLeast(1f)
+            val outlinePath = android.graphics.Path()
+            if (CollagePhotoRenderer.buildFreehandOutlinePath(
+                    item = previewItem,
+                    photoW = innerW,
+                    photoH = innerH,
+                    outsetPx = borderPx,
+                    outPath = outlinePath,
+                    originX = borderPx,
+                    originY = borderPx
+                )
+            ) {
+                addPath(outlinePath.asComposePath())
             }
-            if (started) close()
         }
-        item.cropShape == "FREEHAND_OVAL" -> GenericShape { size, _ ->
+        previewItem.cropShape == "FREEHAND_OVAL" -> GenericShape { size, _ ->
             addOval(Rect(0f, 0f, size.width, size.height))
         }
-        item.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
+        previewItem.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
         else -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
     }
 
@@ -3007,19 +3007,33 @@ private fun PhotoEditFloatingCapsule(
                     modifier = Modifier.size(18.dp)
                 )
             }
-            val hasPolaroidBorder = item.borderStyle == CollagePhotoRenderer.BORDER_STYLE_POLAROID
+            val isCoveringPage = CollagePhotoRenderer.isPhotoCoveringPage(
+                item = item,
+                canvasWidth = containerWidthPx,
+                canvasHeight = containerHeightPx
+            )
+            val hasEffectivePolaroidBorder = CollagePhotoRenderer.hasPolaroidBorder(
+                item = item,
+                canvasWidth = containerWidthPx,
+                canvasHeight = containerHeightPx
+            )
             IconButton(
                 onClick = onToggleBorderStyle,
+                enabled = !isCoveringPage,
                 modifier = Modifier.testTag("photo_edit_border_${item.id}")
             ) {
                 Icon(
                     Icons.Rounded.FilterFrames,
-                    contentDescription = if (hasPolaroidBorder) {
+                    contentDescription = if (hasEffectivePolaroidBorder) {
                         stringResource(R.string.cd_canvas_photo_border_off)
                     } else {
                         stringResource(R.string.cd_canvas_photo_border_on)
                     },
-                    tint = if (hasPolaroidBorder) TerracottaPrimary else Color.White,
+                    tint = when {
+                        isCoveringPage -> Color.White.copy(alpha = 0.34f)
+                        hasEffectivePolaroidBorder -> TerracottaPrimary
+                        else -> Color.White
+                    },
                     modifier = Modifier.size(18.dp)
                 )
             }

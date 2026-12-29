@@ -71,6 +71,12 @@ object CollagePhotoRenderer {
             color = Color.WHITE
             style = Paint.Style.FILL
         }
+        val stickerFramePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL_AND_STROKE
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
         val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val clipPath = Path()
         val outerRect = RectF()
@@ -190,7 +196,7 @@ object CollagePhotoRenderer {
         val localY = dx * sinR + dy * cosR
 
         if (hasValidFreehandPolygon(item)) {
-            if (!geom.innerRect.contains(localX, localY)) return false
+            if (!geom.outerRect.contains(localX, localY)) return false
             val poly = item.cropPolygon ?: return false
             val halfW = geom.photoW * 0.5f
             val halfH = geom.photoH * 0.5f
@@ -216,7 +222,26 @@ object CollagePhotoRenderer {
                 if (intersects) inside = !inside
                 j = i
             }
-            return inside
+            if (inside) return true
+            if (geom.border > 0f) {
+                val maxDistSq = geom.border * geom.border
+                var prev = count - 1
+                for (curr in 0 until count) {
+                    if (pointToSegmentDistanceSq(
+                            px = localX,
+                            py = localY,
+                            ax = vertsX[prev],
+                            ay = vertsY[prev],
+                            bx = vertsX[curr],
+                            by = vertsY[curr]
+                        ) <= maxDistSq
+                    ) {
+                        return true
+                    }
+                    prev = curr
+                }
+            }
+            return false
         }
 
         val hitRect = if (hasPolaroidBorder(item, canvasWidth, canvasHeight)) {
@@ -256,6 +281,30 @@ object CollagePhotoRenderer {
         return null
     }
 
+    private fun pointToSegmentDistanceSq(
+        px: Float,
+        py: Float,
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float
+    ): Float {
+        val abx = bx - ax
+        val aby = by - ay
+        val abLenSq = abx * abx + aby * aby
+        if (abLenSq <= 1e-8f) {
+            val dx = px - ax
+            val dy = py - ay
+            return dx * dx + dy * dy
+        }
+        val t = (((px - ax) * abx + (py - ay) * aby) / abLenSq).coerceIn(0f, 1f)
+        val projX = ax + t * abx
+        val projY = ay + t * aby
+        val dx = px - projX
+        val dy = py - projY
+        return dx * dx + dy * dy
+    }
+
     /**
      * Populates [outPath] with [item]'s freehand crop polygon in photo-local pixel coordinates
      * matching `innerRect` (`[-photoW/2, +photoW/2] x [-photoH/2, +photoH/2]`).
@@ -266,20 +315,34 @@ object CollagePhotoRenderer {
         photoW: Float,
         photoH: Float,
         outPath: Path
+    ): Boolean = buildFreehandPolygonPathAtOrigin(
+        item = item,
+        photoW = photoW,
+        photoH = photoH,
+        originX = -photoW * 0.5f,
+        originY = -photoH * 0.5f,
+        outPath = outPath
+    )
+
+    private fun buildFreehandPolygonPathAtOrigin(
+        item: CollagePhotoItem,
+        photoW: Float,
+        photoH: Float,
+        originX: Float,
+        originY: Float,
+        outPath: Path
     ): Boolean {
         outPath.reset()
         val poly = item.cropPolygon ?: return false
         if (poly.size < 3 || !photoW.isFinite() || !photoH.isFinite() || photoW <= 0f || photoH <= 0f) {
             return false
         }
-        val halfW = photoW * 0.5f
-        val halfH = photoH * 0.5f
         var started = false
         var count = 0
         for (pt in poly) {
             if (!pt.x.isFinite() || !pt.y.isFinite()) continue
-            val px = -halfW + pt.x.coerceIn(0f, 1f) * photoW
-            val py = -halfH + pt.y.coerceIn(0f, 1f) * photoH
+            val px = originX + pt.x.coerceIn(0f, 1f) * photoW
+            val py = originY + pt.y.coerceIn(0f, 1f) * photoH
             if (!started) {
                 outPath.moveTo(px, py)
                 started = true
@@ -293,6 +356,49 @@ object CollagePhotoRenderer {
             return false
         }
         outPath.close()
+        return true
+    }
+
+    /**
+     * Populates [outPath] with the exact outer contour of a freehand polygon photo.
+     * When [outsetPx] > 0, expands the polygon outward with round joins matching the rendered
+     * Polaroid sticker stroke (`strokeWidth = outsetPx * 2f`, `Join.ROUND`) unioned with the
+     * interior so selection overlays align 1:1 with the visible white sticker silhouette.
+     */
+    fun buildFreehandOutlinePath(
+        item: CollagePhotoItem,
+        photoW: Float,
+        photoH: Float,
+        outsetPx: Float,
+        outPath: Path,
+        originX: Float = -photoW * 0.5f,
+        originY: Float = -photoH * 0.5f
+    ): Boolean {
+        val basePath = Path()
+        if (!buildFreehandPolygonPathAtOrigin(item, photoW, photoH, originX, originY, basePath)) {
+            outPath.reset()
+            return false
+        }
+        if (!outsetPx.isFinite() || outsetPx <= 0.01f) {
+            outPath.set(basePath)
+            return true
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = outsetPx * 2f
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        val strokeOutline = Path()
+        val generated = strokePaint.getFillPath(basePath, strokeOutline)
+        if (!generated || strokeOutline.isEmpty) {
+            outPath.set(basePath)
+            return true
+        }
+        outPath.reset()
+        if (!outPath.op(basePath, strokeOutline, Path.Op.UNION) || outPath.isEmpty) {
+            outPath.set(basePath)
+        }
         return true
     }
 
@@ -434,13 +540,16 @@ object CollagePhotoRenderer {
             kotlin.math.abs(normalizedRot - 270f) < 0.01f
         if (!is0Or180 && !is90Or270) return false
 
-        val geom = computePhotoGeometry(item, canvasWidth, canvasHeight)
-        val halfW = if (is0Or180) geom.photoW * 0.5f else geom.photoH * 0.5f
-        val halfH = if (is0Or180) geom.photoH * 0.5f else geom.photoW * 0.5f
-        val left = geom.cx - halfW
-        val right = geom.cx + halfW
-        val top = geom.cy - halfH
-        val bottom = geom.cy + halfH
+        val photoW = item.widthNorm * canvasWidth
+        val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
+        val cx = item.centerX * canvasWidth
+        val cy = item.centerY * canvasHeight
+        val halfW = if (is0Or180) photoW * 0.5f else photoH * 0.5f
+        val halfH = if (is0Or180) photoH * 0.5f else photoW * 0.5f
+        val left = cx - halfW
+        val right = cx + halfW
+        val top = cy - halfH
+        val bottom = cy + halfH
         return left <= tolerancePx &&
             top <= tolerancePx &&
             right >= canvasWidth - tolerancePx &&
@@ -456,12 +565,14 @@ object CollagePhotoRenderer {
         val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
         val cx = item.centerX * canvasWidth
         val cy = item.centerY * canvasHeight
-        val border = if (item.borderStyle == BORDER_STYLE_POLAROID) photoW * 0.032f else 0f
+        val isPolaroid = hasPolaroidBorder(item, canvasWidth, canvasHeight)
+        val border = if (isPolaroid) photoW * 0.032f else 0f
+        val bottomBorder = if (hasValidFreehandPolygon(item)) border else border * 2.0f
         val outerRect = RectF(
             -photoW * 0.5f - border,
             -photoH * 0.5f - border,
             photoW * 0.5f + border,
-            photoH * 0.5f + border * 2.0f
+            photoH * 0.5f + bottomBorder
         )
         val innerRect = RectF(
             -photoW * 0.5f,
@@ -502,10 +613,12 @@ object CollagePhotoRenderer {
         val topPx = (geom.cy + geom.outerRect.top) * viewScale + viewOffsetY
         val pivotFractionX = (-geom.outerRect.left / outerW).coerceIn(0f, 1f)
         val pivotFractionY = (-geom.outerRect.top / outerH).coerceIn(0f, 1f)
-        val cornerRadiusCanvas = when (item.cropShape) {
-            "ROUNDED" -> geom.photoW * 0.08f
-            "FREEHAND_OVAL" -> minOf(outerW, outerH) * 0.5f
-            else -> containerWidth * 0.006f
+        val isPolaroid = geom.border > 0f
+        val cornerRadiusCanvas = when {
+            hasValidFreehandPolygon(item) -> 0f
+            item.cropShape == CROP_SHAPE_ROUNDED -> if (isPolaroid) geom.photoW * 0.08f else geom.photoW * 0.064f
+            item.cropShape == CROP_SHAPE_FREEHAND_OVAL -> minOf(outerW, outerH) * 0.5f
+            else -> if (isPolaroid) containerWidth * 0.006f else 0f
         }
         return PhotoScreenTransform(
             leftPx = leftPx,
@@ -585,11 +698,17 @@ object CollagePhotoRenderer {
 
         val state = scratch ?: RenderScratch()
         val framePaint = state.framePaint
+        val stickerFramePaint = state.stickerFramePaint
         val bitmapPaint = state.bitmapPaint
         if (drawShadow) {
-            framePaint.setShadowLayer(width * 0.012f, 0f, width * 0.006f, Color.argb(52, 30, 24, 18))
+            val shadowRadius = width * 0.012f
+            val shadowDy = width * 0.006f
+            val shadowColor = Color.argb(52, 30, 24, 18)
+            framePaint.setShadowLayer(shadowRadius, 0f, shadowDy, shadowColor)
+            stickerFramePaint.setShadowLayer(shadowRadius, 0f, shadowDy, shadowColor)
         } else {
             framePaint.clearShadowLayer()
+            stickerFramePaint.clearShadowLayer()
         }
 
         // Strictly clip collage photo layer to page boundaries so full-bleed / oversized photos
@@ -607,12 +726,14 @@ object CollagePhotoRenderer {
                 val cy = item.centerY * height
                 val isPolaroid = hasPolaroidBorder(item, width, height)
                 val border = if (isPolaroid) photoW * 0.032f else 0f
+                val isFreehand = hasValidFreehandPolygon(item)
+                val bottomBorder = if (isFreehand) border else border * 2.0f
 
                 state.outerRect.set(
                     -photoW * 0.5f - border,
                     -photoH * 0.5f - border,
                     photoW * 0.5f + border,
-                    photoH * 0.5f + border * 2.0f
+                    photoH * 0.5f + bottomBorder
                 )
                 state.innerRect.set(
                     -photoW * 0.5f,
@@ -626,9 +747,10 @@ object CollagePhotoRenderer {
                 canvas.rotate(item.rotationDeg)
 
                 when {
-                    hasValidFreehandPolygon(item) && buildFreehandClipPath(item, photoW, photoH, state.clipPath) -> {
+                    isFreehand && buildFreehandClipPath(item, photoW, photoH, state.clipPath) -> {
                         if (isPolaroid) {
-                            canvas.drawPath(state.clipPath, framePaint)
+                            stickerFramePaint.strokeWidth = border * 2f
+                            canvas.drawPath(state.clipPath, stickerFramePaint)
                         }
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
