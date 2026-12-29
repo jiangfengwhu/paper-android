@@ -130,6 +130,26 @@ object StrokeRenderer {
         return paint
     }
 
+    /**
+     * Resolves the adaptive optical compositing strategy for Marker:
+     * - Light paper on API 29+: [WatercolorBlendMode.OPTICAL_MULTIPLY] ([BlendMode.MULTIPLY]) so
+     *   underlying black fountain pen / pencil linework remains crisp and dark instead of milky gray.
+     * - Light paper on API 24-28: [WatercolorBlendMode.API24_DARKEN_FALLBACK] ([PorterDuff.Mode.DARKEN]).
+     * - Dark paper ([PaperRenderer.isDarkColor]): [WatercolorBlendMode.DARK_PAPER_SRC_OVER] so light
+     *   marker highlights stay luminous and visible against dark paper.
+     */
+    internal fun resolveMarkerBlendMode(
+        paperBaseColorArgb: Int? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): WatercolorBlendMode = resolveWatercolorBlendMode(paperBaseColorArgb, sdkInt)
+
+    internal fun configureMarkerCompositePaint(
+        paint: Paint,
+        alpha: Int,
+        paperBaseColorArgb: Int? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Paint = configureWatercolorCompositePaint(paint, alpha, paperBaseColorArgb, sdkInt)
+
     internal fun getRollerPatternAlphaMask(pattern: RollerPattern): ByteArray {
         synchronized(rollerPatternMasks) {
             rollerPatternMasks[pattern]?.let { return it }
@@ -1349,16 +1369,69 @@ object StrokeRenderer {
     }
 
     private const val CHISEL_ANGLE_RAD = -35.0 * PI / 180.0
+    internal const val DEFAULT_CHISEL_ANGLE_RAD = CHISEL_ANGLE_RAD.toFloat()
+    private const val MARKER_MAX_STEP_ANGLE_RAD = (18.0 * PI / 180.0).toFloat()
     private val CHISEL_UX = cos(CHISEL_ANGLE_RAD).toFloat()
     private val CHISEL_UY = sin(CHISEL_ANGLE_RAD).toFloat()
     private val CHISEL_VX = -CHISEL_UY
     private val CHISEL_VY = CHISEL_UX
 
-    private fun appendChiselQuad(path: Path, cx: Float, cy: Float, hw: Float, hh: Float) {
-        val uwx = CHISEL_UX * hw
-        val uwy = CHISEL_UY * hw
-        val vhx = CHISEL_VX * hh
-        val vhy = CHISEL_VY * hh
+    /**
+     * Resolves the marker chisel-tip angle (radians in `[-PI, PI]`) for the current stroke sample:
+     * - When [orientationRad] carries a valid non-zero stylus orientation, smoothly follows stylus
+     *   rotation across the `±PI` boundary.
+     * - For finger or zero-orientation input, anchors at `-35°` ([DEFAULT_CHISEL_ANGLE_RAD]) and
+     *   gently modulates with the stroke tangent (`sin(2 * delta)`, smooth and `PI`-periodic so sharp
+     *   reversals never flip or jitter).
+     * - Low-pass filters from [prevAngleRad] along the shortest arc and clamps per-step angular
+     *   velocity to [MARKER_MAX_STEP_ANGLE_RAD] to prevent corner folding artifacts.
+     */
+    internal fun resolveMarkerChiselAngleRad(
+        orientationRad: Float,
+        dx: Float,
+        dy: Float,
+        prevAngleRad: Float? = null
+    ): Float {
+        val hasStylusOrientation = orientationRad.isFinite() && abs(orientationRad) > 1e-3f
+        val safeDx = if (dx.isFinite()) dx else 0f
+        val safeDy = if (dy.isFinite()) dy else 0f
+        val dist = hypot(safeDx, safeDy)
+
+        val targetAngle = if (hasStylusOrientation) {
+            wrapAngleRad(sanitizeOrientation(orientationRad) - (PI / 2.0).toFloat())
+        } else if (dist >= 0.01f) {
+            val tangentRad = atan2(safeDy, safeDx)
+            val tangentMod = 0.30f * sin(2f * (tangentRad - DEFAULT_CHISEL_ANGLE_RAD))
+            wrapAngleRad(DEFAULT_CHISEL_ANGLE_RAD + tangentMod)
+        } else {
+            prevAngleRad?.takeIf { it.isFinite() }?.let { wrapAngleRad(it) } ?: DEFAULT_CHISEL_ANGLE_RAD
+        }
+
+        if (prevAngleRad == null || !prevAngleRad.isFinite()) {
+            return wrapAngleRad(targetAngle)
+        }
+        val prev = wrapAngleRad(prevAngleRad)
+        val shortestDelta = wrapAngleRad(targetAngle - prev)
+        val blend = if (hasStylusOrientation) 0.42f else 0.28f
+        val stepDelta = (shortestDelta * blend).coerceIn(-MARKER_MAX_STEP_ANGLE_RAD, MARKER_MAX_STEP_ANGLE_RAD)
+        return wrapAngleRad(prev + stepDelta)
+    }
+
+    private fun appendChiselQuad(
+        path: Path,
+        cx: Float,
+        cy: Float,
+        hw: Float,
+        hh: Float,
+        ux: Float = CHISEL_UX,
+        uy: Float = CHISEL_UY,
+        vx: Float = CHISEL_VX,
+        vy: Float = CHISEL_VY
+    ) {
+        val uwx = ux * hw
+        val uwy = uy * hw
+        val vhx = vx * hh
+        val vhy = vy * hh
         path.moveTo(cx - uwx - vhx, cy - uwy - vhy)
         path.lineTo(cx + uwx - vhx, cy + uwy - vhy)
         path.lineTo(cx + uwx + vhx, cy + uwy + vhy)
@@ -1375,64 +1448,136 @@ object StrokeRenderer {
         x1: Float,
         y1: Float,
         hw1: Float,
-        hh1: Float
+        hh1: Float,
+        u0x: Float = CHISEL_UX,
+        u0y: Float = CHISEL_UY,
+        v0x: Float = CHISEL_VX,
+        v0y: Float = CHISEL_VY,
+        u1x: Float = u0x,
+        u1y: Float = u0y,
+        v1x: Float = v0x,
+        v1y: Float = v0y
     ) {
         val dx = x1 - x0
         val dy = y1 - y0
-        if (hypot(dx, dy) < 0.01f) {
-            appendChiselQuad(path, x0, y0, max(hw0, hw1), max(hh0, hh1))
+        val dist = hypot(dx, dy)
+        if (!dist.isFinite() || dist < 0.01f) {
+            appendChiselQuad(path, x0, y0, max(hw0, hw1), max(hh0, hh1), u1x, u1y, v1x, v1y)
             return
         }
-        val u0x = CHISEL_UX * hw0
-        val u0y = CHISEL_UY * hw0
-        val v0x = CHISEL_VX * hh0
-        val v0y = CHISEL_VY * hh0
-        val u1x = CHISEL_UX * hw1
-        val u1y = CHISEL_UY * hw1
-        val v1x = CHISEL_VX * hh1
-        val v1y = CHISEL_VY * hh1
+        val r0ux = u0x * hw0
+        val r0uy = u0y * hw0
+        val r0vx = v0x * hh0
+        val r0vy = v0y * hh0
+        val r1ux = u1x * hw1
+        val r1uy = u1y * hw1
+        val r1vx = v1x * hh1
+        val r1vy = v1y * hh1
 
-        val r0BLx = x0 - u0x - v0x; val r0BLy = y0 - u0y - v0y
-        val r0BRx = x0 + u0x - v0x; val r0BRy = y0 + u0y - v0y
-        val r0TRx = x0 + u0x + v0x; val r0TRy = y0 + u0y + v0y
-        val r0TLx = x0 - u0x + v0x; val r0TLy = y0 - u0y + v0y
+        val r0BLx = x0 - r0ux - r0vx; val r0BLy = y0 - r0uy - r0vy
+        val r0BRx = x0 + r0ux - r0vx; val r0BRy = y0 + r0uy - r0vy
+        val r0TRx = x0 + r0ux + r0vx; val r0TRy = y0 + r0uy + r0vy
+        val r0TLx = x0 - r0ux + r0vx; val r0TLy = y0 - r0uy + r0vy
 
-        val r1BLx = x1 - u1x - v1x; val r1BLy = y1 - u1y - v1y
-        val r1BRx = x1 + u1x - v1x; val r1BRy = y1 + u1y - v1y
-        val r1TRx = x1 + u1x + v1x; val r1TRy = y1 + u1y + v1y
-        val r1TLx = x1 - u1x + v1x; val r1TLy = y1 - u1y + v1y
+        val r1BLx = x1 - r1ux - r1vx; val r1BLy = y1 - r1uy - r1vy
+        val r1BRx = x1 + r1ux - r1vx; val r1BRy = y1 + r1uy - r1vy
+        val r1TRx = x1 + r1ux + r1vx; val r1TRy = y1 + r1uy + r1vy
+        val r1TLx = x1 - r1ux + r1vx; val r1TLy = y1 - r1uy + r1vy
 
-        val su = dx * CHISEL_UX + dy * CHISEL_UY
-        val sv = dx * CHISEL_VX + dy * CHISEL_VY
+        val sameOrientation = abs(u0x * u1y - u0y * u1x) < 1e-4f && (u0x * u1x + u0y * u1y) > 0f
+        if (sameOrientation) {
+            val su = dx * u0x + dy * u0y
+            val sv = dx * v0x + dy * v0y
 
-        if (su >= 0f && sv >= 0f) {
-            path.moveTo(r0BLx, r0BLy)
-            path.lineTo(r0BRx, r0BRy)
-            path.lineTo(r1BRx, r1BRy)
-            path.lineTo(r1TRx, r1TRy)
-            path.lineTo(r1TLx, r1TLy)
-            path.lineTo(r0TLx, r0TLy)
-        } else if (su < 0f && sv >= 0f) {
-            path.moveTo(r0BRx, r0BRy)
-            path.lineTo(r0TRx, r0TRy)
-            path.lineTo(r1TRx, r1TRy)
-            path.lineTo(r1TLx, r1TLy)
-            path.lineTo(r1BLx, r1BLy)
-            path.lineTo(r0BLx, r0BLy)
-        } else if (su < 0f && sv < 0f) {
-            path.moveTo(r0TRx, r0TRy)
-            path.lineTo(r0TLx, r0TLy)
-            path.lineTo(r1TLx, r1TLy)
-            path.lineTo(r1BLx, r1BLy)
-            path.lineTo(r1BRx, r1BRy)
-            path.lineTo(r0BRx, r0BRy)
-        } else {
-            path.moveTo(r0TLx, r0TLy)
-            path.lineTo(r0BLx, r0BLy)
-            path.lineTo(r1BLx, r1BLy)
-            path.lineTo(r1BRx, r1BRy)
-            path.lineTo(r1TRx, r1TRy)
-            path.lineTo(r0TRx, r0TRy)
+            if (su >= 0f && sv >= 0f) {
+                path.moveTo(r0BLx, r0BLy)
+                path.lineTo(r0BRx, r0BRy)
+                path.lineTo(r1BRx, r1BRy)
+                path.lineTo(r1TRx, r1TRy)
+                path.lineTo(r1TLx, r1TLy)
+                path.lineTo(r0TLx, r0TLy)
+            } else if (su < 0f && sv >= 0f) {
+                path.moveTo(r0BRx, r0BRy)
+                path.lineTo(r0TRx, r0TRy)
+                path.lineTo(r1TRx, r1TRy)
+                path.lineTo(r1TLx, r1TLy)
+                path.lineTo(r1BLx, r1BLy)
+                path.lineTo(r0BLx, r0BLy)
+            } else if (su < 0f && sv < 0f) {
+                path.moveTo(r0TRx, r0TRy)
+                path.lineTo(r0TLx, r0TLy)
+                path.lineTo(r1TLx, r1TLy)
+                path.lineTo(r1BLx, r1BLy)
+                path.lineTo(r1BRx, r1BRy)
+                path.lineTo(r0BRx, r0BRy)
+            } else {
+                path.moveTo(r0TLx, r0TLy)
+                path.lineTo(r0BLx, r0BLy)
+                path.lineTo(r1BLx, r1BLy)
+                path.lineTo(r1BRx, r1BRy)
+                path.lineTo(r1TRx, r1TRy)
+                path.lineTo(r0TRx, r0TRy)
+            }
+            path.close()
+            return
+        }
+
+        // Dynamic endpoint orientation: compute exact 2D convex hull of the 8 endpoint corners
+        // via Jarvis march so rotating chisel segments stay convex with zero self-intersection.
+        val xs = floatArrayOf(r0BLx, r0BRx, r0TRx, r0TLx, r1BLx, r1BRx, r1TRx, r1TLx)
+        val ys = floatArrayOf(r0BLy, r0BRy, r0TRy, r0TLy, r1BLy, r1BRy, r1TRy, r1TLy)
+        val epsSq = 1e-6f
+        var startIdx = 0
+        for (i in 1 until 8) {
+            if (xs[i] < xs[startIdx] || (xs[i] == xs[startIdx] && ys[i] < ys[startIdx])) {
+                startIdx = i
+            }
+        }
+        val hull = IntArray(8)
+        var hullCount = 0
+        var current = startIdx
+        do {
+            hull[hullCount++] = current
+            val cx = xs[current]
+            val cy = ys[current]
+            var next = -1
+            for (i in 0 until 8) {
+                val ix = xs[i] - cx
+                val iy = ys[i] - cy
+                val dCand = ix * ix + iy * iy
+                if (dCand <= epsSq) continue
+                if (next == -1) {
+                    next = i
+                    continue
+                }
+                val nx = xs[next] - cx
+                val ny = ys[next] - cy
+                val cross = nx * iy - ny * ix
+                if (cross < -1e-4f) {
+                    next = i
+                } else if (abs(cross) <= 1e-4f) {
+                    val dNext = nx * nx + ny * ny
+                    if (dCand > dNext) {
+                        next = i
+                    }
+                }
+            }
+            if (next == -1) break
+            current = next
+        } while (
+            current != startIdx &&
+            hullCount < 8 &&
+            ((xs[current] - xs[startIdx]) * (xs[current] - xs[startIdx]) +
+                (ys[current] - ys[startIdx]) * (ys[current] - ys[startIdx])) > epsSq
+        )
+
+        if (hullCount < 3) {
+            appendChiselQuad(path, x0, y0, max(hw0, hw1), max(hh0, hh1), u1x, u1y, v1x, v1y)
+            return
+        }
+        path.moveTo(xs[hull[0]], ys[hull[0]])
+        for (i in 1 until hullCount) {
+            path.lineTo(xs[hull[i]], ys[hull[i]])
         }
         path.close()
     }
@@ -1444,11 +1589,15 @@ object StrokeRenderer {
         cy: Float,
         nibW: Float,
         nibH: Float,
-        pressure: Float
+        pressure: Float,
+        ux: Float = CHISEL_UX,
+        uy: Float = CHISEL_UY,
+        vx: Float = CHISEL_VX,
+        vy: Float = CHISEL_VY
     ) {
         val pMod = 0.88f + sanitizePressure(pressure) * 0.24f
-        appendChiselQuad(bodyPath, cx, cy, nibW * pMod * 0.5f, nibH * pMod * 0.5f)
-        appendChiselQuad(corePath, cx, cy, nibW * pMod * 0.40f, nibH * pMod * 0.24f)
+        appendChiselQuad(bodyPath, cx, cy, nibW * pMod * 0.5f, nibH * pMod * 0.5f, ux, uy, vx, vy)
+        appendChiselQuad(corePath, cx, cy, nibW * pMod * 0.40f, nibH * pMod * 0.24f, ux, uy, vx, vy)
     }
 
     private fun appendMarkerSegmentToPaths(
@@ -1461,19 +1610,31 @@ object StrokeRenderer {
         y1: Float,
         p1Pressure: Float,
         nibW: Float,
-        nibH: Float
+        nibH: Float,
+        u0x: Float = CHISEL_UX,
+        u0y: Float = CHISEL_UY,
+        v0x: Float = CHISEL_VX,
+        v0y: Float = CHISEL_VY,
+        u1x: Float = u0x,
+        u1y: Float = u0y,
+        v1x: Float = v0x,
+        v1y: Float = v0y
     ) {
         val p0Mod = 0.88f + sanitizePressure(p0Pressure) * 0.24f
         val p1Mod = 0.88f + sanitizePressure(p1Pressure) * 0.24f
         appendSweptChiselHull(
             bodyPath,
             x0, y0, nibW * p0Mod * 0.5f, nibH * p0Mod * 0.5f,
-            x1, y1, nibW * p1Mod * 0.5f, nibH * p1Mod * 0.5f
+            x1, y1, nibW * p1Mod * 0.5f, nibH * p1Mod * 0.5f,
+            u0x, u0y, v0x, v0y,
+            u1x, u1y, v1x, v1y
         )
         appendSweptChiselHull(
             corePath,
             x0, y0, nibW * p0Mod * 0.40f, nibH * p0Mod * 0.24f,
-            x1, y1, nibW * p1Mod * 0.40f, nibH * p1Mod * 0.24f
+            x1, y1, nibW * p1Mod * 0.40f, nibH * p1Mod * 0.24f,
+            u0x, u0y, v0x, v0y,
+            u1x, u1y, v1x, v1y
         )
     }
 
@@ -1637,12 +1798,22 @@ object StrokeRenderer {
         bounds: RectF,
         layerAlpha: Int,
         bodyPaint: Paint,
-        corePaint: Paint
+        corePaint: Paint,
+        paperBaseColorArgb: Int? = null,
+        compositeLayerPaint: Paint? = null
     ) {
-        val saveCount = canvas.saveLayerAlpha(bounds, layerAlpha)
-        canvas.drawPath(bodyPath, bodyPaint)
-        canvas.drawPath(corePath, corePaint)
-        canvas.restoreToCount(saveCount)
+        val layerPaint = configureMarkerCompositePaint(
+            compositeLayerPaint ?: Paint(Paint.ANTI_ALIAS_FLAG),
+            layerAlpha,
+            paperBaseColorArgb
+        )
+        val saveCount = canvas.saveLayer(bounds, layerPaint)
+        try {
+            canvas.drawPath(bodyPath, bodyPaint)
+            canvas.drawPath(corePath, corePaint)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
     }
 
     fun renderStroke(
@@ -1662,7 +1833,7 @@ object StrokeRenderer {
         when (tool) {
             BrushTool.FOUNTAIN_PEN -> drawFountainPen(canvas, stroke, width, height, scale)
             BrushTool.PENCIL -> drawPencil(canvas, stroke, width, height, scale, paperGrainEnabled)
-            BrushTool.MARKER -> drawMarker(canvas, stroke, width, height, scale)
+            BrushTool.MARKER -> drawMarker(canvas, stroke, width, height, scale, paperBaseColorArgb)
             BrushTool.WATERCOLOR -> drawWatercolor(canvas, stroke, width, height, scale, paperGrainEnabled, paperBaseColorArgb)
             BrushTool.FILL -> drawFillSilhouette(canvas, stroke, width, height)
             BrushTool.ERASER -> drawEraser(canvas, stroke, width, height, scale)
@@ -1880,7 +2051,8 @@ object StrokeRenderer {
         stroke: CanvasStroke,
         width: Float,
         height: Float,
-        scale: Float
+        scale: Float,
+        paperBaseColorArgb: Int? = null
     ) {
         val pts = smoothPoints(stroke.points)
         if (pts.isEmpty()) return
@@ -1910,6 +2082,11 @@ object StrokeRenderer {
         val corePath = Path()
         if (pts.size == 1) {
             val p0 = pts[0]
+            val angle0 = resolveMarkerChiselAngleRad(p0.orientation, 0f, 0f, null)
+            val u0x = cos(angle0)
+            val u0y = sin(angle0)
+            val v0x = -u0y
+            val v0y = u0x
             appendMarkerDotToPaths(
                 bodyPath,
                 corePath,
@@ -1917,27 +2094,50 @@ object StrokeRenderer {
                 sanitizeCoord(p0.y) * height,
                 nibW,
                 nibH,
-                p0.pressure
+                p0.pressure,
+                u0x, u0y, v0x, v0y
             )
         } else {
+            var prevAngle = resolveMarkerChiselAngleRad(pts[0].orientation, 0f, 0f, null)
             for (i in 0 until pts.size - 1) {
                 val p0 = pts[i]
                 val p1 = pts[i + 1]
+                val x0 = sanitizeCoord(p0.x) * width
+                val y0 = sanitizeCoord(p0.y) * height
+                val x1 = sanitizeCoord(p1.x) * width
+                val y1 = sanitizeCoord(p1.y) * height
+                val nextAngle = resolveMarkerChiselAngleRad(p1.orientation, x1 - x0, y1 - y0, prevAngle)
+                val u0x = cos(prevAngle)
+                val u0y = sin(prevAngle)
+                val v0x = -u0y
+                val v0y = u0x
+                val u1x = cos(nextAngle)
+                val u1y = sin(nextAngle)
+                val v1x = -u1y
+                val v1y = u1x
                 appendMarkerSegmentToPaths(
                     bodyPath,
                     corePath,
-                    sanitizeCoord(p0.x) * width,
-                    sanitizeCoord(p0.y) * height,
-                    p0.pressure,
-                    sanitizeCoord(p1.x) * width,
-                    sanitizeCoord(p1.y) * height,
-                    p1.pressure,
+                    x0, y0, p0.pressure,
+                    x1, y1, p1.pressure,
                     nibW,
-                    nibH
+                    nibH,
+                    u0x, u0y, v0x, v0y,
+                    u1x, u1y, v1x, v1y
                 )
+                prevAngle = nextAngle
             }
         }
-        drawMarkerPathsUnified(canvas, bodyPath, corePath, bounds, layerAlpha, bodyPaint, corePaint)
+        drawMarkerPathsUnified(
+            canvas,
+            bodyPath,
+            corePath,
+            bounds,
+            layerAlpha,
+            bodyPaint,
+            corePaint,
+            paperBaseColorArgb = paperBaseColorArgb
+        )
     }
 
     /**
@@ -2359,6 +2559,7 @@ object StrokeRenderer {
         private var markerNibW: Float = 6f
         private var markerNibH: Float = 2f
         private var markerLayerAlpha: Int = 117
+        private var markerChiselAngleRad: Float = DEFAULT_CHISEL_ANGLE_RAD
         private val markerBodyPath = Path()
         private val markerCorePath = Path()
         private val markerTailCorePath = Path()
@@ -2462,6 +2663,7 @@ object StrokeRenderer {
         private var graphiteShader: BitmapShader? = null
         private var watercolorGrainShader: BitmapShader? = null
         private val wcCompositeLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val markerCompositeLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         private val wcHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -2609,6 +2811,7 @@ object StrokeRenderer {
                     markerNibW = (this.baseSize * scale * 0.86f).coerceAtLeast(6f)
                     markerNibH = markerNibW * 0.30f
                     markerLayerAlpha = computeMarkerCompositeAlpha(this.opacity)
+                    markerChiselAngleRad = DEFAULT_CHISEL_ANGLE_RAD
                     markerBodyPath.reset()
                     markerCorePath.reset()
                     markerStrokeBounds.setEmpty()
@@ -2840,6 +3043,7 @@ object StrokeRenderer {
             wcStrokeBounds.setEmpty()
             wcPrevDirtyRect.setEmpty()
             wcHasBounds = false
+            markerChiselAngleRad = DEFAULT_CHISEL_ANGLE_RAD
             markerBodyPath.reset()
             markerCorePath.reset()
             resetMarkerChunks()
@@ -3276,11 +3480,16 @@ object StrokeRenderer {
             if (compositeViewBounds.isEmpty) return
 
             if (usesUnifiedTranslucentComposite()) {
-                val saveCount = if (tool == BrushTool.WATERCOLOR) {
-                    configureWatercolorCompositePaint(wcCompositeLayerPaint, compositeAlpha, paperBaseColorArgb)
-                    canvas.saveLayer(compositeViewBounds, wcCompositeLayerPaint)
-                } else {
-                    canvas.saveLayerAlpha(compositeViewBounds, compositeAlpha)
+                val saveCount = when (tool) {
+                    BrushTool.WATERCOLOR -> {
+                        configureWatercolorCompositePaint(wcCompositeLayerPaint, compositeAlpha, paperBaseColorArgb)
+                        canvas.saveLayer(compositeViewBounds, wcCompositeLayerPaint)
+                    }
+                    BrushTool.MARKER -> {
+                        configureMarkerCompositePaint(markerCompositeLayerPaint, compositeAlpha, paperBaseColorArgb)
+                        canvas.saveLayer(compositeViewBounds, markerCompositeLayerPaint)
+                    }
+                    else -> canvas.saveLayerAlpha(compositeViewBounds, compositeAlpha)
                 }
                 try {
                     if (hasSrcRect) {
@@ -3408,6 +3617,16 @@ object StrokeRenderer {
                     val by0 = sanitizeCoord(p0.y) * height
                     val bx1 = sanitizeCoord(p1.x) * width
                     val by1 = sanitizeCoord(p1.y) * height
+                    val angle0 = markerChiselAngleRad
+                    val angle1 = resolveMarkerChiselAngleRad(p1.orientation, bx1 - bx0, by1 - by0, angle0)
+                    val u0x = cos(angle0)
+                    val u0y = sin(angle0)
+                    val v0x = -u0y
+                    val v0y = u0x
+                    val u1x = cos(angle1)
+                    val u1y = sin(angle1)
+                    val v1x = -u1y
+                    val v1y = u1x
                     reusablePath.reset()
                     markerTailCorePath.reset()
                     appendMarkerSegmentToPaths(
@@ -3416,7 +3635,9 @@ object StrokeRenderer {
                         bx0, by0, p0.pressure,
                         bx1, by1, p1.pressure,
                         markerNibW,
-                        markerNibH
+                        markerNibH,
+                        u0x, u0y, v0x, v0y,
+                        u1x, u1y, v1x, v1y
                     )
                     val pad = markerNibW * 2.2f
                     dirtyRect.set(
@@ -3435,7 +3656,9 @@ object StrokeRenderer {
                             dirtyRect,
                             markerLayerAlpha,
                             reusablePaint,
-                            markerCorePaint
+                            markerCorePaint,
+                            paperBaseColorArgb = paperBaseColorArgb,
+                            compositeLayerPaint = markerCompositeLayerPaint
                         )
                     } else {
                         canvas.drawPath(reusablePath, reusablePaint)
@@ -4188,8 +4411,20 @@ object StrokeRenderer {
                 val p0 = smoothedPoints[0]
                 val x0 = sanitizeCoord(p0.x) * width
                 val y0 = sanitizeCoord(p0.y) * height
+                markerChiselAngleRad = resolveMarkerChiselAngleRad(p0.orientation, 0f, 0f, null)
+                val u0x = cos(markerChiselAngleRad)
+                val u0y = sin(markerChiselAngleRad)
+                val v0x = -u0y
+                val v0y = u0x
                 val chunk = obtainMarkerChunk()
-                appendMarkerDotToPaths(chunk.bodyPath, chunk.corePath, x0, y0, markerNibW, markerNibH, p0.pressure)
+                appendMarkerDotToPaths(
+                    chunk.bodyPath,
+                    chunk.corePath,
+                    x0, y0,
+                    markerNibW, markerNibH,
+                    p0.pressure,
+                    u0x, u0y, v0x, v0y
+                )
                 chunk.includePoint(x0, y0)
                 chunk.segmentCount++
                 includeMarkerBounds(x0, y0)
@@ -4206,6 +4441,16 @@ object StrokeRenderer {
                 val y0 = sanitizeCoord(p0.y) * height
                 val x1 = sanitizeCoord(p1.x) * width
                 val y1 = sanitizeCoord(p1.y) * height
+                val angle0 = markerChiselAngleRad
+                val angle1 = resolveMarkerChiselAngleRad(p1.orientation, x1 - x0, y1 - y0, angle0)
+                val u0x = cos(angle0)
+                val u0y = sin(angle0)
+                val v0x = -u0y
+                val v0y = u0x
+                val u1x = cos(angle1)
+                val u1y = sin(angle1)
+                val v1x = -u1y
+                val v1y = u1x
                 val chunk = obtainMarkerChunk()
                 appendMarkerSegmentToPaths(
                     chunk.bodyPath,
@@ -4213,8 +4458,11 @@ object StrokeRenderer {
                     x0, y0, p0.pressure,
                     x1, y1, p1.pressure,
                     markerNibW,
-                    markerNibH
+                    markerNibH,
+                    u0x, u0y, v0x, v0y,
+                    u1x, u1y, v1x, v1y
                 )
+                markerChiselAngleRad = angle1
                 chunk.includePoint(x0, y0)
                 chunk.includePoint(x1, y1)
                 chunk.segmentCount++
