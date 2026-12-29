@@ -17,6 +17,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
@@ -1375,5 +1377,102 @@ class CanvasScreenPhotoEditModeTest {
         val fingerDrewAfterExit = dispatchPointerStroke(surfaceView, MotionEvent.TOOL_TYPE_FINGER)
         assertTrue("Finger should start a stroke after exiting photoEditMode", fingerDrewAfterExit)
         assertEquals("Expected 1 committed stroke after exiting photoEditMode", 1, completedStrokes.size)
+    }
+
+    @Test
+    fun photoEditMode_collapsedTrayHandleTapAndBottomEdgeSwipe_expandTrayWhilePreservingPhotoEditContext() {
+        val initialPhoto = makePhoto("ph_recall")
+        var content by mutableStateOf(PageContent(photos = listOf(initialPhoto)))
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = true))
+        val committedStrokes = mutableListOf<CanvasStroke>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = { committedStrokes += it },
+                    onUndo = { true },
+                    onRedo = { true },
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = { toolState = toolState.copy(isDrawingActive = it) },
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = { updated ->
+                        content = content.copy(
+                            photos = content.photos.map { if (it.id == updated.id) updated else it }
+                        )
+                    },
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Enter Photo Edit Mode
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("drawer_toggle_photo_edit").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+
+        // Collapse tray while in Photo Edit Mode -> collapsed handle is visible and tapping it expands tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("collapsed_tray_handle_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        assertTrue("Tapping collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+        assertTrue("Tapping collapsed handle must not commit any strokes", committedStrokes.isEmpty())
+
+        // Collapse tray again -> swipe up from bottom edge outside handle on photo edit scrim expands tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_outside_scrim")
+            .assertIsDisplayed()
+            .performTouchInput {
+                val startX = left + 24.dp.toPx()
+                val startY = bottom - 10.dp.toPx()
+                swipe(
+                    start = Offset(startX, startY),
+                    end = Offset(startX, startY - 96.dp.toPx()),
+                    durationMillis = 150
+                )
+            }
+        composeRule.waitForIdle()
+
+        assertTrue("Bottom-edge upward swipe in photo edit mode should expand tray", toolState.trayExpanded)
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+        assertTrue("Bottom-edge upward swipe in photo edit mode must not commit any strokes", committedStrokes.isEmpty())
     }
 }

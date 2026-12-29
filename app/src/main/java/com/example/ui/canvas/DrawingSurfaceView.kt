@@ -4841,17 +4841,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val downIsStylus = isStylusAtIndex(event, downIndex)
                 gestureSawStylus = downIsStylus
 
-                if (isPhotoEditMode) {
-                    return true
-                }
-
                 val downX = event.getX(downIndex)
                 val downY = event.getY(downIndex)
-                if (!trayExpanded && !downIsStylus && isPointInBottomEdgeTrayHotzone(downY)) {
+                if (!trayExpanded && isPointInBottomEdgeTrayHotzone(downY)) {
                     pendingBottomEdgeSwipeDownEvent = MotionEvent.obtain(event)
                     pendingBottomEdgeDownPointerId = event.getPointerId(downIndex)
                     pendingBottomEdgeDownX = downX
                     pendingBottomEdgeDownY = downY
+                    return true
+                }
+
+                if (isPhotoEditMode) {
                     return true
                 }
 
@@ -5039,6 +5039,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         suppressRemainingPointersUntilUp = true
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         onRequestExpandTray?.invoke()
+                        return true
+                    }
+                    if (isPhotoEditMode) {
+                        clearPendingBottomEdgeSwipe()
+                        suppressRemainingPointersUntilUp = true
                         return true
                     }
                     replayPendingBottomEdgeDown()
@@ -5795,7 +5800,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     invalidate()
                 }
                 if (pendingBottomEdgeSwipeDownEvent != null) {
-                    if (action == MotionEvent.ACTION_UP) {
+                    if (action == MotionEvent.ACTION_UP && !isPhotoEditMode) {
                         replayPendingBottomEdgeDown()
                     } else {
                         clearPendingBottomEdgeSwipe()
@@ -6097,13 +6102,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         gestureMoved = true
     }
 
-    private fun isPointInBottomEdgeTrayHotzone(screenY: Float): Boolean {
+    internal fun isPointInBottomEdgeTrayHotzone(screenY: Float): Boolean {
         if (height <= 0) return false
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val hotzoneHeightPx = BOTTOM_EDGE_TRAY_HOTZONE_DP * density
         val safeBottomY = (height.toFloat() - bottomEdgeInsetPx).coerceAtLeast(0f)
         val hotzoneTopY = (safeBottomY - hotzoneHeightPx).coerceAtLeast(0f)
-        return screenY in hotzoneTopY..safeBottomY
+        return screenY in hotzoneTopY..height.toFloat()
     }
 
     private fun clearPendingBottomEdgeSwipe() {
@@ -6121,8 +6126,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         pendingBottomEdgeDownX = 0f
         pendingBottomEdgeDownY = 0f
         try {
+            if (isPhotoEditMode) return
             val savedIndex = savedDown.actionIndex.takeIf { it in 0 until savedDown.pointerCount } ?: 0
-            dispatchSinglePointerDown(savedDown, savedIndex, downIsStylus = false)
+            val savedIsStylus = isStylusAtIndex(savedDown, savedIndex)
+            dispatchSinglePointerDown(savedDown, savedIndex, downIsStylus = savedIsStylus)
         } finally {
             savedDown.recycle()
         }
@@ -7357,7 +7364,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         private const val QUICK_EYEDROPPER_LONG_PRESS_MS = 480L
         private const val PHOTO_LONG_PRESS_MS = 350L
         private const val QUICK_EYEDROPPER_MOVE_SLOP_DP = 8f
-        private const val BOTTOM_EDGE_TRAY_HOTZONE_DP = 28f
+        internal const val BOTTOM_EDGE_TRAY_HOTZONE_DP = 48f
         private const val STYLUS_TILT_IMMEDIATE_INK_THRESHOLD = 0.05f
         internal const val EYEDROPPER_PREVIEW_MAGNIFICATION = 3.0f
         private val SMART_SHAPE_TOOLS = setOf(

@@ -88,7 +88,7 @@ class PhysicalToolTrayGestureTest {
     }
 
     @Test
-    fun collapsedTray_keepsAccessibleExpandNodeWithoutVisualCapsule() {
+    fun collapsedTray_keepsAccessibleExpandNodeWithSubtleVisualCapsule() {
         var toolState by mutableStateOf(CanvasToolState(trayExpanded = false))
         val expectedDesc = RuntimeEnvironment.getApplication().getString(R.string.action_show_tray)
 
@@ -128,9 +128,12 @@ class PhysicalToolTrayGestureTest {
         showTrayNode
             .assertIsDisplayed()
             .assertContentDescriptionEquals(expectedDesc)
+        val pillBounds = composeRule.onNodeWithTag("collapsed_tray_handle_pill")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
         assertTrue(
-            "Collapsed accessibility node should have no visual child nodes",
-            showTrayNode.fetchSemanticsNode().children.isEmpty()
+            "Collapsed handle pill height must be <= 6dp (was ${pillBounds.height})",
+            pillBounds.height <= 6.dp
         )
         showTrayNode.performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
@@ -981,25 +984,34 @@ class PhysicalToolTrayGestureTest {
         val completedStrokes = mutableListOf<CanvasStroke>()
         view.onRequestExpandTray = { expandRequests++ }
         view.onStrokeCompleted = { completedStrokes.add(it) }
-        view.updateState(
-            strokes = emptyList(),
-            template = PaperTemplate.PURE_WHITE,
-            grainEnabled = false,
-            spreadGutter = false,
-            pageBackgroundArgb = null,
-            tool = BrushTool.FOUNTAIN_PEN,
-            colorArgb = 0xFF1F1C19L,
-            eraserSoftness = EraserSoftness.SOFT,
-            palmRejection = false,
-            rewindEnabled = true,
-            smartShape = false,
-            barrelEraser = true,
-            preset = StylusPreset.STANDARD,
-            selectedLassoIds = emptySet(),
-            eyedropperActive = false,
-            trayExpanded = false,
-            bottomEdgeInsetPx = bottomInsetPx
-        )
+
+        fun syncViewState(
+            palmRejection: Boolean = false,
+            photoEditMode: Boolean = false,
+            trayExpanded: Boolean = false
+        ) {
+            view.updateState(
+                strokes = emptyList(),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = null,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.SOFT,
+                palmRejection = palmRejection,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                photoEditMode = photoEditMode,
+                trayExpanded = trayExpanded,
+                bottomEdgeInsetPx = bottomInsetPx
+            )
+        }
+        syncViewState()
 
         fun dispatchTouch(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float, toolType: Int = MotionEvent.TOOL_TYPE_FINGER) {
             val props = arrayOf(MotionEvent.PointerProperties().apply {
@@ -1017,7 +1029,7 @@ class PhysicalToolTrayGestureTest {
             ev.recycle()
         }
 
-        // 1. Pure upward swipe from 28dp bottom hotzone expands tray with zero residual ink strokes
+        // 1. Pure upward swipe from 48dp bottom hotzone expands tray with zero residual ink strokes
         dispatchTouch(1000L, 1000L, MotionEvent.ACTION_DOWN, 500f, hotzoneY)
         assertFalse("Deferred bottom-edge down must not start stroke immediately", view.isDrawingStrokeForTest())
         dispatchTouch(1000L, 1020L, MotionEvent.ACTION_MOVE, 500f, hotzoneY - (touchSlop + 24f))
@@ -1039,20 +1051,183 @@ class PhysicalToolTrayGestureTest {
         assertEquals("Tap in bottom hotzone must not expand tray", 1, expandRequests)
         assertEquals("Tap in bottom hotzone must commit a stroke", 2, completedStrokes.size)
 
-        // 4. Stylus upward drag in bottom hotzone prioritizes drawing over expanding tray
+        // 4. Stylus upward drag in bottom hotzone expands tray with zero residual ink strokes
+        syncViewState(palmRejection = true)
         dispatchTouch(4000L, 4000L, MotionEvent.ACTION_DOWN, 600f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
-        assertTrue("Stylus down in bottom hotzone should start drawing immediately", view.isDrawingStrokeForTest())
+        assertFalse("Deferred stylus bottom-edge down must not start stroke immediately", view.isDrawingStrokeForTest())
         dispatchTouch(4000L, 4020L, MotionEvent.ACTION_MOVE, 600f, hotzoneY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_STYLUS)
         dispatchTouch(4000L, 4040L, MotionEvent.ACTION_UP, 600f, hotzoneY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_STYLUS)
-        assertEquals("Stylus upward swipe in bottom hotzone must not expand tray", 1, expandRequests)
-        assertEquals("Stylus upward swipe in bottom hotzone must commit a stroke", 3, completedStrokes.size)
+        assertEquals("Stylus upward swipe in bottom hotzone must expand tray", 2, expandRequests)
+        assertEquals("Stylus upward swipe in bottom hotzone must not commit a stroke", 2, completedStrokes.size)
 
-        // 5. Touch inside system gesture inset (below safeBottomY) does not trigger tray expand
-        val insideSystemGestureY = heightPx - 8f
-        dispatchTouch(5000L, 5000L, MotionEvent.ACTION_DOWN, 500f, insideSystemGestureY)
-        dispatchTouch(5000L, 5020L, MotionEvent.ACTION_MOVE, 500f, insideSystemGestureY - (touchSlop + 40f))
-        dispatchTouch(5000L, 5040L, MotionEvent.ACTION_UP, 500f, insideSystemGestureY - (touchSlop + 80f))
-        assertEquals("Swipe starting inside system gesture inset must not expand tray", 1, expandRequests)
-        assertEquals(4, completedStrokes.size)
+        // 5. Stylus horizontal drag in bottom hotzone replays with stylus identity even under palm rejection
+        dispatchTouch(4500L, 4500L, MotionEvent.ACTION_DOWN, 260f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchTouch(4500L, 4520L, MotionEvent.ACTION_MOVE, 260f + touchSlop + 40f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchTouch(4500L, 4540L, MotionEvent.ACTION_UP, 260f + touchSlop + 80f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
+        assertEquals("Stylus horizontal drag in bottom hotzone must not expand tray", 2, expandRequests)
+        assertEquals("Stylus horizontal drag in bottom hotzone must commit a stroke under palm rejection", 3, completedStrokes.size)
+
+        // 6. Flush bottom-edge hotzone covers bottom inset edge (below safeBottomY) without stray strokes
+        syncViewState(palmRejection = false)
+        val flushBottomEdgeY = heightPx - 8f
+        assertTrue("Bottom inset edge must be covered by flush hotzone", view.isPointInBottomEdgeTrayHotzone(flushBottomEdgeY))
+        dispatchTouch(5000L, 5000L, MotionEvent.ACTION_DOWN, 500f, flushBottomEdgeY)
+        dispatchTouch(5000L, 5020L, MotionEvent.ACTION_MOVE, 500f, flushBottomEdgeY - (touchSlop + 40f))
+        dispatchTouch(5000L, 5040L, MotionEvent.ACTION_UP, 500f, flushBottomEdgeY - (touchSlop + 80f))
+        assertEquals("Upward swipe starting at flush bottom edge must expand tray", 3, expandRequests)
+        assertEquals("Flush bottom-edge tray recall must not commit stray ink", 3, completedStrokes.size)
+
+        // 7. System gesture cancellation (ACTION_CANCEL) cancels cleanly without expanding or drawing
+        dispatchTouch(5500L, 5500L, MotionEvent.ACTION_DOWN, 500f, flushBottomEdgeY)
+        dispatchTouch(5500L, 5515L, MotionEvent.ACTION_CANCEL, 500f, flushBottomEdgeY - 4f)
+        assertEquals("Canceled system gesture must not expand tray", 3, expandRequests)
+        assertEquals("Canceled system gesture must not commit ink", 3, completedStrokes.size)
+
+        // 8. Photo edit mode allows both finger and stylus bottom-edge upward recall with zero ink
+        syncViewState(photoEditMode = true)
+        dispatchTouch(6000L, 6000L, MotionEvent.ACTION_DOWN, 500f, flushBottomEdgeY, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchTouch(6000L, 6020L, MotionEvent.ACTION_MOVE, 500f, flushBottomEdgeY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_FINGER)
+        dispatchTouch(6000L, 6040L, MotionEvent.ACTION_UP, 500f, flushBottomEdgeY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_FINGER)
+        assertEquals("Finger upward swipe in photo edit mode must expand tray", 4, expandRequests)
+        assertEquals("Photo edit mode recall must not commit ink", 3, completedStrokes.size)
+
+        dispatchTouch(6500L, 6500L, MotionEvent.ACTION_DOWN, 520f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchTouch(6500L, 6520L, MotionEvent.ACTION_MOVE, 520f, hotzoneY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchTouch(6500L, 6540L, MotionEvent.ACTION_UP, 520f, hotzoneY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_STYLUS)
+        assertEquals("Stylus upward swipe in photo edit mode must expand tray", 5, expandRequests)
+        assertEquals("Stylus photo edit mode recall must not commit ink", 3, completedStrokes.size)
+
+        // 9. Non-upward touch in photo edit mode bottom hotzone must not draw ink or expand tray
+        dispatchTouch(7000L, 7000L, MotionEvent.ACTION_DOWN, 400f, hotzoneY, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchTouch(7000L, 7020L, MotionEvent.ACTION_MOVE, 400f + touchSlop + 40f, hotzoneY, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchTouch(7000L, 7040L, MotionEvent.ACTION_UP, 400f + touchSlop + 80f, hotzoneY, MotionEvent.TOOL_TYPE_FINGER)
+        assertEquals("Horizontal drag in photo edit mode must not expand tray", 5, expandRequests)
+        assertEquals("Horizontal drag in photo edit mode must not commit ink", 3, completedStrokes.size)
+    }
+
+    @Test
+    fun collapsedTrayHandle_rendersCenteredSubtlePill_expandsOnTapAndSwipeUp_andDimsWhileDrawing() {
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = false))
+        var isDrawingActive by mutableStateOf(false)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onOpenColorMixer = {},
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    isDrawingActive = isDrawingActive,
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        val showTrayDesc = RuntimeEnvironment.getApplication().getString(R.string.action_show_tray)
+        val buttonNode = composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals(showTrayDesc)
+        val buttonBounds = buttonNode.getUnclippedBoundsInRoot()
+        assertTrue(
+            "Collapsed tray handle touch target must be >= 48dp tall (was ${buttonBounds.height})",
+            buttonBounds.height >= 48.dp
+        )
+        assertTrue(
+            "Collapsed tray handle touch target must be >= 48dp wide (was ${buttonBounds.width})",
+            buttonBounds.width >= 48.dp
+        )
+
+        val pillNode = composeRule.onNodeWithTag("collapsed_tray_handle_pill").assertIsDisplayed()
+        val pillBounds = pillNode.getUnclippedBoundsInRoot()
+        assertTrue(
+            "Collapsed tray visual pill height must not exceed 6dp (was ${pillBounds.height})",
+            pillBounds.height <= 6.dp && pillBounds.height > 0.dp
+        )
+
+        // Verify active-drawing alpha dimming and pen-up restoration
+        assertTrue(
+            "Drawing-active target alpha must be lower than idle alpha",
+            resolveCollapsedTrayHandleTargetAlpha(true) < resolveCollapsedTrayHandleTargetAlpha(false)
+        )
+
+        fun readPillAlpha(): Float? {
+            val modifiers = composeRule.onNodeWithTag("collapsed_tray_handle_pill")
+                .fetchSemanticsNode()
+                .layoutInfo
+                .getModifierInfo()
+            for (info in modifiers) {
+                val text = info.modifier.toString()
+                val match = Regex("alpha=([0-9.]+)").find(text)
+                if (match != null) {
+                    return match.groupValues[1].toFloatOrNull()
+                }
+            }
+            return null
+        }
+
+        composeRule.waitForIdle()
+        val idleAlpha = readPillAlpha()
+        assertTrue(
+            "Expected idle handle alpha near $COLLAPSED_TRAY_HANDLE_IDLE_ALPHA, got $idleAlpha",
+            idleAlpha != null && idleAlpha >= 0.7f
+        )
+
+        composeRule.runOnUiThread { isDrawingActive = true }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+        val drawingAlpha = readPillAlpha()
+        assertTrue(
+            "Expected handle alpha to fade down while drawing (idle=$idleAlpha, drawing=$drawingAlpha)",
+            drawingAlpha != null && drawingAlpha <= 0.25f && drawingAlpha < (idleAlpha ?: 1f)
+        )
+
+        composeRule.runOnUiThread { isDrawingActive = false }
+        composeRule.mainClock.advanceTimeBy(400L)
+        composeRule.waitForIdle()
+        val restoredAlpha = readPillAlpha()
+        assertTrue(
+            "Expected handle alpha to smoothly restore after pen-up (restored=$restoredAlpha)",
+            restoredAlpha != null && restoredAlpha >= 0.7f
+        )
+
+        // Tap handle expands tray
+        composeRule.onNodeWithTag("show_tray_button").performClick()
+        composeRule.waitForIdle()
+        assertTrue("Tapping collapsed tray handle should expand tray", toolState.trayExpanded)
+
+        // Collapse again and swipe up on handle expands tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .performTouchInput {
+                swipeUp(
+                    startY = bottom - 4.dp.toPx(),
+                    endY = top - 24.dp.toPx(),
+                    durationMillis = 120
+                )
+            }
+        composeRule.waitForIdle()
+        assertTrue("Swiping up on collapsed tray handle should expand tray", toolState.trayExpanded)
     }
 }
