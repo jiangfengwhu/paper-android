@@ -124,10 +124,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 internal fun formatSafStreamError(throwable: Throwable): String {
+    val ctx = InkPaperApplication.requireAppContext()
     return when (throwable) {
-        is SecurityException -> "权限不足，无法访问所选文件"
-        is IOException -> throwable.message?.takeIf { it.isNotBlank() } ?: "文件读写异常"
-        else -> throwable.message?.takeIf { it.isNotBlank() } ?: "未知错误"
+        is SecurityException -> ctx.getString(R.string.backup_saf_error_permission_denied)
+        is IOException -> throwable.message?.takeIf { it.isNotBlank() } ?: ctx.getString(R.string.backup_saf_error_io)
+        else -> throwable.message?.takeIf { it.isNotBlank() } ?: ctx.getString(R.string.backup_saf_error_unknown)
     }
 }
 
@@ -136,16 +137,17 @@ internal fun openBackupExportStreamOrNotify(
     onStreamReady: (OutputStream) -> Unit,
     onError: (String) -> Unit
 ) {
+    val ctx = InkPaperApplication.requireAppContext()
     runCatching(openStream)
         .onSuccess { out ->
             if (out != null) {
                 onStreamReady(out)
             } else {
-                onError("无法创建备份文件，请重新选择保存位置")
+                onError(ctx.getString(R.string.backup_export_create_failed))
             }
         }
         .onFailure { err ->
-            onError("无法打开备份目标文件：${formatSafStreamError(err)}")
+            onError(ctx.getString(R.string.backup_export_open_failed, formatSafStreamError(err)))
         }
 }
 
@@ -154,16 +156,17 @@ internal fun openBackupImportStreamOrNotify(
     onStreamReady: (InputStream) -> Unit,
     onError: (String) -> Unit
 ) {
+    val ctx = InkPaperApplication.requireAppContext()
     runCatching(openStream)
         .onSuccess { input ->
             if (input != null) {
                 onStreamReady(input)
             } else {
-                onError("无法读取所选备份文件，请重新选择")
+                onError(ctx.getString(R.string.backup_import_read_failed))
             }
         }
         .onFailure { err ->
-            onError("无法打开备份文件：${formatSafStreamError(err)}")
+            onError(ctx.getString(R.string.backup_import_open_failed, formatSafStreamError(err)))
         }
 }
 
@@ -172,16 +175,17 @@ internal fun openExportSaveAsStreamOrNotify(
     onStreamReady: (OutputStream) -> Unit,
     onError: (String) -> Unit
 ) {
+    val ctx = InkPaperApplication.requireAppContext()
     runCatching(openStream)
         .onSuccess { out ->
             if (out != null) {
                 onStreamReady(out)
             } else {
-                onError("无法创建本地保存文件，请重新选择保存位置")
+                onError(ctx.getString(R.string.backup_save_local_create_failed))
             }
         }
         .onFailure { err ->
-            onError("无法打开目标保存文件：${formatSafStreamError(err)}")
+            onError(ctx.getString(R.string.backup_save_local_open_failed, formatSafStreamError(err)))
         }
 }
 
@@ -660,7 +664,12 @@ private fun InkPaperAppRoot(
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "分享或保存 ${event.label}"))
+                context.startActivity(
+                    Intent.createChooser(
+                        shareIntent,
+                        context.getString(R.string.export_share_chooser_title, event.label)
+                    )
+                )
             }.onFailure {
                 viewModel.onExportShareFailed(event)
             }
@@ -1328,7 +1337,7 @@ internal fun RenderErrorRecoveryOverlay(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "3D 视图加载失败",
+                    text = stringResource(R.string.render_error_title),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = InkIvory,
@@ -1355,7 +1364,7 @@ internal fun RenderErrorRecoveryOverlay(
                         ),
                         modifier = Modifier.testTag("render_error_exit_button")
                     ) {
-                        Text(text = "退出应用", fontWeight = FontWeight.Medium)
+                        Text(text = stringResource(R.string.render_error_exit_app), fontWeight = FontWeight.Medium)
                     }
                     Button(
                         onClick = onRetry,
@@ -1366,7 +1375,7 @@ internal fun RenderErrorRecoveryOverlay(
                         ),
                         modifier = Modifier.testTag("render_error_retry_button")
                     ) {
-                        Text(text = "重试", fontWeight = FontWeight.Medium)
+                        Text(text = stringResource(R.string.common_retry), fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -1441,7 +1450,7 @@ internal fun ExportProgressOverlay(
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = InkIvory),
                         modifier = Modifier.testTag("export_cancel_button")
                     ) {
-                        Text("取消")
+                        Text(stringResource(R.string.common_cancel))
                     }
                 }
             }
@@ -1468,7 +1477,7 @@ internal fun ExportShareFallbackDialog(
         },
         title = {
             Text(
-                text = "无法唤起系统分享",
+                text = stringResource(R.string.export_share_fallback_title),
                 style = MaterialTheme.typography.titleLarge,
                 color = InkCharcoal
             )
@@ -1476,13 +1485,13 @@ internal fun ExportShareFallbackDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "${event.label}（${event.file.name}）已生成，但当前设备无法打开系统分享菜单。你可以将其保存到本地目录，或重试系统分享。",
+                    text = stringResource(R.string.export_share_fallback_message, event.label, event.file.name),
                     style = MaterialTheme.typography.bodyMedium,
                     color = InkCharcoal
                 )
                 if (event.failedPhotos > 0) {
                     Text(
-                        text = "提示：本次导出中有 ${event.failedPhotos} 张拼贴照片原图缺失或损坏未能加载。",
+                        text = stringResource(R.string.export_share_fallback_failed_photos, event.failedPhotos),
                         style = MaterialTheme.typography.bodySmall,
                         color = InkMuted
                     )
@@ -1498,7 +1507,7 @@ internal fun ExportShareFallbackDialog(
                 ),
                 modifier = Modifier.testTag("export_save_local_button")
             ) {
-                Text("保存到本地")
+                Text(stringResource(R.string.export_save_to_local))
             }
         },
         dismissButton = {
@@ -1507,7 +1516,7 @@ internal fun ExportShareFallbackDialog(
                     onClick = onRetryShare,
                     modifier = Modifier.testTag("export_retry_share_button")
                 ) {
-                    Text("重试分享", color = TerracottaPrimary)
+                    Text(stringResource(R.string.export_retry_share), color = TerracottaPrimary)
                 }
                 TextButton(
                     onClick = onDismiss,
@@ -1604,7 +1613,7 @@ internal fun SyncProgressOverlay(
                     )
                 } else if (state.bytesTransferred > 0L) {
                     Text(
-                        text = "已传输 ${formatTransferBytes(state.bytesTransferred)}",
+                        text = stringResource(R.string.sync_progress_transferred, formatTransferBytes(state.bytesTransferred)),
                         style = MaterialTheme.typography.labelMedium,
                         color = InkWarmSilver,
                         textAlign = TextAlign.Center,
@@ -1618,7 +1627,7 @@ internal fun SyncProgressOverlay(
                         border = BorderStroke(1.dp, InkWarmSilver.copy(alpha = 0.45f)),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = InkIvory)
                     ) {
-                        Text("取消")
+                        Text(stringResource(R.string.common_cancel))
                     }
                 }
             }
@@ -1640,7 +1649,7 @@ internal fun RestoreConfirmationDialog(
         modifier = Modifier.testTag("restore_confirmation_dialog"),
         title = {
             Text(
-                text = "确认恢复$sourceLabel",
+                text = stringResource(R.string.backup_restore_confirm_title, sourceLabel),
                 style = MaterialTheme.typography.titleLarge,
                 color = InkCharcoal
             )
@@ -1653,43 +1662,54 @@ internal fun RestoreConfirmationDialog(
                     contentColor = Color.White
                 )
             ) {
-                Text("确认恢复")
+                Text(stringResource(R.string.backup_restore_confirm_action))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消", color = InkCharcoal)
+                Text(stringResource(R.string.common_cancel), color = InkCharcoal)
             }
         },
         contentSpacing = 10.dp
     ) {
         Text(
-            text = "待导入手帐：${summary.journalCount} 本，画页：${summary.pageCount} 页，检测到冲突：${summary.totalConflictCount} 项（手帐 ${summary.conflictJournalCount} 本 / 画页 ${summary.conflictPageCount} 页）。",
+            text = stringResource(
+                R.string.backup_restore_summary,
+                summary.journalCount,
+                summary.pageCount,
+                summary.totalConflictCount,
+                summary.conflictJournalCount,
+                summary.conflictPageCount
+            ),
             style = MaterialTheme.typography.bodyMedium,
             color = InkCharcoal
         )
         if (summary.localNewerJournalCount + summary.localNewerPageCount > 0) {
             Text(
-                text = "其中本地有 ${summary.localNewerJournalCount} 本手帐与 ${summary.localNewerPageCount} 页画页的修改时间更新于备份。",
+                text = stringResource(
+                    R.string.backup_restore_local_newer_hint,
+                    summary.localNewerJournalCount,
+                    summary.localNewerPageCount
+                ),
                 style = MaterialTheme.typography.bodySmall,
                 color = InkMuted
             )
         }
         Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = "冲突处理策略",
+            text = stringResource(R.string.backup_restore_conflict_strategy),
             style = MaterialTheme.typography.titleSmall,
             color = InkCharcoal
         )
         RestoreStrategyOption(
-            title = "按更新时间保留较新版本（默认）",
-            subtitle = "仅导入新增或比本地更新的内容，避免覆盖近期修改",
+            title = stringResource(R.string.backup_restore_strategy_keep_newer_title),
+            subtitle = stringResource(R.string.backup_restore_strategy_keep_newer_subtitle),
             selected = selectedStrategy == RestoreConflictStrategy.KEEP_NEWER,
             onClick = { selectedStrategy = RestoreConflictStrategy.KEEP_NEWER }
         )
         RestoreStrategyOption(
-            title = "全部覆盖恢复",
-            subtitle = "使用备份包完整覆盖同 ID 的本地手帐与画页",
+            title = stringResource(R.string.backup_restore_strategy_overwrite_title),
+            subtitle = stringResource(R.string.backup_restore_strategy_overwrite_subtitle),
             selected = selectedStrategy == RestoreConflictStrategy.OVERWRITE_ALL,
             onClick = { selectedStrategy = RestoreConflictStrategy.OVERWRITE_ALL }
         )
@@ -1763,14 +1783,14 @@ internal fun WebDavOverwriteDialog(
         },
         title = {
             Text(
-                text = "检测到云端备份已更新",
+                text = stringResource(R.string.backup_webdav_overwrite_title),
                 style = MaterialTheme.typography.titleLarge,
                 color = InkCharcoal
             )
         },
         text = {
             Text(
-                text = "远端备份文件（$targetUrl）与本机上次同步状态不一致，可能已被其他设备更新。直接上传将覆盖云端备份，是否继续覆盖上传？",
+                text = stringResource(R.string.backup_webdav_overwrite_message, targetUrl),
                 style = MaterialTheme.typography.bodyMedium,
                 color = InkCharcoal
             )
@@ -1783,12 +1803,12 @@ internal fun WebDavOverwriteDialog(
                     contentColor = Color.White
                 )
             ) {
-                Text("覆盖上传")
+                Text(stringResource(R.string.backup_webdav_overwrite_confirm))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消", color = InkCharcoal)
+                Text(stringResource(R.string.common_cancel), color = InkCharcoal)
             }
         }
     )

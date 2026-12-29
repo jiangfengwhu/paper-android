@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import android.widget.Toast
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.FileProvider
+import com.example.InkPaperApplication
 import com.example.R
 
 import androidx.activity.compose.BackHandler
@@ -1345,16 +1346,16 @@ fun CanvasScreen(
                 ) {
                     Text(
                         text = if (isQuickEyedropperActive) {
-                            "快捷吸管取色中 · 拖动取色，松手应用"
+                            stringResource(R.string.canvas_eyedropper_quick_hint)
                         } else {
-                            "吸管取色中 · 在画布任意位置滑动取色"
+                            stringResource(R.string.canvas_eyedropper_hint)
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White
                     )
                     if (isEyedropperActive) {
                         Text(
-                            text = "取消",
+                            text = stringResource(R.string.common_cancel),
                             style = MaterialTheme.typography.labelLarge,
                             color = Color(0xFFFFB49E),
                             modifier = Modifier.clickable { isEyedropperActive = false }
@@ -1380,7 +1381,7 @@ fun CanvasScreen(
                 shadowElevation = 6.dp
             ) {
                 Text(
-                    text = "智能规整 · ${toolState.smartShapeBanner.orEmpty()}",
+                    text = stringResource(R.string.canvas_smart_shape_banner, toolState.smartShapeBanner.orEmpty()),
                     style = MaterialTheme.typography.labelLarge,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
@@ -1434,11 +1435,11 @@ fun CanvasScreen(
                     val photoSelCount = toolState.selectedLassoPhotoIds.size
                     val selectionLabel = when {
                         strokeSelCount > 0 && photoSelCount > 0 ->
-                            "已圈选 $strokeSelCount 笔 · $photoSelCount 图"
+                            stringResource(R.string.canvas_lasso_selected_mixed, strokeSelCount, photoSelCount)
                         photoSelCount > 0 ->
-                            "已剪裁 $photoSelCount 张照片"
+                            stringResource(R.string.canvas_lasso_selected_photos, photoSelCount)
                         else ->
-                            "已圈选 $strokeSelCount 笔"
+                            stringResource(R.string.canvas_lasso_selected_strokes, strokeSelCount)
                     }
                     Text(
                         text = selectionLabel,
@@ -1455,7 +1456,7 @@ fun CanvasScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ControlPointDuplicate,
-                            contentDescription = "盖章复制",
+                            contentDescription = stringResource(R.string.cd_canvas_lasso_stamp),
                             tint = Color(0xFFFFD6A5),
                             modifier = Modifier.size(19.dp)
                         )
@@ -1469,15 +1470,15 @@ fun CanvasScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "复制到剪贴板",
+                            contentDescription = stringResource(R.string.cd_canvas_lasso_copy),
                             tint = Color.White,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                     val deleteContentDescription = when {
-                        strokeSelCount > 0 && photoSelCount > 0 -> "删除所选内容"
-                        photoSelCount > 0 -> "删除所选照片"
-                        else -> "删除所选笔迹"
+                        strokeSelCount > 0 && photoSelCount > 0 -> stringResource(R.string.cd_canvas_lasso_delete_mixed)
+                        photoSelCount > 0 -> stringResource(R.string.cd_canvas_lasso_delete_photos)
+                        else -> stringResource(R.string.cd_canvas_lasso_delete_strokes)
                     }
                     IconButton(
                         onClick = onDeleteLasso,
@@ -1502,7 +1503,7 @@ fun CanvasScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Check,
-                            contentDescription = "完成选区",
+                            contentDescription = stringResource(R.string.cd_canvas_lasso_done),
                             tint = Color(0xFF9DE0AD),
                             modifier = Modifier.size(19.dp)
                         )
@@ -1545,7 +1546,7 @@ fun CanvasScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "照片编辑 · 拖动/双指缩放旋转",
+                            text = stringResource(R.string.canvas_photo_edit_hint),
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White.copy(alpha = 0.92f)
                         )
@@ -1564,12 +1565,12 @@ fun CanvasScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
-                                contentDescription = "完成照片编辑",
+                                contentDescription = stringResource(R.string.cd_canvas_photo_edit_done),
                                 tint = Color(0xFF9DE0AD),
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "完成",
+                                text = stringResource(R.string.common_done),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = Color(0xFF9DE0AD)
                             )
@@ -1584,7 +1585,7 @@ fun CanvasScreen(
                         ) {
                             PhotoEditActionChip(
                                 icon = Icons.Rounded.Fullscreen,
-                                label = "铺满页面",
+                                label = stringResource(R.string.canvas_photo_fill_page),
                                 highlighted = isActivePhotoFilled,
                                 accent = TerracottaPrimary,
                                 testTag = "photo_edit_fill_page_button",
@@ -1601,7 +1602,7 @@ fun CanvasScreen(
                             )
                             PhotoEditActionChip(
                                 icon = Icons.Rounded.FitScreen,
-                                label = "适应页面",
+                                label = stringResource(R.string.canvas_photo_fit_page),
                                 highlighted = false,
                                 accent = Color.White,
                                 testTag = "photo_edit_fit_page_button",
@@ -1618,7 +1619,7 @@ fun CanvasScreen(
                             )
                             PhotoEditActionChip(
                                 icon = Icons.AutoMirrored.Rounded.RotateRight,
-                                label = "旋转 90°",
+                                label = stringResource(R.string.canvas_photo_rotate_90),
                                 highlighted = false,
                                 accent = Color.White,
                                 testTag = "photo_edit_rotate_button",
@@ -1976,9 +1977,9 @@ internal fun CanvasExportSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
-            Text("导出当前高清画页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+            Text(stringResource(R.string.canvas_export_sheet_title), style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
             Text(
-                text = "$exportWidth × $exportHeight 高清分辨率输出",
+                text = stringResource(R.string.canvas_export_resolution, exportWidth, exportHeight),
                 style = MaterialTheme.typography.bodyMedium,
                 color = InkMuted,
                 modifier = Modifier.testTag("canvas_export_resolution_text")
@@ -2005,8 +2006,8 @@ internal fun CanvasExportSheet(
                         .weight(1f)
                         .padding(end = 12.dp)
                 ) {
-                    Text("透明背景（仅 PNG）", style = MaterialTheme.typography.titleSmall)
-                    Text("关闭则保留真实纸张底纹与肌理", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                    Text(stringResource(R.string.canvas_export_transparent_bg_title), style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.canvas_export_transparent_bg_subtitle), style = MaterialTheme.typography.labelMedium, color = InkMuted)
                 }
                 Switch(checked = transparentBg, onCheckedChange = null)
             }
@@ -2025,7 +2026,7 @@ internal fun CanvasExportSheet(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
                 ) {
-                    Text("导出高清 PNG")
+                    Text(stringResource(R.string.canvas_export_png))
                 }
                 OutlinedButton(
                     onClick = { onExportImage(false, false) },
@@ -2034,7 +2035,7 @@ internal fun CanvasExportSheet(
                         .testTag("canvas_export_jpg_button"),
                     shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text("导出高清 JPG")
+                    Text(stringResource(R.string.canvas_export_jpg))
                 }
             }
             Spacer(modifier = Modifier.height(24.dp))
@@ -2160,7 +2161,7 @@ private fun CanvasTopBar(
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "编辑照片",
+                                text = stringResource(R.string.canvas_edit_photos),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = chromeTint.copy(alpha = 0.90f)
@@ -2174,17 +2175,19 @@ private fun CanvasTopBar(
                     enter = fadeIn(tween(150)),
                     exit = fadeOut(tween(150))
                 ) {
+                    val pasteStrokesDesc = stringResource(R.string.cd_canvas_paste_lasso_strokes, lassoClipboardCount)
+                    val pasteStrokesActionLabel = stringResource(R.string.cd_canvas_paste_strokes_action)
                     Box(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .semantics(mergeDescendants = true) {
-                                contentDescription = "粘贴剪贴板中的 ${lassoClipboardCount} 笔迹"
+                                contentDescription = pasteStrokesDesc
                             }
                             .clickable(
                                 enabled = !shouldHideChrome,
                                 role = Role.Button,
-                                onClickLabel = "粘贴笔迹"
+                                onClickLabel = pasteStrokesActionLabel
                             ) {
                                 onPasteLassoFromClipboard?.invoke()
                             }
@@ -2209,7 +2212,7 @@ private fun CanvasTopBar(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = "粘贴",
+                                    text = stringResource(R.string.canvas_paste),
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = chromeTint.copy(alpha = 0.92f)
@@ -2250,6 +2253,7 @@ private fun CanvasTopBar(
                                     .padding(horizontal = 4.dp, vertical = 2.dp)
                                     .testTag("loupe_magnification_button")
                             )
+                            val closeLoupeLabel = stringResource(R.string.cd_canvas_loupe_close)
                             Box(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
@@ -2257,7 +2261,7 @@ private fun CanvasTopBar(
                                     .clickable(
                                         enabled = !shouldHideChrome,
                                         role = Role.Button,
-                                        onClickLabel = "关闭放大镜"
+                                        onClickLabel = closeLoupeLabel
                                     ) {
                                         onCloseLoupe()
                                     }
@@ -2272,7 +2276,7 @@ private fun CanvasTopBar(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
-                                        contentDescription = "关闭放大镜",
+                                        contentDescription = closeLoupeLabel,
                                         tint = chromeTint.copy(alpha = 0.78f),
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -2307,7 +2311,11 @@ private fun CanvasTopBar(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ZoomIn,
-                        contentDescription = if (isLoupeActive) "关闭放大镜" else "开启放大镜",
+                        contentDescription = if (isLoupeActive) {
+                            stringResource(R.string.cd_canvas_loupe_close)
+                        } else {
+                            stringResource(R.string.cd_canvas_loupe_open)
+                        },
                         tint = if (isLoupeActive) TerracottaPrimary else chromeTint.copy(alpha = 0.80f),
                         modifier = Modifier.size(20.dp)
                     )
@@ -2797,7 +2805,7 @@ private fun PhotoSourcePickerDialog(
         modifier = Modifier.testTag("photo_source_picker_dialog"),
         title = {
             Text(
-                text = "插入照片",
+                text = stringResource(R.string.canvas_insert_photo_title),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = InkCharcoal
@@ -2825,19 +2833,19 @@ private fun PhotoSourcePickerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PhotoLibrary,
-                            contentDescription = "从相册选择",
+                            contentDescription = stringResource(R.string.common_select_from_album),
                             tint = InkCharcoal,
                             modifier = Modifier.size(22.dp)
                         )
                         Column {
                             Text(
-                                text = "从相册选择",
+                                text = stringResource(R.string.common_select_from_album),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = InkCharcoal
                             )
                             Text(
-                                text = "从系统相册挑选图片",
+                                text = stringResource(R.string.canvas_insert_photo_gallery_subtitle),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = InkMuted
                             )
@@ -2862,19 +2870,19 @@ private fun PhotoSourcePickerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PhotoCamera,
-                            contentDescription = "拍照插入",
+                            contentDescription = stringResource(R.string.canvas_insert_photo_camera_title),
                             tint = TerracottaPrimary,
                             modifier = Modifier.size(22.dp)
                         )
                         Column {
                             Text(
-                                text = "拍照插入",
+                                text = stringResource(R.string.canvas_insert_photo_camera_title),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = InkCharcoal
                             )
                             Text(
-                                text = "调用系统相机即时拍摄",
+                                text = stringResource(R.string.canvas_insert_photo_camera_subtitle),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = InkMuted
                             )
@@ -2889,7 +2897,7 @@ private fun PhotoSourcePickerDialog(
                 onClick = onDismiss,
                 modifier = Modifier.testTag("photo_source_cancel_button")
             ) {
-                Text("取消", color = InkMuted)
+                Text(stringResource(R.string.common_cancel), color = InkMuted)
             }
         }
     )
@@ -2970,7 +2978,7 @@ private fun PhotoEditFloatingCapsule(
                 ) {
                     Icon(
                         Icons.Rounded.FlipToFront,
-                        contentDescription = "置顶照片",
+                        contentDescription = stringResource(R.string.cd_canvas_photo_bring_front),
                         tint = if (canBringToFront) Color.White else Color.White.copy(alpha = 0.34f),
                         modifier = Modifier.size(18.dp)
                     )
@@ -2982,7 +2990,7 @@ private fun PhotoEditFloatingCapsule(
                 ) {
                     Icon(
                         Icons.Rounded.FlipToBack,
-                        contentDescription = "置底照片",
+                        contentDescription = stringResource(R.string.cd_canvas_photo_send_back),
                         tint = if (canSendToBack) Color.White else Color.White.copy(alpha = 0.34f),
                         modifier = Modifier.size(18.dp)
                     )
@@ -2994,7 +3002,7 @@ private fun PhotoEditFloatingCapsule(
             ) {
                 Icon(
                     Icons.Rounded.Crop,
-                    contentDescription = "切换裁剪轮廓",
+                    contentDescription = stringResource(R.string.cd_canvas_photo_cycle_crop),
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
                 )
@@ -3006,7 +3014,11 @@ private fun PhotoEditFloatingCapsule(
             ) {
                 Icon(
                     Icons.Rounded.FilterFrames,
-                    contentDescription = if (hasPolaroidBorder) "关闭拍立得边框" else "开启拍立得边框",
+                    contentDescription = if (hasPolaroidBorder) {
+                        stringResource(R.string.cd_canvas_photo_border_off)
+                    } else {
+                        stringResource(R.string.cd_canvas_photo_border_on)
+                    },
                     tint = if (hasPolaroidBorder) TerracottaPrimary else Color.White,
                     modifier = Modifier.size(18.dp)
                 )
@@ -3017,7 +3029,7 @@ private fun PhotoEditFloatingCapsule(
             ) {
                 Icon(
                     Icons.Rounded.DeleteOutline,
-                    contentDescription = "删除照片",
+                    contentDescription = stringResource(R.string.cd_canvas_photo_delete),
                     tint = Color(0xFFFFA599),
                     modifier = Modifier.size(18.dp)
                 )
@@ -3032,15 +3044,16 @@ internal const val HIGH_CONTRAST_LIGHT_INK = 0xFFFFFFFFL
 internal const val HIGH_CONTRAST_IVORY_INK = 0xFFFAF6F0L
 
 internal fun formatNoteTextColorDescription(argb: Long): String {
+    val context = InkPaperApplication.requireAppContext()
     val hex = String.format("#%06X", (argb and 0xFFFFFFL).toInt())
-    val label = when (argb) {
-        HIGH_CONTRAST_LIGHT_INK -> "纯白"
-        HIGH_CONTRAST_IVORY_INK -> "象牙白"
-        HIGH_CONTRAST_CHARCOAL_INK -> "深炭墨"
-        HIGH_CONTRAST_DARK_INK -> "曜石墨"
-        else -> "便签字色"
+    val labelRes = when (argb) {
+        HIGH_CONTRAST_LIGHT_INK -> R.string.canvas_note_color_pure_white
+        HIGH_CONTRAST_IVORY_INK -> R.string.canvas_note_color_ivory
+        HIGH_CONTRAST_CHARCOAL_INK -> R.string.canvas_note_color_charcoal
+        HIGH_CONTRAST_DARK_INK -> R.string.canvas_note_color_obsidian
+        else -> R.string.canvas_note_color_default
     }
-    return "$label $hex"
+    return context.getString(R.string.cd_canvas_note_color_with_hex, context.getString(labelRes), hex)
 }
 
 internal fun resolveNoteTextColorOptions(
@@ -3471,12 +3484,13 @@ private fun buildNoteRowReorderActions(
     onMoveUp: () -> Boolean,
     onMoveDown: () -> Boolean
 ): List<CustomAccessibilityAction> {
+    val context = InkPaperApplication.requireAppContext()
     val actions = mutableListOf<CustomAccessibilityAction>()
     if (canMoveUp) {
-        actions.add(CustomAccessibilityAction("上移一项", onMoveUp))
+        actions.add(CustomAccessibilityAction(context.getString(R.string.cd_canvas_note_move_up), onMoveUp))
     }
     if (canMoveDown) {
-        actions.add(CustomAccessibilityAction("下移一项", onMoveDown))
+        actions.add(CustomAccessibilityAction(context.getString(R.string.cd_canvas_note_move_down), onMoveDown))
     }
     return actions
 }
@@ -3979,9 +3993,17 @@ internal fun FloatingTextNoteItem(
                                 ) {
                                     if (interactive) {
                                         val checklistDescription = if (row.checked) {
-                                            if (row.text.isNotBlank()) "已完成：${row.text}" else "已完成"
+                                            if (row.text.isNotBlank()) {
+                                                stringResource(R.string.cd_canvas_checklist_checked_with_text, row.text)
+                                            } else {
+                                                stringResource(R.string.cd_canvas_checklist_checked)
+                                            }
                                         } else {
-                                            if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
+                                            if (row.text.isNotBlank()) {
+                                                stringResource(R.string.cd_canvas_checklist_unchecked_with_text, row.text)
+                                            } else {
+                                                stringResource(R.string.cd_canvas_checklist_unchecked)
+                                            }
                                         }
                                         Box(
                                             modifier = Modifier
@@ -4269,12 +4291,16 @@ internal fun InlineCanvasTextNoteEditor(
     val activeRowStyle = editableRows.getOrNull(activeRowIndex)?.style ?: NoteBlockStyle.BODY
     val currentActiveRowStyle by rememberUpdatedState(activeRowStyle)
 
-    val bgOptions = remember {
+    val bgTransparentLabel = stringResource(R.string.canvas_note_bg_transparent)
+    val bgYellowLabel = stringResource(R.string.canvas_note_bg_yellow)
+    val bgGreenLabel = stringResource(R.string.canvas_note_bg_green)
+    val bgPinkLabel = stringResource(R.string.canvas_note_bg_pink)
+    val bgOptions = remember(bgTransparentLabel, bgYellowLabel, bgGreenLabel, bgPinkLabel) {
         listOf(
-            0x00000000L to "透明",
-            0xDDFBF3D5L to "鹅黄",
-            0xDDE8F0E6L to "豆绿",
-            0xDDF7E4E0L to "樱粉"
+            0x00000000L to bgTransparentLabel,
+            0xDDFBF3D5L to bgYellowLabel,
+            0xDDE8F0E6L to bgGreenLabel,
+            0xDDF7E4E0L to bgPinkLabel
         )
     }
 
@@ -4395,10 +4421,10 @@ internal fun InlineCanvasTextNoteEditor(
     )
 
     val placeholderText = when (activeRowStyle) {
-        NoteBlockStyle.HEADING -> "输入醒目手帐标题…"
-        NoteBlockStyle.BULLET -> "输入要点，回车自动续行…"
-        NoteBlockStyle.CHECKLIST -> "输入待办，回车自动续行…"
-        NoteBlockStyle.BODY -> "轻触直接书写…"
+        NoteBlockStyle.HEADING -> stringResource(R.string.canvas_note_placeholder_heading)
+        NoteBlockStyle.BULLET -> stringResource(R.string.canvas_note_placeholder_bullet_inline)
+        NoteBlockStyle.CHECKLIST -> stringResource(R.string.canvas_note_placeholder_checklist_inline)
+        NoteBlockStyle.BODY -> stringResource(R.string.canvas_note_placeholder_body_inline)
     }
 
     BoxWithConstraints(
@@ -4482,6 +4508,7 @@ internal fun InlineCanvasTextNoteEditor(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             // Dedicated top style handle: horizontal swipe cycles active line style without conflicting with text cursor/selection or IME composition
+            val styleSwipeDesc = stringResource(R.string.cd_canvas_note_style_swipe, activeRowStyle.label)
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = StudioCardSurface.copy(alpha = 0.92f),
@@ -4510,7 +4537,7 @@ internal fun InlineCanvasTextNoteEditor(
                         )
                     }
                     .semantics {
-                        contentDescription = "左右滑动切换当前行样式：当前${activeRowStyle.label}"
+                        contentDescription = styleSwipeDesc
                     }
                     .testTag("inline_note_style_swipe_handle")
             ) {
@@ -4662,9 +4689,17 @@ internal fun InlineCanvasTextNoteEditor(
                                 ) {
                                     if (isChecklistRow) {
                                         val rowDesc = if (row.checked) {
-                                            if (row.text.isNotBlank()) "已完成：${row.text}" else "已完成"
+                                            if (row.text.isNotBlank()) {
+                                                stringResource(R.string.cd_canvas_checklist_checked_with_text, row.text)
+                                            } else {
+                                                stringResource(R.string.cd_canvas_checklist_checked)
+                                            }
                                         } else {
-                                            if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
+                                            if (row.text.isNotBlank()) {
+                                                stringResource(R.string.cd_canvas_checklist_unchecked_with_text, row.text)
+                                            } else {
+                                                stringResource(R.string.cd_canvas_checklist_unchecked)
+                                            }
                                         }
                                         Box(
                                             modifier = Modifier
@@ -4858,6 +4893,7 @@ internal fun InlineCanvasTextNoteEditor(
                                                 }
                                             }
                                         )
+                                        val dragReorderDesc = stringResource(R.string.cd_canvas_note_drag_reorder)
                                         Box(
                                             modifier = Modifier
                                                 .layout { measurable, _ ->
@@ -4926,7 +4962,7 @@ internal fun InlineCanvasTextNoteEditor(
                                                     )
                                                 }
                                                 .semantics {
-                                                    contentDescription = "拖拽重排条目"
+                                                    contentDescription = dragReorderDesc
                                                     if (handleReorderActions.isNotEmpty()) {
                                                         customActions = handleReorderActions
                                                     }
@@ -5018,9 +5054,12 @@ internal fun InlineCanvasTextNoteEditor(
                             ) {
                                 Text(
                                     text = if (activeRowStyle == NoteBlockStyle.HEADING) {
-                                        "标题 ${PaperNoteFormatter.effectiveFontSizeSp(fontSize, activeRowStyle).toInt()}sp"
+                                        stringResource(
+                                            R.string.canvas_note_heading_size_short,
+                                            PaperNoteFormatter.effectiveFontSizeSp(fontSize, activeRowStyle).toInt()
+                                        )
                                     } else {
-                                        "字号 ${fontSize.toInt()}sp"
+                                        stringResource(R.string.canvas_note_font_size, fontSize.toInt())
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = InkMuted
@@ -5228,7 +5267,7 @@ internal fun InlineCanvasTextNoteEditor(
                             modifier = Modifier.testTag("inline_note_bg_toggle")
                         ) {
                             Text(
-                                text = "底色",
+                                text = stringResource(R.string.canvas_bg_color_short),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = InkCharcoal,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
@@ -5247,7 +5286,7 @@ internal fun InlineCanvasTextNoteEditor(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除便签",
+                                contentDescription = stringResource(R.string.cd_canvas_note_delete),
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier
                                     .padding(horizontal = 7.dp, vertical = 5.dp)
@@ -5264,7 +5303,7 @@ internal fun InlineCanvasTextNoteEditor(
                         modifier = Modifier.testTag("inline_note_done_button")
                     ) {
                         Text(
-                            text = "完成",
+                            text = stringResource(R.string.common_done),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White,
@@ -5385,7 +5424,11 @@ internal fun TextNoteEditorDialog(
         containerColor = StudioCardSurface,
         title = {
             Text(
-                if (initial == null) stringResource(R.string.action_add_text) else "编辑便签文字",
+                if (initial == null) {
+                    stringResource(R.string.action_add_text)
+                } else {
+                    stringResource(R.string.canvas_note_edit_title)
+                },
                 style = MaterialTheme.typography.headlineMedium
             )
         },
@@ -5426,14 +5469,14 @@ internal fun TextNoteEditorDialog(
                         onClick = onDelete,
                         modifier = Modifier.testTag("note_delete_button")
                     ) {
-                        Text("删除", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                     }
                 }
                 TextButton(
                     onClick = onDismiss,
                     modifier = Modifier.testTag("note_cancel_button")
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         },
@@ -5443,7 +5486,7 @@ internal fun TextNoteEditorDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
                 modifier = Modifier.testTag("note_save_button")
             ) {
-                Text("保存")
+                Text(stringResource(R.string.common_save))
             }
         }
     )
@@ -5516,14 +5559,14 @@ internal fun TextNoteEditorBody(
                         onClick = onDelete,
                         modifier = Modifier.testTag("note_delete_button")
                     ) {
-                        Text("删除", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                     }
                 }
                 TextButton(
                     onClick = onDismiss,
                     modifier = Modifier.testTag("note_cancel_button")
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 Button(
@@ -5531,7 +5574,7 @@ internal fun TextNoteEditorBody(
                     colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal),
                     modifier = Modifier.testTag("note_save_button")
                 ) {
-                    Text("保存")
+                    Text(stringResource(R.string.common_save))
                 }
             }
         }
@@ -5555,17 +5598,17 @@ private fun TextNoteEditorFields(
     colorOptions: List<Long>
 ) {
     val bgOptions = listOf(
-        0x00000000L to "透明",
-        0xDDFBF3D5L to "鹅黄便签",
-        0xDDE8F0E6L to "豆绿便签",
-        0xDDF7E4E0L to "樱粉便签"
+        0x00000000L to stringResource(R.string.canvas_note_bg_transparent),
+        0xDDFBF3D5L to stringResource(R.string.canvas_note_bg_yellow_full),
+        0xDDE8F0E6L to stringResource(R.string.canvas_note_bg_green_full),
+        0xDDF7E4E0L to stringResource(R.string.canvas_note_bg_pink_full)
     )
 
     val placeholderText = when (blockStyle) {
-        NoteBlockStyle.HEADING -> "输入醒目手帐标题…"
-        NoteBlockStyle.BULLET -> "每行输入一条项目符号要点…"
-        NoteBlockStyle.CHECKLIST -> "每行输入一项待办（支持 - [ ] / - [x]），保存后可在画布点击勾选…"
-        NoteBlockStyle.BODY -> "写下一句手帐灵感或标注…"
+        NoteBlockStyle.HEADING -> stringResource(R.string.canvas_note_placeholder_heading)
+        NoteBlockStyle.BULLET -> stringResource(R.string.canvas_note_placeholder_bullet_dialog)
+        NoteBlockStyle.CHECKLIST -> stringResource(R.string.canvas_note_placeholder_checklist_dialog)
+        NoteBlockStyle.BODY -> stringResource(R.string.canvas_note_placeholder_body_dialog)
     }
 
     Row(
@@ -5639,9 +5682,12 @@ private fun TextNoteEditorFields(
     ) {
         Text(
             text = if (blockStyle == NoteBlockStyle.HEADING) {
-                "标题字号 ${PaperNoteFormatter.effectiveFontSizeSp(fontSize, blockStyle).toInt()}sp"
+                stringResource(
+                    R.string.canvas_note_heading_size_full,
+                    PaperNoteFormatter.effectiveFontSizeSp(fontSize, blockStyle).toInt()
+                )
             } else {
-                "字号 ${fontSize.toInt()}sp"
+                stringResource(R.string.canvas_note_font_size, fontSize.toInt())
             },
             style = MaterialTheme.typography.labelMedium,
             color = InkMuted

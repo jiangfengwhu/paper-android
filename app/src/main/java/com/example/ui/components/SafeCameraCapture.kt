@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.example.R
 import java.io.File
 import java.util.UUID
 
@@ -147,20 +148,20 @@ internal fun rememberSafePhotoCaptureController(
             }
         } else {
             deleteCameraTempFileQuietly(path?.let { File(it) })
-            latestOnShowMessage("已取消拍照")
+            latestOnShowMessage(context.getString(R.string.camera_capture_cancelled))
         }
     }
 
     fun launchCameraAfterPermissionCheck(targetJournalId: String?) {
         val createdFile = runCatching { createCameraTempPhotoFile(context) }.getOrNull()
         if (createdFile == null) {
-            latestOnShowMessage("无法创建拍照临时文件，请检查存储空间")
+            latestOnShowMessage(context.getString(R.string.camera_temp_file_failed))
             return
         }
         val captureUri = runCatching { createCameraCaptureUri(context, createdFile) }.getOrNull()
         if (captureUri == null) {
             deleteCameraTempFileQuietly(createdFile)
-            latestOnShowMessage("无法初始化相机文件访问权限")
+            latestOnShowMessage(context.getString(R.string.camera_uri_init_failed))
             return
         }
         pendingCameraFilePath = createdFile.absolutePath
@@ -172,9 +173,9 @@ internal fun rememberSafePhotoCaptureController(
             pendingTargetJournalId = null
             deleteCameraTempFileQuietly(createdFile)
             val message = when (error) {
-                is ActivityNotFoundException -> "当前设备无可用相机应用"
-                is SecurityException -> "未获得相机权限，无法拍照"
-                else -> "无法启动相机，请重试"
+                is ActivityNotFoundException -> context.getString(R.string.camera_no_app_available)
+                is SecurityException -> context.getString(R.string.camera_permission_denied)
+                else -> context.getString(R.string.camera_launch_failed)
             }
             latestOnShowMessage(message)
         }
@@ -187,7 +188,7 @@ internal fun rememberSafePhotoCaptureController(
         pendingPermissionTargetJournalId = null
         if (granted) {
             if (!hasAvailableCameraApp(context)) {
-                latestOnShowMessage("当前设备无可用相机应用")
+                latestOnShowMessage(context.getString(R.string.camera_no_app_available))
                 return@rememberLauncherForActivityResult
             }
             launchCameraAfterPermissionCheck(targetJournalId)
@@ -195,7 +196,7 @@ internal fun rememberSafePhotoCaptureController(
             deleteCameraTempFileQuietly(pendingCameraFilePath?.let { File(it) })
             pendingCameraFilePath = null
             pendingTargetJournalId = null
-            latestOnShowMessage("未获得相机权限，无法拍照")
+            latestOnShowMessage(context.getString(R.string.camera_permission_denied))
         }
     }
 
@@ -207,20 +208,20 @@ internal fun rememberSafePhotoCaptureController(
             )
         }.onFailure {
             pendingGalleryTargetJournalId = null
-            latestOnShowMessage("无法打开系统相册，请重试")
+            latestOnShowMessage(context.getString(R.string.camera_gallery_launch_failed))
         }
     }
 
     val launchCamera: (String?) -> Unit = { targetJournalId ->
         if (!hasAvailableCameraApp(context)) {
-            latestOnShowMessage("当前设备无可用相机应用")
+            latestOnShowMessage(context.getString(R.string.camera_no_app_available))
         } else if (requiresRuntimeCameraPermission(context)) {
             pendingPermissionTargetJournalId = targetJournalId
             runCatching {
                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
             }.onFailure {
                 pendingPermissionTargetJournalId = null
-                latestOnShowMessage("未获得相机权限，无法拍照")
+                latestOnShowMessage(context.getString(R.string.camera_permission_denied))
             }
         } else {
             launchCameraAfterPermissionCheck(targetJournalId)

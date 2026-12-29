@@ -1,6 +1,7 @@
 package com.example.ui.canvas
 
 import androidx.compose.ui.res.stringResource
+import com.example.InkPaperApplication
 import com.example.R
 
 import androidx.compose.animation.AnimatedContent
@@ -267,8 +268,13 @@ internal fun buildPaletteDrawerPages(
         favoriteColors.isEmpty() -> listOf(List(CUSTOM_PALETTE_SLOTS_PER_PAGE) { null })
         else -> defaultCustomPaletteSlotPages(favoriteColors.chunked(CUSTOM_PALETTE_SLOTS_PER_PAGE))
     }
+    val appContext = InkPaperApplication.requireAppContext()
     val custom = resolvedCustomSlotPages.mapIndexed { idx, slotPage ->
-        val title = if (resolvedCustomSlotPages.size == 1) "自定义色卡" else "自定义色卡 ${idx + 1}"
+        val title = if (resolvedCustomSlotPages.size == 1) {
+            appContext.getString(R.string.tray_custom_palette_title)
+        } else {
+            appContext.getString(R.string.tray_custom_palette_title_numbered, idx + 1)
+        }
         PaletteDrawerPage(
             id = "custom_$idx",
             title = title,
@@ -472,7 +478,7 @@ fun PhysicalToolTray(
 
     LaunchedEffect(toolState.activeTool, toolState.eraserSoftness, activeRollerPattern) {
         whisperLabel = when (toolState.activeTool) {
-            BrushTool.ERASER -> "${toolState.eraserSoftness.label} · 再次点击切换软硬"
+            BrushTool.ERASER -> context.getString(R.string.tray_eraser_whisper, toolState.eraserSoftness.label)
             BrushTool.ROLLER -> "${BrushTool.ROLLER.displayName} · ${activeRollerPattern.displayName}"
             else -> "${toolState.activeTool.displayName} · ${toolState.activeTool.shortHint}"
         }
@@ -690,7 +696,7 @@ fun PhysicalToolTray(
                 latestOnOpenColorMixer()
             }
         }
-        showDrawerFeedback("已注入混色碗", isWarning = false)
+        showDrawerFeedback(context.getString(R.string.tray_feedback_injected_mixer), isWarning = false)
         return true
     }
 
@@ -698,22 +704,31 @@ fun PhysicalToolTray(
         when (result) {
             is CustomPaletteWriteResult.SavedToSlot -> {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                showDrawerFeedback("已存入槽位 ${result.slotIndex + 1}", isWarning = false)
+                showDrawerFeedback(
+                    context.getString(R.string.mixer_feedback_saved_slot, result.slotIndex + 1),
+                    isWarning = false
+                )
             }
             is CustomPaletteWriteResult.ReplacedSlot -> {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                showDrawerFeedback("已替换槽位 ${result.slotIndex + 1}", isWarning = false)
+                showDrawerFeedback(
+                    context.getString(R.string.mixer_feedback_replaced_slot, result.slotIndex + 1),
+                    isWarning = false
+                )
             }
             is CustomPaletteWriteResult.DuplicateInPage -> {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 showDrawerFeedback(
-                    label = "当前页已有此色 · 槽位 ${result.existingSlotIndex + 1}",
+                    label = context.getString(R.string.mixer_feedback_duplicate_slot, result.existingSlotIndex + 1),
                     isWarning = true,
                     duplicateSlot = result.pageIndex to result.existingSlotIndex
                 )
             }
             is CustomPaletteWriteResult.InvalidSlot -> {
-                showDrawerFeedback(result.reason.ifBlank { "槽位不可用" }, isWarning = true)
+                showDrawerFeedback(
+                    result.reason.ifBlank { context.getString(R.string.mixer_feedback_slot_unavailable) },
+                    isWarning = true
+                )
             }
         }
     }
@@ -1042,7 +1057,7 @@ fun PhysicalToolTray(
                                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                                             ) {
                                                 Text(
-                                                    text = "+ 新建色卡",
+                                                    text = stringResource(R.string.tray_palette_new_page),
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     color = Color(0xFF9AC5FF)
@@ -1063,7 +1078,11 @@ fun PhysicalToolTray(
                                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                                 ) {
                                                     Text(
-                                                        text = if (customPagesCount > 1) "删除当前页" else "清空当前页",
+                                                        text = if (customPagesCount > 1) {
+                                                            stringResource(R.string.tray_palette_delete_page)
+                                                        } else {
+                                                            stringResource(R.string.tray_palette_clear_page)
+                                                        },
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.Medium,
                                                         color = Color(0xFFFFA5A2)
@@ -1261,7 +1280,10 @@ fun PhysicalToolTray(
                                                                                             if (inDelete) {
                                                                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                                                                 latestOnRemoveCustomPaletteColor(page.customPageIndex, slotIdx)
-                                                                                                showDrawerFeedback("已移除槽位 ${slotIdx + 1} 色球", isWarning = false)
+                                                                                                showDrawerFeedback(
+                                                                                                    context.getString(R.string.tray_feedback_removed_slot_swatch, slotIdx + 1),
+                                                                                                    isWarning = false
+                                                                                                )
                                                                                             } else {
                                                                                                 val pages = latestPalettePages
                                                                                                 val activePage = pages.getOrNull(
@@ -1282,9 +1304,13 @@ fun PhysicalToolTray(
                                                                                                         if (moved) {
                                                                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                                                                             val feedback = if (targetPageIdx == page.customPageIndex) {
-                                                                                                                "已移至槽位 ${targetSlot + 1}"
+                                                                                                                context.getString(R.string.tray_feedback_moved_to_slot, targetSlot + 1)
                                                                                                             } else {
-                                                                                                                "已移至第 ${targetPageIdx + 1} 页槽位 ${targetSlot + 1}"
+                                                                                                                context.getString(
+                                                                                                                    R.string.tray_feedback_moved_to_page_slot,
+                                                                                                                    targetPageIdx + 1,
+                                                                                                                    targetSlot + 1
+                                                                                                                )
                                                                                                             }
                                                                                                             showDrawerFeedback(feedback, isWarning = false)
                                                                                                         }
@@ -1337,13 +1363,13 @@ fun PhysicalToolTray(
                                                                                 argb = argb,
                                                                                 isCustom = true
                                                                             )
-                                                                            onClick(label = "选用此颜色") {
+                                                                            onClick(label = context.getString(R.string.common_use_this_color)) {
                                                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                                                 onSelectColor(argb)
                                                                                 true
                                                                             }
                                                                             val a11yActions = mutableListOf(
-                                                                                CustomAccessibilityAction("替换为当前颜色") {
+                                                                                CustomAccessibilityAction(context.getString(R.string.cd_tray_replace_with_current_color)) {
                                                                                     val res = assignSlotAndReport(
                                                                                         page.customPageIndex,
                                                                                         slotIdx,
@@ -1352,29 +1378,32 @@ fun PhysicalToolTray(
                                                                                     reportWriteResultInDrawer(res)
                                                                                     true
                                                                                 },
-                                                                                CustomAccessibilityAction("移出自定义色卡") {
+                                                                                CustomAccessibilityAction(context.getString(R.string.cd_tray_remove_from_custom_palette)) {
                                                                                     latestOnRemoveCustomPaletteColor(page.customPageIndex, slotIdx)
-                                                                                    showDrawerFeedback("已移除槽位 ${slotIdx + 1} 色球", isWarning = false)
+                                                                                    showDrawerFeedback(
+                                                                                        context.getString(R.string.tray_feedback_removed_slot_swatch, slotIdx + 1),
+                                                                                        isWarning = false
+                                                                                    )
                                                                                     true
                                                                                 }
                                                                             )
                                                                             if (slotIdx > 0) {
                                                                                 a11yActions.add(
-                                                                                    CustomAccessibilityAction("向前移动") {
+                                                                                    CustomAccessibilityAction(context.getString(R.string.cd_tray_move_prev)) {
                                                                                         reorderSlotAndReport(page.customPageIndex, slotIdx, slotIdx - 1)
                                                                                     }
                                                                                 )
                                                                             }
                                                                             if (slotIdx < CUSTOM_PALETTE_SLOTS_PER_PAGE - 1) {
                                                                                 a11yActions.add(
-                                                                                    CustomAccessibilityAction("向后移动") {
+                                                                                    CustomAccessibilityAction(context.getString(R.string.cd_tray_move_next)) {
                                                                                         reorderSlotAndReport(page.customPageIndex, slotIdx, slotIdx + 1)
                                                                                     }
                                                                                 )
                                                                             }
                                                                             if (page.customPageIndex > 0) {
                                                                                 a11yActions.add(
-                                                                                    CustomAccessibilityAction("移至上一页") {
+                                                                                    CustomAccessibilityAction(context.getString(R.string.cd_tray_move_prev_page)) {
                                                                                         val moved = moveSlotAcrossPagesAndReport(
                                                                                             fromPageIdx = page.customPageIndex,
                                                                                             fromSlotIdx = slotIdx,
@@ -1383,7 +1412,10 @@ fun PhysicalToolTray(
                                                                                         )
                                                                                         if (moved) {
                                                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                            showDrawerFeedback("已移至上一页槽位 ${slotIdx + 1}", isWarning = false)
+                                                                                            showDrawerFeedback(
+                                                                                                context.getString(R.string.tray_feedback_moved_prev_page_slot, slotIdx + 1),
+                                                                                                isWarning = false
+                                                                                            )
                                                                                         }
                                                                                         moved
                                                                                     }
@@ -1391,7 +1423,7 @@ fun PhysicalToolTray(
                                                                             }
                                                                             if (page.customPageIndex < customPagesCount - 1) {
                                                                                 a11yActions.add(
-                                                                                    CustomAccessibilityAction("移至下一页") {
+                                                                                    CustomAccessibilityAction(context.getString(R.string.cd_tray_move_next_page)) {
                                                                                         val moved = moveSlotAcrossPagesAndReport(
                                                                                             fromPageIdx = page.customPageIndex,
                                                                                             fromSlotIdx = slotIdx,
@@ -1400,7 +1432,10 @@ fun PhysicalToolTray(
                                                                                         )
                                                                                         if (moved) {
                                                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                            showDrawerFeedback("已移至下一页槽位 ${slotIdx + 1}", isWarning = false)
+                                                                                            showDrawerFeedback(
+                                                                                                context.getString(R.string.tray_feedback_moved_next_page_slot, slotIdx + 1),
+                                                                                                isWarning = false
+                                                                                            )
                                                                                         }
                                                                                         moved
                                                                                     }
@@ -1444,7 +1479,11 @@ fun PhysicalToolTray(
                                                                         }
                                                                         .testTag("custom_palette_empty_slot_${page.customPageIndex}_$slotIdx")
                                                                         .semantics {
-                                                                            contentDescription = "存入当前颜色到${page.title}第 ${slotIdx + 1} 槽位"
+                                                                            contentDescription = context.getString(
+                                                                                R.string.cd_tray_save_color_to_slot,
+                                                                                page.title,
+                                                                                slotIdx + 1
+                                                                            )
                                                                         },
                                                                     contentAlignment = Alignment.Center
                                                                 ) {
@@ -1614,7 +1653,7 @@ fun PhysicalToolTray(
                                                                             argb = argb,
                                                                             isCustom = false
                                                                         )
-                                                                        onClick(label = "选用此颜色") {
+                                                                        onClick(label = context.getString(R.string.common_use_this_color)) {
                                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                                             onSelectColor(argb)
                                                                             true
@@ -1641,7 +1680,7 @@ fun PhysicalToolTray(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.Colorize,
-                                                    contentDescription = "画布吸管取色",
+                                                    contentDescription = stringResource(R.string.cd_tray_eyedropper),
                                                     tint = if (isEyedropperActive) TemplatePlusBlue else Color.White.copy(alpha = 0.85f),
                                                     modifier = Modifier.size(18.dp)
                                                 )
@@ -1655,7 +1694,7 @@ fun PhysicalToolTray(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.MoreHoriz,
-                                                    contentDescription = "管理色卡与自定义色卡页",
+                                                    contentDescription = stringResource(R.string.cd_tray_manage_palettes),
                                                     tint = if (showPaletteGroups) Color.White else Color.White.copy(alpha = 0.78f),
                                                     modifier = Modifier.size(20.dp)
                                                 )
@@ -1807,7 +1846,7 @@ fun PhysicalToolTray(
                         ) {
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.Image,
-                            label = "导入照片",
+                            label = stringResource(R.string.tray_action_import_photo),
                             accent = TemplatePlusBlue,
                             testTag = "drawer_pick_photo",
                             onClick = {
@@ -1818,7 +1857,11 @@ fun PhysicalToolTray(
                         if (hasPhotos || isPhotoEditMode) {
                             DarkDrawerActionCard(
                                 icon = Icons.Rounded.Crop,
-                                label = if (isPhotoEditMode) "完成编辑" else "编辑照片",
+                                label = if (isPhotoEditMode) {
+                                    stringResource(R.string.tray_action_finish_edit)
+                                } else {
+                                    stringResource(R.string.canvas_edit_photos)
+                                },
                                 highlighted = isPhotoEditMode,
                                 accent = if (isPhotoEditMode) TemplateActiveGreen else Color(0xFF3A3A42),
                                 testTag = "drawer_toggle_photo_edit",
@@ -1830,7 +1873,7 @@ fun PhysicalToolTray(
                         }
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.TextFields,
-                            label = "便签文字",
+                            label = stringResource(R.string.tray_action_text_note),
                             testTag = "drawer_add_note",
                             onClick = {
                                 openDrawer = TrayDrawer.NONE
@@ -1848,27 +1891,35 @@ fun PhysicalToolTray(
                         )
                         DarkDrawerActionCard(
                             icon = if (palmRejectionEnabled) Icons.Rounded.Draw else Icons.Rounded.DoNotTouch,
-                            label = if (palmRejectionEnabled) "防误触开" else "防误触关",
+                            label = if (palmRejectionEnabled) {
+                                stringResource(R.string.tray_action_palm_on)
+                            } else {
+                                stringResource(R.string.tray_action_palm_off)
+                            },
                             highlighted = palmRejectionEnabled,
                             testTag = "drawer_palm_rejection",
                             onClick = onTogglePalmRejection
                         )
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.AutoStories,
-                            label = if (toolState.spreadModeEnabled) "单页视图" else stringResource(R.string.action_spread_toggle),
+                            label = if (toolState.spreadModeEnabled) {
+                                stringResource(R.string.tray_action_single_page)
+                            } else {
+                                stringResource(R.string.action_spread_toggle)
+                            },
                             highlighted = toolState.spreadModeEnabled,
                             testTag = "drawer_spread_toggle",
                             onClick = onToggleSpreadMode
                         )
                         DarkDrawerActionCard(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                            label = "上一页",
+                            label = stringResource(R.string.tray_action_prev_page),
                             testTag = "drawer_prev_page",
                             onClick = { onFlipPage(-1) }
                         )
                         DarkDrawerActionCard(
                             icon = Icons.AutoMirrored.Rounded.ArrowForward,
-                            label = "下一页 ($pageIndexLabel)",
+                            label = stringResource(R.string.tray_action_next_page_with_index, pageIndexLabel),
                             testTag = "drawer_next_page",
                             onClick = { onFlipPage(1) }
                         )
@@ -1882,7 +1933,7 @@ fun PhysicalToolTray(
                         )
                         DarkDrawerActionCard(
                             icon = Icons.Rounded.DeleteOutline,
-                            label = "清空画页",
+                            label = stringResource(R.string.tray_action_clear_page),
                             accent = Color(0xFFD9534F),
                             testTag = "drawer_clear_canvas",
                             onClick = {
@@ -1966,7 +2017,11 @@ fun PhysicalToolTray(
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
                                         Text(
-                                            text = if (grainEnabled) "纸纹肌理 · 开" else "纸纹肌理 · 关",
+                                            text = if (grainEnabled) {
+                                                stringResource(R.string.tray_grain_on)
+                                            } else {
+                                                stringResource(R.string.tray_grain_off)
+                                            },
                                             fontSize = 11.sp,
                                             color = Color.White
                                         )
@@ -1996,7 +2051,7 @@ fun PhysicalToolTray(
                                                 .border(0.8.dp, Color.White.copy(alpha = 0.7f), CircleShape)
                                         )
                                         Text(
-                                            text = "用画笔色",
+                                            text = stringResource(R.string.tray_tint_use_brush),
                                             fontSize = 11.sp,
                                             color = Color.White
                                         )
@@ -2047,7 +2102,7 @@ fun PhysicalToolTray(
                                                 .border(0.8.dp, Color.White.copy(alpha = 0.7f), CircleShape)
                                         )
                                         Text(
-                                            text = "自定义底色",
+                                            text = stringResource(R.string.common_custom_bg_color),
                                             fontSize = 11.sp,
                                             color = Color.White
                                         )
@@ -2101,7 +2156,10 @@ fun PhysicalToolTray(
                                                         .border(1.dp, Color.White.copy(alpha = 0.65f), CircleShape)
                                                 )
                                                 Text(
-                                                    text = "任意纸色 #${(previewCustomArgb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')}",
+                                                    text = stringResource(
+                                                        R.string.tray_custom_paper_color_hex,
+                                                        (previewCustomArgb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')
+                                                    ),
                                                     fontSize = 11.sp,
                                                     color = Color.White.copy(alpha = 0.88f)
                                                 )
@@ -2115,7 +2173,7 @@ fun PhysicalToolTray(
                                                     .testTag("template_custom_tint_apply")
                                             ) {
                                                 Text(
-                                                    text = "应用底色",
+                                                    text = stringResource(R.string.common_apply_bg_color),
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = Color.White
@@ -2127,7 +2185,7 @@ fun PhysicalToolTray(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text("色相", fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f))
+                                            Text(stringResource(R.string.common_hue), fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f))
                                             Slider(
                                                 value = customTintHue,
                                                 onValueChange = { customTintHue = it },
@@ -2151,7 +2209,7 @@ fun PhysicalToolTray(
                                                     .height(28.dp)
                                                     .testTag("template_custom_tint_hue_slider")
                                             )
-                                            Text("亮度", fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f))
+                                            Text(stringResource(R.string.common_lightness), fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f))
                                             Slider(
                                                 value = customTintLight,
                                                 onValueChange = { customTintLight = it },
@@ -2220,12 +2278,12 @@ fun PhysicalToolTray(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Add,
-                                        contentDescription = "自定义彩页底色与纸纹",
+                                        contentDescription = stringResource(R.string.cd_tray_custom_page_tint),
                                         tint = Color.White,
                                         modifier = Modifier.size(21.dp)
                                     )
                                     Text(
-                                        text = "底色",
+                                        text = stringResource(R.string.canvas_bg_color_short),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = Color.White
@@ -2772,8 +2830,8 @@ fun PhysicalToolTray(
                                     }
                                     .testTag("color_mixer_button")
                                     .semantics {
-                                        contentDescription = "展开调色卡与混色碗，拖动可存色到自定义槽位"
-                                        onClick(label = "展开或收起调色卡") {
+                                        contentDescription = context.getString(R.string.cd_tray_color_well)
+                                        onClick(label = context.getString(R.string.cd_tray_toggle_palette)) {
                                             toggleColorDrawer()
                                             true
                                         }
@@ -2902,12 +2960,16 @@ fun PhysicalToolTray(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "松手移除色球",
+                        contentDescription = stringResource(R.string.tray_drag_release_remove_swatch),
                         tint = Color.White,
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = if (isDragInDeleteZone) "松手移除色球" else "拖离色板条移除",
+                        text = if (isDragInDeleteZone) {
+                            stringResource(R.string.tray_drag_release_remove_swatch)
+                        } else {
+                            stringResource(R.string.tray_drag_leave_strip_remove)
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = Color.White
@@ -2958,8 +3020,8 @@ fun PhysicalToolTray(
         AlertDialog(
             onDismissRequest = { showClearCanvasConfirmDialog = false },
             modifier = Modifier.testTag("confirm_clear_canvas_dialog"),
-            title = { Text("清空当前画页") },
-            text = { Text("确定要清空当前画页的所有笔触、照片与文字便签吗？清空后可通过提示条或双指轻点撤销。") },
+            title = { Text(stringResource(R.string.tray_clear_canvas_title)) },
+            text = { Text(stringResource(R.string.tray_clear_canvas_message)) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -2967,13 +3029,13 @@ fun PhysicalToolTray(
                         onClearCanvas()
                     },
                     modifier = Modifier.testTag("confirm_clear_canvas_button")
-                ) { Text("清空", color = MaterialTheme.colorScheme.error) }
+                ) { Text(stringResource(R.string.tray_clear_canvas_confirm), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(
                     onClick = { showClearCanvasConfirmDialog = false },
                     modifier = Modifier.testTag("cancel_clear_canvas_button")
-                ) { Text("取消") }
+                ) { Text(stringResource(R.string.common_cancel)) }
             }
         )
     }
@@ -3241,7 +3303,7 @@ private fun PaperTemplateVisualCard(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Check,
-                    contentDescription = "当前已选模板",
+                    contentDescription = stringResource(R.string.cd_tray_selected_template),
                     tint = Color.White,
                     modifier = Modifier.size(11.dp)
                 )
@@ -4109,6 +4171,7 @@ private fun RollerPatternQuickBar(
         ) {
             RollerPattern.entries.forEach { pattern ->
                 val isSelected = pattern == activePattern
+                val patternDesc = stringResource(R.string.cd_tray_roller_pattern, pattern.displayName)
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(13.dp))
@@ -4119,7 +4182,7 @@ private fun RollerPatternQuickBar(
                             shape = RoundedCornerShape(13.dp)
                         )
                         .clickable { onSelectPattern(pattern) }
-                        .semantics { contentDescription = "滚轮纹理 ${pattern.displayName}" }
+                        .semantics { contentDescription = patternDesc }
                         .testTag("roller_pattern_${pattern.id}")
                         .padding(horizontal = 9.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4194,7 +4257,8 @@ internal fun formatPaletteSwatchContentDescription(
     argb: Long,
     isCustom: Boolean
 ): String {
+    val context = InkPaperApplication.requireAppContext()
     val hex = String.format("#%06X", (argb and 0xFFFFFFL).toInt())
-    val base = "$groupTitle 第${slotIndex + 1}色 $hex"
-    return if (isCustom) "$base，长按编辑" else base
+    val base = context.getString(R.string.cd_tray_palette_swatch, groupTitle, slotIndex + 1, hex)
+    return if (isCustom) context.getString(R.string.cd_tray_palette_swatch_custom, base) else base
 }

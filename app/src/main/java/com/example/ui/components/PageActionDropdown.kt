@@ -16,6 +16,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import com.example.R
 
 @Composable
 internal fun PageActionDropdown(
@@ -33,7 +35,7 @@ internal fun PageActionDropdown(
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         DropdownMenuItem(
-            text = { Text("彩页底色与纸张底纹") },
+            text = { Text(stringResource(R.string.common_paper_style_title)) },
             leadingIcon = { Icon(Icons.Outlined.Palette, null) },
             onClick = {
                 onDismiss()
@@ -42,7 +44,7 @@ internal fun PageActionDropdown(
         )
         if (onSetAsJournalCover != null) {
             DropdownMenuItem(
-                text = { Text("设为笔记本封面") },
+                text = { Text(stringResource(R.string.page_menu_set_as_cover)) },
                 leadingIcon = { Icon(Icons.Outlined.Image, null) },
                 onClick = {
                     onDismiss()
@@ -52,7 +54,7 @@ internal fun PageActionDropdown(
             )
         }
         DropdownMenuItem(
-            text = { Text("复制此页") },
+            text = { Text(stringResource(R.string.page_menu_duplicate)) },
             leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
             onClick = {
                 onDismiss()
@@ -61,7 +63,7 @@ internal fun PageActionDropdown(
         )
         if (index > 0) {
             DropdownMenuItem(
-                text = { Text("向前移动一页") },
+                text = { Text(stringResource(R.string.page_menu_move_prev)) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null) },
                 onClick = {
                     onDismiss()
@@ -71,7 +73,7 @@ internal fun PageActionDropdown(
         }
         if (index < totalCount - 1) {
             DropdownMenuItem(
-                text = { Text("向后移动一页") },
+                text = { Text(stringResource(R.string.page_menu_move_next)) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
                 onClick = {
                     onDismiss()
@@ -81,7 +83,7 @@ internal fun PageActionDropdown(
         }
         if (canMoveToOtherJournal) {
             DropdownMenuItem(
-                text = { Text("移动到其他笔记本") },
+                text = { Text(stringResource(R.string.common_move_to_other_journal)) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, null) },
                 onClick = {
                     onDismiss()
@@ -90,7 +92,7 @@ internal fun PageActionDropdown(
             )
         }
         DropdownMenuItem(
-            text = { Text("删除此页", color = MaterialTheme.colorScheme.error) },
+            text = { Text(stringResource(R.string.page_menu_delete), color = MaterialTheme.colorScheme.error) },
             leadingIcon = {
                 Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
             },

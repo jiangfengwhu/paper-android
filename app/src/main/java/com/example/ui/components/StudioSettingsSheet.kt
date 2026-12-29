@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -66,9 +67,9 @@ import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
 
-private enum class StudioSettingsTab(val label: String, val testTag: String) {
-    STYLUS("手写笔与手势", "settings_tab_stylus"),
-    BACKUP("备份与同步", "settings_tab_backup")
+private enum class StudioSettingsTab(@StringRes val labelRes: Int, val testTag: String) {
+    STYLUS(R.string.settings_tab_stylus, "settings_tab_stylus"),
+    BACKUP(R.string.settings_tab_backup, "settings_tab_backup")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -96,13 +97,18 @@ internal fun StudioSettingsSheet(
     var webDavPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
     var webDavPassVisible by remember { mutableStateOf(false) }
 
-    val lastSyncLabel = remember(settings.lastWebDavSyncAt) {
+    val formattedSyncTime = remember(settings.lastWebDavSyncAt) {
         if (settings.lastWebDavSyncAt > 0L) {
             val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
-            "上次同步：${fmt.format(java.util.Date(settings.lastWebDavSyncAt))}"
+            fmt.format(java.util.Date(settings.lastWebDavSyncAt))
         } else {
-            "上次同步：尚未同步"
+            null
         }
+    }
+    val lastSyncLabel = if (formattedSyncTime != null) {
+        stringResource(R.string.settings_last_sync_at, formattedSyncTime)
+    } else {
+        stringResource(R.string.settings_last_sync_never)
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -120,7 +126,11 @@ internal fun StudioSettingsSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("工作室设置", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+            Text(
+                stringResource(R.string.common_studio_settings),
+                style = MaterialTheme.typography.headlineMedium,
+                color = InkCharcoal
+            )
 
             // Two-segment switcher: Stylus & Gestures (default) vs Backup & Sync
             Surface(
@@ -152,7 +162,7 @@ internal fun StudioSettingsSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = tab.label,
+                                    text = stringResource(tab.labelRes),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                     color = if (active) Color.White else InkMuted
@@ -172,31 +182,38 @@ internal fun StudioSettingsSheet(
                 when (selectedTab) {
                     StudioSettingsTab.STYLUS -> {
                         SettingSwitchRow(
-                            title = "手写笔${stringResource(R.string.action_palm_rejection)}",
-                            subtitle = "开启后手写笔专注绘制，手指负责缩放平移与涂抹",
+                            title = stringResource(
+                                R.string.settings_stylus_palm_rejection,
+                                stringResource(R.string.action_palm_rejection)
+                            ),
+                            subtitle = stringResource(R.string.settings_stylus_palm_rejection_subtitle),
                             checked = settings.palmRejectionEnabled,
                             onCheckedChange = onTogglePalmRejection
                         )
                         SettingSwitchRow(
                             title = stringResource(R.string.setting_rewind_gesture),
-                            subtitle = "双指逆时针旋转连续撤回，顺时针连续恢复",
+                            subtitle = stringResource(R.string.settings_rewind_gesture_subtitle),
                             checked = settings.rewindGestureEnabled,
                             onCheckedChange = onToggleRewind
                         )
                         SettingSwitchRow(
-                            title = "智能图形规整（停顿 0.4s）",
-                            subtitle = "画完直线、圆、矩形或箭头后停顿自动平滑校正",
+                            title = stringResource(R.string.settings_smart_shape_title),
+                            subtitle = stringResource(R.string.settings_smart_shape_subtitle),
                             checked = settings.smartShapeEnabled,
                             onCheckedChange = onToggleSmartShape
                         )
                         SettingSwitchRow(
-                            title = "手写笔侧键临时切橡皮擦",
-                            subtitle = "按住 S-Pen / M-Pencil 侧键即刻擦除",
+                            title = stringResource(R.string.settings_barrel_eraser_title),
+                            subtitle = stringResource(R.string.settings_barrel_eraser_subtitle),
                             checked = settings.stylusBarrelEraser,
                             onCheckedChange = onToggleBarrelEraser
                         )
 
-                        Text("主流安卓手写笔压感曲线调校", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                        Text(
+                            stringResource(R.string.settings_stylus_pressure_tuning),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = InkCharcoal
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StylusPreset.entries.forEach { preset ->
                                 val selected = preset == settings.stylusPreset
@@ -233,9 +250,13 @@ internal fun StudioSettingsSheet(
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text("本地 .inkpaper 整库备份", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                                 Text(
-                                    text = "将所有笔记本、画页与拼贴照片打包为单个本地文件，随时离线迁移或恢复。",
+                                    stringResource(R.string.settings_backup_local_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = InkCharcoal
+                                )
+                                Text(
+                                    text = stringResource(R.string.settings_backup_local_desc),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = InkMuted
                                 )
@@ -251,14 +272,14 @@ internal fun StudioSettingsSheet(
                                     ) {
                                         Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("导出备份包")
+                                        Text(stringResource(R.string.settings_backup_export))
                                     }
                                     OutlinedButton(
                                         onClick = onTriggerBackupImport,
                                         modifier = Modifier.weight(1f),
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
-                                        Text("导入恢复")
+                                        Text(stringResource(R.string.settings_backup_import))
                                     }
                                 }
                             }
@@ -289,7 +310,7 @@ internal fun StudioSettingsSheet(
                                         verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         Text(
-                                            text = "WebDAV 私有云同步（坚果云 / NAS）",
+                                            text = stringResource(R.string.settings_webdav_title),
                                             style = MaterialTheme.typography.titleSmall,
                                             color = InkCharcoal
                                         )
@@ -301,7 +322,9 @@ internal fun StudioSettingsSheet(
                                     }
                                     Icon(
                                         imageVector = if (webDavExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                        contentDescription = if (webDavExpanded) "收起 WebDAV 配置" else "展开 WebDAV 配置",
+                                        contentDescription = stringResource(
+                                            if (webDavExpanded) R.string.cd_settings_webdav_collapse else R.string.cd_settings_webdav_expand
+                                        ),
                                         tint = InkMuted
                                     )
                                 }
@@ -323,7 +346,7 @@ internal fun StudioSettingsSheet(
                                                     .testTag("settings_webdav_credential_error")
                                             ) {
                                                 Text(
-                                                    text = "已保存密码解密失败，请重新输入并测试连接",
+                                                    text = stringResource(R.string.settings_webdav_decrypt_failed),
                                                     style = MaterialTheme.typography.bodySmall,
                                                     fontWeight = FontWeight.Medium,
                                                     color = MaterialTheme.colorScheme.onErrorContainer,
@@ -334,7 +357,7 @@ internal fun StudioSettingsSheet(
                                         OutlinedTextField(
                                             value = webDavUrl,
                                             onValueChange = { webDavUrl = it },
-                                            label = { Text("WebDAV 目录地址") },
+                                            label = { Text(stringResource(R.string.settings_webdav_url_label)) },
                                             placeholder = { Text("https://dav.jianguoyun.com/dav/InkPaper/") },
                                             singleLine = true,
                                             modifier = Modifier
@@ -342,7 +365,7 @@ internal fun StudioSettingsSheet(
                                                 .testTag("settings_webdav_url_input")
                                         )
                                         Text(
-                                            text = "公网网盘（如坚果云）请使用 https://；局域网 NAS（如 192.168.x.x、10.x.x.x、.local）支持 http://。请先在远端创建目标目录。",
+                                            text = stringResource(R.string.settings_webdav_url_hint),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = InkMuted,
                                             modifier = Modifier.testTag("settings_webdav_url_hint")
@@ -351,7 +374,7 @@ internal fun StudioSettingsSheet(
                                             OutlinedTextField(
                                                 value = webDavUser,
                                                 onValueChange = { webDavUser = it },
-                                                label = { Text("账号") },
+                                                label = { Text(stringResource(R.string.settings_webdav_user_label)) },
                                                 singleLine = true,
                                                 modifier = Modifier
                                                     .weight(1f)
@@ -360,7 +383,7 @@ internal fun StudioSettingsSheet(
                                             OutlinedTextField(
                                                 value = webDavPass,
                                                 onValueChange = { webDavPass = it },
-                                                label = { Text("应用密码") },
+                                                label = { Text(stringResource(R.string.settings_webdav_password_label)) },
                                                 singleLine = true,
                                                 isError = settings.webDavCredentialDecryptionFailed && webDavPass.isEmpty(),
                                                 visualTransformation = if (webDavPassVisible) {
@@ -378,7 +401,9 @@ internal fun StudioSettingsSheet(
                                                     ) {
                                                         Icon(
                                                             imageVector = if (webDavPassVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                                            contentDescription = if (webDavPassVisible) "隐藏密码" else "显示密码"
+                                                            contentDescription = stringResource(
+                                                                if (webDavPassVisible) R.string.cd_settings_hide_password else R.string.cd_settings_show_password
+                                                            )
                                                         )
                                                     }
                                                 },
@@ -392,7 +417,7 @@ internal fun StudioSettingsSheet(
                                             modifier = Modifier.fillMaxWidth(),
                                             shape = RoundedCornerShape(12.dp)
                                         ) {
-                                            Text("测试连接并加密保存凭据")
+                                            Text(stringResource(R.string.settings_webdav_test_and_save))
                                         }
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -405,7 +430,7 @@ internal fun StudioSettingsSheet(
                                             ) {
                                                 Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("上传同步")
+                                                Text(stringResource(R.string.settings_webdav_upload))
                                             }
                                             OutlinedButton(
                                                 onClick = { onDownloadWebDav(webDavUrl, webDavUser, webDavPass) },
@@ -414,7 +439,7 @@ internal fun StudioSettingsSheet(
                                             ) {
                                                 Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("拉取恢复")
+                                                Text(stringResource(R.string.settings_webdav_download))
                                             }
                                         }
                                     }

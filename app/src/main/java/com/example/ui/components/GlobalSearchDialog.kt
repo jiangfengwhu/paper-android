@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -43,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageSearchResult
 import com.example.ui.theme.InkCharcoal
@@ -122,7 +124,13 @@ internal fun GlobalSearchDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StudioCardSurface,
-        title = { Text("搜索笔记本与画页", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal) },
+        title = {
+            Text(
+                stringResource(R.string.common_search_journals_and_pages),
+                style = MaterialTheme.typography.headlineMedium,
+                color = InkCharcoal
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -133,7 +141,7 @@ internal fun GlobalSearchDialog(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("输入笔记本名、画页标题或便签关键词…") },
+                    placeholder = { Text(stringResource(R.string.search_input_placeholder)) },
                     singleLine = true,
                     trailingIcon = {
                         if (query.isNotEmpty()) {
@@ -143,7 +151,7 @@ internal fun GlobalSearchDialog(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
-                                    contentDescription = "清空搜索关键词",
+                                    contentDescription = stringResource(R.string.cd_search_clear_query),
                                     tint = InkMuted
                                 )
                             }
@@ -164,9 +172,9 @@ internal fun GlobalSearchDialog(
                     if (matchingJournals.isNotEmpty()) {
                         Text(
                             text = if (trimmed.isEmpty()) {
-                                "全部笔记本（${matchingJournals.size}）"
+                                stringResource(R.string.search_all_journals_count, matchingJournals.size)
                             } else {
-                                "笔记本（共 ${matchingJournals.size} 本）"
+                                stringResource(R.string.search_matched_journals_count, matchingJournals.size)
                             },
                             style = MaterialTheme.typography.labelLarge,
                             color = InkMuted
@@ -196,14 +204,15 @@ internal fun GlobalSearchDialog(
                     }
 
                     if (matchingPages.isNotEmpty()) {
+                        val defaultJournalTitle = stringResource(R.string.common_journal_default)
                         Text(
-                            text = "匹配画页（共 $totalMatchingPages 条）",
+                            text = stringResource(R.string.search_matched_pages_count, totalMatchingPages),
                             style = MaterialTheme.typography.labelLarge,
                             color = InkMuted,
                             modifier = Modifier.testTag("global_search_pages_header")
                         )
                         matchingPages.forEach { p ->
-                            val parentTitle = journalById[p.journalId]?.title ?: "手帐"
+                            val parentTitle = journalById[p.journalId]?.title ?: defaultJournalTitle
                             Surface(
                                 onClick = { onSelectPage(p.journalId, p.id) },
                                 shape = RoundedCornerShape(12.dp),
@@ -223,7 +232,7 @@ internal fun GlobalSearchDialog(
                                         color = InkCharcoal
                                     )
                                     Text(
-                                        text = "$parentTitle · 第 ${p.pageIndex + 1} 页",
+                                        text = stringResource(R.string.search_page_subtitle, parentTitle, p.pageIndex + 1),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = InkMuted
                                     )
@@ -248,14 +257,18 @@ internal fun GlobalSearchDialog(
                                     .fillMaxWidth()
                                     .testTag("global_search_show_more_button")
                             ) {
-                                Text("展开更多（剩余 $remainingPages 条）")
+                                Text(stringResource(R.string.search_show_more_remaining, remainingPages))
                             }
                         }
                     }
 
                     if (matchingJournals.isEmpty() && matchingPages.isEmpty()) {
                         Text(
-                            text = if (trimmed.isEmpty()) "暂无可搜索的笔记本" else "未找到与「$trimmed」匹配的内容",
+                            text = if (trimmed.isEmpty()) {
+                                stringResource(R.string.search_empty_journals)
+                            } else {
+                                stringResource(R.string.search_no_matches, trimmed)
+                            },
                             color = InkMuted
                         )
                     }
@@ -263,7 +276,7 @@ internal fun GlobalSearchDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cd_close)) }
         }
     )
 }
