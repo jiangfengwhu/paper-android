@@ -3,12 +3,17 @@ package com.example.engine
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.StrokePoint
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -624,5 +629,349 @@ class StrokeRendererIncrementalTest {
 
         wetBmp.recycle()
         dryBmp.recycle()
+    }
+
+    @Test
+    fun chunkedDirtyRedraw_300PointWatercolorMarkerRollerFill_avoidsQuadraticRasterization() {
+        val pointCount = 300
+        val w = 1000
+        val h = 1000
+        val fullCanvasArea = w.toLong() * h.toLong()
+        // Long horizontal-ish wave spanning across the 1000x1000 canvas
+        val raw = List(pointCount) { i ->
+            val t = i.toFloat() / (pointCount - 1)
+            StrokePoint(
+                x = 0.05f + t * 0.90f,
+                y = 0.50f + sin(t * 6f) * 0.08f,
+                pressure = 0.65f,
+                timestamp = 1000L + i * 8L
+            )
+        }
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+
+        // 1. Watercolor & Marker: verify spatial chunks > 1 and rasterized chunk count stays O(P), not O(P^2)
+        for (tool in listOf(BrushTool.WATERCOLOR, BrushTool.MARKER)) {
+            wetBmp.eraseColor(Color.TRANSPARENT)
+            session.begin(
+                tool = tool,
+                colorArgb = 0xFF2B5B84L,
+                baseSize = tool.defaultSize,
+                opacity = 1f,
+                isSmartShape = false,
+                width = w.toFloat(),
+                height = h.toFloat()
+            )
+            val active = ArrayList<StrokePoint>(pointCount)
+            for (pt in raw) {
+                active.add(pt)
+                session.appendPoints(wetCanvas, active)
+            }
+            val expectedChunks = (pointCount / StrokeRenderer.LiveStrokeSession.CHUNK_MAX_SEGMENTS)
+            assertTrue(
+                "Expected multiple spatial chunks for 300-pt $tool (got ${session.getActiveChunkCount()})",
+                session.getActiveChunkCount() >= expectedChunks
+            )
+            // Quadratic full-path redraw would rasterize ~sum(1..13)*24 > 1900 chunk-passes;
+            // local dirty-rect redraw should average <= 2.5 chunks per flush (~300..750 total).
+            assertTrue(
+                "Expected O(P) chunk rasterizations for $tool (<= ${pointCount * 3}), got ${session.totalChunksRasterized}",
+                session.totalChunksRasterized <= pointCount * 3
+            )
+            // Local dirty-rect clearing must be a small fraction of full-canvas * pointCount
+            assertTrue(
+                "Expected local dirty pixels cleared for $tool to be much smaller than quadratic full clears",
+                session.totalDirtyPixelsCleared < fullCanvasArea * 20L
+            )
+        }
+
+        // 2. Opaque Roller with stable pressure: incremental local draw without full-stroke clear
+        wetBmp.eraseColor(Color.TRANSPARENT)
+        session.begin(
+            tool = BrushTool.ROLLER,
+            colorArgb = 0xFF28A994L,
+            baseSize = BrushTool.ROLLER.defaultSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            patternId = RollerPattern.POLKA_DOTS.id
+        )
+        val rollerActive = ArrayList<StrokePoint>(pointCount)
+        for (pt in raw) {
+            rollerActive.add(pt)
+            session.appendPoints(wetCanvas, rollerActive)
+        }
+        assertEquals(
+            "Expected zero full-stroke clear pixels for opaque incremental Roller with stable pressure",
+            0L,
+            session.totalDirtyPixelsCleared
+        )
+        assertTrue(
+            "Expected O(P) segments for Roller, got ${session.totalSegmentsProcessed}",
+            session.totalSegmentsProcessed in (pointCount - 5)..pointCount
+        )
+
+        // 3. Fill with small compact loop: clears only local bounding box, never whole 1000x1000 bitmap
+        wetBmp.eraseColor(Color.TRANSPARENT)
+        val compactFillLoop = List(pointCount) { i ->
+            val angle = (i.toDouble() / pointCount.toDouble()) * (2.0 * Math.PI)
+            StrokePoint(
+                x = 0.50f + cos(angle).toFloat() * 0.08f,
+                y = 0.50f + sin(angle).toFloat() * 0.08f,
+                pressure = 0.7f,
+                timestamp = 1000L + i * 8L
+            )
+        }
+        session.begin(
+            tool = BrushTool.FILL,
+            colorArgb = 0xFF1F4E79L,
+            baseSize = BrushTool.FILL.defaultSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat()
+        )
+        val fillActive = ArrayList<StrokePoint>(pointCount)
+        for (pt in compactFillLoop) {
+            fillActive.add(pt)
+            session.appendPoints(wetCanvas, fillActive)
+        }
+        // Full-canvas clear per frame would be 300 * 1,000,000 = 300,000,000 px.
+        // Local 160x160 dirty clear per frame is ~300 * 28,000 = ~8.4M px (< 10% of full canvas).
+        assertTrue(
+            "Expected Fill dirty pixels cleared (${session.totalDirtyPixelsCleared}) to stay localized (< 15% of full-canvas clears)",
+            session.totalDirtyPixelsCleared < (fullCanvasArea * pointCount) / 6L
+        )
+
+        wetBmp.recycle()
+    }
+
+    @Test
+    fun compositeWetInkAndTail_boundsSaveLayerAndDrawBitmapToLocalStrokeUnion() {
+        val viewW = 1000
+        val viewH = 1000
+        val viewportArea = viewW.toFloat() * viewH.toFloat()
+        val smallStroke = List(8) { i ->
+            StrokePoint(
+                x = 0.44f + i * 0.01f,
+                y = 0.48f,
+                pressure = 0.6f,
+                timestamp = 1000L + i * 16L
+            )
+        }
+
+        for (tool in listOf(BrushTool.WATERCOLOR, BrushTool.MARKER)) {
+            val wetBmp = Bitmap.createBitmap(viewW, viewH, Bitmap.Config.ARGB_8888)
+            val wetCanvas = Canvas(wetBmp)
+            val session = StrokeRenderer.LiveStrokeSession()
+            session.begin(
+                tool = tool,
+                colorArgb = 0xFF2B5B84L,
+                baseSize = tool.defaultSize,
+                opacity = 1f,
+                isSmartShape = false,
+                width = viewW.toFloat(),
+                height = viewH.toFloat()
+            )
+            val active = ArrayList<StrokePoint>(smallStroke.size)
+            for (pt in smallStroke) {
+                active.add(pt)
+                session.appendPoints(wetCanvas, active)
+            }
+
+            val outBmp = Bitmap.createBitmap(viewW, viewH, Bitmap.Config.ARGB_8888)
+            val recordedLayerBounds = mutableListOf<RectF>()
+            val recordedBitmapSrcRects = mutableListOf<Rect?>()
+            val trackingCanvas = object : Canvas(outBmp) {
+                override fun saveLayer(bounds: RectF?, paint: Paint?): Int {
+                    bounds?.let { recordedLayerBounds.add(RectF(it)) }
+                    return super.saveLayer(bounds, paint)
+                }
+
+                override fun saveLayer(left: Float, top: Float, right: Float, bottom: Float, paint: Paint?): Int {
+                    recordedLayerBounds.add(RectF(left, top, right, bottom))
+                    return super.saveLayer(left, top, right, bottom, paint)
+                }
+
+                override fun saveLayerAlpha(bounds: RectF?, alpha: Int): Int {
+                    bounds?.let { recordedLayerBounds.add(RectF(it)) }
+                    return super.saveLayerAlpha(bounds, alpha)
+                }
+
+                override fun saveLayerAlpha(left: Float, top: Float, right: Float, bottom: Float, alpha: Int): Int {
+                    recordedLayerBounds.add(RectF(left, top, right, bottom))
+                    return super.saveLayerAlpha(left, top, right, bottom, alpha)
+                }
+
+                override fun drawBitmap(bitmap: Bitmap, src: Rect?, dst: RectF, paint: Paint?) {
+                    recordedBitmapSrcRects.add(src?.let { Rect(it) })
+                    super.drawBitmap(bitmap, src, dst, paint)
+                }
+            }
+
+            session.compositeWetInkAndTail(
+                canvas = trackingCanvas,
+                wetBitmap = wetBmp,
+                wetHasContent = true,
+                rawPoints = active,
+                viewWidth = viewW.toFloat(),
+                viewHeight = viewH.toFloat(),
+                bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+                destRect = RectF(),
+                includeTailPreview = true
+            )
+
+            assertEquals("Expected exactly 1 offscreen saveLayer call for $tool", 1, recordedLayerBounds.size)
+            val layerRect = recordedLayerBounds[0]
+            val layerArea = layerRect.width() * layerRect.height()
+            assertTrue(
+                "Expected local saveLayer bounds for $tool ($layerRect, area=$layerArea) to be < 20% of viewport ($viewportArea)",
+                layerArea > 0f && layerArea < viewportArea * 0.20f
+            )
+            assertTrue("Expected saveLayer clamped inside viewport for $tool", layerRect.left >= 0f && layerRect.top >= 0f && layerRect.right <= viewW && layerRect.bottom <= viewH)
+
+            assertEquals("Expected 1 drawBitmap call for $tool", 1, recordedBitmapSrcRects.size)
+            val srcRect = recordedBitmapSrcRects[0]
+            assertTrue("Expected non-null local srcRect for $tool", srcRect != null && !srcRect.isEmpty)
+            val srcArea = srcRect!!.width().toFloat() * srcRect.height().toFloat()
+            assertTrue(
+                "Expected local drawBitmap srcRect for $tool ($srcRect) to be < 20% of bitmap area",
+                srcArea < viewportArea * 0.20f
+            )
+
+            wetBmp.recycle()
+            outBmp.recycle()
+        }
+    }
+
+    @Test
+    fun enqueueAndFlushBatching_andResetAndRebuildFull_clearAllChunkAndDirtyState() {
+        val w = 400
+        val h = 400
+        val pts = generateTestPoints(60)
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+
+        for (tool in listOf(BrushTool.WATERCOLOR, BrushTool.MARKER)) {
+            wetBmp.eraseColor(Color.TRANSPARENT)
+            session.begin(
+                tool = tool,
+                colorArgb = 0xFF2B5B84L,
+                baseSize = tool.defaultSize,
+                opacity = 1f,
+                isSmartShape = false,
+                width = w.toFloat(),
+                height = h.toFloat()
+            )
+            val active = ArrayList<StrokePoint>(pts.size)
+            for (pt in pts) {
+                active.add(pt)
+                session.enqueuePoints(active)
+            }
+            assertEquals("Expected 0 flushes during enqueuePoints batch for $tool", 0, session.totalFlushCount)
+            assertTrue("Expected pending flush after enqueuePoints for $tool", session.hasPendingFlush())
+            assertFalse("Expected non-empty pendingDirtyRect before flush for $tool", session.getPendingDirtyRectForTest().isEmpty)
+            assertTrue("Expected multiple active chunks for $tool", session.getActiveChunkCount() >= 2)
+
+            assertTrue("Expected flushPending to return true for $tool", session.flushPending(wetCanvas))
+            assertEquals("Expected exactly 1 flush after batched enqueuePoints for $tool", 1, session.totalFlushCount)
+            assertFalse("Expected no pending flush after flushPending for $tool", session.hasPendingFlush())
+            assertTrue("Expected empty pendingDirtyRect after flushPending for $tool", session.getPendingDirtyRectForTest().isEmpty)
+
+            // Calling flushPending again with no new points must be a no-op
+            assertFalse("Expected second flushPending without new points to be a no-op", session.flushPending(wetCanvas))
+            assertEquals(1, session.totalFlushCount)
+
+            // rebuildFull with short 4-point stroke resets chunk count and dirty state cleanly
+            session.rebuildFull(
+                wetCanvas = wetCanvas,
+                tool = tool,
+                colorArgb = 0xFF2B5B84L,
+                baseSize = tool.defaultSize,
+                opacity = 1f,
+                isSmartShape = true,
+                width = w.toFloat(),
+                height = h.toFloat(),
+                points = pts.take(4)
+            )
+            assertEquals("Expected 1 chunk after short rebuildFull for $tool", 1, session.getActiveChunkCount())
+            assertFalse("Expected no pending flush after rebuildFull for $tool", session.hasPendingFlush())
+            assertTrue("Expected empty pendingDirtyRect after rebuildFull for $tool", session.getPendingDirtyRectForTest().isEmpty)
+
+            // reset completely zeroes all chunk and dirty state
+            session.reset()
+            assertFalse(session.isActive)
+            assertEquals(0, session.getActiveChunkCount())
+            assertEquals(0, session.totalFlushCount)
+            assertEquals(0, session.totalChunksRasterized)
+            assertEquals(0L, session.totalDirtyPixelsCleared)
+            assertFalse(session.hasPendingFlush())
+            assertTrue(session.getPendingDirtyRectForTest().isEmpty)
+        }
+
+        wetBmp.recycle()
+    }
+
+    @Test
+    fun chunkedMarker_selfCrossingMultiChunkStroke_matchesDryInkWithNoDarkKnot() {
+        val w = 320
+        val h = 320
+        // Figure-8 loop with 72 points (3 chunks) crossing at center (0.5, 0.5)
+        val pts = List(72) { i ->
+            val t = (i.toDouble() / 71.0) * (2.0 * Math.PI)
+            StrokePoint(
+                x = 0.50f + sin(t).toFloat() * 0.30f,
+                y = 0.50f + sin(2.0 * t).toFloat() * 0.22f,
+                pressure = 0.65f,
+                timestamp = 1000L + i * 12L
+            )
+        }
+
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(BrushTool.MARKER, 0xFFE65100L, 26f, 1f, false, w.toFloat(), h.toFloat())
+        val active = ArrayList<StrokePoint>(pts.size)
+        for (i in pts.indices) {
+            active.add(pts[i])
+            session.appendPoints(wetCanvas, active, includeTail = (i == pts.lastIndex))
+        }
+
+        val liveScreen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        session.compositeWetInkAndTail(
+            canvas = Canvas(liveScreen),
+            wetBitmap = wetBmp,
+            wetHasContent = true,
+            rawPoints = active,
+            viewWidth = w.toFloat(),
+            viewHeight = h.toFloat(),
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            destRect = RectF(),
+            includeTailPreview = false
+        )
+
+        val dryScreen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        StrokeRenderer.renderStroke(
+            Canvas(dryScreen),
+            CanvasStroke("marker_cross_dry", BrushTool.MARKER.name, 0xFFE65100L, 26f, points = pts),
+            w.toFloat(),
+            h.toFloat()
+        )
+
+        // Crossing center (w/2, h/2) must match dry-ink alpha closely (no double-alpha dark knot)
+        val liveCrossAlpha = Color.alpha(liveScreen.getPixel(w / 2, h / 2))
+        val dryCrossAlpha = Color.alpha(dryScreen.getPixel(w / 2, h / 2))
+        assertTrue("Expected visible marker ink at self-crossing ($liveCrossAlpha)", liveCrossAlpha > 40)
+        assertTrue(
+            "Expected chunked live marker crossing alpha ($liveCrossAlpha) to match dry ($dryCrossAlpha)",
+            abs(liveCrossAlpha - dryCrossAlpha) <= 6
+        )
+
+        wetBmp.recycle()
+        liveScreen.recycle()
+        dryScreen.recycle()
     }
 }

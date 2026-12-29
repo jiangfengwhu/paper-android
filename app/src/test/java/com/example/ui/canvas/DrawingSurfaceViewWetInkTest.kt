@@ -183,6 +183,9 @@ class DrawingSurfaceViewWetInkTest {
             move.recycle()
         }
 
+        val preSnapScreen = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(preSnapScreen))
+        preSnapScreen.recycle()
         val wetBmp = view.getWetInkBitmapForTest()!!
         assertTrue("Wet ink should have pixels before snap", countNonTransparentPixels(wetBmp) > 0)
 
@@ -893,11 +896,11 @@ class DrawingSurfaceViewWetInkTest {
             move.recycle()
         }
 
-        assertTrue("Expected opaque wet-ink fill pixels during drag", countNonTransparentPixels(wetBmp) > 5000)
-
         val liveScreenBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
         val liveCanvas = Canvas(liveScreenBmp)
         view.draw(liveCanvas)
+
+        assertTrue("Expected opaque wet-ink fill pixels during drag", countNonTransparentPixels(wetBmp) > 5000)
 
         // Center of filled loop must be 100% opaque fill color (not semi-transparent alpha=145)
         assertEquals(
@@ -992,6 +995,9 @@ class DrawingSurfaceViewWetInkTest {
                 move.recycle()
             }
 
+            val preSnapScreen = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(preSnapScreen))
+            preSnapScreen.recycle()
             val wetBmp = view.getWetInkBitmapForTest()!!
             assertTrue("Expected wet-ink pixels before smart shape snap", countNonTransparentPixels(wetBmp) > 0)
 
@@ -1057,6 +1063,78 @@ class DrawingSurfaceViewWetInkTest {
             Color.red(px) > 170 && Color.green(px) in 70..130 && Color.blue(px) in 40..100
         }
         assertTrue("CUT_LASSO must still draw orange dashed outline", hasOrangeOutline)
+        screenBmp.recycle()
+    }
+
+    @Test
+    fun multipleActionMoveEventsInSingleFrame_flushWetInkOnlyOnceOnDraw() {
+        val screenBmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+        val screenCanvas = Canvas(screenBmp)
+
+        for (tool in listOf(BrushTool.WATERCOLOR, BrushTool.MARKER, BrushTool.ROLLER, BrushTool.FILL)) {
+            val view = createView(tool = tool, width = 600, height = 600, smartShape = false)
+            val session = view.getLiveStrokeSessionForTest()
+
+            val downTime = SystemClock.uptimeMillis()
+            val down = obtainTouch(downTime, downTime, MotionEvent.ACTION_DOWN, 120f, 300f)
+            view.onTouchEvent(down)
+            down.recycle()
+
+            // Simulate 12 high-frequency ACTION_MOVE events arriving within a single display frame
+            for (i in 1..12) {
+                val move = obtainTouch(
+                    downTime,
+                    downTime + i * 4L,
+                    MotionEvent.ACTION_MOVE,
+                    120f + i * 24f,
+                    300f + sin(i * 0.5f) * 30f
+                )
+                view.onTouchEvent(move)
+                move.recycle()
+            }
+
+            assertEquals(
+                "Expected 0 rasterization flushes during ACTION_MOVE batch before onDraw for $tool",
+                0,
+                session.totalFlushCount
+            )
+            assertTrue(
+                "Expected pending flush queued before onDraw for $tool",
+                session.hasPendingFlush()
+            )
+
+            // Single display frame draw flushes all queued geometry exactly once
+            view.draw(screenCanvas)
+            assertEquals(
+                "Expected exactly 1 batched flush on onDraw for $tool",
+                1,
+                session.totalFlushCount
+            )
+            assertFalse(
+                "Expected pending flush cleared after onDraw for $tool",
+                session.hasPendingFlush()
+            )
+            assertTrue(
+                "Expected pendingDirtyRect empty after onDraw for $tool",
+                session.getPendingDirtyRectForTest().isEmpty
+            )
+
+            // Redrawing without new touch events does not trigger another flush
+            view.draw(screenCanvas)
+            assertEquals(
+                "Expected no additional flush when no new touch events arrived for $tool",
+                1,
+                session.totalFlushCount
+            )
+
+            val up = obtainTouch(downTime, downTime + 60L, MotionEvent.ACTION_UP, 408f, 300f)
+            view.onTouchEvent(up)
+            up.recycle()
+            assertFalse("Expected session reset after ACTION_UP for $tool", session.isActive)
+            assertEquals(0, session.getActiveChunkCount())
+            assertTrue(session.getPendingDirtyRectForTest().isEmpty)
+        }
+
         screenBmp.recycle()
     }
 }

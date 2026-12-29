@@ -334,4 +334,54 @@ class StrokeRendererWatercolorLiveTailTest {
         liveScreen.recycle()
         dryScreen.recycle()
     }
+
+    @Test
+    fun watercolorLiveTail_longMultiChunkStroke_hasNoDarkKnotAtChunkBoundariesOrJunction() {
+        val w = 640
+        val h = 200
+        val cy = h / 2
+        // 80 points spans 4 spatial chunks (CHUNK_MAX_SEGMENTS = 24), testing chunk boundaries at ~24, 48, 72
+        val pts = List(80) { i ->
+            val t = i.toFloat() / 79f
+            StrokePoint(
+                x = 0.08f + t * 0.84f,
+                y = 0.50f,
+                pressure = 0.65f,
+                timestamp = 1000L + i * 12L
+            )
+        }
+
+        val liveBmp = renderLiveWithTail(pts, w, h, baseSize = 34f, bgColor = Color.TRANSPARENT)
+        val dryBmp = renderDry(pts, w, h, baseSize = 34f, bgColor = Color.TRANSPARENT)
+
+        val refX = (pts[12].x * w).toInt()
+        val refAlpha = Color.alpha(liveBmp.getPixel(refX, cy))
+        assertTrue("Expected visible interior watercolor alpha ($refAlpha)", refAlpha > 30)
+
+        // Inspect across all chunk boundaries (24, 48, 72) and the live-tail junction (78..79)
+        for (boundaryIdx in listOf(24, 48, 72, 78)) {
+            val bx = (pts[boundaryIdx].x * w).toInt()
+            var maxLive = 0
+            var minLive = 255
+            var maxDry = 0
+            for (x in (bx - 12)..(bx + 12)) {
+                val la = Color.alpha(liveBmp.getPixel(x, cy))
+                val da = Color.alpha(dryBmp.getPixel(x, cy))
+                if (la > maxLive) maxLive = la
+                if (la < minLive) minLive = la
+                if (da > maxDry) maxDry = da
+            }
+            assertTrue(
+                "Expected no dark knot at chunk/junction idx=$boundaryIdx (maxLive=$maxLive, maxDry=$maxDry, ref=$refAlpha)",
+                maxLive <= maxOf(refAlpha, maxDry) + 10
+            )
+            assertTrue(
+                "Expected no white gap at chunk/junction idx=$boundaryIdx (minLive=$minLive, ref=$refAlpha)",
+                minLive >= (refAlpha * 0.72f).toInt()
+            )
+        }
+
+        liveBmp.recycle()
+        dryBmp.recycle()
+    }
 }

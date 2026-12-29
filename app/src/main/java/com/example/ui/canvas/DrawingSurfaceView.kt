@@ -1270,11 +1270,24 @@ class DrawingSurfaceView(context: Context) : View(context) {
             paperGrainEnabled = paperGrainEnabled,
             paperBaseColorArgb = currentPaperBaseColor
         )
-        liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
+        liveStrokeSession.enqueuePoints(activePoints)
         wetInkHasContent = true
     }
 
     private fun appendWetInkPoints() {
+        if (!usesWetInkBitmap(activeDrawingTool)) return
+        val bmp = wetInkBitmap ?: return
+        if (bmp.isRecycled) return
+        if (!liveStrokeSession.isActive) {
+            beginWetInkStroke()
+            return
+        }
+        liveStrokeSession.enqueuePoints(activePoints)
+        wetInkHasContent = true
+    }
+
+    private fun flushPendingWetInkIfNeeded() {
+        if (!isDrawingStroke || !liveStrokeSession.isActive || !liveStrokeSession.hasPendingFlush()) return
         if (!usesWetInkBitmap(activeDrawingTool)) return
         if (activeDrawingTool == BrushTool.SMUDGE) {
             rebuildDryInkIfNeeded()
@@ -1282,12 +1295,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val bmp = wetInkBitmap ?: return
         val c = wetInkCanvas ?: return
         if (bmp.isRecycled) return
-        if (!liveStrokeSession.isActive) {
-            beginWetInkStroke()
-            return
-        }
-        liveStrokeSession.appendPoints(c, activePoints, dryInkBitmap)
-        wetInkHasContent = true
+        liveStrokeSession.flushPending(c, dryInkBitmap)
     }
 
     private fun rebuildWetInkLayer(points: List<StrokePoint>, isSmartShape: Boolean) {
@@ -2189,6 +2197,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun drawCanvasContent(canvas: Canvas, wF: Float, hF: Float) {
+        // Flush any queued high-frequency touch geometry onto wetInkBitmap once per frame before compositing.
+        flushPendingWetInkIfNeeded()
+
         // Layer 1: Cached tactile paper sheet & template (with safe direct-draw fallback)
         drawPaperBackgroundLayer(canvas, wF, hF)
 
