@@ -350,24 +350,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val renderScaleQuantized: Int
     )
 
+    private data class CachedLoupeLineItem(
+        val style: NoteBlockStyle,
+        val checked: Boolean,
+        val metrics: NoteLayoutMetrics,
+        val layout: StaticLayout,
+        val spacingAfterPx: Float
+    )
+
     private sealed class CachedLoupeNoteLayout {
         abstract val contentWidth: Float
         abstract val totalHeight: Float
 
-        class Checklist(
-            val items: List<Pair<Boolean, StaticLayout>>,
-            override val contentWidth: Float,
-            override val totalHeight: Float
-        ) : CachedLoupeNoteLayout()
-
-        class Bullet(
-            val layouts: List<StaticLayout>,
-            override val contentWidth: Float,
-            override val totalHeight: Float
-        ) : CachedLoupeNoteLayout()
-
-        class Plain(
-            val layout: StaticLayout,
+        class Lines(
+            val lines: List<CachedLoupeLineItem>,
             override val contentWidth: Float,
             override val totalHeight: Float
         ) : CachedLoupeNoteLayout()
@@ -3990,7 +3986,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         note: CanvasTextNote,
         blockStyle: NoteBlockStyle,
         noteFontStyle: NoteFontStyle,
-        layoutSpec: NoteLayoutMetrics,
+        scaledCanvasWidthPx: Float,
         paperBaseColorArgb: Int,
         canvasWidthQuantized: Int,
         renderScaleQuantized: Int
@@ -4010,121 +4006,83 @@ class DrawingSurfaceView(context: Context) : View(context) {
         )
         loupeNoteLayoutCache.get(key)?.let { return it }
 
-        val isBold = PaperNoteFormatter.isBold(blockStyle)
-        val effectiveSizePx = layoutSpec.effectiveFontSizePx
-        val built: CachedLoupeNoteLayout = when (blockStyle) {
-            NoteBlockStyle.CHECKLIST -> {
-                val items = PaperNoteFormatter.parseChecklistItems(note.text)
-                if (items.isEmpty()) return null
-                val maxItemTextW = layoutSpec.maxTextWidthPx
-                val rowSpacing = layoutSpec.checklistRowSpacingPx
-                val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
-                    paperBaseColorArgb = paperBaseColorArgb,
-                    noteBackgroundTintArgb = note.backgroundTintArgb
+        val parsedLines = PaperNoteFormatter.parseLines(
+            text = note.text,
+            fallbackBlockStyle = blockStyle,
+            skipBlankLines = true
+        )
+        if (parsedLines.isEmpty()) return null
+
+        val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+            paperBaseColorArgb = paperBaseColorArgb,
+            noteBackgroundTintArgb = note.backgroundTintArgb
+        )
+        val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+            inkColorArgb = note.colorArgb,
+            surfaceBgArgb = effectiveSurfaceBgArgb
+        )
+        val scale = PaperNoteLayoutSpec.computeCanvasScale(scaledCanvasWidthPx)
+        val metricsCache = HashMap<NoteBlockStyle, NoteLayoutMetrics>(4)
+        fun metricsFor(style: NoteBlockStyle): NoteLayoutMetrics {
+            return metricsCache.getOrPut(style) {
+                PaperNoteLayoutSpec.compute(
+                    blockStyle = style,
+                    baseFontSizeSp = note.fontSizeSp,
+                    canvasWidthPx = scaledCanvasWidthPx,
+                    anchorNormX = note.x
                 )
-                val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
-                    inkColorArgb = note.colorArgb,
-                    surfaceBgArgb = effectiveSurfaceBgArgb
-                )
-                var uncheckedPaint: TextPaint? = null
-                var checkedPaint: TextPaint? = null
-                val layouts = items.map { item ->
-                    val itemPaint = if (item.checked) {
-                        checkedPaint ?: getOrCreateLoupeNoteTextPaint(
-                            color = checkedTextColorArgb,
-                            textSizePx = effectiveSizePx,
-                            fontStyle = noteFontStyle,
-                            isBold = isBold,
-                            isFakeBold = false,
-                            isStrikeThru = true,
-                            letterSpacing = 0f
-                        ).also { checkedPaint = it }
-                    } else {
-                        uncheckedPaint ?: getOrCreateLoupeNoteTextPaint(
-                            color = note.colorArgb.toInt(),
-                            textSizePx = effectiveSizePx,
-                            fontStyle = noteFontStyle,
-                            isBold = isBold,
-                            isFakeBold = false,
-                            isStrikeThru = false,
-                            letterSpacing = 0f
-                        ).also { uncheckedPaint = it }
-                    }
-                    val layout = StaticLayout.Builder
-                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(
-                            layoutSpec.staticLayoutLineSpacingAddPx,
-                            layoutSpec.staticLayoutLineSpacingMult
-                        )
-                        .build()
-                    item.checked to layout
-                }
-                val maxLineW = layouts.maxOfOrNull { (_, layout) ->
-                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
-                } ?: 0f
-                val contentW = layoutSpec.checklistLeadingWidthPx + maxLineW
-                val totalH = layouts.sumOf { (_, layout) -> layout.height.toDouble() }.toFloat() +
-                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
-                CachedLoupeNoteLayout.Checklist(layouts, contentW, totalH)
-            }
-            NoteBlockStyle.BULLET -> {
-                val items = PaperNoteFormatter.parseBulletItems(note.text)
-                if (items.isEmpty()) return null
-                val maxItemTextW = layoutSpec.maxTextWidthPx
-                val rowSpacing = layoutSpec.bulletRowSpacingPx
-                val itemPaint = getOrCreateLoupeNoteTextPaint(
-                    color = note.colorArgb.toInt(),
-                    textSizePx = effectiveSizePx,
-                    fontStyle = noteFontStyle,
-                    isBold = isBold,
-                    isFakeBold = false,
-                    isStrikeThru = false,
-                    letterSpacing = 0f
-                )
-                val layouts = items.map { item ->
-                    StaticLayout.Builder
-                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(
-                            layoutSpec.staticLayoutLineSpacingAddPx,
-                            layoutSpec.staticLayoutLineSpacingMult
-                        )
-                        .build()
-                }
-                val maxLineW = layouts.maxOfOrNull { layout ->
-                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
-                } ?: 0f
-                val contentW = layoutSpec.bulletLeadingWidthPx + maxLineW
-                val totalH = layouts.sumOf { layout -> layout.height.toDouble() }.toFloat() +
-                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
-                CachedLoupeNoteLayout.Bullet(layouts, contentW, totalH)
-            }
-            else -> {
-                val textPaint = getOrCreateLoupeNoteTextPaint(
-                    color = note.colorArgb.toInt(),
-                    textSizePx = effectiveSizePx,
-                    fontStyle = noteFontStyle,
-                    isBold = isBold,
-                    isFakeBold = isBold,
-                    isStrikeThru = false,
-                    letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) -0.015f else 0f
-                )
-                val maxTextW = layoutSpec.maxTextWidthPx
-                val layout = StaticLayout.Builder
-                    .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(
-                        layoutSpec.staticLayoutLineSpacingAddPx,
-                        layoutSpec.staticLayoutLineSpacingMult
-                    )
-                    .build()
-                val maxLineW = (0 until layout.lineCount)
-                    .maxOfOrNull { line -> layout.getLineWidth(line) }
-                    ?: layout.width.toFloat()
-                CachedLoupeNoteLayout.Plain(layout, maxLineW, layout.height.toFloat())
             }
         }
+
+        val items = parsedLines.mapIndexed { idx, line ->
+            val lineMetrics = metricsFor(line.style)
+            val isBold = PaperNoteFormatter.isBold(line.style)
+            val isChecked = line.style == NoteBlockStyle.CHECKLIST && line.checked
+            val textPaint = getOrCreateLoupeNoteTextPaint(
+                color = if (isChecked) checkedTextColorArgb else note.colorArgb.toInt(),
+                textSizePx = lineMetrics.effectiveFontSizePx,
+                fontStyle = noteFontStyle,
+                isBold = isBold,
+                isFakeBold = isBold,
+                isStrikeThru = isChecked,
+                letterSpacing = if (line.style == NoteBlockStyle.HEADING) -0.015f else 0f
+            )
+            val layout = StaticLayout.Builder
+                .obtain(line.text, 0, line.text.length, textPaint, lineMetrics.maxTextWidthPx)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(
+                    lineMetrics.staticLayoutLineSpacingAddPx,
+                    lineMetrics.staticLayoutLineSpacingMult
+                )
+                .build()
+            val spacingAfter = if (idx == parsedLines.lastIndex) {
+                0f
+            } else {
+                when (line.style) {
+                    NoteBlockStyle.CHECKLIST -> lineMetrics.checklistRowSpacingPx
+                    NoteBlockStyle.BULLET -> lineMetrics.bulletRowSpacingPx
+                    NoteBlockStyle.HEADING -> 4f * scale
+                    NoteBlockStyle.BODY -> 2f * scale
+                }
+            }
+            CachedLoupeLineItem(
+                style = line.style,
+                checked = isChecked,
+                metrics = lineMetrics,
+                layout = layout,
+                spacingAfterPx = spacingAfter
+            )
+        }
+
+        val contentW = items.maxOfOrNull { item ->
+            val maxLineW = (0 until item.layout.lineCount)
+                .maxOfOrNull { l -> item.layout.getLineWidth(l) }
+                ?: item.layout.width.toFloat()
+            item.metrics.leadingDecorationWidthPx + maxLineW
+        } ?: 0f
+        val totalH = items.sumOf { (it.layout.height + it.spacingAfterPx).toDouble() }.toFloat()
+
+        val built = CachedLoupeNoteLayout.Lines(items, contentW, totalH)
         loupeNoteLayoutCache.put(key, built)
         totalLoupeNoteLayoutBuildsForTest++
         return built
@@ -4170,7 +4128,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (note.id == editingNoteId) continue
             val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
             val layoutSpec = PaperNoteLayoutSpec.compute(
-                blockStyle = blockStyle,
+                blockStyle = NoteBlockStyle.BODY,
                 baseFontSizeSp = note.fontSizeSp,
                 canvasWidthPx = scaledCanvasWidth,
                 anchorNormX = note.x
@@ -4192,7 +4150,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 note = note,
                 blockStyle = blockStyle,
                 noteFontStyle = noteFontStyle,
-                layoutSpec = layoutSpec,
+                scaledCanvasWidthPx = scaledCanvasWidth,
                 paperBaseColorArgb = paperBaseColorArgb,
                 canvasWidthQuantized = canvasWidthQuantized,
                 renderScaleQuantized = renderScaleQuantized
@@ -4202,7 +4160,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
             val padX = layoutSpec.padXPx
             val padY = layoutSpec.padYPx
             val cornerRadius = layoutSpec.cornerRadiusPx
-            val effectiveSizePx = layoutSpec.effectiveFontSizePx
 
             val boxBottomCanvasPx = boxTop + (cachedLayout.totalHeight + padY * 2f) * invRenderScale
             if (boxBottomCanvasPx < loupeViewportBounds.top) {
@@ -4226,82 +4183,78 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
             canvas.translate(padX, padY)
             when (cachedLayout) {
-                is CachedLoupeNoteLayout.Checklist -> {
-                    val circleRadius = layoutSpec.checklistCircleRadiusPx
-                    val circleGap = layoutSpec.checklistLeadingWidthPx
-                    val rowSpacing = layoutSpec.checklistRowSpacingPx
+                is CachedLoupeNoteLayout.Lines -> {
                     loupeNoteUncheckedRingPaint.color = Color.argb(
                         170,
                         Color.red(note.colorArgb.toInt()),
                         Color.green(note.colorArgb.toInt()),
                         Color.blue(note.colorArgb.toInt())
                     )
-                    loupeNoteUncheckedRingPaint.strokeWidth = layoutSpec.checklistCircleStrokeWidthPx
                     loupeNoteCheckMarkPaint.strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
-
-                    var cursorY = 0f
-                    for ((checked, layout) in cachedLayout.items) {
-                        val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
-                            (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
-                        } else {
-                            effectiveSizePx * 0.5f
-                        })
-                        val cx = circleRadius + 1f * scale
-                        if (checked) {
-                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteCheckedFillPaint)
-                            val r = circleRadius * 0.52f
-                            canvas.drawLine(
-                                cx - r * 0.85f,
-                                firstLineCenterY + r * 0.05f,
-                                cx - r * 0.15f,
-                                firstLineCenterY + r * 0.72f,
-                                loupeNoteCheckMarkPaint
-                            )
-                            canvas.drawLine(
-                                cx - r * 0.15f,
-                                firstLineCenterY + r * 0.72f,
-                                cx + r * 0.90f,
-                                firstLineCenterY - r * 0.58f,
-                                loupeNoteCheckMarkPaint
-                            )
-                        } else {
-                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteUncheckedRingPaint)
-                        }
-                        canvas.save()
-                        canvas.translate(circleGap, cursorY)
-                        layout.draw(canvas)
-                        canvas.restore()
-                        cursorY += layout.height + rowSpacing
-                    }
-                }
-                is CachedLoupeNoteLayout.Bullet -> {
-                    val dotRadius = layoutSpec.bulletDotRadiusPx
-                    val dotGap = layoutSpec.bulletLeadingWidthPx
-                    val rowSpacing = layoutSpec.bulletRowSpacingPx
                     loupeNoteBulletDotPaint.color = Color.argb(
                         (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
                         Color.red(note.colorArgb.toInt()),
                         Color.green(note.colorArgb.toInt()),
                         Color.blue(note.colorArgb.toInt())
                     )
+
                     var cursorY = 0f
-                    for (layout in cachedLayout.layouts) {
+                    for (item in cachedLayout.lines) {
+                        val lineMetrics = item.metrics
+                        val layout = item.layout
                         val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
                             (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
                         } else {
-                            effectiveSizePx * 0.5f
+                            lineMetrics.effectiveFontSizePx * 0.5f
                         })
-                        val cx = dotRadius + 2f * scale
-                        canvas.drawCircle(cx, firstLineCenterY, dotRadius, loupeNoteBulletDotPaint)
-                        canvas.save()
-                        canvas.translate(dotGap, cursorY)
-                        layout.draw(canvas)
-                        canvas.restore()
-                        cursorY += layout.height + rowSpacing
+                        when (item.style) {
+                            NoteBlockStyle.CHECKLIST -> {
+                                val circleRadius = lineMetrics.checklistCircleRadiusPx
+                                val cx = circleRadius + 1f * scale
+                                loupeNoteUncheckedRingPaint.strokeWidth = lineMetrics.checklistCircleStrokeWidthPx
+                                if (item.checked) {
+                                    canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteCheckedFillPaint)
+                                    val r = circleRadius * 0.52f
+                                    canvas.drawLine(
+                                        cx - r * 0.85f,
+                                        firstLineCenterY + r * 0.05f,
+                                        cx - r * 0.15f,
+                                        firstLineCenterY + r * 0.72f,
+                                        loupeNoteCheckMarkPaint
+                                    )
+                                    canvas.drawLine(
+                                        cx - r * 0.15f,
+                                        firstLineCenterY + r * 0.72f,
+                                        cx + r * 0.90f,
+                                        firstLineCenterY - r * 0.58f,
+                                        loupeNoteCheckMarkPaint
+                                    )
+                                } else {
+                                    canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteUncheckedRingPaint)
+                                }
+                                canvas.save()
+                                canvas.translate(lineMetrics.checklistLeadingWidthPx, cursorY)
+                                layout.draw(canvas)
+                                canvas.restore()
+                            }
+                            NoteBlockStyle.BULLET -> {
+                                val dotRadius = lineMetrics.bulletDotRadiusPx
+                                val cx = dotRadius + 2f * scale
+                                canvas.drawCircle(cx, firstLineCenterY, dotRadius, loupeNoteBulletDotPaint)
+                                canvas.save()
+                                canvas.translate(lineMetrics.bulletLeadingWidthPx, cursorY)
+                                layout.draw(canvas)
+                                canvas.restore()
+                            }
+                            NoteBlockStyle.HEADING, NoteBlockStyle.BODY -> {
+                                canvas.save()
+                                canvas.translate(0f, cursorY)
+                                layout.draw(canvas)
+                                canvas.restore()
+                            }
+                        }
+                        cursorY += layout.height + item.spacingAfterPx
                     }
-                }
-                is CachedLoupeNoteLayout.Plain -> {
-                    cachedLayout.layout.draw(canvas)
                 }
             }
             renderedCount++

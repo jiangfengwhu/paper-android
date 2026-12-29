@@ -505,10 +505,11 @@ class PaperTextNoteChecklistTest {
         composeRule.onNodeWithTag("inline_note_backdrop").performClick()
         composeRule.waitForIdle()
 
-        assertEquals(NoteBlockStyle.BULLET, savedStyle)
+        // Per-line style switching applies BULLET to the focused first line while leaving the second line intact
         assertEquals(customFavColor, savedColor)
-        assertEquals("• 第一条想法\n• 第二条想法", content.notes.first().text)
+        assertEquals("• 第一条想法\n第二条想法", content.notes.first().text)
         composeRule.onNodeWithTag("bullet_item_text_note_inline_0", useUnmergedTree = true).assertTextContains("第一条想法")
+        composeRule.onNodeWithTag("body_item_text_note_inline_1", useUnmergedTree = true).assertTextContains("第二条想法")
     }
 
     @Test

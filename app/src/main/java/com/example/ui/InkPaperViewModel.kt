@@ -84,7 +84,11 @@ import java.util.concurrent.atomic.AtomicReference
 sealed class AppTier {
     data object Space : AppTier()
     data class Pages(val journalId: String) : AppTier()
-    data class Canvas(val journalId: String, val pageId: String) : AppTier()
+    data class Canvas(
+        val journalId: String,
+        val pageId: String,
+        val autoOpenNewNote: Boolean = false
+    ) : AppTier()
 }
 
 @Immutable
@@ -1148,7 +1152,11 @@ class InkPaperViewModel internal constructor(
         _tier.value = AppTier.Pages(journalId)
     }
 
-    fun openPageCanvas(journalId: String, pageId: String) {
+    fun openPageCanvas(
+        journalId: String,
+        pageId: String,
+        autoOpenNewNote: Boolean = false
+    ) {
         flushPendingPageSave()
         lastLocationClearJob?.cancel()
         lastLocationClearJob = null
@@ -1173,7 +1181,7 @@ class InkPaperViewModel internal constructor(
             )
         }
         val hasCompletePageOrder = seedCanvasPageOrder(journalId, pageId)
-        _tier.value = AppTier.Canvas(journalId, pageId)
+        _tier.value = AppTier.Canvas(journalId, pageId, autoOpenNewNote = autoOpenNewNote)
         resetTransientCanvasToolState()
         lassoClipboardPasteStepOnPage = 0
         _undoStack.value = emptyList()
@@ -1502,6 +1510,20 @@ class InkPaperViewModel internal constructor(
             } else {
                 showSnackbar("已新建照片拼贴画页")
             }
+        }
+    }
+
+    fun consumeAutoOpenNewNote() {
+        val current = _tier.value
+        if (current is AppTier.Canvas && current.autoOpenNewNote) {
+            _tier.value = current.copy(autoOpenNewNote = false)
+        }
+    }
+
+    fun createQuickNotePage(journalId: String) {
+        viewModelScope.launch {
+            val created = repository.createPage(journalId = journalId)
+            openPageCanvas(journalId, created.id, autoOpenNewNote = true)
         }
     }
 
@@ -2755,19 +2777,29 @@ class InkPaperViewModel internal constructor(
             if (existingId != null) deleteTextNote(existingId)
             return
         }
-        val normalizedText = PaperNoteFormatter.convertTextForBlockStyle(text, blockStyle)
+        val hasExplicitPrefixes = PaperNoteFormatter.hasExplicitLinePrefix(text)
+        val normalizedText = if (hasExplicitPrefixes) {
+            text
+        } else {
+            PaperNoteFormatter.convertTextForBlockStyle(text, blockStyle)
+        }
+        val resolvedBlockStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(
+            text = normalizedText,
+            fallbackBlockStyle = blockStyle
+        )
         val current = _livePageContent.value
         val updatedNotes = if (existingId == null) {
+            val (nextX, nextY) = com.example.data.model.PaperNoteLayoutSpec.computeNextNotePlacement(current.notes)
             current.notes + CanvasTextNote(
                 id = "nt_${UUID.randomUUID()}",
                 text = normalizedText,
-                x = 0.16f,
-                y = 0.28f,
+                x = nextX,
+                y = nextY,
                 colorArgb = colorArgb,
                 fontStyle = fontStyle.name,
                 fontSizeSp = fontSizeSp,
                 backgroundTintArgb = backgroundTintArgb,
-                blockStyle = blockStyle.name
+                blockStyle = resolvedBlockStyle.name
             )
         } else {
             current.notes.map {
@@ -2778,7 +2810,7 @@ class InkPaperViewModel internal constructor(
                         colorArgb = colorArgb,
                         fontSizeSp = fontSizeSp,
                         backgroundTintArgb = backgroundTintArgb,
-                        blockStyle = blockStyle.name
+                        blockStyle = resolvedBlockStyle.name
                     )
                 } else it
             }
@@ -2794,7 +2826,12 @@ class InkPaperViewModel internal constructor(
                 val toggled = PaperNoteFormatter.toggleChecklistItem(note.text, lineIndex)
                 if (toggled != note.text) {
                     changed = true
-                    note.copy(text = toggled, blockStyle = NoteBlockStyle.CHECKLIST.name)
+                    val existingFallback = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+                    val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(
+                        text = toggled,
+                        fallbackBlockStyle = existingFallback
+                    )
+                    note.copy(text = toggled, blockStyle = summaryStyle.name)
                 } else {
                     note
                 }

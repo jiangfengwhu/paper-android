@@ -601,268 +601,210 @@ object ExportEngine {
         height: Float,
         paperBaseColorArgb: Int
     ) {
+        data class ExportLineEntry(
+            val line: com.example.data.model.ParsedNoteLine,
+            val metrics: com.example.data.model.NoteLayoutMetrics,
+            val layout: StaticLayout,
+            val spacingAfterPx: Float
+        )
+
         for (note in notes) {
             val metrics = computeNoteBoxMetrics(note, width, height)
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
-            val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-            val layoutSpec = PaperNoteLayoutSpec.compute(
-                blockStyle = blockStyle,
+            val fallbackBlockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+            val parsedLines = PaperNoteFormatter.parseLines(
+                text = note.text,
+                fallbackBlockStyle = fallbackBlockStyle,
+                skipBlankLines = true
+            )
+            if (parsedLines.isEmpty()) continue
+
+            val baseLayoutSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = fallbackBlockStyle,
                 baseFontSizeSp = note.fontSizeSp,
                 canvasWidthPx = width,
                 anchorNormX = note.x
             )
-            val scale = layoutSpec.scale
-            val padX = layoutSpec.padXPx
-            val padY = layoutSpec.padYPx
-            val cornerRadius = layoutSpec.cornerRadiusPx
+            val scale = baseLayoutSpec.scale
+            val padX = baseLayoutSpec.padXPx
+            val padY = baseLayoutSpec.padYPx
+            val cornerRadius = baseLayoutSpec.cornerRadiusPx
             val baseTypeface = resolveTypeface(context, noteFontStyle)
-            val effectiveSizePx = layoutSpec.effectiveFontSizePx
-            val isBold = PaperNoteFormatter.isBold(blockStyle)
-            val resolvedTypeface = if (isBold) {
-                Typeface.create(baseTypeface, Typeface.BOLD)
-            } else {
-                baseTypeface
+            val boldTypeface = Typeface.create(baseTypeface, Typeface.BOLD)
+
+            val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+                paperBaseColorArgb = paperBaseColorArgb,
+                noteBackgroundTintArgb = note.backgroundTintArgb
+            )
+            val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+                inkColorArgb = note.colorArgb,
+                surfaceBgArgb = effectiveSurfaceBgArgb
+            )
+
+            val lineMetricsCache = HashMap<NoteBlockStyle, com.example.data.model.NoteLayoutMetrics>(4)
+            fun metricsFor(style: NoteBlockStyle): com.example.data.model.NoteLayoutMetrics {
+                return lineMetricsCache.getOrPut(style) {
+                    PaperNoteLayoutSpec.compute(
+                        blockStyle = style,
+                        baseFontSizeSp = note.fontSizeSp,
+                        canvasWidthPx = width,
+                        anchorNormX = note.x
+                    )
+                }
             }
+
+            val entries = parsedLines.mapIndexed { idx, line ->
+                val lineMetrics = metricsFor(line.style)
+                val isBold = PaperNoteFormatter.isBold(line.style)
+                val isChecked = line.style == NoteBlockStyle.CHECKLIST && line.checked
+                val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (isChecked) checkedTextColorArgb else note.colorArgb.toInt()
+                    textSize = lineMetrics.effectiveFontSizePx
+                    typeface = if (isBold) boldTypeface else baseTypeface
+                    isFakeBoldText = isBold
+                    if (line.style == NoteBlockStyle.HEADING) {
+                        letterSpacing = -0.015f
+                    }
+                    if (isChecked) {
+                        flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
+                    }
+                }
+                val layout = StaticLayout.Builder
+                    .obtain(line.text, 0, line.text.length, itemPaint, lineMetrics.maxTextWidthPx)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(
+                        lineMetrics.staticLayoutLineSpacingAddPx,
+                        lineMetrics.staticLayoutLineSpacingMult
+                    )
+                    .build()
+                val spacingAfter = if (idx == parsedLines.lastIndex) {
+                    0f
+                } else {
+                    when (line.style) {
+                        NoteBlockStyle.CHECKLIST -> lineMetrics.checklistRowSpacingPx
+                        NoteBlockStyle.BULLET -> lineMetrics.bulletRowSpacingPx
+                        NoteBlockStyle.HEADING -> 4f * scale
+                        NoteBlockStyle.BODY -> 2f * scale
+                    }
+                }
+                ExportLineEntry(line, lineMetrics, layout, spacingAfter)
+            }
+
+            val contentW = entries.maxOfOrNull { entry ->
+                val lineW = (0 until entry.layout.lineCount)
+                    .maxOfOrNull { l -> entry.layout.getLineWidth(l) }
+                    ?: entry.layout.width.toFloat()
+                entry.metrics.leadingDecorationWidthPx + lineW
+            } ?: 0f
+            val totalH = entries.sumOf { (it.layout.height + it.spacingAfterPx).toDouble() }.toFloat()
 
             canvas.save()
             canvas.translate(metrics.boxLeft, metrics.boxTop)
 
-            if (blockStyle == NoteBlockStyle.CHECKLIST) {
-                val items = PaperNoteFormatter.parseChecklistItems(note.text)
-                if (items.isEmpty()) {
-                    canvas.restore()
-                    continue
+            if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = note.backgroundTintArgb.toInt()
+                    style = Paint.Style.FILL
                 }
-                val circleRadius = layoutSpec.checklistCircleRadiusPx
-                val circleGap = layoutSpec.checklistLeadingWidthPx
-                val maxItemTextW = layoutSpec.maxTextWidthPx
-                val rowSpacing = layoutSpec.checklistRowSpacingPx
-
-                val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
-                    paperBaseColorArgb = paperBaseColorArgb,
-                    noteBackgroundTintArgb = note.backgroundTintArgb
+                canvas.drawRoundRect(
+                    RectF(0f, 0f, contentW + padX * 2f, totalH + padY * 2f),
+                    cornerRadius,
+                    cornerRadius,
+                    bgPaint
                 )
-                val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
-                    inkColorArgb = note.colorArgb,
-                    surfaceBgArgb = effectiveSurfaceBgArgb
-                )
+            }
 
-                val layouts = items.map { item ->
-                    val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = if (item.checked) {
-                            checkedTextColorArgb
+            canvas.translate(padX, padY)
+
+            val uncheckedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(
+                    170,
+                    Color.red(note.colorArgb.toInt()),
+                    Color.green(note.colorArgb.toInt()),
+                    Color.blue(note.colorArgb.toInt())
+                )
+                style = Paint.Style.STROKE
+                strokeWidth = baseLayoutSpec.checklistCircleStrokeWidthPx
+            }
+            val checkedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#C85D3E")
+                style = Paint.Style.FILL
+            }
+            val checkMarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            val bulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(
+                    (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
+                    Color.red(note.colorArgb.toInt()),
+                    Color.green(note.colorArgb.toInt()),
+                    Color.blue(note.colorArgb.toInt())
+                )
+                style = Paint.Style.FILL
+            }
+
+            var cursorY = 0f
+            for (entry in entries) {
+                val lineMetrics = entry.metrics
+                val layout = entry.layout
+                val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                    (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                } else {
+                    lineMetrics.effectiveFontSizePx * 0.5f
+                })
+
+                when (entry.line.style) {
+                    NoteBlockStyle.CHECKLIST -> {
+                        val circleRadius = lineMetrics.checklistCircleRadiusPx
+                        val cx = circleRadius + 1f * scale
+                        uncheckedRingPaint.strokeWidth = lineMetrics.checklistCircleStrokeWidthPx
+                        if (entry.line.checked) {
+                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, checkedFillPaint)
+                            val r = circleRadius * 0.52f
+                            canvas.drawLine(
+                                cx - r * 0.85f,
+                                firstLineCenterY + r * 0.05f,
+                                cx - r * 0.15f,
+                                firstLineCenterY + r * 0.72f,
+                                checkMarkPaint
+                            )
+                            canvas.drawLine(
+                                cx - r * 0.15f,
+                                firstLineCenterY + r * 0.72f,
+                                cx + r * 0.90f,
+                                firstLineCenterY - r * 0.58f,
+                                checkMarkPaint
+                            )
                         } else {
-                            note.colorArgb.toInt()
+                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, uncheckedRingPaint)
                         }
-                        textSize = effectiveSizePx
-                        typeface = resolvedTypeface
-                        if (item.checked) {
-                            flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
-                        }
+                        canvas.save()
+                        canvas.translate(lineMetrics.checklistLeadingWidthPx, cursorY)
+                        layout.draw(canvas)
+                        canvas.restore()
                     }
-                    val layout = StaticLayout.Builder
-                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(
-                            layoutSpec.staticLayoutLineSpacingAddPx,
-                            layoutSpec.staticLayoutLineSpacingMult
-                        )
-                        .build()
-                    item to layout
-                }
-
-                val maxLineW = layouts.maxOfOrNull { (_, layout) ->
-                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
-                } ?: 0f
-                val contentW = circleGap + maxLineW
-                val totalH = layouts.sumOf { (_, layout) -> layout.height.toDouble() }.toFloat() +
-                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
-
-                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = note.backgroundTintArgb.toInt()
-                        style = Paint.Style.FILL
+                    NoteBlockStyle.BULLET -> {
+                        val dotRadius = lineMetrics.bulletDotRadiusPx
+                        val cx = dotRadius + 2f * scale
+                        canvas.drawCircle(cx, firstLineCenterY, dotRadius, bulletDotPaint)
+                        canvas.save()
+                        canvas.translate(lineMetrics.bulletLeadingWidthPx, cursorY)
+                        layout.draw(canvas)
+                        canvas.restore()
                     }
-                    canvas.drawRoundRect(
-                        RectF(0f, 0f, contentW + padX * 2f, totalH + padY * 2f),
-                        cornerRadius,
-                        cornerRadius,
-                        bgPaint
-                    )
-                }
-
-                canvas.translate(padX, padY)
-
-                val uncheckedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(
-                        170,
-                        Color.red(note.colorArgb.toInt()),
-                        Color.green(note.colorArgb.toInt()),
-                        Color.blue(note.colorArgb.toInt())
-                    )
-                    style = Paint.Style.STROKE
-                    strokeWidth = layoutSpec.checklistCircleStrokeWidthPx
-                }
-                val checkedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.parseColor("#C85D3E")
-                    style = Paint.Style.FILL
-                }
-                val checkMarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.WHITE
-                    style = Paint.Style.STROKE
-                    strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
-                    strokeCap = Paint.Cap.ROUND
-                    strokeJoin = Paint.Join.ROUND
-                }
-
-                var cursorY = 0f
-                for ((item, layout) in layouts) {
-                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
-                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
-                    } else {
-                        effectiveSizePx * 0.5f
-                    })
-                    val cx = circleRadius + 1f * scale
-                    if (item.checked) {
-                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, checkedFillPaint)
-                        val r = circleRadius * 0.52f
-                        canvas.drawLine(
-                            cx - r * 0.85f,
-                            firstLineCenterY + r * 0.05f,
-                            cx - r * 0.15f,
-                            firstLineCenterY + r * 0.72f,
-                            checkMarkPaint
-                        )
-                        canvas.drawLine(
-                            cx - r * 0.15f,
-                            firstLineCenterY + r * 0.72f,
-                            cx + r * 0.90f,
-                            firstLineCenterY - r * 0.58f,
-                            checkMarkPaint
-                        )
-                    } else {
-                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, uncheckedRingPaint)
-                    }
-
-                    canvas.save()
-                    canvas.translate(circleGap, cursorY)
-                    layout.draw(canvas)
-                    canvas.restore()
-                    cursorY += layout.height + rowSpacing
-                }
-            } else if (blockStyle == NoteBlockStyle.BULLET) {
-                val items = PaperNoteFormatter.parseBulletItems(note.text)
-                if (items.isEmpty()) {
-                    canvas.restore()
-                    continue
-                }
-                val dotRadius = layoutSpec.bulletDotRadiusPx
-                val dotGap = layoutSpec.bulletLeadingWidthPx
-                val maxItemTextW = layoutSpec.maxTextWidthPx
-                val rowSpacing = layoutSpec.bulletRowSpacingPx
-
-                val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = note.colorArgb.toInt()
-                    textSize = effectiveSizePx
-                    typeface = resolvedTypeface
-                }
-                val layouts = items.map { item ->
-                    StaticLayout.Builder
-                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(
-                            layoutSpec.staticLayoutLineSpacingAddPx,
-                            layoutSpec.staticLayoutLineSpacingMult
-                        )
-                        .build()
-                }
-
-                val maxLineW = layouts.maxOfOrNull { layout ->
-                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
-                } ?: 0f
-                val contentW = dotGap + maxLineW
-                val totalH = layouts.sumOf { layout -> layout.height.toDouble() }.toFloat() +
-                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
-
-                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = note.backgroundTintArgb.toInt()
-                        style = Paint.Style.FILL
-                    }
-                    canvas.drawRoundRect(
-                        RectF(0f, 0f, contentW + padX * 2f, totalH + padY * 2f),
-                        cornerRadius,
-                        cornerRadius,
-                        bgPaint
-                    )
-                }
-
-                canvas.translate(padX, padY)
-
-                val bulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(
-                        (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
-                        Color.red(note.colorArgb.toInt()),
-                        Color.green(note.colorArgb.toInt()),
-                        Color.blue(note.colorArgb.toInt())
-                    )
-                    style = Paint.Style.FILL
-                }
-
-                var cursorY = 0f
-                for (layout in layouts) {
-                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
-                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
-                    } else {
-                        effectiveSizePx * 0.5f
-                    })
-                    val cx = dotRadius + 2f * scale
-                    canvas.drawCircle(cx, firstLineCenterY, dotRadius, bulletDotPaint)
-
-                    canvas.save()
-                    canvas.translate(dotGap, cursorY)
-                    layout.draw(canvas)
-                    canvas.restore()
-                    cursorY += layout.height + rowSpacing
-                }
-            } else {
-                val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = note.colorArgb.toInt()
-                    textSize = effectiveSizePx
-                    typeface = resolvedTypeface
-                    isFakeBoldText = isBold
-                    if (blockStyle == NoteBlockStyle.HEADING) {
-                        letterSpacing = -0.015f
+                    NoteBlockStyle.HEADING, NoteBlockStyle.BODY -> {
+                        canvas.save()
+                        canvas.translate(0f, cursorY)
+                        layout.draw(canvas)
+                        canvas.restore()
                     }
                 }
-                val maxTextW = layoutSpec.maxTextWidthPx
-                val layout = StaticLayout.Builder
-                    .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(
-                        layoutSpec.staticLayoutLineSpacingAddPx,
-                        layoutSpec.staticLayoutLineSpacingMult
-                    )
-                    .build()
-
-                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = note.backgroundTintArgb.toInt()
-                        style = Paint.Style.FILL
-                    }
-                    val maxLineW = (0 until layout.lineCount)
-                        .maxOfOrNull { line -> layout.getLineWidth(line) }
-                        ?: layout.width.toFloat()
-                    canvas.drawRoundRect(
-                        RectF(0f, 0f, maxLineW + padX * 2f, layout.height + padY * 2f),
-                        cornerRadius,
-                        cornerRadius,
-                        bgPaint
-                    )
-                }
-                canvas.translate(padX, padY)
-                layout.draw(canvas)
+                cursorY += layout.height + entry.spacingAfterPx
             }
             canvas.restore()
         }
