@@ -190,6 +190,12 @@ internal class SecretKeyAesGcmCipher(
     }
 }
 
+sealed class WebDavPasswordReadResult {
+    data object NotSet : WebDavPasswordReadResult()
+    data class Decrypted(val password: String) : WebDavPasswordReadResult()
+    data object DecryptionFailed : WebDavPasswordReadResult()
+}
+
 /**
  * Isolated encrypted storage for WebDAV credentials.
  * Persists only AES-GCM ciphertext in a dedicated private SharedPreferences file
@@ -219,9 +225,25 @@ class WebDavCredentialStore(
         return true
     }
 
+    fun readPasswordState(): WebDavPasswordReadResult {
+        val raw = prefs.getString(KEY_WEBDAV_PASS_ENC, null)
+        if (raw.isNullOrBlank()) {
+            return WebDavPasswordReadResult.NotSet
+        }
+        val decrypted = runCatching { cipher.decrypt(raw) }.getOrNull()
+        return if (decrypted != null) {
+            WebDavPasswordReadResult.Decrypted(decrypted)
+        } else {
+            WebDavPasswordReadResult.DecryptionFailed
+        }
+    }
+
     fun readPassword(): String {
-        val raw = prefs.getString(KEY_WEBDAV_PASS_ENC, null) ?: return ""
-        return cipher.decrypt(raw).orEmpty()
+        return when (val state = readPasswordState()) {
+            is WebDavPasswordReadResult.Decrypted -> state.password
+            WebDavPasswordReadResult.NotSet,
+            WebDavPasswordReadResult.DecryptionFailed -> ""
+        }
     }
 
     fun hasEncryptedPassword(): Boolean {

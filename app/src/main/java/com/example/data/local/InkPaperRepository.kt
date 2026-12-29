@@ -38,6 +38,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
@@ -178,6 +179,7 @@ class InkPaperRepository(
 
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
+        internal const val ORPHAN_MEDIA_PAGE_QUERY_CHUNK_SIZE = 50
         internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
         internal const val WEBDAV_DOWNLOAD_TEMP_PREFIX = "inkpaper_webdav_download_"
         internal const val DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS = 10L * 60L * 1000L
@@ -201,6 +203,7 @@ class InkPaperRepository(
         private val ALLOWED_BACKUP_DIR_ENTRIES = setOf("assets/", "assets/covers/", "assets/collage/")
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(WEBDAV_CONTROL_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(WEBDAV_CONTROL_IO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -260,9 +263,19 @@ class InkPaperRepository(
             sanitized = sanitized.replace(Regex("(?i)Basic\\s+[A-Za-z0-9+/=]+"), "Basic [REDACTED]")
             return sanitized
         }
+
+        internal fun formatWebDavHttpError(code: Int, operationLabel: String): String {
+            return when (code) {
+                in 300..399 -> "WebDAV 服务端返回了重定向响应，已为保护凭据安全阻止自动跳转；请检查并直接填写最终的 HTTPS 或局域网目标地址 (HTTP $code)"
+                401, 403 -> "WebDAV 认证失败，请检查账号或应用密码 (HTTP $code)"
+                404, 409 -> "远端目录不存在，请先在网盘或 NAS 中创建该目录后重试 (HTTP $code)"
+                else -> "$operationLabel (HTTP $code)"
+            }
+        }
     }
 
     private val transferHttpClient: OkHttpClient = defaultTransferHttpClient(httpClient)
+    internal var mediaFileMigrator: (File, File) -> Unit = ::defaultMigrateStagedMediaFile
 
     internal fun controlHttpClientForTest(): OkHttpClient = httpClient
 
@@ -1157,9 +1170,8 @@ class InkPaperRepository(
 
         val referencedCollages = linkedSetOf<String>()
         pages.forEach { page ->
-            val content = parsePageContent(page.contentJson)
-            content.photos.forEach { photo ->
-                extractCanonicalMediaFileName(photo.filePath, "collage")
+            PagePhotoPathExtractor.extractPhotoFilePaths(page.contentJson).forEach { filePath ->
+                extractCanonicalMediaFileName(filePath, "collage")
                     ?.let { referencedCollages.add(it) }
             }
         }
@@ -1182,9 +1194,40 @@ class InkPaperRepository(
     ): Int = withContext(Dispatchers.IO) {
         mediaCleanupMutex.withLock {
             runCatching {
-                val journals = dao.getAllJournalsOnce()
-                val pages = dao.getAllPagesOnce()
-                val referenced = collectReferencedMediaFiles(journals, pages)
+                val coversDir = File(context.filesDir, "covers")
+                val coverCandidateFiles = if (coversDir.isDirectory) {
+                    coversDir.listFiles()?.filter { it.isFile }.orEmpty()
+                } else {
+                    emptyList()
+                }
+                val collageDir = File(context.filesDir, "collage")
+                val collageCandidateFiles = if (collageDir.isDirectory) {
+                    collageDir.listFiles()?.filter { it.isFile }.orEmpty()
+                } else {
+                    emptyList()
+                }
+
+                val referencedCovers = linkedSetOf<String>()
+                if (coverCandidateFiles.isNotEmpty()) {
+                    dao.getCustomPhotoCoverValues().forEach { coverValue ->
+                        extractCanonicalMediaFileName(coverValue, "covers")
+                            ?.let { referencedCovers.add(it) }
+                    }
+                }
+
+                val referencedCollages = linkedSetOf<String>()
+                if (collageCandidateFiles.isNotEmpty()) {
+                    val photoPageIds = dao.getPageIdsWithPhotos()
+                    photoPageIds.chunked(ORPHAN_MEDIA_PAGE_QUERY_CHUNK_SIZE).forEach { chunk ->
+                        dao.getPageContentsByIds(chunk).forEach { row ->
+                            PagePhotoPathExtractor.extractPhotoFilePaths(row.contentJson).forEach { filePath ->
+                                extractCanonicalMediaFileName(filePath, "collage")
+                                    ?.let { referencedCollages.add(it) }
+                            }
+                        }
+                    }
+                }
+
                 val allProtectedPaths = buildSet {
                     addAll(protectedPaths)
                     addAll(protectedMediaPathsProvider())
@@ -1206,14 +1249,12 @@ class InkPaperRepository(
 
                 var deletedCount = 0
                 listOf(
-                    "covers" to (referenced.coverFileNames + protectedCoverNames),
-                    "collage" to (referenced.collageFileNames + protectedCollageNames)
-                ).forEach { (dirName, referencedNames) ->
-                    val dir = File(context.filesDir, dirName)
-                    if (!dir.isDirectory) return@forEach
+                    Triple(coversDir, coverCandidateFiles, referencedCovers + protectedCoverNames),
+                    Triple(collageDir, collageCandidateFiles, referencedCollages + protectedCollageNames)
+                ).forEach { (dir, candidateFiles, referencedNames) ->
+                    if (candidateFiles.isEmpty()) return@forEach
                     val canonicalDir = dir.canonicalFile
-                    dir.listFiles()?.forEach { file ->
-                        if (!file.isFile) return@forEach
+                    candidateFiles.forEach { file ->
                         val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
                         if (canonicalFile.parentFile != canonicalDir) return@forEach
                         if (canonicalFile.name in referencedNames) return@forEach
@@ -1581,84 +1622,149 @@ class InkPaperRepository(
                 destByRelPath[validated.relativePath] = destFile
             }
 
-            val appliedCount = inTransaction {
-                val localJournalsById = dao.getAllJournalsOnce().associateBy { it.id }
-                val localPagesById = dao.getAllPagesOnce().associateBy { it.id }
+            val hasCollageAssets = destByRelPath.keys.any { it.startsWith("collage/") }
 
-                val selectedJournalDtos = staged.payload.journals.filter { dto ->
-                    when (strategy) {
-                        RestoreConflictStrategy.OVERWRITE_ALL -> true
-                        RestoreConflictStrategy.KEEP_NEWER -> {
-                            val local = localJournalsById[dto.id]
-                            local == null || dto.updatedAt > local.updatedAt
-                        }
+            val initialLocalJournalUpdatedAt: Map<String, Long>
+            val initialLocalPageUpdatedAt: Map<String, Long>
+            if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
+                initialLocalJournalUpdatedAt = dao.getAllJournalsOnce().associate { it.id to it.updatedAt }
+                initialLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
+            } else {
+                initialLocalJournalUpdatedAt = emptyMap()
+                initialLocalPageUpdatedAt = emptyMap()
+            }
+
+            val candidateJournalDtos = staged.payload.journals.filter { dto ->
+                when (strategy) {
+                    RestoreConflictStrategy.OVERWRITE_ALL -> true
+                    RestoreConflictStrategy.KEEP_NEWER -> {
+                        val localUpdatedAt = initialLocalJournalUpdatedAt[dto.id]
+                        localUpdatedAt == null || dto.updatedAt > localUpdatedAt
                     }
                 }
-                val selectedPageDtos = staged.payload.pages.filter { dto ->
-                    when (strategy) {
-                        RestoreConflictStrategy.OVERWRITE_ALL -> true
-                        RestoreConflictStrategy.KEEP_NEWER -> {
-                            val local = localPagesById[dto.id]
-                            local == null || dto.updatedAt > local.updatedAt
-                        }
+            }
+            val candidatePageDtos = staged.payload.pages.filter { dto ->
+                when (strategy) {
+                    RestoreConflictStrategy.OVERWRITE_ALL -> true
+                    RestoreConflictStrategy.KEEP_NEWER -> {
+                        val localUpdatedAt = initialLocalPageUpdatedAt[dto.id]
+                        localUpdatedAt == null || dto.updatedAt > localUpdatedAt
                     }
                 }
+            }
 
-                val referencedRelPaths = linkedSetOf<String>()
-
-                val journalsToUpsert = selectedJournalDtos.map { dto ->
-                    val resolvedCover = if (dto.coverType == "CUSTOM_PHOTO") {
-                        val fileName = extractCanonicalMediaFileName(dto.coverValue, "covers")
-                        val relPath = fileName?.let { "covers/$it" }
-                        val destFile = relPath?.let { destByRelPath[it] }
-                        if (relPath != null && destFile != null) {
-                            referencedRelPaths.add(relPath)
-                            destFile.absolutePath
-                        } else {
-                            dto.coverValue
-                        }
+            val preparedJournals = candidateJournalDtos.map { dto ->
+                var referencedCoverRelPath: String? = null
+                val resolvedCover = if (dto.coverType == "CUSTOM_PHOTO") {
+                    val fileName = extractCanonicalMediaFileName(dto.coverValue, "covers")
+                    val relPath = fileName?.let { "covers/$it" }
+                    val destFile = relPath?.let { destByRelPath[it] }
+                    if (relPath != null && destFile != null) {
+                        referencedCoverRelPath = relPath
+                        destFile.absolutePath
                     } else {
                         dto.coverValue
                     }
-                    JournalEntity(
-                        id = dto.id,
-                        title = dto.title,
-                        coverType = dto.coverType,
-                        coverValue = resolvedCover,
-                        defaultTemplate = dto.defaultTemplate,
-                        sortOrder = dto.sortOrder,
-                        createdAt = dto.createdAt,
-                        updatedAt = dto.updatedAt,
-                        deletedAt = dto.deletedAt
-                    )
+                } else {
+                    dto.coverValue
+                }
+                JournalEntity(
+                    id = dto.id,
+                    title = dto.title,
+                    coverType = dto.coverType,
+                    coverValue = resolvedCover,
+                    defaultTemplate = dto.defaultTemplate,
+                    sortOrder = dto.sortOrder,
+                    createdAt = dto.createdAt,
+                    updatedAt = dto.updatedAt,
+                    deletedAt = dto.deletedAt
+                ) to referencedCoverRelPath
+            }
+
+            val preparedPages = candidatePageDtos.map { dto ->
+                val pageReferencedRelPaths = linkedSetOf<String>()
+                var needsJsonRewrite = false
+                if (hasCollageAssets) {
+                    val photoPaths = PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson)
+                    photoPaths.forEach { rawPath ->
+                        val fileName = extractCanonicalMediaFileName(rawPath, "collage")
+                        val relPath = fileName?.let { "collage/$it" }
+                        val destFile = relPath?.let { destByRelPath[it] }
+                        if (relPath != null && destFile != null) {
+                            pageReferencedRelPaths.add(relPath)
+                            if (rawPath != destFile.absolutePath) {
+                                needsJsonRewrite = true
+                            }
+                        }
+                    }
                 }
 
-                val pagesToUpsert = selectedPageDtos.map { dto ->
+                val finalContentJson: String
+                val noteSearchText: String
+                if (needsJsonRewrite) {
                     val parsed = parsePageContent(dto.contentJson)
+                    var anyPhotoChanged = false
                     val updatedPhotos = parsed.photos.map { photo ->
                         val fileName = extractCanonicalMediaFileName(photo.filePath, "collage")
                         val relPath = fileName?.let { "collage/$it" }
                         val destFile = relPath?.let { destByRelPath[it] }
                         if (relPath != null && destFile != null) {
-                            referencedRelPaths.add(relPath)
-                            photo.copy(filePath = destFile.absolutePath)
+                            pageReferencedRelPaths.add(relPath)
+                            if (photo.filePath != destFile.absolutePath) {
+                                anyPhotoChanged = true
+                                photo.copy(filePath = destFile.absolutePath)
+                            } else {
+                                photo
+                            }
                         } else {
                             photo
                         }
                     }
-                    PageEntity(
-                        id = dto.id,
-                        journalId = dto.journalId,
-                        pageIndex = dto.pageIndex,
-                        title = dto.title,
-                        paperTemplate = dto.paperTemplate,
-                        paperGrainEnabled = dto.paperGrainEnabled,
-                        contentJson = serializePageContent(parsed.copy(photos = updatedPhotos)),
-                        noteSearchText = PageNoteTextExtractor.buildSearchText(parsed.notes),
-                        updatedAt = dto.updatedAt
-                    )
+                    finalContentJson = if (anyPhotoChanged) {
+                        serializePageContent(parsed.copy(photos = updatedPhotos))
+                    } else {
+                        dto.contentJson
+                    }
+                    noteSearchText = PageNoteTextExtractor.buildSearchText(parsed.notes)
+                } else {
+                    finalContentJson = dto.contentJson
+                    noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(dto.contentJson)
                 }
 
+                PageEntity(
+                    id = dto.id,
+                    journalId = dto.journalId,
+                    pageIndex = dto.pageIndex,
+                    title = dto.title,
+                    paperTemplate = dto.paperTemplate,
+                    paperGrainEnabled = dto.paperGrainEnabled,
+                    contentJson = finalContentJson,
+                    noteSearchText = noteSearchText,
+                    updatedAt = dto.updatedAt
+                ) to pageReferencedRelPaths
+            }
+
+            val (appliedCount, relPathsToMigrate) = inTransaction {
+                val survivingJournals: List<Pair<JournalEntity, String?>>
+                val survivingPages: List<Pair<PageEntity, Set<String>>>
+                if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
+                    val latestLocalJournalUpdatedAt = dao.getAllJournalsOnce().associate { it.id to it.updatedAt }
+                    val latestLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
+                    survivingJournals = preparedJournals.filter { (entity, _) ->
+                        val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
+                        localUpdatedAt == null || entity.updatedAt > localUpdatedAt
+                    }
+                    survivingPages = preparedPages.filter { (entity, _) ->
+                        val localUpdatedAt = latestLocalPageUpdatedAt[entity.id]
+                        localUpdatedAt == null || entity.updatedAt > localUpdatedAt
+                    }
+                } else {
+                    survivingJournals = preparedJournals
+                    survivingPages = preparedPages
+                }
+
+                val journalsToUpsert = survivingJournals.map { it.first }
+                val pagesToUpsert = survivingPages.map { it.first }
                 if (journalsToUpsert.isNotEmpty()) {
                     dao.upsertJournals(journalsToUpsert)
                 }
@@ -1666,22 +1772,27 @@ class InkPaperRepository(
                     dao.upsertPages(pagesToUpsert)
                 }
 
-                val relPathsToCopy = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
-                    destByRelPath.keys
+                val relPaths = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
+                    destByRelPath.keys.toList()
                 } else {
-                    referencedRelPaths
+                    buildSet {
+                        survivingJournals.forEach { (_, coverRel) ->
+                            if (coverRel != null) add(coverRel)
+                        }
+                        survivingPages.forEach { (_, collageRels) ->
+                            addAll(collageRels)
+                        }
+                    }.toList()
                 }
+                journalsToUpsert.size to relPaths
+            }
 
-                relPathsToCopy.forEach { rel ->
-                    val stagedFile = validatedStagedAssetsByRelPath[rel] ?: return@forEach
-                    val destFile = destByRelPath[rel] ?: return@forEach
-                    if (stagedFile.exists() && stagedFile.isFile) {
-                        destFile.parentFile?.mkdirs()
-                        stagedFile.copyTo(destFile, overwrite = true)
-                    }
+            relPathsToMigrate.forEach { rel ->
+                val stagedFile = validatedStagedAssetsByRelPath[rel] ?: return@forEach
+                val destFile = destByRelPath[rel] ?: return@forEach
+                if (stagedFile.exists() && stagedFile.isFile) {
+                    mediaFileMigrator(stagedFile, destFile)
                 }
-
-                journalsToUpsert.size
             }
 
             pruneOrphanedMediaFiles()
@@ -1692,6 +1803,36 @@ class InkPaperRepository(
             Result.failure(t)
         } finally {
             staged.stagingDir.deleteRecursively()
+        }
+    }
+
+    internal fun defaultMigrateStagedMediaFile(stagedFile: File, destFile: File) {
+        val parentDir = destFile.parentFile
+            ?: throw IOException("恢复媒体文件失败：无法确定目标目录 (${destFile.name})")
+        if (!parentDir.exists() && !parentDir.mkdirs() && !parentDir.isDirectory) {
+            throw IOException("恢复媒体文件失败：无法创建目标目录 (${parentDir.name})")
+        }
+        if (stagedFile.renameTo(destFile)) {
+            return
+        }
+        val tempFile = File.createTempFile(".restore_tmp_", ".part", parentDir)
+        try {
+            FileInputStream(stagedFile).use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output, BACKUP_STREAM_BUFFER_SIZE)
+                    output.flush()
+                }
+            }
+            if (!tempFile.renameTo(destFile)) {
+                if (destFile.exists() && destFile.delete() && tempFile.renameTo(destFile)) {
+                    return
+                }
+                throw IOException("恢复媒体文件失败：无法写入 ${destFile.name}，请检查存储空间后重试")
+            }
+        } catch (t: Throwable) {
+            tempFile.delete()
+            if (t is IOException) throw t
+            throw IOException("恢复媒体文件失败：无法写入 ${destFile.name}，请检查存储空间后重试", t)
         }
     }
 
@@ -1806,10 +1947,8 @@ class InkPaperRepository(
         fun checkDirectoryResponse(code: Int, allowFallback: Boolean): Result<Unit>? {
             return when (code) {
                 200, 204, 207 -> Result.success(Unit)
-                401, 403 -> error("WebDAV 认证失败，请检查账号或应用密码 (HTTP $code)")
-                404, 409 -> error("远端目录不存在，请先在网盘或 NAS 中创建该目录后重试 (HTTP $code)")
-                405, 501 -> if (allowFallback) null else error("WebDAV 父目录校验失败 (HTTP $code)")
-                else -> error("WebDAV 父目录校验失败 (HTTP $code)")
+                405, 501 -> if (allowFallback) null else error(formatWebDavHttpError(code, "WebDAV 父目录校验失败"))
+                else -> error(formatWebDavHttpError(code, "WebDAV 父目录校验失败"))
             }
         }
 
@@ -1867,10 +2006,7 @@ class InkPaperRepository(
                             onCallCreated = onCallCreated
                         )
                     }
-                    response.code == 401 || response.code == 403 -> {
-                        error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${response.code})")
-                    }
-                    else -> error("WebDAV 连接失败 (HTTP ${response.code})")
+                    else -> error(formatWebDavHttpError(response.code, "WebDAV 连接失败"))
                 }
             }
         } catch (ce: CancellationException) {
@@ -1928,11 +2064,8 @@ class InkPaperRepository(
                         headResp.code == 404 -> {
                             // Remote backup does not exist yet; safe to upload directly.
                         }
-                        headResp.code == 401 || headResp.code == 403 -> {
-                            error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${headResp.code})")
-                        }
                         else -> {
-                            error("WebDAV 检查远端状态失败 (HTTP ${headResp.code})")
+                            error(formatWebDavHttpError(headResp.code, "WebDAV 检查远端状态失败"))
                         }
                     }
                 }
@@ -1957,7 +2090,7 @@ class InkPaperRepository(
             onCallCreated(putCall)
             val newSyncToken = putCall.execute().use { response ->
                 if (!response.isSuccessful) {
-                    error("WebDAV 上传失败 (HTTP ${response.code})")
+                    error(formatWebDavHttpError(response.code, "WebDAV 上传失败"))
                 }
                 extractRemoteSyncToken(
                     response.header("ETag"),
@@ -2020,10 +2153,7 @@ class InkPaperRepository(
             onCallCreated(call)
             val remoteToken = call.execute().use { response ->
                 if (!response.isSuccessful) {
-                    if (response.code == 401 || response.code == 403) {
-                        error("WebDAV 认证失败，请检查账号或应用密码 (HTTP ${response.code})")
-                    }
-                    error("WebDAV 下载失败 (HTTP ${response.code})")
+                    error(formatWebDavHttpError(response.code, "WebDAV 下载失败"))
                 }
                 val token = extractRemoteSyncToken(
                     response.header("ETag"),

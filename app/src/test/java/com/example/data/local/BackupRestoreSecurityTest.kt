@@ -614,4 +614,100 @@ class BackupRestoreSecurityTest {
         val restoredPhotosOverwrite = repo.parsePageContent(restoredPageOverwrite.contentJson).photos
         assertEquals(listOf(expectedCollageFile.absolutePath), restoredPhotosOverwrite.map { it.filePath })
     }
+
+    @Test
+    fun applyStagedBackup_preservesRawJsonWhenNoPhotoRewriteNeeded_andRewritesCollagePaths() = runBlocking {
+        val expectedCollageFile = File(context.filesDir, "collage/rewritten.jpg").canonicalFile
+        // Non-canonical JSON formatting (extra whitespace & custom key order) to prove exact raw string reuse
+        val rawTextOnlyJson = """{  "notes" : [ { "id" : "n1", "text" : "  原始笔记内容  ", "x" : 0.2, "y" : 0.3 } ], "strokes" : [ ], "photos" : [ ] }"""
+        val alreadyCanonicalPhotoJson = """{  "photos" : [ { "id" : "ph_same", "filePath" : "${expectedCollageFile.absolutePath.replace("\\", "\\\\")}", "centerX" : 0.5, "centerY" : 0.5 } ], "strokes" : [ ], "notes" : [ ] }"""
+        val relativePhotoJson = repo.serializePageContent(
+            PageContent(
+                photos = listOf(
+                    CollagePhotoItem(
+                        id = "ph_rel",
+                        filePath = "collage/rewritten.jpg",
+                        centerX = 0.5f,
+                        centerY = 0.5f
+                    )
+                )
+            )
+        )
+
+        val backupJson = serializePayload(
+            journals = listOf(
+                BackupJournalDto("j_cond", "条件重写测试", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE.name, 0, 1000L, 5000L)
+            ),
+            pages = listOf(
+                BackupPageDto("p_text", "j_cond", 0, "纯文本页", PaperTemplate.PURE_WHITE.name, true, rawTextOnlyJson, 5000L),
+                BackupPageDto("p_same", "j_cond", 1, "路径未变页", PaperTemplate.PURE_WHITE.name, true, alreadyCanonicalPhotoJson, 5000L),
+                BackupPageDto("p_rel", "j_cond", 2, "需重写页", PaperTemplate.PURE_WHITE.name, true, relativePhotoJson, 5000L)
+            )
+        )
+        val zipBytes = buildZipBytes(
+            libraryJson = backupJson,
+            entries = mapOf("assets/collage/rewritten.jpg" to "COLLAGE_DATA".toByteArray())
+        )
+
+        val staged = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        repo.applyStagedBackup(staged, RestoreConflictStrategy.OVERWRITE_ALL).getOrThrow()
+
+        val textPage = dao.getPageById("p_text")!!
+        assertEquals("Text-only page should preserve exact original contentJson without re-serialization", rawTextOnlyJson, textPage.contentJson)
+        assertEquals("原始笔记内容", textPage.noteSearchText)
+
+        val samePathPage = dao.getPageById("p_same")!!
+        assertEquals("Unchanged photo path page should preserve exact original contentJson", alreadyCanonicalPhotoJson, samePathPage.contentJson)
+
+        val rewrittenPage = dao.getPageById("p_rel")!!
+        assertEquals(
+            listOf(expectedCollageFile.absolutePath),
+            repo.parsePageContent(rewrittenPage.contentJson).photos.map { it.filePath }
+        )
+        assertTrue(expectedCollageFile.exists())
+        assertEquals("COLLAGE_DATA", expectedCollageFile.readText())
+    }
+
+    @Test
+    fun applyStagedBackup_postCommitMediaMigrationRunsOutsideTransactionAndSkipsPruneOnFailure() = runBlocking {
+        val oldOrphanCover = File(context.filesDir, "covers/preexisting_orphan.jpg").apply {
+            parentFile?.mkdirs()
+            writeText("OLD_ORPHAN")
+            assertTrue(setLastModified(System.currentTimeMillis() - 60L * 60L * 1000L))
+        }
+
+        val backupJson = serializePayload(
+            journals = listOf(
+                BackupJournalDto("j_mig", "迁移测试手帐", "CUSTOM_PHOTO", "covers/mig_cover.jpg", PaperTemplate.PURE_WHITE.name, 0, 1000L, 5000L)
+            ),
+            pages = listOf(
+                BackupPageDto("p_mig", "j_mig", 0, "迁移测试页", PaperTemplate.PURE_WHITE.name, true, repo.serializePageContent(PageContent()), 5000L)
+            )
+        )
+        val zipBytes = buildZipBytes(
+            libraryJson = backupJson,
+            entries = mapOf("assets/covers/mig_cover.jpg" to "MIG_COVER".toByteArray())
+        )
+
+        var sawTransactionActiveDuringMigration = true
+        var dbReadableDuringMigration = false
+        repo.mediaFileMigrator = { _, _ ->
+            sawTransactionActiveDuringMigration = db.inTransaction()
+            // Verify DB is already committed and readable concurrently without write-lock contention
+            dbReadableDuringMigration = runBlocking { dao.getJournalById("j_mig")?.title == "迁移测试手帐" }
+            throw java.io.IOException("simulated disk full during post-commit migration")
+        }
+
+        val staged = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        val result = repo.applyStagedBackup(staged, RestoreConflictStrategy.OVERWRITE_ALL)
+
+        assertTrue("Post-commit media migration failure must return Result.failure", result.isFailure)
+        assertFalse("Media migration must execute outside Room transaction", sawTransactionActiveDuringMigration)
+        assertTrue("Committed DB rows should be readable during media migration", dbReadableDuringMigration)
+        assertFalse("Staging dir must still be cleaned up in finally", staged.stagingDir.exists())
+        assertTrue(
+            "pruneOrphanedMediaFiles must NOT run when post-commit media migration fails",
+            oldOrphanCover.exists()
+        )
+    }
 }

@@ -451,4 +451,66 @@ class MediaOrphanCleanupAndBackupTest {
         assertTrue(oldOrphanCollage.exists())
         assertTrue(freshOrphanCollage.exists())
     }
+
+    @Test
+    fun pruneOrphanedMediaFiles_handlesChunkedPhotoPagesAndMixedStrokesCorrectly() = runBlocking {
+        val oldTs = fakeNowMs - pastGraceDeltaMs
+        val journal = repo.createJournal("分批清理手帐", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val initialPage = dao.getPagesForJournalOnce(journal.id).single()
+        dao.deletePageById(initialPage.id)
+
+        val referencedFiles = mutableListOf<File>()
+        val pages = mutableListOf<PageEntity>()
+        // Create 65 pages with photos (> ORPHAN_MEDIA_PAGE_QUERY_CHUNK_SIZE = 50) + 20 stroke-only pages
+        for (i in 0 until 85) {
+            val contentJson = if (i < 65) {
+                val photoFile = createMediaFile("collage", "chunk_photo_$i.jpg", oldTs)
+                referencedFiles.add(photoFile)
+                pageContentWithPhotos(photoFile.absolutePath)
+            } else {
+                """{"strokes":[{"id":"s_$i","tool":"FOUNTAIN_PEN","colorArgb":4278190080,"widthPx":3.0,"points":[{"x":0.1,"y":0.2,"pressure":0.5,"timestamp":1}]}],"notes":[{"id":"n_$i","text":"mention photos and filePath in note"}],"photos":[]}"""
+            }
+            pages.add(
+                PageEntity(
+                    id = "chunk_p_$i",
+                    journalId = journal.id,
+                    pageIndex = i,
+                    title = "第 ${i + 1} 页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    paperGrainEnabled = true,
+                    contentJson = contentJson,
+                    updatedAt = fakeNowMs
+                )
+            )
+        }
+        dao.upsertPages(pages)
+
+        val orphanCollage1 = createMediaFile("collage", "chunk_orphan_1.jpg", oldTs)
+        val orphanCollage2 = createMediaFile("collage", "chunk_orphan_2.jpg", oldTs)
+
+        val deleted = repo.pruneOrphanedMediaFiles()
+        assertEquals(2, deleted)
+        assertFalse("Orphan collage 1 must be pruned", orphanCollage1.exists())
+        assertFalse("Orphan collage 2 must be pruned", orphanCollage2.exists())
+        referencedFiles.forEach { file ->
+            assertTrue("Referenced chunked collage file must be preserved: ${file.name}", file.exists())
+        }
+    }
+
+    @Test
+    fun pruneOrphanedMediaFiles_stillCleansExpiredCameraCacheWhenCoversAndCollageEmpty() = runBlocking {
+        val oldTs = fakeNowMs - pastGraceDeltaMs
+        val cameraDir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val staleCameraFile = File(cameraDir, "stale_camera.jpg").apply {
+            writeText("stale-camera-bytes")
+            assertTrue(setLastModified(oldTs))
+        }
+        try {
+            val deleted = repo.pruneOrphanedMediaFiles()
+            assertEquals(1, deleted)
+            assertFalse("Expired camera cache must still be cleaned when media dirs are empty", staleCameraFile.exists())
+        } finally {
+            cameraDir.deleteRecursively()
+        }
+    }
 }

@@ -17,6 +17,7 @@ import com.example.data.local.PreferencesRepository
 import com.example.data.local.RestoreConflictStrategy
 import com.example.data.local.StagedBackupRestore
 import com.example.data.local.StudioSettings
+import com.example.data.local.WebDavPasswordReadResult
 import com.example.data.local.WebDavUploadOutcome
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasAspectRatioSpec
@@ -2953,7 +2954,17 @@ class InkPaperViewModel internal constructor(
         showSnackbar("已取消恢复")
     }
 
+    private fun shouldBlockForFailedWebDavCredential(pass: String): Boolean {
+        if (pass.isNotEmpty()) return false
+        if (preferencesRepository.credentialStore.readPasswordState() is WebDavPasswordReadResult.DecryptionFailed) {
+            showSnackbar("已保存密码解密失败，请重新输入并测试连接")
+            return true
+        }
+        return false
+    }
+
     fun testWebDavConnection(url: String, user: String, pass: String) {
+        if (shouldBlockForFailedWebDavCredential(pass)) return
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
@@ -2995,6 +3006,7 @@ class InkPaperViewModel internal constructor(
         pass: String,
         forceOverwrite: Boolean = false
     ) {
+        if (shouldBlockForFailedWebDavCredential(pass)) return
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
@@ -3076,6 +3088,7 @@ class InkPaperViewModel internal constructor(
     }
 
     fun syncDownloadWebDav(url: String, user: String, pass: String) {
+        if (shouldBlockForFailedWebDavCredential(pass)) return
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
