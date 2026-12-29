@@ -197,6 +197,17 @@ internal fun computeSwatchDragEdgePagingDirection(
     }
 }
 
+internal fun resolveEffectiveMixerBowlBounds(
+    externalMixerBowlBoundsInRoot: Rect,
+    inlineMixerBowlBoundsInRoot: Rect,
+    showColorMixer: Boolean,
+    isColorDrawerActive: Boolean
+): Rect = when {
+    !externalMixerBowlBoundsInRoot.isEmpty -> externalMixerBowlBoundsInRoot
+    showColorMixer && isColorDrawerActive -> inlineMixerBowlBoundsInRoot
+    else -> Rect.Zero
+}
+
 internal fun applyCustomPaletteSlotMoveAcrossPages(
     pages: List<List<Long?>>,
     fromPageIndex: Int,
@@ -514,6 +525,13 @@ fun PhysicalToolTray(
         pageCount = { palettePages.size }
     )
     val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
+    val latestIsColorDrawerActive by rememberUpdatedState(isColorDrawerActive)
+
+    LaunchedEffect(toolState.showColorMixer, isColorDrawerActive) {
+        if (!toolState.showColorMixer || !isColorDrawerActive) {
+            inlineMixerBowlBoundsInRoot = Rect.Zero
+        }
+    }
 
     val latestResolvedCustomSlotPages by rememberUpdatedState(resolvedCustomSlotPages)
     val latestIsBackedByPrefsRepo by rememberUpdatedState(isBackedByPrefsRepo)
@@ -528,7 +546,12 @@ fun PhysicalToolTray(
     val latestCustomPalettePagesProp by rememberUpdatedState(customPalettePages)
     val latestPaletteStripBounds by rememberUpdatedState(paletteStripBoundsInRoot)
     val latestEffectiveMixerBowlBounds by rememberUpdatedState(
-        if (!mixerBowlBoundsInRoot.isEmpty) mixerBowlBoundsInRoot else inlineMixerBowlBoundsInRoot
+        resolveEffectiveMixerBowlBounds(
+            externalMixerBowlBoundsInRoot = mixerBowlBoundsInRoot,
+            inlineMixerBowlBoundsInRoot = inlineMixerBowlBoundsInRoot,
+            showColorMixer = toolState.showColorMixer,
+            isColorDrawerActive = isColorDrawerActive
+        )
     )
     val latestOnDropColorIntoMixer by rememberUpdatedState(onDropColorIntoMixer)
     val latestOnOpenColorMixer by rememberUpdatedState(onOpenColorMixer)
@@ -960,6 +983,11 @@ fun PhysicalToolTray(
                             label = "colorDrawerInlineMixerTransition"
                         ) { showInlineMixer ->
                             if (showInlineMixer) {
+                                DisposableEffect(Unit) {
+                                    onDispose {
+                                        inlineMixerBowlBoundsInRoot = Rect.Zero
+                                    }
+                                }
                                 val activeCustomPage = palettePages.getOrNull(safePaletteIndex)?.takeIf { it.isCustom }
                                     ?: palettePages.firstOrNull { it.isCustom }
                                 val customPageIndex = activeCustomPage?.customPageIndex ?: 0
@@ -997,7 +1025,13 @@ fun PhysicalToolTray(
                                         }
                                         result
                                     },
-                                    onBowlBoundsChanged = { inlineMixerBowlBoundsInRoot = it },
+                                    onBowlBoundsChanged = { bounds ->
+                                        inlineMixerBowlBoundsInRoot = if (latestShowColorMixer && latestIsColorDrawerActive) {
+                                            bounds
+                                        } else {
+                                            Rect.Zero
+                                        }
+                                    },
                                     externalInjectedColor = pendingExternalMixerInject
                                 )
                             } else {
