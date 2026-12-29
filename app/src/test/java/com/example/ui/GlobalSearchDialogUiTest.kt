@@ -70,14 +70,25 @@ class GlobalSearchDialogUiTest {
             )
         }
         var activeResults by mutableStateOf<List<PageSearchResult>>(emptyList())
+        var activeTotalCount by mutableStateOf(0)
 
         composeRule.setContent {
             InkPaperTheme {
                 GlobalSearchDialog(
                     journals = listOf(journal),
                     searchResults = activeResults,
+                    searchTotalCount = activeTotalCount,
                     onSearchQueryChanged = { q ->
-                        activeResults = if (q.isBlank()) emptyList() else mockResults
+                        if (q.isBlank()) {
+                            activeResults = emptyList()
+                            activeTotalCount = 0
+                        } else {
+                            activeResults = mockResults.take(12)
+                            activeTotalCount = mockResults.size
+                        }
+                    },
+                    onLoadMoreSearchResults = {
+                        activeResults = mockResults.take(activeResults.size + 12)
                     },
                     onDismiss = {},
                     onSelectJournal = {},
@@ -90,15 +101,18 @@ class GlobalSearchDialogUiTest {
         composeRule.onNodeWithTag("global_search_input").performTextInput("复盘")
         composeRule.waitForIdle()
 
-        // Shows real total count, highlighted snippet, and "展开更多" button
+        // Shows real total count, highlighted snippet, and "展开更多（剩余 3 条）" button
         composeRule.onNodeWithTag("global_search_pages_header").assertIsDisplayed()
         composeRule.onNodeWithText("匹配画页（共 15 条）").assertIsDisplayed()
         composeRule.onNodeWithTag("global_search_snippet_p-1", useUnmergedTree = true).assertIsDisplayed()
-        composeRule.onNodeWithTag("global_search_show_more_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("global_search_snippet_p-15", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithText("展开更多（剩余 3 条）").performScrollTo().assertIsDisplayed()
 
-        // Clicking "展开更多" reveals remaining items (p-15)
+        // Clicking "展开更多" requests next batch and reveals remaining items (p-15)
         composeRule.onNodeWithTag("global_search_show_more_button").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("global_search_snippet_p-15", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("global_search_show_more_button").assertDoesNotExist()
 
         // Clear button clears the query and hides results
         composeRule.onNodeWithTag("global_search_clear_button").performClick()

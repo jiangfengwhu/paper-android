@@ -14,7 +14,7 @@ import com.squareup.moshi.Moshi
 
 @Database(
     entities = [JournalEntity::class, PageEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class InkPaperDatabase : RoomDatabase() {
@@ -32,6 +32,42 @@ abstract class InkPaperDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `pages` ADD COLUMN `noteSearchText` TEXT NOT NULL DEFAULT ''"
+                )
+                val updates = mutableListOf<Pair<String, String>>()
+                db.query("SELECT `id`, `contentJson` FROM `pages`").use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow("id")
+                    val contentCol = cursor.getColumnIndexOrThrow("contentJson")
+                    while (cursor.moveToNext()) {
+                        val pageId = cursor.getString(idCol)
+                        val contentJson = cursor.getString(contentCol)
+                        val noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(contentJson)
+                        if (noteSearchText.isNotEmpty()) {
+                            updates.add(pageId to noteSearchText)
+                        }
+                    }
+                }
+                if (updates.isNotEmpty()) {
+                    val stmt = db.compileStatement(
+                        "UPDATE `pages` SET `noteSearchText` = ? WHERE `id` = ?"
+                    )
+                    try {
+                        for ((pageId, noteSearchText) in updates) {
+                            stmt.clearBindings()
+                            stmt.bindString(1, noteSearchText)
+                            stmt.bindString(2, pageId)
+                            stmt.executeUpdateDelete()
+                        }
+                    } finally {
+                        stmt.close()
+                    }
+                }
+            }
+        }
+
         @Volatile
         private var INSTANCE: InkPaperDatabase? = null
 
@@ -42,7 +78,7 @@ abstract class InkPaperDatabase : RoomDatabase() {
                     InkPaperDatabase::class.java,
                     "inkpaper_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -143,156 +179,131 @@ object SeedContentFactory {
         val pages = mutableListOf<PageEntity>()
         pages += showcasePages
 
+        fun addEditorialSeedPage(
+            id: String,
+            journalId: String,
+            pageIndex: Int,
+            pageTitle: String,
+            noteTitle: String,
+            subtitle: String,
+            lightText: Boolean,
+            asset: ResolvedShowcaseAsset?,
+            updatedAt: Long
+        ) {
+            val content = buildEditorialStarterPage(
+                idPrefix = id,
+                title = noteTitle,
+                subtitle = subtitle,
+                lightText = lightText,
+                asset = asset
+            )
+            pages += PageEntity(
+                id = id,
+                journalId = journalId,
+                pageIndex = pageIndex,
+                title = pageTitle,
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                paperGrainEnabled = false,
+                contentJson = adapter.toJson(content),
+                noteSearchText = PageNoteTextExtractor.buildSearchText(content.notes),
+                updatedAt = updatedAt
+            )
+        }
+
         // 第 2 本：《法式插画集》
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_french_1",
             journalId = "journal_seed_2024",
             pageIndex = 0,
-            title = "玫瑰与油画灵感",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_french_1",
-                    title = "法式插画集",
-                    subtitle = "干枯玫瑰、亚麻纹理与柔和光影",
-                    lightText = true,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_FRENCH_BOUQUET]
-                )
-            ),
+            pageTitle = "玫瑰与油画灵感",
+            noteTitle = "法式插画集",
+            subtitle = "干枯玫瑰、亚麻纹理与柔和光影",
+            lightText = true,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_FRENCH_BOUQUET],
             updatedAt = now - 40_000L
         )
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_french_2",
             journalId = "journal_seed_2024",
             pageIndex = 1,
-            title = "粉雾郁金香",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_french_2",
-                    title = "花房随记",
-                    subtitle = "把温柔的色彩留在春末午后",
-                    lightText = false,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_PINK_TULIP]
-                )
-            ),
+            pageTitle = "粉雾郁金香",
+            noteTitle = "花房随记",
+            subtitle = "把温柔的色彩留在春末午后",
+            lightText = false,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_PINK_TULIP],
             updatedAt = now - 39_000L
         )
 
         // 第 3 本：《城市漫游记》
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_city_1",
             journalId = LEGACY_2025_JOURNAL_ID,
             pageIndex = 0,
-            title = "海岸日落随记",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_city_1",
-                    title = "城市漫游记",
-                    subtitle = "穿过彩色的海边阶梯，收集每一程风与光",
-                    lightText = false,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_COASTAL_TOWN]
-                )
-            ),
+            pageTitle = "海岸日落随记",
+            noteTitle = "城市漫游记",
+            subtitle = "穿过彩色的海边阶梯，收集每一程风与光",
+            lightText = false,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_COASTAL_TOWN],
             updatedAt = now - 30_000L
         )
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_city_2",
             journalId = LEGACY_2025_JOURNAL_ID,
             pageIndex = 1,
-            title = "街角咖啡地图",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_city_2",
-                    title = "街角漫步笔记",
-                    subtitle = "在陌生的城市里，找一扇能看见树影的窗",
-                    lightText = true,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_CAFE_INTERIOR]
-                )
-            ),
+            pageTitle = "街角咖啡地图",
+            noteTitle = "街角漫步笔记",
+            subtitle = "在陌生的城市里，找一扇能看见树影的窗",
+            lightText = true,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_CAFE_INTERIOR],
             updatedAt = now - 29_000L
         )
 
         // 第 4 本：《森野植物志》
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_botanical_1",
             journalId = "journal_seed_2023",
             pageIndex = 0,
-            title = "森野叶片标本",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_botanical_1",
-                    title = "森野植物志",
-                    subtitle = "记录冷杉、蕨类与雨后清新的草木香",
-                    lightText = true,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_FOREST_LEAVES]
-                )
-            ),
+            pageTitle = "森野叶片标本",
+            noteTitle = "森野植物志",
+            subtitle = "记录冷杉、蕨类与雨后清新的草木香",
+            lightText = true,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_FOREST_LEAVES],
             updatedAt = now - 20_000L
         )
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_botanical_2",
             journalId = "journal_seed_2023",
             pageIndex = 1,
-            title = "窗台绿植观察",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_botanical_2",
-                    title = "窗台治愈时刻",
-                    subtitle = "浇水、晒太阳，看新芽一点点舒展",
-                    lightText = false,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_MINI_CACTUS]
-                )
-            ),
+            pageTitle = "窗台绿植观察",
+            noteTitle = "窗台治愈时刻",
+            subtitle = "浇水、晒太阳，看新芽一点点舒展",
+            lightText = false,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_MINI_CACTUS],
             updatedAt = now - 19_000L
         )
 
         // 第 5 本：《胶片日常录》
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_film_1",
             journalId = "journal_seed_2022",
             pageIndex = 0,
-            title = "午后手冲时光",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_film_1",
-                    title = "胶片日常录",
-                    subtitle = "用温柔的颗粒感留住手冲咖啡与窗边光斑",
-                    lightText = true,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_2026_WINTER]
-                        ?: showcaseAssets[ShowcaseAssetManager.KEY_FILM_POUROVER]
-                )
-            ),
+            pageTitle = "午后手冲时光",
+            noteTitle = "胶片日常录",
+            subtitle = "用温柔的颗粒感留住手冲咖啡与窗边光斑",
+            lightText = true,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_2026_WINTER]
+                ?: showcaseAssets[ShowcaseAssetManager.KEY_FILM_POUROVER],
             updatedAt = now - 10_000L
         )
-        pages += PageEntity(
+        addEditorialSeedPage(
             id = "p_film_2",
             journalId = "journal_seed_2022",
             pageIndex = 1,
-            title = "慢生活碎片",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            paperGrainEnabled = false,
-            contentJson = adapter.toJson(
-                buildEditorialStarterPage(
-                    idPrefix = "p_film_2",
-                    title = "午后慢读",
-                    subtitle = "一页纸书，一杯热拿铁，留白半小时",
-                    lightText = false,
-                    asset = showcaseAssets[ShowcaseAssetManager.KEY_COZY_READING]
-                )
-            ),
+            pageTitle = "慢生活碎片",
+            noteTitle = "午后慢读",
+            subtitle = "一页纸书，一杯热拿铁，留白半小时",
+            lightText = false,
+            asset = showcaseAssets[ShowcaseAssetManager.KEY_COZY_READING],
             updatedAt = now - 9_000L
         )
 

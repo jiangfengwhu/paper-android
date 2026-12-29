@@ -11,6 +11,7 @@ import com.example.data.local.InkPaperRepository
 import com.example.data.local.JournalEntity
 import com.example.data.local.JournalTemplateSnapshot
 import com.example.data.local.PageEntity
+import com.example.data.local.PageSearchPage
 import com.example.data.local.PageSearchResult
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.RestoreConflictStrategy
@@ -240,27 +241,23 @@ class InkPaperViewModel internal constructor(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    internal var searchDebounceMillis: Long = 180L
-    internal var pageSearcher: suspend (String) -> List<PageSearchResult> = { query ->
-        repository.searchPages(query, limit = Int.MAX_VALUE)
-    }
+    private val _searchResults = MutableStateFlow<List<PageSearchResult>>(emptyList())
+    val searchResults: StateFlow<List<PageSearchResult>> = _searchResults.asStateFlow()
 
-    val searchResults: StateFlow<List<PageSearchResult>> = _searchQuery
-        .map { it.trim() }
-        .distinctUntilChanged()
-        .flatMapLatest { trimmed ->
-            if (trimmed.isEmpty()) {
-                flowOf(emptyList())
-            } else {
-                flow {
-                    if (searchDebounceMillis > 0L) {
-                        delay(searchDebounceMillis)
-                    }
-                    emit(pageSearcher(trimmed))
-                }
-            }
+    private val _searchTotalCount = MutableStateFlow(0)
+    val searchTotalCount: StateFlow<Int> = _searchTotalCount.asStateFlow()
+
+    private var activeSearchTrimmedQuery: String = ""
+    private var searchGeneration: Long = 0L
+    private var searchDebounceJob: Job? = null
+    private var searchLoadMoreJob: Job? = null
+    private var isSearchLoadingMore: Boolean = false
+
+    internal var searchDebounceMillis: Long = 180L
+    internal var pageSearcher: suspend (query: String, limit: Int, offset: Int) -> PageSearchPage =
+        { query, limit, offset ->
+            repository.searchPagesPaged(query = query, limit = limit, offset = offset)
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun setFocusedShelfJournalId(journalId: String?) {
         _focusedShelfJournalId.value = journalId
@@ -268,10 +265,76 @@ class InkPaperViewModel internal constructor(
 
     fun updateSearchQuery(query: String) {
         _searchQuery.value = query
+        val trimmed = query.trim()
+        if (trimmed == activeSearchTrimmedQuery) {
+            return
+        }
+        activeSearchTrimmedQuery = trimmed
+        searchGeneration += 1L
+        val generation = searchGeneration
+        searchDebounceJob?.cancel()
+        searchLoadMoreJob?.cancel()
+        isSearchLoadingMore = false
+
+        if (trimmed.isEmpty()) {
+            _searchResults.value = emptyList()
+            _searchTotalCount.value = 0
+            return
+        }
+
+        searchDebounceJob = viewModelScope.launch {
+            if (searchDebounceMillis > 0L) {
+                delay(searchDebounceMillis)
+            }
+            val firstPage = pageSearcher(trimmed, DEFAULT_SEARCH_PAGE_BATCH_SIZE, 0)
+            if (generation == searchGeneration && activeSearchTrimmedQuery == trimmed) {
+                _searchResults.value = firstPage.items
+                _searchTotalCount.value = maxOf(firstPage.totalCount, firstPage.items.size)
+            }
+        }
+    }
+
+    fun loadMoreSearchResults() {
+        val trimmed = activeSearchTrimmedQuery
+        val currentItems = _searchResults.value
+        val currentTotal = _searchTotalCount.value
+        if (trimmed.isEmpty() || isSearchLoadingMore || currentItems.size >= currentTotal) {
+            return
+        }
+        val generation = searchGeneration
+        val offset = currentItems.size
+        isSearchLoadingMore = true
+        searchLoadMoreJob?.cancel()
+        searchLoadMoreJob = viewModelScope.launch {
+            try {
+                val nextPage = pageSearcher(trimmed, DEFAULT_SEARCH_PAGE_BATCH_SIZE, offset)
+                if (generation == searchGeneration && activeSearchTrimmedQuery == trimmed) {
+                    val existing = _searchResults.value
+                    val seenIds = existing.mapTo(HashSet(existing.size)) { it.id }
+                    val merged = ArrayList<PageSearchResult>(existing.size + nextPage.items.size)
+                    merged.addAll(existing)
+                    for (item in nextPage.items) {
+                        if (seenIds.add(item.id)) {
+                            merged.add(item)
+                        }
+                    }
+                    _searchResults.value = merged
+                    _searchTotalCount.value = if (nextPage.items.isEmpty()) {
+                        merged.size
+                    } else {
+                        maxOf(nextPage.totalCount, merged.size)
+                    }
+                }
+            } finally {
+                if (generation == searchGeneration) {
+                    isSearchLoadingMore = false
+                }
+            }
+        }
     }
 
     fun clearSearchQuery() {
-        _searchQuery.value = ""
+        updateSearchQuery("")
     }
 
     private val _activePageId = MutableStateFlow<String?>(null)
@@ -312,6 +375,7 @@ class InkPaperViewModel internal constructor(
 
     companion object {
         private const val TAG = "InkPaperViewModel"
+        internal const val DEFAULT_SEARCH_PAGE_BATCH_SIZE = 12
         internal const val DEFAULT_PAGE_SAVE_DEBOUNCE_MILLIS = 350L
         internal const val DEFAULT_PAGE_SAVE_RETRY_DELAY_MILLIS = 250L
         internal const val DEFAULT_PAGE_SAVE_ERROR_COOLDOWN_MILLIS = 10_000L

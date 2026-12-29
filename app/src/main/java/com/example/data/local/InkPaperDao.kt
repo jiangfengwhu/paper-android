@@ -83,8 +83,17 @@ interface InkPaperDao {
     @Query("UPDATE pages SET journalId = :targetJournalId, pageIndex = :pageIndex, updatedAt = :updatedAt WHERE id = :pageId")
     suspend fun movePageColumns(pageId: String, targetJournalId: String, pageIndex: Int, updatedAt: Long)
 
-    @Query("UPDATE pages SET contentJson = :contentJson, updatedAt = :updatedAt WHERE id = :pageId")
-    suspend fun updatePageContent(pageId: String, contentJson: String, updatedAt: Long)
+    @Query("UPDATE pages SET contentJson = :contentJson, noteSearchText = :noteSearchText, updatedAt = :updatedAt WHERE id = :pageId")
+    suspend fun updatePageContent(pageId: String, contentJson: String, noteSearchText: String, updatedAt: Long)
+
+    suspend fun updatePageContent(pageId: String, contentJson: String, updatedAt: Long) {
+        updatePageContent(
+            pageId = pageId,
+            contentJson = contentJson,
+            noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(contentJson),
+            updatedAt = updatedAt
+        )
+    }
 
     @Query("UPDATE pages SET paperTemplate = :template, updatedAt = :updatedAt WHERE id = :pageId")
     suspend fun updatePageTemplate(pageId: String, template: String, updatedAt: Long)
@@ -109,21 +118,33 @@ interface InkPaperDao {
 
     @Query(
         """
-        SELECT p.id, p.journalId, p.pageIndex, p.title, p.updatedAt
+        SELECT p.id, p.journalId, p.pageIndex, p.title, p.noteSearchText, p.updatedAt
         FROM pages p
         INNER JOIN journals j ON p.journalId = j.id
         WHERE j.deletedAt IS NULL
           AND (
               INSTR(LOWER(p.title), LOWER(:query)) > 0
-              OR INSTR(LOWER(p.contentJson), LOWER(:query)) > 0
+              OR INSTR(LOWER(p.noteSearchText), LOWER(:query)) > 0
           )
         ORDER BY p.updatedAt DESC
+        LIMIT :limit OFFSET :offset
         """
     )
-    suspend fun searchActivePageCandidates(query: String): List<PageSearchCandidate>
+    suspend fun searchActivePagesPage(query: String, limit: Int, offset: Int): List<PageSearchRow>
 
-    @Query("SELECT id, contentJson FROM pages WHERE id IN (:pageIds)")
-    suspend fun getPageContentsByIds(pageIds: List<String>): List<PageContentProjection>
+    @Query(
+        """
+        SELECT COUNT(*)
+        FROM pages p
+        INNER JOIN journals j ON p.journalId = j.id
+        WHERE j.deletedAt IS NULL
+          AND (
+              INSTR(LOWER(p.title), LOWER(:query)) > 0
+              OR INSTR(LOWER(p.noteSearchText), LOWER(:query)) > 0
+          )
+        """
+    )
+    suspend fun countActivePageSearchMatches(query: String): Int
 
     @Query("DELETE FROM pages")
     suspend fun deleteAllPages()
@@ -137,17 +158,13 @@ data class JournalPageCount(
     val pageCount: Int
 )
 
-data class PageSearchCandidate(
+data class PageSearchRow(
     val id: String,
     val journalId: String,
     val pageIndex: Int,
     val title: String,
+    val noteSearchText: String,
     val updatedAt: Long
-)
-
-data class PageContentProjection(
-    val id: String,
-    val contentJson: String
 )
 
 data class PageSearchResult(
@@ -157,3 +174,11 @@ data class PageSearchResult(
     val title: String,
     val matchedNoteSnippet: String? = null
 )
+
+data class PageSearchPage(
+    val items: List<PageSearchResult> = emptyList(),
+    val totalCount: Int = 0
+) {
+    val hasMore: Boolean
+        get() = items.size < totalCount
+}

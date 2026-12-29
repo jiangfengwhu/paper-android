@@ -351,6 +351,7 @@ private fun InkPaperAppRoot(
     val targetJournalId by viewModel.targetJournalId.collectAsStateWithLifecycle()
     val targetJournalPages by viewModel.targetJournalPages.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val searchTotalCount by viewModel.searchTotalCount.collectAsStateWithLifecycle()
     val activePage by viewModel.activePageEntity.collectAsStateWithLifecycle()
     val liveContent by viewModel.livePageContent.collectAsStateWithLifecycle()
     val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
@@ -661,7 +662,9 @@ private fun InkPaperAppRoot(
                     trashedJournals = trashedJournals,
                     journalPageCounts = journalPageCounts,
                     searchResults = searchResults,
+                    searchTotalCount = searchTotalCount,
                     onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
+                    onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
                     settings = settings,
                     onSelectJournalFromSearch = { jId ->
                         sceneController.openJournal(jId, preferGrid = false)
@@ -754,7 +757,9 @@ private fun InkPaperAppRoot(
                     pages = currentTargetPages,
                     allJournals = journals,
                     searchResults = searchResults,
+                    searchTotalCount = searchTotalCount,
                     onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
+                    onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
                     settings = settings,
                     parsePageContent = viewModel.repository::parsePageContentAsync,
                     onBackToShelf = { sceneController.backToShelf() },

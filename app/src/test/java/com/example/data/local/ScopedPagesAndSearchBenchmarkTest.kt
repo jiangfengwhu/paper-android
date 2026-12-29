@@ -150,6 +150,7 @@ class ScopedPagesAndSearchBenchmarkTest {
                     paperTemplate = PaperTemplate.PURE_WHITE.name,
                     paperGrainEnabled = true,
                     contentJson = json,
+                    noteSearchText = PageNoteTextExtractor.buildSearchTextFromTexts(listOf(note)),
                     updatedAt = baseTime + seq * 100L
                 )
                 seq++
@@ -274,12 +275,11 @@ class ScopedPagesAndSearchBenchmarkTest {
         assertEquals("p_19_5", limitedMatches.first().id)
         assertEquals("p_8_5", limitedMatches.last().id)
 
-        // Verify SQL projection does not select contentJson
+        // Verify SQL search query never selects or scans contentJson
         delay(80)
         val searchSql = executedSql.lastOrNull { it.contains("INSTR", ignoreCase = true) }
         assertTrue("Expected SQLite INSTR search query, saw: $executedSql", searchSql != null)
-        val selectClause = searchSql!!.substringBefore("FROM").uppercase()
-        assertFalse("Search projection must not select contentJson: $searchSql", selectClause.contains("CONTENTJSON"))
+        assertFalse("Search SQL must not reference contentJson: $searchSql", searchSql!!.contains("contentJson", ignoreCase = true))
     }
 
     @Test

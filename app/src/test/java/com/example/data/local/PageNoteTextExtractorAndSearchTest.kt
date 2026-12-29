@@ -138,34 +138,44 @@ class PageNoteTextExtractorAndSearchTest {
         )
         dao.upsertJournal(journal)
 
+        val strokeAndPhotoOnlyContent = PageContent(
+            strokes = listOf(
+                CanvasStroke(
+                    id = "s-1",
+                    tool = BrushTool.FOUNTAIN_PEN.name,
+                    colorArgb = 0xFF1F1C19L,
+                    baseSize = 4f,
+                    opacity = 1f,
+                    points = listOf(StrokePoint(x = 0.2f, y = 0.3f, pressure = 0.7f, timestamp = 1234L))
+                )
+            ),
+            photos = listOf(
+                CollagePhotoItem(
+                    id = "ph-1",
+                    filePath = "/data/user/0/photos/HANDWRITING_scan.png",
+                    centerX = 0.1f,
+                    centerY = 0.1f
+                )
+            )
+        )
+        val withNoteContent = PageContent(
+            notes = listOf(
+                CanvasTextNote(
+                    id = "note-1",
+                    text = "下周优先完成钢笔压感曲线调优与离线备份验证",
+                    x = 0.1f,
+                    y = 0.2f
+                )
+            )
+        )
         val strokeAndPhotoOnly = PageEntity(
             id = "p-1",
             journalId = journal.id,
             pageIndex = 0,
             title = "手绘草图",
             paperTemplate = PaperTemplate.PURE_WHITE.name,
-            contentJson = repo.serializePageContent(
-                PageContent(
-                    strokes = listOf(
-                        CanvasStroke(
-                            id = "s-1",
-                            tool = BrushTool.FOUNTAIN_PEN.name,
-                            colorArgb = 0xFF1F1C19L,
-                            baseSize = 4f,
-                            opacity = 1f,
-                            points = listOf(StrokePoint(x = 0.2f, y = 0.3f, pressure = 0.7f, timestamp = 1234L))
-                        )
-                    ),
-                    photos = listOf(
-                        CollagePhotoItem(
-                            id = "ph-1",
-                            filePath = "/data/user/0/photos/HANDWRITING_scan.png",
-                            centerX = 0.1f,
-                            centerY = 0.1f
-                        )
-                    )
-                )
-            ),
+            contentJson = repo.serializePageContent(strokeAndPhotoOnlyContent),
+            noteSearchText = PageNoteTextExtractor.buildSearchText(strokeAndPhotoOnlyContent.notes),
             updatedAt = 2001L
         )
         val withNote = PageEntity(
@@ -174,23 +184,14 @@ class PageNoteTextExtractorAndSearchTest {
             pageIndex = 1,
             title = "周会纪要",
             paperTemplate = PaperTemplate.PURE_WHITE.name,
-            contentJson = repo.serializePageContent(
-                PageContent(
-                    notes = listOf(
-                        CanvasTextNote(
-                            id = "note-1",
-                            text = "下周优先完成钢笔压感曲线调优与离线备份验证",
-                            x = 0.1f,
-                            y = 0.2f
-                        )
-                    )
-                )
-            ),
+            contentJson = repo.serializePageContent(withNoteContent),
+            noteSearchText = PageNoteTextExtractor.buildSearchText(withNoteContent.notes),
             updatedAt = 2002L
         )
         dao.upsertPage(strokeAndPhotoOnly)
         dao.upsertPage(withNote)
 
+        executedSql.clear()
         // JSON structural keys, enum names, and local photo file paths must produce zero hits
         for (falsePositiveQuery in listOf(
             "strokes",
@@ -217,13 +218,21 @@ class PageNoteTextExtractorAndSearchTest {
         val titleHits = repo.searchPages("手绘草图", limit = 50)
         assertEquals(listOf("p-1"), titleHits.map { it.id })
         assertNull(titleHits.first().matchedNoteSnippet)
+
+        // Drain query callback executor and assert zero contentJson reads/scans in all search SQL
+        queryExecutor.submit {}.get()
+        val contentJsonQueries = executedSql.filter { it.contains("contentJson", ignoreCase = true) }
+        assertTrue(
+            "Global search must never read or scan contentJson, saw: $contentJsonQueries",
+            contentJsonQueries.isEmpty()
+        )
     }
 
     @Test
-    fun searchPages_cachesNoteTextByUpdatedAt_andInvalidatesOnUpdate() = runBlocking {
+    fun searchPages_zeroContentJsonScan_survivesStrokeOnlySaves_andReflectsNoteUpdates() = runBlocking {
         val journal = JournalEntity(
-            id = "j-cache",
-            title = "缓存测试",
+            id = "j-sync",
+            title = "索引同步测试",
             coverType = "BUILTIN",
             coverValue = "cloth_espresso",
             defaultTemplate = PaperTemplate.PURE_WHITE.name,
@@ -233,49 +242,131 @@ class PageNoteTextExtractorAndSearchTest {
         )
         dao.upsertJournal(journal)
 
-        val initialPage = PageEntity(
-            id = "p-cache",
-            journalId = journal.id,
-            pageIndex = 0,
-            title = "第一页",
-            paperTemplate = PaperTemplate.PURE_WHITE.name,
-            contentJson = repo.serializePageContent(
-                PageContent(
-                    notes = listOf(CanvasTextNote(id = "n-1", text = "初版方案：探索手势导航", x = 0.1f, y = 0.1f))
-                )
-            ),
-            updatedAt = 3000L
+        val page = repo.createPage(journal.id)
+        val initialNote = CanvasTextNote(id = "n-1", text = "初版方案：探索手势导航", x = 0.1f, y = 0.1f)
+        repo.savePageContent(page.id, PageContent(notes = listOf(initialNote)))
+
+        // First search must not touch contentJson
+        executedSql.clear()
+        val firstPage = repo.searchPagesPaged("手势导航", limit = 12, offset = 0)
+        assertEquals(1, firstPage.totalCount)
+        assertEquals(listOf(page.id), firstPage.items.map { it.id })
+        queryExecutor.submit {}.get()
+        assertTrue(
+            "Search must not read contentJson, saw: $executedSql",
+            executedSql.none { it.contains("contentJson", ignoreCase = true) }
         )
-        dao.upsertPage(initialPage)
 
-        // First search hydrates cache via getPageContentsByIds
+        // Consecutive stroke-only saves bump updatedAt without invalidating noteSearchText or triggering JSON reads
+        for (i in 1..3) {
+            repo.savePageContent(
+                page.id,
+                PageContent(
+                    strokes = listOf(
+                        CanvasStroke(
+                            id = "s-$i",
+                            tool = BrushTool.FOUNTAIN_PEN.name,
+                            colorArgb = 0xFF1F1C19L,
+                            baseSize = 4f,
+                            opacity = 1f,
+                            points = listOf(StrokePoint(x = 0.1f * i, y = 0.2f, pressure = 0.6f, timestamp = 1000L + i))
+                        )
+                    ),
+                    notes = listOf(initialNote)
+                )
+            )
+        }
+
         executedSql.clear()
-        val firstHits = repo.searchPages("手势导航", limit = 50)
-        assertEquals(1, firstHits.size)
-        val firstContentReads = executedSql.count { it.contains("SELECT id, contentJson FROM pages", ignoreCase = true) }
-        assertEquals(1, firstContentReads)
+        val afterStrokes = repo.searchPagesPaged("手势导航", limit = 12, offset = 0)
+        assertEquals(1, afterStrokes.totalCount)
+        assertEquals(listOf(page.id), afterStrokes.items.map { it.id })
+        assertTrue(afterStrokes.items.single().matchedNoteSnippet?.contains("手势导航") == true)
+        queryExecutor.submit {}.get()
+        assertTrue(
+            "Search after stroke-only saves must never touch contentJson, saw: $executedSql",
+            executedSql.none { it.contains("contentJson", ignoreCase = true) }
+        )
 
-        // Second search with same updatedAt reuses cache without reloading contentJson
-        executedSql.clear()
-        val secondHits = repo.searchPages("手势导航", limit = 50)
-        assertEquals(1, secondHits.size)
-        val secondContentReads = executedSql.count { it.contains("SELECT id, contentJson FROM pages", ignoreCase = true) }
-        assertEquals(0, secondContentReads)
-
-        // Update page content and bump updatedAt -> cache invalidates and reflects new note text
-        dao.upsertPage(
-            initialPage.copy(
-                contentJson = repo.serializePageContent(
-                    PageContent(
-                        notes = listOf(CanvasTextNote(id = "n-1", text = "修订版：全新快捷键体系", x = 0.1f, y = 0.1f))
-                    )
-                ),
-                updatedAt = 4000L
+        // Updating note text via savePageContent updates noteSearchText immediately
+        repo.savePageContent(
+            page.id,
+            PageContent(
+                notes = listOf(CanvasTextNote(id = "n-1", text = "修订版：全新快捷键体系", x = 0.1f, y = 0.1f))
             )
         )
-        assertTrue(repo.searchPages("手势导航", limit = 50).isEmpty())
-        val updatedHits = repo.searchPages("快捷键体系", limit = 50)
-        assertEquals(1, updatedHits.size)
-        assertTrue(updatedHits.first().matchedNoteSnippet?.contains("快捷键体系") == true)
+        assertEquals(0, repo.searchPagesPaged("手势导航", limit = 12, offset = 0).totalCount)
+        val updatedHits = repo.searchPagesPaged("快捷键体系", limit = 12, offset = 0)
+        assertEquals(1, updatedHits.totalCount)
+        assertTrue(updatedHits.items.single().matchedNoteSnippet?.contains("快捷键体系") == true)
+    }
+
+    @Test
+    fun searchPagesPaged_paginatesInBatchesWithExactTotalCountAndUpdatedAtDescOrder() = runBlocking {
+        val journal = JournalEntity(
+            id = "j-paged",
+            title = "分页测试手账",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE.name,
+            sortOrder = 0,
+            createdAt = 1000L,
+            updatedAt = 2000L
+        )
+        dao.upsertJournal(journal)
+
+        val pages = (1..15).map { idx ->
+            val noteText = "季度复盘第 $idx 页便签内容"
+            PageEntity(
+                id = "p-$idx",
+                journalId = journal.id,
+                pageIndex = idx - 1,
+                title = "画页 $idx",
+                paperTemplate = PaperTemplate.PURE_WHITE.name,
+                contentJson = repo.serializePageContent(
+                    PageContent(notes = listOf(CanvasTextNote(id = "n-$idx", text = noteText, x = 0.1f, y = 0.1f)))
+                ),
+                noteSearchText = PageNoteTextExtractor.buildSearchTextFromTexts(listOf(noteText)),
+                updatedAt = 10_000L + idx * 100L
+            )
+        }
+        dao.upsertPages(pages)
+
+        executedSql.clear()
+        val batch1 = repo.searchPagesPaged("季度复盘", limit = 12, offset = 0)
+        assertEquals(15, batch1.totalCount)
+        assertEquals(12, batch1.items.size)
+        assertEquals((15 downTo 4).map { "p-$it" }, batch1.items.map { it.id })
+
+        val batch2 = repo.searchPagesPaged("季度复盘", limit = 12, offset = 12)
+        assertEquals(15, batch2.totalCount)
+        assertEquals(3, batch2.items.size)
+        assertEquals(listOf("p-3", "p-2", "p-1"), batch2.items.map { it.id })
+
+        val batch3 = repo.searchPagesPaged("季度复盘", limit = 12, offset = 15)
+        assertEquals(15, batch3.totalCount)
+        assertTrue(batch3.items.isEmpty())
+
+        queryExecutor.submit {}.get()
+        assertTrue(
+            "Paginated search must never touch contentJson, saw: $executedSql",
+            executedSql.none { it.contains("contentJson", ignoreCase = true) }
+        )
+        assertTrue(
+            "Paginated search must execute SQL LIMIT/OFFSET",
+            executedSql.any { it.contains("LIMIT", ignoreCase = true) && it.contains("OFFSET", ignoreCase = true) }
+        )
+    }
+
+    @Test
+    fun seedContentFactory_populatesNoteSearchTextForAllSeededPages() = runBlocking {
+        val (seedJournals, seedPages) = SeedContentFactory.createVideoShowcaseSeed(repo.moshi)
+        dao.upsertJournals(seedJournals)
+        dao.upsertPages(seedPages)
+
+        assertTrue(seedPages.all { it.noteSearchText.isNotBlank() })
+        val hits = repo.searchPagesPaged("手冲咖啡", limit = 12, offset = 0)
+        assertTrue("Expected seeded note '手冲咖啡' to be searchable", hits.totalCount >= 1)
+        assertTrue(hits.items.any { it.matchedNoteSnippet?.contains("手冲咖啡") == true })
     }
 }

@@ -83,13 +83,13 @@ internal fun buildHighlightedQueryText(
     }
 }
 
-private const val GLOBAL_SEARCH_PAGE_BATCH_SIZE = 12
-
 @Composable
 internal fun GlobalSearchDialog(
     journals: List<JournalEntity>,
     searchResults: List<PageSearchResult>,
+    searchTotalCount: Int = searchResults.size,
     onSearchQueryChanged: (String) -> Unit,
+    onLoadMoreSearchResults: () -> Unit = {},
     onDismiss: () -> Unit,
     onSelectJournal: (String) -> Unit,
     onSelectPage: (journalId: String, pageId: String) -> Unit
@@ -97,7 +97,6 @@ internal fun GlobalSearchDialog(
     var query by remember { mutableStateOf("") }
     val trimmed = query.trim()
     val journalById = remember(journals) { journals.associateBy { it.id } }
-    var visiblePageCount by remember(trimmed) { mutableStateOf(GLOBAL_SEARCH_PAGE_BATCH_SIZE) }
     val maxListHeight = (LocalConfiguration.current.screenHeightDp * 0.48f).dp.coerceAtLeast(180.dp)
 
     LaunchedEffect(trimmed) {
@@ -117,10 +116,8 @@ internal fun GlobalSearchDialog(
     val matchingPages = remember(searchResults, trimmed) {
         if (trimmed.isEmpty()) emptyList() else searchResults
     }
-    val displayedPages = remember(matchingPages, visiblePageCount) {
-        matchingPages.take(visiblePageCount)
-    }
-    val remainingPages = (matchingPages.size - displayedPages.size).coerceAtLeast(0)
+    val totalMatchingPages = if (trimmed.isEmpty()) 0 else maxOf(searchTotalCount, matchingPages.size)
+    val remainingPages = (totalMatchingPages - matchingPages.size).coerceAtLeast(0)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -200,12 +197,12 @@ internal fun GlobalSearchDialog(
 
                     if (matchingPages.isNotEmpty()) {
                         Text(
-                            text = "匹配画页（共 ${matchingPages.size} 条）",
+                            text = "匹配画页（共 $totalMatchingPages 条）",
                             style = MaterialTheme.typography.labelLarge,
                             color = InkMuted,
                             modifier = Modifier.testTag("global_search_pages_header")
                         )
-                        displayedPages.forEach { p ->
+                        matchingPages.forEach { p ->
                             val parentTitle = journalById[p.journalId]?.title ?: "手帐"
                             Surface(
                                 onClick = { onSelectPage(p.journalId, p.id) },
@@ -245,7 +242,7 @@ internal fun GlobalSearchDialog(
                         }
                         if (remainingPages > 0) {
                             OutlinedButton(
-                                onClick = { visiblePageCount += GLOBAL_SEARCH_PAGE_BATCH_SIZE },
+                                onClick = onLoadMoreSearchResults,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()

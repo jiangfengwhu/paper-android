@@ -13,6 +13,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.local.PageSearchPage
 import com.example.data.local.PageSearchResult
 import com.example.data.model.PaperTemplate
 import com.example.ui.components.GlobalSearchDialog
@@ -122,16 +123,19 @@ class ScopedPagesAndSearchViewModelTest {
     fun searchResults_debouncesNonEmptyQueriesAndSkipsScanWhenEmpty() = runTest(testDispatcher) {
         val vm = createViewModel()
         vm.searchDebounceMillis = 200L
-        val invokedQueries = mutableListOf<String>()
-        vm.pageSearcher = { query ->
-            invokedQueries += query
-            listOf(
-                PageSearchResult(
-                    id = "p_match_$query",
-                    journalId = "j_1",
-                    pageIndex = 2,
-                    title = "匹配 $query"
-                )
+        val invokedQueries = mutableListOf<Triple<String, Int, Int>>()
+        vm.pageSearcher = { query, limit, offset ->
+            invokedQueries += Triple(query, limit, offset)
+            PageSearchPage(
+                items = listOf(
+                    PageSearchResult(
+                        id = "p_match_$query",
+                        journalId = "j_1",
+                        pageIndex = 2,
+                        title = "匹配 $query"
+                    )
+                ),
+                totalCount = 1
             )
         }
 
@@ -143,8 +147,9 @@ class ScopedPagesAndSearchViewModelTest {
         // Initially empty -> zero search invocations
         assertTrue(invokedQueries.isEmpty())
         assertTrue(vm.searchResults.value.isEmpty())
+        assertEquals(0, vm.searchTotalCount.value)
 
-        // Rapid typing -> only the final debounced query should run
+        // Rapid typing -> only the final debounced query should run with batch size 12 and offset 0
         vm.updateSearchQuery("京")
         advanceTimeBy(80)
         runCurrent()
@@ -155,17 +160,63 @@ class ScopedPagesAndSearchViewModelTest {
 
         advanceTimeBy(200)
         advanceUntilIdle()
-        assertEquals(listOf("京都"), invokedQueries)
+        assertEquals(listOf(Triple("京都", InkPaperViewModel.DEFAULT_SEARCH_PAGE_BATCH_SIZE, 0)), invokedQueries)
         assertEquals(1, vm.searchResults.value.size)
+        assertEquals(1, vm.searchTotalCount.value)
         assertEquals("p_match_京都", vm.searchResults.value.first().id)
 
         // Clearing query immediately resets results without invoking pageSearcher
         vm.clearSearchQuery()
         runCurrent()
         assertTrue(vm.searchResults.value.isEmpty())
-        assertEquals(listOf("京都"), invokedQueries)
+        assertEquals(0, vm.searchTotalCount.value)
+        assertEquals(1, invokedQueries.size)
 
         collectJob.cancel()
+    }
+
+    @Test
+    fun searchResults_paginatesInBatchesOf12OnLoadMore() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 100L
+        val allItems = (1..15).map { idx ->
+            PageSearchResult(
+                id = "p_$idx",
+                journalId = "j_1",
+                pageIndex = idx - 1,
+                title = "复盘 #$idx",
+                matchedNoteSnippet = "第 $idx 条摘录"
+            )
+        }
+        val calls = mutableListOf<Triple<String, Int, Int>>()
+        vm.pageSearcher = { query, limit, offset ->
+            calls += Triple(query, limit, offset)
+            PageSearchPage(
+                items = allItems.drop(offset).take(limit),
+                totalCount = allItems.size
+            )
+        }
+
+        vm.updateSearchQuery("复盘")
+        advanceTimeBy(100)
+        advanceUntilIdle()
+
+        assertEquals(listOf(Triple("复盘", 12, 0)), calls)
+        assertEquals(12, vm.searchResults.value.size)
+        assertEquals(15, vm.searchTotalCount.value)
+
+        vm.loadMoreSearchResults()
+        advanceUntilIdle()
+
+        assertEquals(listOf(Triple("复盘", 12, 0), Triple("复盘", 12, 12)), calls)
+        assertEquals(15, vm.searchResults.value.size)
+        assertEquals("p_15", vm.searchResults.value.last().id)
+        assertEquals(15, vm.searchTotalCount.value)
+
+        // Calling loadMore when already exhausted should be a no-op
+        vm.loadMoreSearchResults()
+        advanceUntilIdle()
+        assertEquals(2, calls.size)
     }
 
     @Test

@@ -38,5 +38,6 @@ data class PageEntity(
     val paperTemplate: String, // PaperTemplate.name
     val paperGrainEnabled: Boolean = true,
     val contentJson: String = "{\"strokes\":[],\"photos\":[],\"notes\":[]}",
-    val updatedAt: Long
+    val updatedAt: Long,
+    val noteSearchText: String = ""
 )

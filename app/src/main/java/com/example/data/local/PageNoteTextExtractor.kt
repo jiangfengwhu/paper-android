@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import com.example.data.model.CanvasTextNote
 import com.squareup.moshi.JsonReader
 import okio.Buffer
 
@@ -11,6 +12,53 @@ import okio.Buffer
  * from JSON field names, brush enum identifiers, and local photo paths.
  */
 object PageNoteTextExtractor {
+
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    /**
+     * Normalizes a single note text into a single-line string suitable for both index storage
+     * and snippet rendering.
+     */
+    internal fun normalizeNoteText(raw: String): String {
+        return raw
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
+    }
+
+    /**
+     * Builds the normalized newline-delimited search index text from [CanvasTextNote] items.
+     * Contains only visible non-blank `notes[].text` values and excludes all JSON metadata,
+     * stroke brush enums, and photo paths.
+     */
+    fun buildSearchText(notes: List<CanvasTextNote>): String {
+        if (notes.isEmpty()) return ""
+        return buildSearchTextFromTexts(notes.map { it.text })
+    }
+
+    /**
+     * Builds the normalized newline-delimited search index text from raw note text strings.
+     */
+    fun buildSearchTextFromTexts(noteTexts: List<String>): String {
+        if (noteTexts.isEmpty()) return ""
+        val normalized = ArrayList<String>(noteTexts.size)
+        for (raw in noteTexts) {
+            val line = normalizeNoteText(raw)
+            if (line.isNotEmpty()) {
+                normalized.add(line)
+            }
+        }
+        return normalized.joinToString("\n")
+    }
+
+    /**
+     * Extracts `notes[].text` from [contentJson] and formats it as normalized newline-delimited
+     * search index text. Safely returns an empty string for null, blank, legacy, or malformed JSON.
+     */
+    fun buildSearchTextFromJson(contentJson: String?): String {
+        return buildSearchTextFromTexts(extractNoteTexts(contentJson))
+    }
 
     /**
      * Extracts all non-blank `text` strings from the top-level `notes` array of [contentJson].
@@ -93,21 +141,47 @@ object PageNoteTextExtractor {
         val safeRadius = radiusChars.coerceAtLeast(8)
 
         for (rawNote in noteTexts) {
-            val normalized = rawNote
-                .replace('\r', ' ')
-                .replace('\n', ' ')
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            val normalized = normalizeNoteText(rawNote)
             if (normalized.isEmpty()) continue
-            val matchIndex = normalized.indexOf(trimmedQuery, ignoreCase = true)
-            if (matchIndex >= 0) {
-                val start = (matchIndex - safeRadius).coerceAtLeast(0)
-                val end = (matchIndex + trimmedQuery.length + safeRadius).coerceAtMost(normalized.length)
-                val prefix = if (start > 0) "…" else ""
-                val suffix = if (end < normalized.length) "…" else ""
-                return "$prefix${normalized.substring(start, end)}$suffix"
-            }
+            val snippet = buildSnippetFromNormalizedLine(normalized, trimmedQuery, safeRadius)
+            if (snippet != null) return snippet
         }
         return null
+    }
+
+    /**
+     * Builds a single-line context excerpt around the first case-insensitive occurrence of [query]
+     * in a pre-normalized newline-delimited [noteSearchText] column value.
+     */
+    fun buildSnippet(
+        noteSearchText: String?,
+        query: String,
+        radiusChars: Int = 26
+    ): String? {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isEmpty() || noteSearchText.isNullOrBlank()) return null
+        val safeRadius = radiusChars.coerceAtLeast(8)
+
+        for (line in noteSearchText.lineSequence()) {
+            val normalized = normalizeNoteText(line)
+            if (normalized.isEmpty()) continue
+            val snippet = buildSnippetFromNormalizedLine(normalized, trimmedQuery, safeRadius)
+            if (snippet != null) return snippet
+        }
+        return null
+    }
+
+    private fun buildSnippetFromNormalizedLine(
+        normalized: String,
+        trimmedQuery: String,
+        safeRadius: Int
+    ): String? {
+        val matchIndex = normalized.indexOf(trimmedQuery, ignoreCase = true)
+        if (matchIndex < 0) return null
+        val start = (matchIndex - safeRadius).coerceAtLeast(0)
+        val end = (matchIndex + trimmedQuery.length + safeRadius).coerceAtMost(normalized.length)
+        val prefix = if (start > 0) "…" else ""
+        val suffix = if (end < normalized.length) "…" else ""
+        return "$prefix${normalized.substring(start, end)}$suffix"
     }
 }

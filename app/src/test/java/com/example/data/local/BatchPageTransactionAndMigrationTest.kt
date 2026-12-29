@@ -512,9 +512,9 @@ class BatchPageTransactionAndMigrationTest {
         }
         v1Helper.close()
 
-        // 2. Open with Room at version 2 using MIGRATION_1_2 (without destructive fallback)
+        // 2. Open with Room at latest version (3) using MIGRATION_1_2 + MIGRATION_2_3 (without destructive fallback)
         val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
-            .addMigrations(InkPaperDatabase.MIGRATION_1_2)
+            .addMigrations(InkPaperDatabase.MIGRATION_1_2, InkPaperDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -525,11 +525,15 @@ class BatchPageTransactionAndMigrationTest {
             val pagesA = migratedDb.dao().getPagesForJournalOnce("j_v1_a")
             assertEquals(4, pagesA.size)
             assertEquals(listOf(0, 1, 2, 3), pagesA.map { it.pageIndex })
-            pagesA.forEach { assertEquals(richJson, it.contentJson) }
+            pagesA.forEach {
+                assertEquals(richJson, it.contentJson)
+                assertEquals("第 43 页真实笔迹与便签负载", it.noteSearchText)
+            }
 
             val pagesB = migratedDb.dao().getPagesForJournalOnce("j_v1_b")
             assertEquals(1, pagesB.size)
             assertEquals(richJson, pagesB.single().contentJson)
+            assertEquals("第 43 页真实笔迹与便签负载", pagesB.single().noteSearchText)
 
             // Verify composite index exists and old single-column index is dropped
             val indexNames = mutableSetOf<String>()
@@ -549,6 +553,154 @@ class BatchPageTransactionAndMigrationTest {
             ).joinToString(" | ")
             assertTrue("Migrated DB must use composite index: $plan", plan.contains("index_pages_journalId_pageIndex"))
             assertFalse("Migrated DB must not use temp B-tree: $plan", plan.uppercase().contains("USE TEMP B-TREE FOR ORDER BY"))
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun migration2To3_backfillsNoteSearchTextAndExcludesJsonMetadata() = runBlocking {
+        val dbName = "migration_v2_v3_${UUID.randomUUID()}.db"
+        context.deleteDatabase(dbName)
+
+        val multiNoteJson = repo.serializePageContent(
+            PageContent(
+                strokes = listOf(
+                    CanvasStroke(
+                        id = "s_v2_1",
+                        tool = BrushTool.FOUNTAIN_PEN.name,
+                        colorArgb = 0xFF1F1C19L,
+                        baseSize = 4f,
+                        opacity = 1f,
+                        points = listOf(StrokePoint(x = 0.1f, y = 0.2f, pressure = 0.7f, timestamp = 1000L))
+                    )
+                ),
+                photos = listOf(
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_v2_1",
+                        filePath = "/storage/emulated/0/DCIM/FOUNTAIN_PEN_photo.png",
+                        centerX = 0.5f,
+                        centerY = 0.5f
+                    )
+                ),
+                notes = listOf(
+                    CanvasTextNote(id = "n1", text = "  春季复盘\n  重点整理  ", x = 0.1f, y = 0.1f),
+                    CanvasTextNote(id = "n2", text = "   ", x = 0.2f, y = 0.2f),
+                    CanvasTextNote(id = "n3", text = "Design   System   Guide", x = 0.3f, y = 0.3f)
+                )
+            )
+        )
+        val strokeOnlyJson = repo.serializePageContent(
+            PageContent(
+                strokes = listOf(
+                    CanvasStroke(
+                        id = "s_v2_2",
+                        tool = BrushTool.WATERCOLOR.name,
+                        colorArgb = 0xFF224466L,
+                        baseSize = 8f,
+                        opacity = 0.8f,
+                        points = listOf(StrokePoint(x = 0.4f, y = 0.5f, pressure = 0.6f, timestamp = 1200L))
+                    )
+                )
+            )
+        )
+
+        val v2Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `journals` (
+                                `id` TEXT NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `coverType` TEXT NOT NULL,
+                                `coverValue` TEXT NOT NULL,
+                                `defaultTemplate` TEXT NOT NULL,
+                                `sortOrder` INTEGER NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                `deletedAt` INTEGER,
+                                PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `pages` (
+                                `id` TEXT NOT NULL,
+                                `journalId` TEXT NOT NULL,
+                                `pageIndex` INTEGER NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `paperTemplate` TEXT NOT NULL,
+                                `paperGrainEnabled` INTEGER NOT NULL,
+                                `contentJson` TEXT NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`id`),
+                                FOREIGN KEY(`journalId`) REFERENCES `journals`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_pages_journalId_pageIndex` ON `pages` (`journalId`, `pageIndex`)"
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+
+        v2Helper.writableDatabase.apply {
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v2', '历史手账', 'BUILTIN', 'cloth_espresso', 'PURE_WHITE', 0, 1000, 2000, NULL)"
+            )
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v2_notes', 'j_v2', 0, '历史便签页', 'PURE_WHITE', 1, ?, 3000)",
+                arrayOf(multiNoteJson)
+            )
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v2_strokes', 'j_v2', 1, '纯手绘页', 'PURE_WHITE', 1, ?, 2900)",
+                arrayOf(strokeOnlyJson)
+            )
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v2_broken', 'j_v2', 2, '损坏JSON页', 'PURE_WHITE', 1, '{malformed', 2800)"
+            )
+        }
+        v2Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
+            .addMigrations(InkPaperDatabase.MIGRATION_1_2, InkPaperDatabase.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val migratedRepo = InkPaperRepository(context, migratedDb.dao(), prefs, migratedDb)
+            val notePage = migratedDb.dao().getPageById("p_v2_notes")
+            val strokePage = migratedDb.dao().getPageById("p_v2_strokes")
+            val brokenPage = migratedDb.dao().getPageById("p_v2_broken")
+
+            assertEquals("春季复盘 重点整理\nDesign System Guide", notePage?.noteSearchText)
+            assertEquals("", strokePage?.noteSearchText)
+            assertEquals("", brokenPage?.noteSearchText)
+
+            // Searchable immediately after migration with zero JSON/brush/photo false positives
+            val cnPage = migratedRepo.searchPagesPaged("春季复盘", limit = 12, offset = 0)
+            assertEquals(1, cnPage.totalCount)
+            assertEquals(listOf("p_v2_notes"), cnPage.items.map { it.id })
+            assertTrue(cnPage.items.single().matchedNoteSnippet?.contains("春季复盘") == true)
+
+            val enPage = migratedRepo.searchPagesPaged("design system", limit = 12, offset = 0)
+            assertEquals(1, enPage.totalCount)
+            assertEquals(listOf("p_v2_notes"), enPage.items.map { it.id })
+
+            for (metadataQuery in listOf("FOUNTAIN_PEN", "WATERCOLOR", "strokes", "colorArgb", "FOUNTAIN_PEN_photo.png")) {
+                val res = migratedRepo.searchPagesPaged(metadataQuery, limit = 12, offset = 0)
+                assertEquals("Metadata query '$metadataQuery' must return 0 matches", 0, res.totalCount)
+                assertTrue(res.items.isEmpty())
+            }
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)
