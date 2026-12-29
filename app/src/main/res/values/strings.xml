@@ -387,4 +387,8 @@
     <string name="cd_pages_duplicate_current">复制当前画页</string>
     <string name="cd_pages_new_blank">新建空白画页</string>
     <string name="cd_pages_tint_swatch">纸张底色：%1$s</string>
+    <string name="cd_canvas_loupe_magnification">放大镜倍率 %1$s</string>
+    <string name="cd_canvas_loupe_magnification_action">切换放大镜倍率</string>
+    <string name="cd_canvas_note_style_prev">切换上一项样式</string>
+    <string name="cd_canvas_note_style_next">切换下一项样式</string>
 </resources>
