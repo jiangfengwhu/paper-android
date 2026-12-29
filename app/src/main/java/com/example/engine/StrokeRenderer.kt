@@ -162,6 +162,48 @@ object StrokeRenderer {
         sdkInt: Int = Build.VERSION.SDK_INT
     ): Paint = configureWatercolorCompositePaint(paint, alpha, paperBaseColorArgb, sdkInt)
 
+    /**
+     * Returns true when [tool] uses optical multiply compositing (Watercolor, Marker)
+     * over light opaque paper backgrounds.
+     */
+    internal fun usesOpticalMultiplyComposite(tool: BrushTool): Boolean =
+        tool == BrushTool.WATERCOLOR || tool == BrushTool.MARKER
+
+    /**
+     * Returns true when [toolName] corresponds to a brush tool that uses optical multiply
+     * compositing (Watercolor, Marker) over light opaque paper backgrounds.
+     */
+    internal fun usesOpticalMultiplyComposite(toolName: String): Boolean =
+        toolName == BrushTool.WATERCOLOR.name || toolName == BrushTool.MARKER.name
+
+    /**
+     * Returns true when [strokes] require optical multiply segmentation for dry-ink caching,
+     * loupe rendering, eyedropper sampling, or non-transparent export on light paper.
+     */
+    internal fun shouldUseOpticalMultiplySegments(
+        strokes: List<CanvasStroke>,
+        paperBaseColorArgb: Int,
+        transparentBackground: Boolean = false,
+        hiddenStrokeIds: Set<String> = emptySet()
+    ): Boolean {
+        if (transparentBackground || PaperRenderer.isDarkColor(paperBaseColorArgb)) return false
+        return strokes.any { stroke ->
+            usesOpticalMultiplyComposite(stroke.tool) &&
+                (hiddenStrokeIds.isEmpty() || stroke.id !in hiddenStrokeIds)
+        }
+    }
+
+    /**
+     * Configures [paint] with the unified optical multiply compositing strategy shared by
+     * Watercolor and Marker dry-ink segments and export pipelines.
+     */
+    internal fun configureOpticalMultiplyCompositePaint(
+        paint: Paint,
+        alpha: Int,
+        paperBaseColorArgb: Int? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Paint = configureWatercolorCompositePaint(paint, alpha, paperBaseColorArgb, sdkInt)
+
     internal fun getRollerPatternAlphaMask(pattern: RollerPattern): ByteArray {
         synchronized(rollerPatternMasks) {
             rollerPatternMasks[pattern]?.let { return it }

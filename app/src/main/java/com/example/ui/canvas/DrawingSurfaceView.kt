@@ -1766,9 +1766,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
             return
         }
-        val isWatercolor = tool == BrushTool.WATERCOLOR
+        val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(tool)
         val targetSeg = obtainDryInkBlendSegment(
-            isWatercolorMultiply = isWatercolor,
+            isWatercolorMultiply = isOpticalMultiply,
             bmpWidth = sourceDryInkBmp.width,
             bmpHeight = sourceDryInkBmp.height
         )
@@ -1828,10 +1828,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
             return
         }
 
-        val useWatercolorBlendSegments = !currentPaperDarkMode && strokes.any { stroke ->
-            stroke.tool == BrushTool.WATERCOLOR.name &&
-                (desiredHiddenLassoIds.isEmpty() || stroke.id !in desiredHiddenLassoIds)
-        }
+        val useWatercolorBlendSegments = StrokeRenderer.shouldUseOpticalMultiplySegments(
+            strokes = strokes,
+            paperBaseColorArgb = currentPaperBaseColor,
+            hiddenStrokeIds = desiredHiddenLassoIds
+        )
 
         val isPureAppend = !renderStyleChanged &&
             commonPrefix == renderedStrokes.size &&
@@ -3366,14 +3367,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
             // Fast path: no eraser after watercolor -> composite each contiguous blend run directly
             var i = 0
             while (i < strokesToRender.size) {
-                val isWc = strokesToRender[i].tool == BrushTool.WATERCOLOR.name
+                val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(strokesToRender[i].tool)
                 var end = i + 1
                 while (end < strokesToRender.size &&
-                    (strokesToRender[end].tool == BrushTool.WATERCOLOR.name) == isWc
+                    StrokeRenderer.usesOpticalMultiplyComposite(strokesToRender[end].tool) == isOpticalMultiply
                 ) {
                     end++
                 }
-                if (isWc) {
+                if (isOpticalMultiply) {
                     for (k in i until end) {
                         StrokeRenderer.renderStroke(
                             canvas = canvas,
@@ -3434,10 +3435,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     continue
                 }
-                val isWc = tool == BrushTool.WATERCOLOR
-                val seg = if (segments.isEmpty() || segments.last().isWatercolorMultiply != isWc) {
+                val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(tool)
+                val seg = if (segments.isEmpty() || segments.last().isWatercolorMultiply != isOpticalMultiply) {
                     val bmp = Bitmap.createBitmap(bmpDim, bmpDim, Bitmap.Config.ARGB_8888)
-                    DryInkBlendSegment(isWc, bmp, Canvas(bmp)).also { segments.add(it) }
+                    DryInkBlendSegment(isOpticalMultiply, bmp, Canvas(bmp)).also { segments.add(it) }
                 } else {
                     segments.last()
                 }
@@ -3557,10 +3558,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 continue
             }
-            val isWc = tool == BrushTool.WATERCOLOR
-            val seg = if (loupeHdDryInkSegments.isEmpty() || loupeHdDryInkSegments.last().isWatercolorMultiply != isWc) {
+            val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(tool)
+            val seg = if (loupeHdDryInkSegments.isEmpty() || loupeHdDryInkSegments.last().isWatercolorMultiply != isOpticalMultiply) {
                 val bmp = Bitmap.createBitmap(bmpDim, bmpDim, Bitmap.Config.ARGB_8888)
-                DryInkBlendSegment(isWc, bmp, Canvas(bmp)).also { loupeHdDryInkSegments.add(it) }
+                DryInkBlendSegment(isOpticalMultiply, bmp, Canvas(bmp)).also { loupeHdDryInkSegments.add(it) }
             } else {
                 loupeHdDryInkSegments.last()
             }
@@ -3795,7 +3796,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         val currentPaperDarkMode = PaperRenderer.isDarkColor(currentPaperBaseColor)
         val lastSmudgeIdx = visibleStrokes.indexOfLast { it.tool == BrushTool.SMUDGE.name }
-        val hasLightPaperWatercolor = !currentPaperDarkMode && visibleStrokes.any { it.tool == BrushTool.WATERCOLOR.name }
+        val hasLightPaperWatercolor = StrokeRenderer.shouldUseOpticalMultiplySegments(
+            strokes = visibleStrokes,
+            paperBaseColorArgb = currentPaperBaseColor
+        )
         val isLiveEraser = isLiveVectorStroke && activeDrawingTool == BrushTool.ERASER
         val useCacheBitmap = shouldUseLoupeHdDryInkCache(visibleStrokes, isLiveVectorStroke)
         lastLoupeHdUsedCacheBitmapForTest = useCacheBitmap
