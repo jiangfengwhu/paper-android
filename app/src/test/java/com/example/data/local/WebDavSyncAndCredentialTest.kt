@@ -294,12 +294,18 @@ class WebDavSyncAndCredentialTest {
         assertEquals(15_000, control.connectTimeoutMillis)
         assertEquals(30_000, control.readTimeoutMillis)
         assertEquals(30_000, control.writeTimeoutMillis)
+        assertFalse("Control client must disable all automatic redirects", control.followRedirects)
         assertFalse("Control client must disable HTTPS->HTTP downgrade redirects", control.followSslRedirects)
 
         assertEquals(15_000, transfer.connectTimeoutMillis)
         assertEquals(180_000, transfer.readTimeoutMillis)
         assertEquals(180_000, transfer.writeTimeoutMillis)
+        assertFalse("Transfer client must disable all automatic redirects", transfer.followRedirects)
         assertFalse("Transfer client must disable HTTPS->HTTP downgrade redirects", transfer.followSslRedirects)
+        assertFalse(
+            "defaultHttpClient() must disable all automatic redirects",
+            InkPaperRepository.defaultHttpClient().followRedirects
+        )
         assertFalse(
             "defaultHttpClient() must disable HTTPS->HTTP downgrade redirects",
             InkPaperRepository.defaultHttpClient().followSslRedirects
@@ -591,5 +597,141 @@ class WebDavSyncAndCredentialTest {
         assertTrue(manifestXml.contains("android:networkSecurityConfig=\"@xml/network_security_config\""))
         assertTrue(configXml.contains("<network-security-config>"))
         assertTrue(configXml.contains("cleartextTrafficPermitted=\"true\""))
+    }
+
+    @Test
+    fun webDav_blocksHttp302RedirectWithoutSecondHopAndReturnsChineseHint() = runBlocking {
+        val requestCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    requestCount.incrementAndGet()
+                    socket.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val resp = buildString {
+                            append("HTTP/1.1 302 Found\r\n")
+                            append("Location: http://evil.example.com/steal/InkPaper_Backup.inkpaper\r\n")
+                            append("Content-Length: 0\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }
+                        s.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                        s.getOutputStream().flush()
+                    }
+                }
+            } catch (_: Exception) {
+                // Socket closed during teardown
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val repo = InkPaperRepository(context, dao, prefs, db, httpClient = InkPaperRepository.defaultHttpClient())
+            val lanUrl = "http://127.0.0.1:$port/dav/"
+
+            val testRes = repo.testWebDavConnection(lanUrl, "nas-user", "super-secret-pw")
+            assertTrue("302 redirect must fail testWebDavConnection", testRes.isFailure)
+            assertEquals("Client must not follow 302 redirect to a second hop", 1, requestCount.get())
+            val testMsg = testRes.exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected Chinese redirect hint, got: $testMsg", testMsg.contains("重定向"))
+            assertTrue("Expected HTTP 302 in hint, got: $testMsg", testMsg.contains("302"))
+            assertFalse(testMsg.contains("super-secret-pw"))
+
+            val uploadRes = repo.uploadBackupToWebDav(lanUrl, "nas-user", "super-secret-pw")
+            assertTrue("302 redirect must fail uploadBackupToWebDav", uploadRes.isFailure)
+            assertEquals("Upload HEAD must not follow 302 redirect", 2, requestCount.get())
+            assertTrue(uploadRes.exceptionOrNull()?.message.orEmpty().contains("重定向"))
+
+            val downloadRes = repo.downloadBackupFromWebDavForStaging(lanUrl, "nas-user", "super-secret-pw")
+            assertTrue("302 redirect must fail downloadBackupFromWebDavForStaging", downloadRes.isFailure)
+            assertEquals("Download GET must not follow 302 redirect", 3, requestCount.get())
+            assertTrue(downloadRes.exceptionOrNull()?.message.orEmpty().contains("重定向"))
+        } finally {
+            server.close()
+            serverThread.join(1000)
+        }
+    }
+
+    @Test
+    fun uploadBackupToWebDav_putMaps401_403_404_409_302ToActionableChineseErrors() = runBlocking {
+        val cases = listOf(
+            401 to "认证失败",
+            403 to "认证失败",
+            404 to "目录不存在",
+            409 to "目录不存在",
+            302 to "重定向"
+        )
+        cases.forEach { (statusCode, expectedSubstring) ->
+            val repo = InkPaperRepository(
+                context, dao, prefs, db,
+                httpClient = buildClient { req ->
+                    if (req.method == "PUT") {
+                        responseFor(req, statusCode)
+                    } else {
+                        responseFor(req, 404)
+                    }
+                }
+            )
+            val res = repo.uploadBackupToWebDav(
+                url = "https://dav.example.com/dav",
+                username = "alice",
+                password = "secret-put-password",
+                forceOverwrite = true
+            )
+            assertTrue("PUT HTTP $statusCode must fail", res.isFailure)
+            val msg = res.exceptionOrNull()?.message.orEmpty()
+            assertTrue(
+                "PUT HTTP $statusCode expected '$expectedSubstring', got: $msg",
+                msg.contains(expectedSubstring) && msg.contains("$statusCode")
+            )
+            assertFalse("Error message must not leak password", msg.contains("secret-put-password"))
+        }
+    }
+
+    @Test
+    fun credentialStoreAndPreferences_exposeDecryptionFailureAndRecoverOnResave() = runBlocking {
+        val workingCipher = SecretKeyAesGcmCipher()
+        var failDecrypt = false
+        val toggleCipher = object : CredentialCipher {
+            override fun encrypt(plaintext: String): String? = workingCipher.encrypt(plaintext)
+            override fun decrypt(ciphertext: String): String? =
+                if (failDecrypt) null else workingCipher.decrypt(ciphertext)
+        }
+        val store = WebDavCredentialStore(context, toggleCipher)
+        val customPrefs = PreferencesRepository(context, store)
+
+        // 1. NotSet state initially
+        assertEquals(WebDavPasswordReadResult.NotSet, store.readPasswordState())
+        val initialSettings = customPrefs.settingsFlow.first()
+        assertFalse(initialSettings.webDavCredentialDecryptionFailed)
+        assertEquals("", initialSettings.webDavPass)
+
+        // 2. Decrypted state after saving password
+        assertTrue(customPrefs.saveWebDavConfig("https://dav.example.com/dav", "alice", "my-pass-1").isSuccess)
+        assertEquals(WebDavPasswordReadResult.Decrypted("my-pass-1"), store.readPasswordState())
+        val savedSettings = customPrefs.settingsFlow.first()
+        assertFalse(savedSettings.webDavCredentialDecryptionFailed)
+        assertEquals("my-pass-1", savedSettings.webDavPass)
+
+        // 3. Simulate Keystore decryption failure -> explicit DecryptionFailed state & corrupted ciphertext retained
+        failDecrypt = true
+        assertEquals(WebDavPasswordReadResult.DecryptionFailed, store.readPasswordState())
+        assertTrue("Corrupted ciphertext should remain observable until re-saved or cleared", store.hasEncryptedPassword())
+        val failedSettings = customPrefs.settingsFlow.first()
+        assertTrue(failedSettings.webDavCredentialDecryptionFailed)
+        assertEquals("", failedSettings.webDavPass)
+
+        // 4. Re-saving password restores Decrypted state and clears failure flag
+        failDecrypt = false
+        assertTrue(customPrefs.saveWebDavConfig("https://dav.example.com/dav", "alice", "my-pass-2").isSuccess)
+        assertEquals(WebDavPasswordReadResult.Decrypted("my-pass-2"), store.readPasswordState())
+        val recoveredSettings = customPrefs.settingsFlow.first()
+        assertFalse(recoveredSettings.webDavCredentialDecryptionFailed)
+        assertEquals("my-pass-2", recoveredSettings.webDavPass)
     }
 }

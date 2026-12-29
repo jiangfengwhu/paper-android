@@ -22,6 +22,9 @@ interface InkPaperDao {
     @Query("SELECT * FROM journals ORDER BY sortOrder ASC")
     suspend fun getAllJournalsOnce(): List<JournalEntity>
 
+    @Query("SELECT coverValue FROM journals WHERE coverType = 'CUSTOM_PHOTO'")
+    suspend fun getCustomPhotoCoverValues(): List<String>
+
     @Query("SELECT COUNT(*) FROM journals")
     suspend fun countAllJournals(): Int
 
@@ -58,6 +61,12 @@ interface InkPaperDao {
 
     @Query("SELECT * FROM pages")
     suspend fun getAllPagesOnce(): List<PageEntity>
+
+    @Query("SELECT id FROM pages WHERE INSTR(contentJson, '\"photos\"') > 0 AND INSTR(contentJson, '\"filePath\"') > 0")
+    suspend fun getPageIdsWithPhotos(): List<String>
+
+    @Query("SELECT id, contentJson FROM pages WHERE id IN (:pageIds)")
+    suspend fun getPageContentsByIds(pageIds: List<String>): List<PageContentProjection>
 
     @Query("SELECT * FROM pages WHERE id = :pageId")
     fun observePage(pageId: String): Flow<PageEntity?>
@@ -156,6 +165,11 @@ interface InkPaperDao {
 data class JournalPageCount(
     val journalId: String,
     val pageCount: Int
+)
+
+data class PageContentProjection(
+    val id: String,
+    val contentJson: String
 )
 
 data class PageSearchRow(

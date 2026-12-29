@@ -311,6 +311,39 @@ class MinimalShelfSettingsAndSearchUiTest {
     }
 
     @Test
+    fun studioSettingsSheet_displaysWebDavCredentialDecryptionFailureBanner() {
+        composeRule.setContent {
+            InkPaperTheme {
+                StudioSettingsSheet(
+                    settings = StudioSettings(
+                        webDavUrl = "https://dav.example.com/dav",
+                        webDavUser = "alice",
+                        webDavPass = "",
+                        webDavCredentialDecryptionFailed = true
+                    ),
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> },
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("settings_tab_backup").performClick()
+        composeRule.onNodeWithTag("settings_webdav_credential_error")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("已保存密码解密失败，请重新输入并测试连接")
+            .assertIsDisplayed()
+    }
+
+    @Test
     fun formatTrashRetentionRemaining_handlesNormalBoundaryAndNullFallback() {
         val now = 1_700_000_000_000L
         val dayMs = 24L * 60 * 60 * 1000

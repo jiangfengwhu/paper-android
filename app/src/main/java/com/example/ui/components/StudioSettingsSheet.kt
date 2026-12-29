@@ -88,7 +88,9 @@ internal fun StudioSettingsSheet(
     onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     var selectedTab by remember { mutableStateOf(StudioSettingsTab.STYLUS) }
-    var webDavExpanded by remember { mutableStateOf(settings.webDavUrl.isNotBlank()) }
+    var webDavExpanded by remember(settings.webDavCredentialDecryptionFailed) {
+        mutableStateOf(settings.webDavUrl.isNotBlank() || settings.webDavCredentialDecryptionFailed)
+    }
     var webDavUrl by remember(settings.webDavUrl) { mutableStateOf(settings.webDavUrl) }
     var webDavUser by remember(settings.webDavUser) { mutableStateOf(settings.webDavUser) }
     var webDavPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
@@ -311,6 +313,24 @@ internal fun StudioSettingsSheet(
                                             .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
+                                        if (settings.webDavCredentialDecryptionFailed) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MaterialTheme.colorScheme.errorContainer,
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("settings_webdav_credential_error")
+                                            ) {
+                                                Text(
+                                                    text = "已保存密码解密失败，请重新输入并测试连接",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                                )
+                                            }
+                                        }
                                         OutlinedTextField(
                                             value = webDavUrl,
                                             onValueChange = { webDavUrl = it },
@@ -342,6 +362,7 @@ internal fun StudioSettingsSheet(
                                                 onValueChange = { webDavPass = it },
                                                 label = { Text("应用密码") },
                                                 singleLine = true,
+                                                isError = settings.webDavCredentialDecryptionFailed && webDavPass.isEmpty(),
                                                 visualTransformation = if (webDavPassVisible) {
                                                     VisualTransformation.None
                                                 } else {

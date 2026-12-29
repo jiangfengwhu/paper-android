@@ -301,6 +301,7 @@ data class StudioSettings(
     val webDavUrl: String = "",
     val webDavUser: String = "",
     val webDavPass: String = "",
+    val webDavCredentialDecryptionFailed: Boolean = false,
     val lastWebDavSyncAt: Long = 0L,
     val lastOpenedJournalId: String = "",
     val lastOpenedPageId: String = "",
@@ -452,6 +453,13 @@ class PreferencesRepository(
             StylusPreset.entries.firstOrNull { it.name == name }
         } ?: StylusPreset.STANDARD
 
+        val passwordState = credentialStore.readPasswordState()
+        val resolvedWebDavPass = when (passwordState) {
+            is WebDavPasswordReadResult.Decrypted -> passwordState.password
+            WebDavPasswordReadResult.NotSet,
+            WebDavPasswordReadResult.DecryptionFailed -> ""
+        }
+
         StudioSettings(
             palmRejectionEnabled = prefs[Keys.PALM_REJECTION] ?: false,
             rewindGestureEnabled = prefs[Keys.REWIND_GESTURE] ?: true,
@@ -464,7 +472,8 @@ class PreferencesRepository(
             customPaletteSlotPages = customSlotPages,
             webDavUrl = prefs[Keys.WEBDAV_URL] ?: "",
             webDavUser = prefs[Keys.WEBDAV_USER] ?: "",
-            webDavPass = credentialStore.readPassword(),
+            webDavPass = resolvedWebDavPass,
+            webDavCredentialDecryptionFailed = passwordState is WebDavPasswordReadResult.DecryptionFailed,
             lastWebDavSyncAt = prefs[Keys.LAST_WEBDAV_SYNC_AT] ?: 0L,
             lastOpenedJournalId = prefs[Keys.LAST_JOURNAL_ID] ?: "",
             lastOpenedPageId = prefs[Keys.LAST_PAGE_ID] ?: "",
