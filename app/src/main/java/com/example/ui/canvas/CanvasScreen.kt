@@ -79,6 +79,7 @@ import androidx.compose.material.icons.rounded.ControlPointDuplicate
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DragIndicator
+import androidx.compose.material.icons.rounded.FilterFrames
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.FlipToBack
 import androidx.compose.material.icons.rounded.FlipToFront
@@ -537,7 +538,9 @@ fun CanvasScreen(
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null,
     autoOpenNewNote: Boolean = false,
-    onConsumeAutoOpenNewNote: (() -> Unit)? = null
+    onConsumeAutoOpenNewNote: (() -> Unit)? = null,
+    autoEditPhotoId: String? = null,
+    onConsumeAutoEditPhotoId: (() -> Unit)? = null
 ) {
     CanvasScreen(
         pageMetadata = page?.toActivePageMetadata(),
@@ -603,7 +606,9 @@ fun CanvasScreen(
         isPageLoading = isPageLoading,
         preferencesRepository = preferencesRepository,
         autoOpenNewNote = autoOpenNewNote,
-        onConsumeAutoOpenNewNote = onConsumeAutoOpenNewNote
+        onConsumeAutoOpenNewNote = onConsumeAutoOpenNewNote,
+        autoEditPhotoId = autoEditPhotoId,
+        onConsumeAutoEditPhotoId = onConsumeAutoEditPhotoId
     )
 }
 
@@ -673,7 +678,9 @@ fun CanvasScreen(
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null,
     autoOpenNewNote: Boolean = false,
-    onConsumeAutoOpenNewNote: (() -> Unit)? = null
+    onConsumeAutoOpenNewNote: (() -> Unit)? = null,
+    autoEditPhotoId: String? = null,
+    onConsumeAutoEditPhotoId: (() -> Unit)? = null
 ) {
     val pageId = pageMetadata?.id
     val context = LocalContext.current
@@ -695,7 +702,6 @@ fun CanvasScreen(
 
     var showExportSheet by remember { mutableStateOf(false) }
     var showPhotoSourceDialog by remember { mutableStateOf(false) }
-    var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var isPhotoEditMode by remember { mutableStateOf(false) }
@@ -728,6 +734,10 @@ fun CanvasScreen(
         isPhotoEditMode = false
         selectedPhotoId = null
         previewPhotoOverride = null
+    }
+
+    val latestOnPhotoLongPressed by rememberUpdatedState<(String) -> Unit> { targetPhotoId ->
+        enterPhotoEditMode(targetPhotoId = targetPhotoId)
     }
 
     fun markGestureHintPerformed(hint: GestureHintType) {
@@ -820,7 +830,7 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(pageId, isPageLoading, content.photos) {
+    LaunchedEffect(pageId, isPageLoading, content.photos, autoEditPhotoId) {
         val currentIds = content.photos.map { it.id }.toSet()
         if (previewPhotoOverride != null && previewPhotoOverride?.id !in currentIds) {
             previewPhotoOverride = null
@@ -836,10 +846,19 @@ fun CanvasScreen(
         if (!hasSyncedInitialPhotos) {
             knownPhotoIds = currentIds
             hasSyncedInitialPhotos = true
-            if (content.photos.isEmpty()) {
-                exitPhotoEditMode()
-            } else if (selectedPhotoId != null && selectedPhotoId !in currentIds) {
-                selectedPhotoId = content.photos.lastOrNull()?.id
+            val pendingAutoEditId = autoEditPhotoId
+            if (pendingAutoEditId != null && pendingAutoEditId in currentIds) {
+                enterPhotoEditMode(targetPhotoId = pendingAutoEditId)
+                onConsumeAutoEditPhotoId?.invoke()
+            } else {
+                if (pendingAutoEditId != null) {
+                    onConsumeAutoEditPhotoId?.invoke()
+                }
+                if (content.photos.isEmpty()) {
+                    exitPhotoEditMode()
+                } else if (selectedPhotoId != null && selectedPhotoId !in currentIds) {
+                    selectedPhotoId = content.photos.lastOrNull()?.id
+                }
             }
             return@LaunchedEffect
         }
@@ -880,71 +899,25 @@ fun CanvasScreen(
         }
     }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onAddCollagePhoto(uri)
-    }
-
-    val cameraCaptureLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        val path = pendingCameraFilePath
-        pendingCameraFilePath = null
-        val restored = if (success) restorePendingCameraCapture(context, path) else null
-        if (restored != null) {
-            val (capturedFile, captureUri) = restored
+    val photoCaptureController = com.example.ui.components.rememberSafePhotoCaptureController(
+        onGalleryPicked = { _, uri -> onAddCollagePhoto(uri) },
+        onCameraCaptured = { _, captureUri, cleanupTempFile ->
             if (onAddCameraPhoto != null) {
-                onAddCameraPhoto(captureUri) { deleteCameraTempFileQuietly(capturedFile) }
+                onAddCameraPhoto(captureUri, cleanupTempFile)
             } else {
                 // Do not synchronously delete here: onAddCollagePhoto may import asynchronously.
                 onAddCollagePhoto(captureUri)
             }
-        } else {
-            deleteCameraTempFileQuietly(path?.let { File(it) })
-            notifyUser("已取消拍照")
-        }
-    }
+        },
+        onShowMessage = { message -> notifyUser(message) }
+    )
 
     fun launchGalleryPicker() {
-        runCatching {
-            photoPickerLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-            )
-        }.onFailure {
-            notifyUser("无法打开系统相册，请重试")
-        }
+        photoCaptureController.launchGallery()
     }
 
     fun launchCameraCapture() {
-        if (!hasAvailableCameraApp(context)) {
-            notifyUser("当前设备无可用相机应用")
-            return
-        }
-        val createdFile = runCatching { createCameraTempPhotoFile(context) }.getOrNull()
-        if (createdFile == null) {
-            notifyUser("无法创建拍照临时文件，请检查存储空间")
-            return
-        }
-        val captureUri = runCatching { createCameraCaptureUri(context, createdFile) }.getOrNull()
-        if (captureUri == null) {
-            deleteCameraTempFileQuietly(createdFile)
-            notifyUser("无法初始化相机文件访问权限")
-            return
-        }
-        pendingCameraFilePath = createdFile.absolutePath
-        runCatching {
-            cameraCaptureLauncher.launch(captureUri)
-        }.onFailure { error ->
-            pendingCameraFilePath = null
-            deleteCameraTempFileQuietly(createdFile)
-            val message = when (error) {
-                is ActivityNotFoundException -> "当前设备无可用相机应用"
-                is SecurityException -> "未获得相机权限，无法拍照"
-                else -> "无法启动相机，请重试"
-            }
-            notifyUser(message)
-        }
+        photoCaptureController.launchCamera()
     }
 
     val live3DPinchHandoffActive = isLivePinchExiting && latestOnPinchExitStart != null
@@ -1048,6 +1021,9 @@ fun CanvasScreen(
                     }
                     this.onQuickEyedropperActiveChanged = { active ->
                         isQuickEyedropperActive = active
+                    }
+                    this.onPhotoLongPressed = { photoId ->
+                        latestOnPhotoLongPressed(photoId)
                     }
                     this.onLassoSelectionChanged = { ids ->
                         if (ids.isNotEmpty()) {
@@ -1243,17 +1219,15 @@ fun CanvasScreen(
                             onSendCollagePhotoToBack?.invoke(selectedDisplayPhoto.id)
                         },
                         onCycleCropShape = {
-                            val nextShape = when (selectedDisplayPhoto.cropShape) {
-                                "RECT" -> "ROUNDED"
-                                "ROUNDED" -> "FREEHAND_OVAL"
-                                else -> "RECT"
-                            }
                             previewPhotoOverride = null
                             onUpdateCollagePhoto(
-                                selectedDisplayPhoto.copy(
-                                    cropShape = nextShape,
-                                    cropPolygon = null
-                                )
+                                CollagePhotoRenderer.cycleCropShape(selectedDisplayPhoto)
+                            )
+                        },
+                        onToggleBorderStyle = {
+                            previewPhotoOverride = null
+                            onUpdateCollagePhoto(
+                                CollagePhotoRenderer.toggleBorderStyle(selectedDisplayPhoto)
                             )
                         },
                         onDelete = {
@@ -2794,42 +2768,20 @@ private fun PhotoEditSelectionOverlay(
     )
 }
 
-internal fun createCameraTempPhotoFile(context: Context): File {
-    val dir = File(context.cacheDir, "camera").apply { mkdirs() }
-    return File(dir, "capture_${System.currentTimeMillis()}_${UUID.randomUUID()}.jpg")
-}
+internal fun createCameraTempPhotoFile(context: Context): File =
+    com.example.ui.components.createCameraTempPhotoFile(context)
 
-internal fun createCameraCaptureUri(context: Context, tempFile: File): Uri {
-    return FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        tempFile
-    )
-}
+internal fun createCameraCaptureUri(context: Context, tempFile: File): Uri =
+    com.example.ui.components.createCameraCaptureUri(context, tempFile)
 
-internal fun restorePendingCameraCapture(context: Context, filePath: String?): Pair<File, Uri>? {
-    if (filePath.isNullOrBlank()) return null
-    val file = File(filePath)
-    if (!file.exists() || !file.isFile || file.length() <= 0L) return null
-    val uri = runCatching { createCameraCaptureUri(context, file) }.getOrNull() ?: return null
-    return file to uri
-}
+internal fun restorePendingCameraCapture(context: Context, filePath: String?): Pair<File, Uri>? =
+    com.example.ui.components.restorePendingCameraCapture(context, filePath)
 
-internal fun deleteCameraTempFileQuietly(file: File?) {
-    if (file == null) return
-    runCatching {
-        if (file.exists()) {
-            file.delete()
-        }
-    }
-}
+internal fun deleteCameraTempFileQuietly(file: File?) =
+    com.example.ui.components.deleteCameraTempFileQuietly(file)
 
-internal fun hasAvailableCameraApp(context: Context): Boolean {
-    return runCatching {
-        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-        intent.resolveActivity(context.packageManager) != null
-    }.getOrDefault(false)
-}
+internal fun hasAvailableCameraApp(context: Context): Boolean =
+    com.example.ui.components.hasAvailableCameraApp(context)
 
 @Composable
 private fun PhotoSourcePickerDialog(
@@ -2960,13 +2912,14 @@ private fun PhotoEditFloatingCapsule(
     onBringToFront: () -> Unit,
     onSendToBack: () -> Unit,
     onCycleCropShape: () -> Unit,
+    onToggleBorderStyle: () -> Unit,
     onDelete: () -> Unit
 ) {
     val viewScale = viewportState.scale
     val viewOffsetX = viewportState.offsetX
     val viewOffsetY = viewportState.offsetY
     val density = LocalDensity.current
-    val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 192.dp else 96.dp).toPx() }
+    val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 240.dp else 144.dp).toPx() }
     val fallbackCapsuleH = with(density) { 48.dp.toPx() }
     var capsuleSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -3043,6 +2996,18 @@ private fun PhotoEditFloatingCapsule(
                     Icons.Rounded.Crop,
                     contentDescription = "切换裁剪轮廓",
                     tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            val hasPolaroidBorder = item.borderStyle == CollagePhotoRenderer.BORDER_STYLE_POLAROID
+            IconButton(
+                onClick = onToggleBorderStyle,
+                modifier = Modifier.testTag("photo_edit_border_${item.id}")
+            ) {
+                Icon(
+                    Icons.Rounded.FilterFrames,
+                    contentDescription = if (hasPolaroidBorder) "关闭拍立得边框" else "开启拍立得边框",
+                    tint = if (hasPolaroidBorder) TerracottaPrimary else Color.White,
                     modifier = Modifier.size(18.dp)
                 )
             }

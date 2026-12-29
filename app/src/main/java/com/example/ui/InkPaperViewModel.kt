@@ -87,7 +87,8 @@ sealed class AppTier {
     data class Canvas(
         val journalId: String,
         val pageId: String,
-        val autoOpenNewNote: Boolean = false
+        val autoOpenNewNote: Boolean = false,
+        val autoEditPhotoId: String? = null
     ) : AppTier()
 }
 
@@ -1155,7 +1156,8 @@ class InkPaperViewModel internal constructor(
     fun openPageCanvas(
         journalId: String,
         pageId: String,
-        autoOpenNewNote: Boolean = false
+        autoOpenNewNote: Boolean = false,
+        autoEditPhotoId: String? = null
     ) {
         flushPendingPageSave()
         lastLocationClearJob?.cancel()
@@ -1181,7 +1183,12 @@ class InkPaperViewModel internal constructor(
             )
         }
         val hasCompletePageOrder = seedCanvasPageOrder(journalId, pageId)
-        _tier.value = AppTier.Canvas(journalId, pageId, autoOpenNewNote = autoOpenNewNote)
+        _tier.value = AppTier.Canvas(
+            journalId = journalId,
+            pageId = pageId,
+            autoOpenNewNote = autoOpenNewNote,
+            autoEditPhotoId = autoEditPhotoId
+        )
         resetTransientCanvasToolState()
         lassoClipboardPasteStepOnPage = 0
         _undoStack.value = emptyList()
@@ -1485,31 +1492,48 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun createPageWithPhoto(journalId: String, uri: Uri, openImmediately: Boolean = true) {
+    fun createPageWithPhoto(
+        journalId: String,
+        uri: Uri,
+        openImmediately: Boolean = true,
+        onImportFinished: (() -> Unit)? = null
+    ) {
         viewModelScope.launch {
-            val imported = repository.importPickedImage(uri, "collage")
-            if (imported == null) {
-                showSnackbar("照片导入失败")
-                return@launch
+            try {
+                val imported = photoImporter(uri)
+                if (imported == null) {
+                    showSnackbar("照片导入失败")
+                    return@launch
+                }
+                val (path, aspect) = imported
+                val created = repository.createPage(journalId = journalId)
+                val photoItem = CollagePhotoItem(
+                    id = "ph_${UUID.randomUUID()}",
+                    filePath = path,
+                    centerX = 0.5f,
+                    centerY = 0.48f,
+                    widthNorm = 0.58f,
+                    aspectRatio = aspect,
+                    rotationDeg = 0f,
+                    cropShape = "RECT",
+                    borderStyle = com.example.engine.CollagePhotoRenderer.BORDER_STYLE_NONE
+                )
+                repository.savePageContent(created.id, PageContent(photos = listOf(photoItem)))
+                if (openImmediately) {
+                    openPageCanvas(journalId, created.id, autoEditPhotoId = photoItem.id)
+                } else {
+                    showSnackbar("已新建照片拼贴画页")
+                }
+            } finally {
+                onImportFinished?.invoke()
             }
-            val (path, aspect) = imported
-            val created = repository.createPage(journalId = journalId)
-            val photoItem = CollagePhotoItem(
-                id = "ph_${UUID.randomUUID()}",
-                filePath = path,
-                centerX = 0.5f,
-                centerY = 0.48f,
-                widthNorm = 0.58f,
-                aspectRatio = aspect,
-                rotationDeg = 0f,
-                cropShape = "RECT"
-            )
-            repository.savePageContent(created.id, PageContent(photos = listOf(photoItem)))
-            if (openImmediately) {
-                openPageCanvas(journalId, created.id)
-            } else {
-                showSnackbar("已新建照片拼贴画页")
-            }
+        }
+    }
+
+    fun consumeAutoEditPhotoId() {
+        val current = _tier.value
+        if (current is AppTier.Canvas && current.autoEditPhotoId != null) {
+            _tier.value = current.copy(autoEditPhotoId = null)
         }
     }
 

@@ -100,6 +100,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onRewindBoundaryChanged: ((RewindBoundaryState) -> Unit)? = null
     var onEyedropperColorPicked: ((Long) -> Unit)? = null
     var onQuickEyedropperActiveChanged: ((Boolean) -> Unit)? = null
+    var onPhotoLongPressed: ((String) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
     var onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null
     var onLassoTapStampRequested: ((Float, Float) -> Unit)? = null
@@ -571,6 +572,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var quickEyedropperLastY: Float = 0f
     private var quickEyedropperPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
+    // Non-edit-mode stationary long-press photo entry state (prioritized over quick eyedropper)
+    private var photoLongPressPending: Boolean = false
+    private var photoLongPressTargetId: String? = null
+    private var photoLongPressDownX: Float = 0f
+    private var photoLongPressDownY: Float = 0f
+    private var photoLongPressLastX: Float = 0f
+    private var photoLongPressLastY: Float = 0f
+    private var photoLongPressPointerId: Int = MotionEvent.INVALID_POINTER_ID
+
     // Hover stylus cursor
     private var hoverPoint: PointF? = null
 
@@ -681,8 +691,49 @@ class DrawingSurfaceView(context: Context) : View(context) {
         invalidate()
     }
 
+    private val photoLongPressRunnable = Runnable {
+        val targetId = photoLongPressTargetId
+        if (!photoLongPressPending || targetId == null || !isDrawingStroke || smartShapeApplied) {
+            cancelPendingPhotoLongPress()
+            return@Runnable
+        }
+        if (isEyedropperActive || isQuickEyedropperActive || isPhotoEditMode || CanvasRulerSelection.currentPhotoEditMode) {
+            cancelPendingPhotoLongPress()
+            return@Runnable
+        }
+        if (activeDrawingTool == BrushTool.CUT_LASSO || hasLassoSelection) {
+            cancelPendingPhotoLongPress()
+            return@Runnable
+        }
+        if (maxPointersInGesture != 1 || isMultiTouchTransforming || isSingleFingerRulerDragging ||
+            isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding ||
+            isDraggingLoupe || isPinchingLoupe || loupeState.active
+        ) {
+            cancelPendingPhotoLongPress()
+            return@Runnable
+        }
+        val movedDist = hypot(
+            photoLongPressLastX - photoLongPressDownX,
+            photoLongPressLastY - photoLongPressDownY
+        )
+        if (movedDist >= quickEyedropperMoveSlopPx()) {
+            cancelPendingPhotoLongPress()
+            return@Runnable
+        }
+        if (photos.none { it.id == targetId }) {
+            cancelPendingPhotoLongPress()
+            return@Runnable
+        }
+        cancelPendingPhotoLongPress()
+        cancelActiveStroke()
+        suppressRemainingPointersUntilUp = true
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        onPhotoLongPressed?.invoke(targetId)
+        invalidate()
+    }
+
     private val smartShapeRunnable = Runnable {
-        if (!isDrawingStroke || quickEyedropperPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
+        if (!isDrawingStroke || quickEyedropperPending || photoLongPressPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
         if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
         val precomputedTargets = if (activeDrawingTool == BrushTool.FILL) {
@@ -1158,9 +1209,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         CanvasRulerSelection.removeListener(rulerSelectionListener)
         handler.removeCallbacks(smartShapeRunnable)
         handler.removeCallbacks(quickEyedropperRunnable)
+        handler.removeCallbacks(photoLongPressRunnable)
         clearPendingBottomEdgeSwipe()
         isQuickEyedropperActive = false
         quickEyedropperPending = false
+        photoLongPressPending = false
+        photoLongPressTargetId = null
+        photoLongPressPointerId = MotionEvent.INVALID_POINTER_ID
         drawingActiveNotified = false
         springBackAnimator?.cancel()
         springBackAnimator = null
@@ -1293,6 +1348,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     internal fun triggerQuickEyedropperHoldForTest() {
         quickEyedropperRunnable.run()
+    }
+
+    internal fun isPhotoLongPressPendingForTest(): Boolean = photoLongPressPending
+
+    internal fun getPhotoLongPressTargetIdForTest(): String? = photoLongPressTargetId
+
+    internal fun triggerPhotoLongPressHoldForTest() {
+        photoLongPressRunnable.run()
     }
 
     internal fun getEyedropperSampledColorForTest(): Int = eyedropperSampledColor
@@ -5330,7 +5393,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                     val lockedRulerEdge = activeStrokeRulerEdge
                     val screenRulerState = if (lockedRulerEdge != null) currentScreenRulerState() else null
-                    val quickSlopPx = if (quickEyedropperPending) quickEyedropperMoveSlopPx() else 0f
+                    val quickSlopPx = if (quickEyedropperPending || photoLongPressPending) quickEyedropperMoveSlopPx() else 0f
                     val histSize = event.historySize
 
                     val rawCurScreenX = event.getX(strokeIndex)
@@ -5388,6 +5451,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             cancelPendingQuickEyedropper()
                             notifyDrawingActiveIfPending()
                         }
+                        if (photoLongPressPending &&
+                            hypot(rawHxScreen - photoLongPressDownX, rawHyScreen - photoLongPressDownY) >= quickSlopPx
+                        ) {
+                            cancelPendingPhotoLongPress()
+                            notifyDrawingActiveIfPending()
+                        }
                         val (hxScreen, hyScreen) = if (lockedRulerEdge != null && screenRulerState != null) {
                             CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, screenRulerState, lockedRulerEdge)
                         } else {
@@ -5415,6 +5484,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         } else {
                             quickEyedropperLastX = rawCurScreenX
                             quickEyedropperLastY = rawCurScreenY
+                        }
+                    }
+                    if (photoLongPressPending) {
+                        if (hypot(rawCurScreenX - photoLongPressDownX, rawCurScreenY - photoLongPressDownY) >= quickSlopPx) {
+                            cancelPendingPhotoLongPress()
+                            notifyDrawingActiveIfPending()
+                        } else {
+                            photoLongPressLastX = rawCurScreenX
+                            photoLongPressLastY = rawCurScreenY
                         }
                     }
                     val cur = toNormalizedPointAtScreenCoords(
@@ -5450,7 +5528,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         lastMovementX = curScreenX
                         lastMovementY = curScreenY
                         appendWetInkPoints()
-                        if (lockedRulerEdge == null && !quickEyedropperPending) {
+                        if (lockedRulerEdge == null && !quickEyedropperPending && !photoLongPressPending) {
                             scheduleSmartShapeCheck()
                         }
                     } else {
@@ -6085,7 +6163,37 @@ class DrawingSurfaceView(context: Context) : View(context) {
             )
         val isTiltedStylus = isStylus &&
             event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex) > STYLUS_TILT_IMMEDIATE_INK_THRESHOLD
-        val canArmQuickEyedropper = event.pointerCount == 1 &&
+        val hitPhotoForLongPress = if (
+            event.pointerCount == 1 &&
+            maxPointersInGesture == 1 &&
+            !isStylus &&
+            !palmRejectionEnabled &&
+            !isEyedropperActive &&
+            !isQuickEyedropperActive &&
+            !isPhotoEditMode &&
+            !CanvasRulerSelection.currentPhotoEditMode &&
+            activeDrawingTool != BrushTool.CUT_LASSO &&
+            !hasLassoSelection &&
+            !loupeState.active &&
+            !barrelPressed &&
+            !hitsPhysicalRuler &&
+            photos.isNotEmpty() &&
+            width > 0 &&
+            height > 0
+        ) {
+            val (canvasX, canvasY) = screenToCanvasCoords(px, py, useLoupeMapping = false)
+            CollagePhotoRenderer.hitTestPhoto(
+                photos = photos,
+                canvasX = canvasX,
+                canvasY = canvasY,
+                canvasWidth = width.toFloat(),
+                canvasHeight = height.toFloat()
+            )
+        } else {
+            null
+        }
+        val canArmQuickEyedropper = hitPhotoForLongPress == null &&
+            event.pointerCount == 1 &&
             maxPointersInGesture == 1 &&
             (!palmRejectionEnabled || isStylus) &&
             !isEyedropperActive &&
@@ -6100,7 +6208,22 @@ class DrawingSurfaceView(context: Context) : View(context) {
             !barrelPressed &&
             !isTiltedStylus &&
             !hitsPhysicalRuler
-        if (canArmQuickEyedropper) {
+        if (hitPhotoForLongPress != null) {
+            cancelPendingQuickEyedropper()
+            drawingActiveNotified = false
+            photoLongPressDownX = px
+            photoLongPressDownY = py
+            photoLongPressLastX = px
+            photoLongPressLastY = py
+            photoLongPressPointerId = activeStrokePointerId
+            photoLongPressTargetId = hitPhotoForLongPress.id
+            photoLongPressPending = true
+            handler.removeCallbacks(photoLongPressRunnable)
+            handler.postDelayed(photoLongPressRunnable, PHOTO_LONG_PRESS_MS)
+            beginWetInkStroke()
+            invalidate()
+        } else if (canArmQuickEyedropper) {
+            cancelPendingPhotoLongPress()
             drawingActiveNotified = false
             quickEyedropperDownX = px
             quickEyedropperDownY = py
@@ -6114,6 +6237,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             invalidate()
         } else {
             cancelPendingQuickEyedropper()
+            cancelPendingPhotoLongPress()
             drawingActiveNotified = true
             beginWetInkStroke()
             onDrawingActiveChanged?.invoke(true)
@@ -6128,7 +6252,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (drawingActiveNotified) return
         drawingActiveNotified = true
         onDrawingActiveChanged?.invoke(true)
-        if (activeStrokeRulerEdge == null && !quickEyedropperPending) {
+        if (activeStrokeRulerEdge == null && !quickEyedropperPending && !photoLongPressPending) {
             scheduleSmartShapeCheck()
         }
     }
@@ -6346,6 +6470,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private fun cancelActiveStroke() {
         handler.removeCallbacks(smartShapeRunnable)
         cancelPendingQuickEyedropper()
+        cancelPendingPhotoLongPress()
         strokeStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
         activeStrokeRulerEdge = null
@@ -6430,6 +6555,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private fun cancelPendingQuickEyedropper() {
         handler.removeCallbacks(quickEyedropperRunnable)
         quickEyedropperPending = false
+    }
+
+    private fun cancelPendingPhotoLongPress() {
+        handler.removeCallbacks(photoLongPressRunnable)
+        photoLongPressPending = false
+        photoLongPressTargetId = null
+        photoLongPressPointerId = MotionEvent.INVALID_POINTER_ID
     }
 
     private fun cancelQuickEyedropper(notify: Boolean) {
@@ -7054,6 +7186,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             )
         }
         private const val QUICK_EYEDROPPER_LONG_PRESS_MS = 480L
+        private const val PHOTO_LONG_PRESS_MS = 350L
         private const val QUICK_EYEDROPPER_MOVE_SLOP_DP = 8f
         private const val BOTTOM_EDGE_TRAY_HOTZONE_DP = 28f
         private const val STYLUS_TILT_IMMEDIATE_INK_THRESHOLD = 0.05f

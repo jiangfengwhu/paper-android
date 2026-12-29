@@ -22,6 +22,9 @@ object CollagePhotoRenderer {
     const val CROP_SHAPE_FREEHAND_OVAL = "FREEHAND_OVAL"
     const val CROP_SHAPE_FREEHAND_POLYGON = "FREEHAND_POLYGON"
 
+    const val BORDER_STYLE_NONE = "NONE"
+    const val BORDER_STYLE_POLAROID = "POLAROID"
+
     const val MIN_ASPECT_RATIO = 0.1f
     const val MAX_ASPECT_RATIO = 10.0f
     const val MIN_PHOTO_WIDTH_NORM = 0.16f
@@ -74,8 +77,7 @@ object CollagePhotoRenderer {
         val innerRect = RectF()
     }
 
-    fun hasValidFreehandPolygon(item: CollagePhotoItem): Boolean {
-        if (item.cropShape != CROP_SHAPE_FREEHAND_POLYGON) return false
+    fun hasValidCropPolygonData(item: CollagePhotoItem): Boolean {
         val poly = item.cropPolygon ?: return false
         var validCount = 0
         for (pt in poly) {
@@ -85,6 +87,173 @@ object CollagePhotoRenderer {
             }
         }
         return false
+    }
+
+    /**
+     * Returns true when [item] should actively render with freehand polygon clipping:
+     * - Explicit [CROP_SHAPE_FREEHAND_POLYGON] with a valid polygon, OR
+     * - Legacy historical items stored with `cropShape == "RECT"` and a valid `cropPolygon`
+     *   before `FREEHAND_POLYGON` existed (`preservePolygonInactive == false`).
+     */
+    fun hasValidFreehandPolygon(item: CollagePhotoItem): Boolean {
+        if (!hasValidCropPolygonData(item)) return false
+        return item.cropShape == CROP_SHAPE_FREEHAND_POLYGON ||
+            (item.cropShape == CROP_SHAPE_RECT && !item.preservePolygonInactive)
+    }
+
+    fun hasPolaroidBorder(
+        item: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Boolean {
+        return item.borderStyle == BORDER_STYLE_POLAROID &&
+            !isPhotoCoveringPage(item, canvasWidth, canvasHeight)
+    }
+
+    /**
+     * Non-destructively cycles crop shape while preserving any saved `cropPolygon`.
+     * When a valid `cropPolygon` exists, cycles across:
+     * `FREEHAND_POLYGON -> RECT -> ROUNDED -> FREEHAND_OVAL -> FREEHAND_POLYGON`.
+     * Otherwise cycles across `RECT -> ROUNDED -> FREEHAND_OVAL -> RECT`.
+     */
+    fun cycleCropShape(item: CollagePhotoItem): CollagePhotoItem {
+        val hasSavedPolygon = hasValidCropPolygonData(item)
+        if (hasSavedPolygon) {
+            if (hasValidFreehandPolygon(item)) {
+                return item.copy(
+                    cropShape = CROP_SHAPE_RECT,
+                    preservePolygonInactive = true
+                )
+            }
+            return when (item.cropShape) {
+                CROP_SHAPE_RECT -> item.copy(
+                    cropShape = CROP_SHAPE_ROUNDED,
+                    preservePolygonInactive = true
+                )
+                CROP_SHAPE_ROUNDED -> item.copy(
+                    cropShape = CROP_SHAPE_FREEHAND_OVAL,
+                    preservePolygonInactive = true
+                )
+                CROP_SHAPE_FREEHAND_OVAL -> item.copy(
+                    cropShape = CROP_SHAPE_FREEHAND_POLYGON,
+                    preservePolygonInactive = false
+                )
+                else -> item.copy(
+                    cropShape = CROP_SHAPE_RECT,
+                    preservePolygonInactive = true
+                )
+            }
+        }
+        val nextShape = when (item.cropShape) {
+            CROP_SHAPE_RECT -> CROP_SHAPE_ROUNDED
+            CROP_SHAPE_ROUNDED -> CROP_SHAPE_FREEHAND_OVAL
+            else -> CROP_SHAPE_RECT
+        }
+        return item.copy(cropShape = nextShape)
+    }
+
+    fun toggleBorderStyle(item: CollagePhotoItem): CollagePhotoItem {
+        val nextStyle = if (item.borderStyle == BORDER_STYLE_POLAROID) {
+            BORDER_STYLE_NONE
+        } else {
+            BORDER_STYLE_POLAROID
+        }
+        return item.copy(borderStyle = nextStyle)
+    }
+
+    /**
+     * Inverse-transform geometric hit-test for a single [CollagePhotoItem] in canvas pixel space.
+     * Supports arbitrary rotation, Polaroid vs borderless frames, oval crop, and freehand polygons.
+     */
+    fun isPointInsidePhoto(
+        item: CollagePhotoItem,
+        canvasX: Float,
+        canvasY: Float,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Boolean {
+        if (!canvasX.isFinite() || !canvasY.isFinite() ||
+            !canvasWidth.isFinite() || !canvasHeight.isFinite() ||
+            canvasWidth <= 0f || canvasHeight <= 0f
+        ) {
+            return false
+        }
+        val geom = computePhotoGeometry(item, canvasWidth, canvasHeight)
+        if (geom.photoW <= 0f || geom.photoH <= 0f) return false
+
+        val dx = canvasX - geom.cx
+        val dy = canvasY - geom.cy
+        val rad = Math.toRadians(-item.rotationDeg.toDouble())
+        val cosR = kotlin.math.cos(rad).toFloat()
+        val sinR = kotlin.math.sin(rad).toFloat()
+        val localX = dx * cosR - dy * sinR
+        val localY = dx * sinR + dy * cosR
+
+        if (hasValidFreehandPolygon(item)) {
+            if (!geom.innerRect.contains(localX, localY)) return false
+            val poly = item.cropPolygon ?: return false
+            val halfW = geom.photoW * 0.5f
+            val halfH = geom.photoH * 0.5f
+            val vertsX = FloatArray(poly.size)
+            val vertsY = FloatArray(poly.size)
+            var count = 0
+            for (pt in poly) {
+                if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+                vertsX[count] = -halfW + pt.x.coerceIn(0f, 1f) * geom.photoW
+                vertsY[count] = -halfH + pt.y.coerceIn(0f, 1f) * geom.photoH
+                count++
+            }
+            if (count < 3) return false
+            var inside = false
+            var j = count - 1
+            for (i in 0 until count) {
+                val xi = vertsX[i]
+                val yi = vertsY[i]
+                val xj = vertsX[j]
+                val yj = vertsY[j]
+                val intersects = ((yi > localY) != (yj > localY)) &&
+                    (localX < (xj - xi) * (localY - yi) / ((yj - yi).takeIf { it != 0f } ?: 1e-6f) + xi)
+                if (intersects) inside = !inside
+                j = i
+            }
+            return inside
+        }
+
+        val hitRect = if (hasPolaroidBorder(item, canvasWidth, canvasHeight)) {
+            geom.outerRect
+        } else {
+            geom.innerRect
+        }
+        if (item.cropShape == CROP_SHAPE_FREEHAND_OVAL) {
+            val rx = hitRect.width() * 0.5f
+            val ry = hitRect.height() * 0.5f
+            if (rx <= 0f || ry <= 0f) return false
+            val nx = (localX - hitRect.centerX()) / rx
+            val ny = (localY - hitRect.centerY()) / ry
+            return nx * nx + ny * ny <= 1f
+        }
+        return hitRect.contains(localX, localY)
+    }
+
+    /**
+     * Top-to-bottom z-order photo hit-test in canvas pixel space.
+     * Returns the topmost [CollagePhotoItem] containing `(canvasX, canvasY)`, or `null`.
+     */
+    fun hitTestPhoto(
+        photos: List<CollagePhotoItem>,
+        canvasX: Float,
+        canvasY: Float,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): CollagePhotoItem? {
+        if (photos.isEmpty()) return null
+        for (index in photos.lastIndex downTo 0) {
+            val candidate = photos[index]
+            if (isPointInsidePhoto(candidate, canvasX, canvasY, canvasWidth, canvasHeight)) {
+                return candidate
+            }
+        }
+        return null
     }
 
     /**
@@ -181,7 +350,8 @@ object CollagePhotoRenderer {
             widthNorm = fillWidthNorm,
             rotationDeg = 0f,
             cropShape = CROP_SHAPE_RECT,
-            cropPolygon = null
+            cropPolygon = null,
+            preservePolygonInactive = false
         )
     }
 
@@ -200,7 +370,8 @@ object CollagePhotoRenderer {
             widthNorm = fitWidthNorm,
             rotationDeg = 0f,
             cropShape = CROP_SHAPE_RECT,
-            cropPolygon = null
+            cropPolygon = null,
+            preservePolygonInactive = false
         )
     }
 
@@ -285,7 +456,7 @@ object CollagePhotoRenderer {
         val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
         val cx = item.centerX * canvasWidth
         val cy = item.centerY * canvasHeight
-        val border = photoW * 0.032f
+        val border = if (item.borderStyle == BORDER_STYLE_POLAROID) photoW * 0.032f else 0f
         val outerRect = RectF(
             -photoW * 0.5f - border,
             -photoH * 0.5f - border,
@@ -434,7 +605,8 @@ object CollagePhotoRenderer {
                 val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
                 val cx = item.centerX * width
                 val cy = item.centerY * height
-                val border = photoW * 0.032f
+                val isPolaroid = hasPolaroidBorder(item, width, height)
+                val border = if (isPolaroid) photoW * 0.032f else 0f
 
                 state.outerRect.set(
                     -photoW * 0.5f - border,
@@ -449,20 +621,22 @@ object CollagePhotoRenderer {
                     photoH * 0.5f
                 )
 
-                val fullBleed = isPhotoCoveringPage(item, width, height)
-
                 canvas.save()
                 canvas.translate(cx, cy)
                 canvas.rotate(item.rotationDeg)
 
                 when {
                     hasValidFreehandPolygon(item) && buildFreehandClipPath(item, photoW, photoH, state.clipPath) -> {
-                        canvas.drawPath(state.clipPath, framePaint)
+                        if (isPolaroid) {
+                            canvas.drawPath(state.clipPath, framePaint)
+                        }
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
                     }
                     item.cropShape == CROP_SHAPE_FREEHAND_OVAL -> {
-                        canvas.drawOval(state.outerRect, framePaint)
+                        if (isPolaroid) {
+                            canvas.drawOval(state.outerRect, framePaint)
+                        }
                         state.clipPath.reset()
                         state.clipPath.addOval(state.innerRect, Path.Direction.CW)
                         canvas.clipPath(state.clipPath)
@@ -470,14 +644,16 @@ object CollagePhotoRenderer {
                     }
                     item.cropShape == CROP_SHAPE_ROUNDED -> {
                         val r = photoW * 0.08f
-                        canvas.drawRoundRect(state.outerRect, r, r, framePaint)
+                        if (isPolaroid) {
+                            canvas.drawRoundRect(state.outerRect, r, r, framePaint)
+                        }
                         state.clipPath.reset()
                         state.clipPath.addRoundRect(state.innerRect, r * 0.8f, r * 0.8f, Path.Direction.CW)
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
                     }
                     else -> {
-                        if (!fullBleed) {
+                        if (isPolaroid) {
                             canvas.drawRoundRect(state.outerRect, width * 0.006f, width * 0.006f, framePaint)
                         }
                         canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
