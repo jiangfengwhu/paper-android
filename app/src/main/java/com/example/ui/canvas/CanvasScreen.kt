@@ -945,6 +945,7 @@ fun CanvasScreen(
         val systemGestureBottomPx = WindowInsets.systemGestures.getBottom(density).toFloat()
         val bottomEdgeInsetPx = maxOf(navigationBarBottomPx, systemGestureBottomPx)
         val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
+        var isCanvasDrawingActive by remember(pageMetadata?.id) { mutableStateOf(false) }
         val defaultTopBarBottomPx = statusBarTopPx + with(density) { 64.dp.toPx() }
         val noteTopSafeBottomPx = maxOf(defaultTopBarBottomPx, measuredTopBarBottomPx) + with(density) { 8.dp.toPx() }
         val defaultEyedropperTopSafePx = statusBarTopPx + with(density) { 96.dp.toPx() }
@@ -997,6 +998,7 @@ fun CanvasScreen(
                         }
                     }
                     this.onDrawingActiveChanged = { active ->
+                        isCanvasDrawingActive = active
                         if (active && isPhotoEditMode) exitPhotoEditMode()
                         onSetDrawingActive(active)
                     }
@@ -1179,6 +1181,48 @@ fun CanvasScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("photo_edit_outside_scrim")
+                        .pointerInput(toolState.trayExpanded, bottomEdgeInsetPx) {
+                            if (toolState.trayExpanded) return@pointerInput
+                            val hotzoneHeightPx = with(density) {
+                                DrawingSurfaceView.BOTTOM_EDGE_TRAY_HOTZONE_DP.dp.toPx()
+                            }
+                            awaitEachGesture {
+                                val down = awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial
+                                )
+                                val safeBottomY = (size.height.toFloat() - bottomEdgeInsetPx).coerceAtLeast(0f)
+                                val hotzoneTopY = (safeBottomY - hotzoneHeightPx).coerceAtLeast(0f)
+                                if (down.position.y < hotzoneTopY) return@awaitEachGesture
+                                val downPos = down.position
+                                val touchSlop = viewConfiguration.touchSlop.coerceAtLeast(1f)
+                                var triggeredExpand = false
+                                while (true) {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                    if (change == null || !change.pressed) {
+                                        if (triggeredExpand) {
+                                            change?.consume()
+                                        }
+                                        break
+                                    }
+                                    if (triggeredExpand) {
+                                        change.consume()
+                                        continue
+                                    }
+                                    val dx = change.position.x - downPos.x
+                                    val dy = change.position.y - downPos.y
+                                    if (hypot(dx, dy) <= touchSlop) continue
+                                    if (dy < -touchSlop && abs(dy) > abs(dx) * 1.4f) {
+                                        triggeredExpand = true
+                                        change.consume()
+                                        latestOnSetTrayExpanded(true)
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+                        }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -1799,6 +1843,7 @@ fun CanvasScreen(
             },
             hasPhotos = content.photos.isNotEmpty(),
             isPhotoEditMode = isPhotoEditMode,
+            isDrawingActive = toolState.isDrawingActive || isCanvasDrawingActive,
             onTogglePhotoEditMode = {
                 if (isPhotoEditMode) {
                     exitPhotoEditMode()

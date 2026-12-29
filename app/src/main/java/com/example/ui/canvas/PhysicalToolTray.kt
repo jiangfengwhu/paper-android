@@ -91,6 +91,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
@@ -172,6 +173,22 @@ internal data class PaletteDrawerPage(
 internal val SWATCH_DRAG_DELETE_VERTICAL_THRESHOLD_DP = 44.dp
 internal val SWATCH_DRAG_EDGE_PAGING_ZONE_DP = 28.dp
 internal const val SWATCH_DRAG_EDGE_PAGING_DELAY_MS = 350L
+internal val COLLAPSED_TRAY_HANDLE_PILL_WIDTH_DP = 44.dp
+internal val COLLAPSED_TRAY_HANDLE_PILL_HEIGHT_DP = 4.dp
+internal val COLLAPSED_TRAY_HANDLE_TOUCH_WIDTH_DP = 80.dp
+internal val COLLAPSED_TRAY_HANDLE_TOUCH_HEIGHT_DP = 48.dp
+internal val COLLAPSED_TRAY_HANDLE_BOTTOM_PADDING_DP = 8.dp
+internal val COLLAPSED_TRAY_HANDLE_DRAG_EXPAND_THRESHOLD_DP = 12.dp
+internal const val COLLAPSED_TRAY_HANDLE_IDLE_ALPHA = 0.88f
+internal const val COLLAPSED_TRAY_HANDLE_DRAWING_ALPHA = 0.14f
+
+internal fun resolveCollapsedTrayHandleTargetAlpha(isDrawingActive: Boolean): Float {
+    return if (isDrawingActive) {
+        COLLAPSED_TRAY_HANDLE_DRAWING_ALPHA
+    } else {
+        COLLAPSED_TRAY_HANDLE_IDLE_ALPHA
+    }
+}
 
 internal fun isSwatchDragInDeleteZone(
     pointerY: Float,
@@ -376,6 +393,7 @@ fun PhysicalToolTray(
     onPickPhoto: () -> Unit,
     hasPhotos: Boolean = false,
     isPhotoEditMode: Boolean = false,
+    isDrawingActive: Boolean = toolState.isDrawingActive,
     onTogglePhotoEditMode: () -> Unit = {},
     onAddTextNote: () -> Unit,
     onOpenExport: () -> Unit,
@@ -871,7 +889,7 @@ fun PhysicalToolTray(
             .onGloballyPositioned { trayRootPosInRoot = it.positionInRoot() },
         contentAlignment = Alignment.BottomCenter
     ) {
-        // Collapsed whisper-thin dark pill when tray is tucked away (00:43)
+        // Collapsed low-distraction translucent pill handle when tray is tucked away
         AnimatedVisibility(
             visible = !toolState.trayExpanded,
             enter = fadeIn(tween(180)) + slideInVertically(
@@ -883,11 +901,66 @@ fun PhysicalToolTray(
             modifier = Modifier.navigationBarsPadding()
         ) {
             val showTrayDesc = stringResource(R.string.action_show_tray)
-            // Zero-visual-occlusion collapsed state: keep a transparent, non-touch-intercepting
-            // semantics node so TalkBack and Switch Access users can expand the tray in one step.
+            val handleAlpha by animateFloatAsState(
+                targetValue = resolveCollapsedTrayHandleTargetAlpha(isDrawingActive),
+                animationSpec = tween(durationMillis = if (isDrawingActive) 120 else 240),
+                label = "collapsedTrayHandleAlpha"
+            )
+            val paperBaseInt = pageBackgroundArgb?.toInt() ?: PaperRenderer.getPaperBaseColor(currentTemplate)
+            val paperLuma = (0.299f * android.graphics.Color.red(paperBaseInt) +
+                0.587f * android.graphics.Color.green(paperBaseInt) +
+                0.114f * android.graphics.Color.blue(paperBaseInt)) / 255f
+            val handleFillColor = if (paperLuma < 0.62f) {
+                Color.White.copy(alpha = 0.34f)
+            } else {
+                Color(0xFF1F1C19).copy(alpha = 0.28f)
+            }
+            val handleBorderColor = if (paperLuma < 0.62f) {
+                Color.Black.copy(alpha = 0.28f)
+            } else {
+                Color.White.copy(alpha = 0.34f)
+            }
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .width(COLLAPSED_TRAY_HANDLE_TOUCH_WIDTH_DP)
+                    .height(COLLAPSED_TRAY_HANDLE_TOUCH_HEIGHT_DP)
+                    .pointerInput(Unit) {
+                        val minDragPx = with(density) { COLLAPSED_TRAY_HANDLE_DRAG_EXPAND_THRESHOLD_DP.toPx() }
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val downPos = down.position
+                            val touchSlop = viewConfiguration.touchSlop
+                            val expandDragThresholdPx = maxOf(touchSlop, minDragPx)
+                            var expandedByDrag = false
+                            var movedBeyondSlop = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) {
+                                    change?.consume()
+                                    if (!expandedByDrag && !movedBeyondSlop) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestOnSetTrayExpanded(true)
+                                    }
+                                    break
+                                }
+                                change.consume()
+                                val delta = change.position - downPos
+                                if (delta.getDistance() > touchSlop) {
+                                    movedBeyondSlop = true
+                                }
+                                if (!expandedByDrag &&
+                                    delta.y <= -expandDragThresholdPx &&
+                                    abs(delta.y) >= abs(delta.x)
+                                ) {
+                                    expandedByDrag = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    latestOnSetTrayExpanded(true)
+                                }
+                            }
+                        }
+                    }
                     .semantics {
                         contentDescription = showTrayDesc
                         role = Role.Button
@@ -896,8 +969,25 @@ fun PhysicalToolTray(
                             true
                         }
                     }
-                    .testTag("show_tray_button")
-            )
+                    .testTag("show_tray_button"),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = COLLAPSED_TRAY_HANDLE_BOTTOM_PADDING_DP)
+                        .width(COLLAPSED_TRAY_HANDLE_PILL_WIDTH_DP)
+                        .height(COLLAPSED_TRAY_HANDLE_PILL_HEIGHT_DP)
+                        .alpha(handleAlpha)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(handleFillColor)
+                        .border(
+                            width = 0.5.dp,
+                            color = handleBorderColor,
+                            shape = RoundedCornerShape(percent = 50)
+                        )
+                        .testTag("collapsed_tray_handle_pill")
+                )
+            }
         }
 
         // Expanded 1:1 Matte Dark Charcoal Tool Tray + Mutually-Exclusive Slide-Up Drawers
