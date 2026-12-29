@@ -9,10 +9,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.text.TextRange
@@ -500,5 +502,152 @@ class PerLineNoteStyleAndQuickCanvasTest {
             lightBitmap.recycle()
             darkBitmap.recycle()
         }
+    }
+
+    @Test
+    fun inlineEditorAndFloatingNote_preserveBlankLinesAndLosslessBodyPrefixesAcrossSaveAndReopen() {
+        var savedNote by mutableStateOf<CanvasTextNote?>(null)
+        var editing by mutableStateOf(true)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (editing) {
+                        InlineCanvasTextNoteEditor(
+                            initial = savedNote,
+                            defaultColorArgb = 0xFF1F2329L,
+                            colorOptions = listOf(0xFF1F2329L),
+                            containerWidthPx = 1080f,
+                            containerHeightPx = 1920f,
+                            viewportState = CanvasViewportState(),
+                            onDismiss = {},
+                            onSave = { text, fontStyle, colorArgb, fontSizeSp, bgTintArgb, blockStyle ->
+                                savedNote = CanvasTextNote(
+                                    id = "lossless_1",
+                                    text = text,
+                                    x = 0.12f,
+                                    y = 0.20f,
+                                    fontStyle = fontStyle.name,
+                                    colorArgb = colorArgb,
+                                    fontSizeSp = fontSizeSp,
+                                    backgroundTintArgb = bgTintArgb,
+                                    blockStyle = blockStyle.name
+                                )
+                                editing = false
+                            },
+                            onDelete = null
+                        )
+                    } else {
+                        savedNote?.let { note ->
+                            FloatingTextNoteItem(
+                                note = note,
+                                containerWidthPx = 1080f,
+                                containerHeightPx = 1920f,
+                                viewportState = CanvasViewportState(),
+                                onEdit = { editing = true },
+                                onMove = { _, _ -> },
+                                onToggleChecklistItem = {}
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Type literal syntax prefixes on BODY rows separated by a blank paragraph line
+        composeRule.onNodeWithTag("inline_note_text_input").performTextInput("# 标题样例")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_text_input").performTextInput("\n")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_1").performTextInput("\n")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_2").performTextInput("- [ ] 样例")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_2").performTextInput("\n")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_3").performTextInput("• 样例")
+        composeRule.waitForIdle()
+
+        // Commit & exit edit mode
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue("Note should be saved", savedNote != null)
+        // Floating note must render all 3 literal body rows + intermediate blank line
+        composeRule.onNodeWithTag("body_item_text_lossless_1_0", useUnmergedTree = true).assertTextContains("# 标题样例")
+        composeRule.onNodeWithTag("blank_row_lossless_1_1", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithTag("body_item_text_lossless_1_2", useUnmergedTree = true).assertTextContains("- [ ] 样例")
+        composeRule.onNodeWithTag("body_item_text_lossless_1_3", useUnmergedTree = true).assertTextContains("• 样例")
+
+        // Reopen editor and verify exact lossless restoration
+        editing = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_0").assertTextContains("# 标题样例")
+        composeRule.onNodeWithTag("inline_note_row_input_2").assertTextContains("- [ ] 样例")
+        composeRule.onNodeWithTag("inline_note_row_input_3").assertTextContains("• 样例")
+    }
+
+    @Test
+    fun floatingNoteAndInlineEditor_useUnifiedPerLineSpacingEliminating3xBodyDrift() {
+        val bodyNote = CanvasTextNote(
+            id = "spacing_body",
+            text = "正文第一行\n正文第二行\n正文第三行",
+            x = 0.10f,
+            y = 0.10f,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 20f,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        val checklistNote = CanvasTextNote(
+            id = "spacing_check",
+            text = "- [ ] 待办第一行\n- [ ] 待办第二行\n- [ ] 待办第三行",
+            x = 0.10f,
+            y = 0.50f,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 20f,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    FloatingTextNoteItem(
+                        note = bodyNote,
+                        containerWidthPx = 780f,
+                        containerHeightPx = 1400f,
+                        viewportState = CanvasViewportState(),
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {}
+                    )
+                    FloatingTextNoteItem(
+                        note = checklistNote,
+                        containerWidthPx = 780f,
+                        containerHeightPx = 1400f,
+                        viewportState = CanvasViewportState(),
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val bodyRow0 = composeRule.onNodeWithTag("body_row_spacing_body_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val bodyRow1 = composeRule.onNodeWithTag("body_row_spacing_body_1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val checkRow0 = composeRule.onNodeWithTag("checklist_row_spacing_check_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val checkRow1 = composeRule.onNodeWithTag("checklist_row_spacing_check_1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+
+        val bodyGapDp = bodyRow1.top - bodyRow0.bottom
+        val checkGapDp = checkRow1.top - checkRow0.bottom
+        assertTrue(
+            "Expected CHECKLIST row spacing ($checkGapDp) to be strictly larger than BODY row spacing ($bodyGapDp)",
+            checkGapDp > bodyGapDp
+        )
+        // At 780f width, scale = 2.0 -> BODY = 4px, CHECKLIST = 12px (ratio ~3x)
+        val ratio = checkGapDp.value / bodyGapDp.value.coerceAtLeast(0.001f)
+        assertEquals(3.0f, ratio, 0.35f)
     }
 }

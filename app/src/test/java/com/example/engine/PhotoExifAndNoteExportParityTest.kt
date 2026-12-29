@@ -551,4 +551,132 @@ class PhotoExifAndNoteExportParityTest {
             thumbBmp.recycle()
         }
     }
+
+    @Test
+    fun exportEngineAndLoupe_preserveIntermediateBlankLinesAndMatchUnifiedSpacingAndHeight() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val compactNote = CanvasTextNote(
+            id = "n_compact",
+            text = "# 标题\n正文第一段\n- [ ] 待办事项",
+            x = 0.10f,
+            y = 0.10f,
+            colorArgb = 0xFF1F1C19L,
+            fontSizeSp = 20f,
+            fontStyle = NoteFontStyle.SANS.name,
+            backgroundTintArgb = 0xFF2B6CB0L,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        val spacedNote = compactNote.copy(
+            id = "n_spaced",
+            text = "# 标题\n\n\n正文第一段\n\n- [ ] 待办事项"
+        )
+
+        val canvasW = 780
+        val canvasH = 1200
+        val compactBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = PageContent(notes = listOf(compactNote)),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            width = canvasW,
+            height = canvasH
+        )
+        val spacedBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = PageContent(notes = listOf(spacedNote)),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            width = canvasW,
+            height = canvasH
+        )
+
+        try {
+            fun measureNoteBoxHeightPx(bmp: Bitmap): Int {
+                val sampleX = (0.10f * canvasW + 24f).roundToInt()
+                var minY = Int.MAX_VALUE
+                var maxY = Int.MIN_VALUE
+                for (y in 0 until bmp.height) {
+                    val p = bmp.getPixel(sampleX, y)
+                    if (Color.blue(p) > 140 && Color.red(p) < 100) {
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+                return if (maxY >= minY) (maxY - minY + 1) else 0
+            }
+
+            val compactH = measureNoteBoxHeightPx(compactBmp)
+            val spacedH = measureNoteBoxHeightPx(spacedBmp)
+            assertTrue("Expected compact note height > 0, got $compactH", compactH > 0)
+            assertTrue("Expected spaced note height > 0, got $spacedH", spacedH > 0)
+
+            val scale = PaperNoteLayoutSpec.computeCanvasScale(canvasW.toFloat())
+            val blankH = PaperNoteLayoutSpec.computeBlankLineHeightPx(20f, canvasW.toFloat())
+            val blankSpacing = PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.BODY, scale, isBlankLine = true)
+            // 3 intermediate blank lines add 3 * (blankH + blankSpacing)
+            val expectedDeltaPx = 3f * (blankH + blankSpacing)
+            val actualDeltaPx = (spacedH - compactH).toFloat()
+            assertEquals(
+                "Export height delta for 3 intermediate blank lines should match unified spec",
+                expectedDeltaPx,
+                actualDeltaPx,
+                4f
+            )
+
+            // Also verify DrawingSurfaceView loupe note layout builds exact same height for spaced vs compact
+            val surfaceView = com.example.ui.canvas.DrawingSurfaceView(context)
+            val buildMethod = com.example.ui.canvas.DrawingSurfaceView::class.java.getDeclaredMethod(
+                "getOrBuildLoupeNoteLayout",
+                CanvasTextNote::class.java,
+                NoteBlockStyle::class.java,
+                NoteFontStyle::class.java,
+                Float::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).apply { isAccessible = true }
+
+            val loupeCompact = buildMethod.invoke(
+                surfaceView,
+                compactNote,
+                NoteBlockStyle.BODY,
+                NoteFontStyle.SANS,
+                canvasW.toFloat(),
+                0xFFFFFFFF.toInt(),
+                canvasW * 2,
+                100
+            )
+            val loupeSpaced = buildMethod.invoke(
+                surfaceView,
+                spacedNote,
+                NoteBlockStyle.BODY,
+                NoteFontStyle.SANS,
+                canvasW.toFloat(),
+                0xFFFFFFFF.toInt(),
+                canvasW * 2,
+                100
+            )
+            assertNotNull(loupeCompact)
+            assertNotNull(loupeSpaced)
+            val totalHeightGetter = loupeCompact!!.javaClass.getMethod("getTotalHeight")
+            val loupeCompactH = totalHeightGetter.invoke(loupeCompact) as Float
+            val loupeSpacedH = totalHeightGetter.invoke(loupeSpaced) as Float
+            assertEquals(
+                "Loupe height delta for 3 intermediate blank lines must match unified spec",
+                expectedDeltaPx,
+                loupeSpacedH - loupeCompactH,
+                1.0f
+            )
+            val padY = PaperNoteLayoutSpec.BOX_PAD_Y_UNITS * scale
+            assertEquals(
+                "Loupe total height + vertical padding must match ExportEngine rendered box height",
+                loupeSpacedH + padY * 2f,
+                spacedH.toFloat(),
+                4f
+            )
+        } finally {
+            compactBmp.recycle()
+            spacedBmp.recycle()
+        }
+    }
 }

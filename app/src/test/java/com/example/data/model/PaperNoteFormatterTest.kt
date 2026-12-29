@@ -443,4 +443,162 @@ class PaperNoteFormatterTest {
         assertEquals(listOf(3L, 1L, 2L), multiRowJump.rows.map { it.id })
         assertEquals(10f, multiRowJump.adjustedDragOffsetY, 0.01f)
     }
+
+    @Test
+    fun paperNoteLayoutSpec_rowSpacingAfterPx_andBlankLineHeight_unifyPerStyleSpacing() {
+        val scale = 2.0f
+        assertEquals(12f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.CHECKLIST, scale), 0.001f)
+        assertEquals(10f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.BULLET, scale), 0.001f)
+        assertEquals(8f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.HEADING, scale), 0.001f)
+        assertEquals(4f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.BODY, scale), 0.001f)
+        assertEquals(4f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.BODY, scale, isBlankLine = true), 0.001f)
+        assertEquals(0f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.CHECKLIST, scale, isLastLine = true), 0.001f)
+        assertEquals(0f, PaperNoteLayoutSpec.rowSpacingAfterPx(NoteBlockStyle.BODY, scale, isBlankLine = true, isLastLine = true), 0.001f)
+
+        val blankH1x = PaperNoteLayoutSpec.computeBlankLineHeightPx(baseFontSizeSp = 20f, canvasWidthPx = 390f)
+        val blankH2x = PaperNoteLayoutSpec.computeBlankLineHeightPx(baseFontSizeSp = 20f, canvasWidthPx = 780f)
+        assertEquals(20f * PaperNoteLayoutSpec.composeLineHeightMultiplier(NoteBlockStyle.BODY), blankH1x, 0.01f)
+        assertEquals(blankH1x * 2f, blankH2x, 0.01f)
+    }
+
+    @Test
+    fun paperNoteLayoutSpec_parseRenderedLines_trimsEdgeBlankLinesAndPreservesIntermediateConsecutiveBlanks() {
+        val raw = "\n  \n# 第一段标题\n\n正文段落一\n\n\n- [ ] 待办事项\n   \n"
+        val rendered = PaperNoteLayoutSpec.parseRenderedLines(raw, NoteBlockStyle.BODY)
+        assertEquals(6, rendered.size)
+
+        assertEquals(2, rendered[0].lineIndex)
+        assertEquals(NoteBlockStyle.HEADING, rendered[0].style)
+        assertEquals("第一段标题", rendered[0].text)
+
+        assertEquals(3, rendered[1].lineIndex)
+        assertTrue(PaperNoteLayoutSpec.isBlankLine(rendered[1]))
+
+        assertEquals(4, rendered[2].lineIndex)
+        assertEquals(NoteBlockStyle.BODY, rendered[2].style)
+        assertEquals("正文段落一", rendered[2].text)
+
+        assertEquals(5, rendered[3].lineIndex)
+        assertTrue(PaperNoteLayoutSpec.isBlankLine(rendered[3]))
+        assertEquals(6, rendered[4].lineIndex)
+        assertTrue(PaperNoteLayoutSpec.isBlankLine(rendered[4]))
+
+        assertEquals(7, rendered[5].lineIndex)
+        assertEquals(NoteBlockStyle.CHECKLIST, rendered[5].style)
+        assertEquals("待办事项", rendered[5].text)
+        assertFalse(rendered[5].checked)
+
+        // All blank input returns empty list
+        assertTrue(PaperNoteLayoutSpec.parseRenderedLines("\n  \n\t\n").isEmpty())
+    }
+
+    @Test
+    fun paperNoteListEditorModel_serializeAndParse_losslesslyPreservesBodyPrefixesAndBackwardCompat() {
+        val rows = listOf(
+            NoteEditableListRow(id = 1L, text = "普通正文不加转义符", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 2L, text = "# 标题样例", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 3L, text = "- [ ] 样例", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 4L, text = "• 样例", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 5L, text = "- [x] 已完成样例", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 6L, text = "", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 7L, text = "真正标题", style = NoteBlockStyle.HEADING),
+            NoteEditableListRow(id = 8L, text = "真正待办", checked = true, style = NoteBlockStyle.CHECKLIST),
+            NoteEditableListRow(id = 9L, text = "真正要点", style = NoteBlockStyle.BULLET)
+        )
+
+        val (serialized, summaryStyle) = PaperNoteListEditorModel.serializeMixedRows(rows)
+        assertEquals(NoteBlockStyle.BODY, summaryStyle)
+
+        val serializedLines = serialized.split("\n")
+        // Normal body text must have ZERO escape prefix
+        assertEquals("普通正文不加转义符", serializedLines[0])
+        assertFalse(serializedLines[0].startsWith(PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX))
+        // Literal syntax-prefixed body lines are escaped so they won't be misparsed as styled lines
+        assertTrue(serializedLines[1].startsWith(PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX))
+        assertTrue(serializedLines[2].startsWith(PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX))
+        assertTrue(serializedLines[3].startsWith(PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX))
+        assertTrue(serializedLines[4].startsWith(PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX))
+        // Intermediate blank line preserved
+        assertEquals("", serializedLines[5])
+        // Real styled lines keep standard prefixes
+        assertEquals("# 真正标题", serializedLines[6])
+        assertEquals("- [x] 真正待办", serializedLines[7])
+        assertEquals("• 真正要点", serializedLines[8])
+
+        // Re-parsing for editor and for rendering both restore exact literal text & styles
+        val reopenedEditor = PaperNoteListEditorModel.parseEditableMixedRows(serialized, summaryStyle)
+        assertEquals(rows.size, reopenedEditor.size)
+        for (i in rows.indices) {
+            assertEquals("Row $i text mismatch", rows[i].text, reopenedEditor[i].text)
+            assertEquals("Row $i style mismatch", rows[i].style, reopenedEditor[i].style)
+            assertEquals("Row $i checked mismatch", rows[i].checked, reopenedEditor[i].checked)
+        }
+
+        val rendered = PaperNoteLayoutSpec.parseRenderedLines(serialized, summaryStyle)
+        assertEquals(rows.size, rendered.size)
+        assertEquals("# 标题样例", rendered[1].text)
+        assertEquals(NoteBlockStyle.BODY, rendered[1].style)
+        assertEquals("- [ ] 样例", rendered[2].text)
+        assertEquals(NoteBlockStyle.BODY, rendered[2].style)
+        assertEquals("• 样例", rendered[3].text)
+        assertEquals(NoteBlockStyle.BODY, rendered[3].style)
+
+        // Historical plain-text note backward compatibility (no escape markers)
+        val legacyRaw = "# 历史标题\n• 历史要点\n- [ ] 历史待办\n- [x] 历史已完成\n历史普通正文"
+        val legacyParsed = PaperNoteLayoutSpec.parseRenderedLines(legacyRaw, NoteBlockStyle.BODY)
+        assertEquals(5, legacyParsed.size)
+        assertEquals(NoteBlockStyle.HEADING, legacyParsed[0].style)
+        assertEquals("历史标题", legacyParsed[0].text)
+        assertEquals(NoteBlockStyle.BULLET, legacyParsed[1].style)
+        assertEquals("历史要点", legacyParsed[1].text)
+        assertEquals(NoteBlockStyle.CHECKLIST, legacyParsed[2].style)
+        assertFalse(legacyParsed[2].checked)
+        assertEquals(NoteBlockStyle.CHECKLIST, legacyParsed[3].style)
+        assertTrue(legacyParsed[3].checked)
+        assertEquals(NoteBlockStyle.BODY, legacyParsed[4].style)
+        assertEquals("历史普通正文", legacyParsed[4].text)
+
+        // Legacy note with card-level fallback HEADING and no line prefixes
+        val legacyCardHeading = PaperNoteLayoutSpec.parseRenderedLines("旧卡片标题一\n\n旧卡片标题二", NoteBlockStyle.HEADING)
+        assertEquals(3, legacyCardHeading.size)
+        assertEquals(NoteBlockStyle.HEADING, legacyCardHeading[0].style)
+        assertTrue(PaperNoteLayoutSpec.isBlankLine(legacyCardHeading[1]))
+        assertEquals(NoteBlockStyle.HEADING, legacyCardHeading[2].style)
+    }
+
+    @Test
+    fun paperNoteListEditorModel_dragAndMove_preservesSingleAndConsecutiveBlankLinePositions() {
+        val rows = listOf(
+            NoteEditableListRow(id = 1L, text = "任务甲", style = NoteBlockStyle.CHECKLIST),
+            NoteEditableListRow(id = 2L, text = "", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 3L, text = "", style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 4L, text = "任务乙", checked = true, style = NoteBlockStyle.CHECKLIST),
+            NoteEditableListRow(id = 5L, text = "任务丙", style = NoteBlockStyle.CHECKLIST)
+        )
+
+        // Move row 0 down across consecutive blank lines -> blanks remain at indices 1 and 2
+        val movedDown = PaperNoteListEditorModel.moveRowPreservingBlankPositions(rows, fromIndex = 0, nonBlankStepDelta = 1)
+        assertEquals(listOf(4L, 2L, 3L, 1L, 5L), movedDown.map { it.id })
+        assertTrue(PaperNoteLayoutSpec.isBlankRow(movedDown[1]))
+        assertTrue(PaperNoteLayoutSpec.isBlankRow(movedDown[2]))
+
+        // Attempting to move a blank row is a no-op
+        assertEquals(rows, PaperNoteListEditorModel.moveRowPreservingBlankPositions(rows, fromIndex = 1, nonBlankStepDelta = 1))
+
+        // Vertical drag step across consecutive blank lines preserves blank positions
+        val rowHeights = mapOf(1L to 40, 2L to 30, 3L to 30, 4L to 40, 5L to 40)
+        val dragStep = PaperNoteListEditorModel.resolveVerticalDragStep(
+            rows = rows,
+            draggingRowId = 1L,
+            dragOffsetY = 90f,
+            rowHeightsPx = rowHeights,
+            rowSpacingPx = 6f,
+            fallbackRowHeightPx = 40f,
+            preserveBlankPositions = true
+        )
+        assertTrue(dragStep.swapped)
+        assertEquals(listOf(4L, 2L, 3L, 1L, 5L), dragStep.rows.map { it.id })
+        val serialized = PaperNoteListEditorModel.serializeMixedRows(dragStep.rows).first
+        assertEquals("- [x] 任务乙\n\n\n- [ ] 任务甲\n- [ ] 任务丙", serialized)
+    }
 }

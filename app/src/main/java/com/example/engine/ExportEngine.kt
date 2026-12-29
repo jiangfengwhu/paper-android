@@ -650,7 +650,8 @@ object ExportEngine {
         data class ExportLineEntry(
             val line: com.example.data.model.ParsedNoteLine,
             val metrics: com.example.data.model.NoteLayoutMetrics,
-            val layout: StaticLayout,
+            val layout: StaticLayout?,
+            val heightPx: Float,
             val spacingAfterPx: Float
         )
 
@@ -659,10 +660,9 @@ object ExportEngine {
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
             val fallbackBlockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-            val parsedLines = PaperNoteFormatter.parseLines(
+            val parsedLines = PaperNoteLayoutSpec.parseRenderedLines(
                 text = note.text,
-                fallbackBlockStyle = fallbackBlockStyle,
-                skipBlankLines = true
+                fallbackBlockStyle = fallbackBlockStyle
             )
             if (parsedLines.isEmpty()) continue
 
@@ -700,50 +700,68 @@ object ExportEngine {
                 }
             }
 
+            val blankLineHeightPx = PaperNoteLayoutSpec.computeBlankLineHeightPx(
+                baseFontSizeSp = note.fontSizeSp,
+                canvasWidthPx = width
+            )
             val entries = parsedLines.mapIndexed { idx, line ->
+                val isBlank = PaperNoteLayoutSpec.isBlankLine(line)
                 val lineMetrics = metricsFor(line.style)
-                val isBold = PaperNoteFormatter.isBold(line.style)
-                val isChecked = line.style == NoteBlockStyle.CHECKLIST && line.checked
-                val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = if (isChecked) checkedTextColorArgb else note.colorArgb.toInt()
-                    textSize = lineMetrics.effectiveFontSizePx
-                    typeface = if (isBold) boldTypeface else baseTypeface
-                    isFakeBoldText = isBold
-                    if (line.style == NoteBlockStyle.HEADING) {
-                        letterSpacing = -0.015f
-                    }
-                    if (isChecked) {
-                        flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
-                    }
-                }
-                val layout = StaticLayout.Builder
-                    .obtain(line.text, 0, line.text.length, itemPaint, lineMetrics.maxTextWidthPx)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(
-                        lineMetrics.staticLayoutLineSpacingAddPx,
-                        lineMetrics.staticLayoutLineSpacingMult
+                val spacingAfter = PaperNoteLayoutSpec.rowSpacingAfterPx(
+                    style = line.style,
+                    scale = scale,
+                    isBlankLine = isBlank,
+                    isLastLine = idx == parsedLines.lastIndex
+                )
+                if (isBlank) {
+                    ExportLineEntry(
+                        line = line,
+                        metrics = lineMetrics,
+                        layout = null,
+                        heightPx = blankLineHeightPx,
+                        spacingAfterPx = spacingAfter
                     )
-                    .build()
-                val spacingAfter = if (idx == parsedLines.lastIndex) {
-                    0f
                 } else {
-                    when (line.style) {
-                        NoteBlockStyle.CHECKLIST -> lineMetrics.checklistRowSpacingPx
-                        NoteBlockStyle.BULLET -> lineMetrics.bulletRowSpacingPx
-                        NoteBlockStyle.HEADING -> 4f * scale
-                        NoteBlockStyle.BODY -> 2f * scale
+                    val isBold = PaperNoteFormatter.isBold(line.style)
+                    val isChecked = line.style == NoteBlockStyle.CHECKLIST && line.checked
+                    val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = if (isChecked) checkedTextColorArgb else note.colorArgb.toInt()
+                        textSize = lineMetrics.effectiveFontSizePx
+                        typeface = if (isBold) boldTypeface else baseTypeface
+                        isFakeBoldText = isBold
+                        if (line.style == NoteBlockStyle.HEADING) {
+                            letterSpacing = -0.015f
+                        }
+                        if (isChecked) {
+                            flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
+                        }
                     }
+                    val layout = StaticLayout.Builder
+                        .obtain(line.text, 0, line.text.length, itemPaint, lineMetrics.maxTextWidthPx)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(
+                            lineMetrics.staticLayoutLineSpacingAddPx,
+                            lineMetrics.staticLayoutLineSpacingMult
+                        )
+                        .build()
+                    ExportLineEntry(
+                        line = line,
+                        metrics = lineMetrics,
+                        layout = layout,
+                        heightPx = layout.height.toFloat(),
+                        spacingAfterPx = spacingAfter
+                    )
                 }
-                ExportLineEntry(line, lineMetrics, layout, spacingAfter)
             }
 
             val contentW = entries.maxOfOrNull { entry ->
-                val lineW = (0 until entry.layout.lineCount)
-                    .maxOfOrNull { l -> entry.layout.getLineWidth(l) }
-                    ?: entry.layout.width.toFloat()
+                val layout = entry.layout ?: return@maxOfOrNull 0f
+                val lineW = (0 until layout.lineCount)
+                    .maxOfOrNull { l -> layout.getLineWidth(l) }
+                    ?: layout.width.toFloat()
                 entry.metrics.leadingDecorationWidthPx + lineW
             } ?: 0f
-            val totalH = entries.sumOf { (it.layout.height + it.spacingAfterPx).toDouble() }.toFloat()
+            val totalH = entries.sumOf { (it.heightPx + it.spacingAfterPx).toDouble() }.toFloat()
 
             canvas.save()
             canvas.translate(metrics.boxLeft, metrics.boxTop)
@@ -798,59 +816,61 @@ object ExportEngine {
             for (entry in entries) {
                 val lineMetrics = entry.metrics
                 val layout = entry.layout
-                val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
-                    (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
-                } else {
-                    lineMetrics.effectiveFontSizePx * 0.5f
-                })
+                if (layout != null) {
+                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                    } else {
+                        lineMetrics.effectiveFontSizePx * 0.5f
+                    })
 
-                when (entry.line.style) {
-                    NoteBlockStyle.CHECKLIST -> {
-                        val circleRadius = lineMetrics.checklistCircleRadiusPx
-                        val cx = circleRadius + 1f * scale
-                        uncheckedRingPaint.strokeWidth = lineMetrics.checklistCircleStrokeWidthPx
-                        if (entry.line.checked) {
-                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, checkedFillPaint)
-                            val r = circleRadius * 0.52f
-                            canvas.drawLine(
-                                cx - r * 0.85f,
-                                firstLineCenterY + r * 0.05f,
-                                cx - r * 0.15f,
-                                firstLineCenterY + r * 0.72f,
-                                checkMarkPaint
-                            )
-                            canvas.drawLine(
-                                cx - r * 0.15f,
-                                firstLineCenterY + r * 0.72f,
-                                cx + r * 0.90f,
-                                firstLineCenterY - r * 0.58f,
-                                checkMarkPaint
-                            )
-                        } else {
-                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, uncheckedRingPaint)
+                    when (entry.line.style) {
+                        NoteBlockStyle.CHECKLIST -> {
+                            val circleRadius = lineMetrics.checklistCircleRadiusPx
+                            val cx = circleRadius + 1f * scale
+                            uncheckedRingPaint.strokeWidth = lineMetrics.checklistCircleStrokeWidthPx
+                            if (entry.line.checked) {
+                                canvas.drawCircle(cx, firstLineCenterY, circleRadius, checkedFillPaint)
+                                val r = circleRadius * 0.52f
+                                canvas.drawLine(
+                                    cx - r * 0.85f,
+                                    firstLineCenterY + r * 0.05f,
+                                    cx - r * 0.15f,
+                                    firstLineCenterY + r * 0.72f,
+                                    checkMarkPaint
+                                )
+                                canvas.drawLine(
+                                    cx - r * 0.15f,
+                                    firstLineCenterY + r * 0.72f,
+                                    cx + r * 0.90f,
+                                    firstLineCenterY - r * 0.58f,
+                                    checkMarkPaint
+                                )
+                            } else {
+                                canvas.drawCircle(cx, firstLineCenterY, circleRadius, uncheckedRingPaint)
+                            }
+                            canvas.save()
+                            canvas.translate(lineMetrics.checklistLeadingWidthPx, cursorY)
+                            layout.draw(canvas)
+                            canvas.restore()
                         }
-                        canvas.save()
-                        canvas.translate(lineMetrics.checklistLeadingWidthPx, cursorY)
-                        layout.draw(canvas)
-                        canvas.restore()
-                    }
-                    NoteBlockStyle.BULLET -> {
-                        val dotRadius = lineMetrics.bulletDotRadiusPx
-                        val cx = dotRadius + 2f * scale
-                        canvas.drawCircle(cx, firstLineCenterY, dotRadius, bulletDotPaint)
-                        canvas.save()
-                        canvas.translate(lineMetrics.bulletLeadingWidthPx, cursorY)
-                        layout.draw(canvas)
-                        canvas.restore()
-                    }
-                    NoteBlockStyle.HEADING, NoteBlockStyle.BODY -> {
-                        canvas.save()
-                        canvas.translate(0f, cursorY)
-                        layout.draw(canvas)
-                        canvas.restore()
+                        NoteBlockStyle.BULLET -> {
+                            val dotRadius = lineMetrics.bulletDotRadiusPx
+                            val cx = dotRadius + 2f * scale
+                            canvas.drawCircle(cx, firstLineCenterY, dotRadius, bulletDotPaint)
+                            canvas.save()
+                            canvas.translate(lineMetrics.bulletLeadingWidthPx, cursorY)
+                            layout.draw(canvas)
+                            canvas.restore()
+                        }
+                        NoteBlockStyle.HEADING, NoteBlockStyle.BODY -> {
+                            canvas.save()
+                            canvas.translate(0f, cursorY)
+                            layout.draw(canvas)
+                            canvas.restore()
+                        }
                     }
                 }
-                cursorY += layout.height + entry.spacingAfterPx
+                cursorY += entry.heightPx + entry.spacingAfterPx
             }
             canvas.restore()
         }

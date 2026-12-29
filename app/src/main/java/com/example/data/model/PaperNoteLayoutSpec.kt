@@ -61,6 +61,145 @@ object PaperNoteLayoutSpec {
 
     const val CHECKLIST_ROW_SPACING_UNITS = 6f
     const val BULLET_ROW_SPACING_UNITS = 5f
+    const val HEADING_ROW_SPACING_UNITS = 4f
+    const val BODY_ROW_SPACING_UNITS = 2f
+    const val BLANK_LINE_ROW_SPACING_UNITS = 2f
+
+    /**
+     * Invisible escape prefix prepended only when serializing a [NoteBlockStyle.BODY] line whose
+     * literal text starts with a reserved syntax prefix (`# `, `- [ ] `, `• `, etc.) or with this
+     * escape marker itself. Prevents style mis-detection and prefix loss on re-parse while keeping
+     * normal body lines and historical plain-text notes 100% free of extra characters.
+     */
+    const val LITERAL_BODY_ESCAPE_PREFIX = "\u200B"
+
+    /**
+     * Single source of truth for per-line trailing vertical spacing (in pixels) shared across
+     * inline editor, floating canvas note, loupe renderer, and export engine.
+     */
+    fun rowSpacingAfterPx(
+        style: NoteBlockStyle,
+        scale: Float,
+        isBlankLine: Boolean = false,
+        isLastLine: Boolean = false
+    ): Float {
+        if (isLastLine) return 0f
+        val safeScale = if (scale.isFinite() && scale > 0f) scale else 1f
+        val units = if (isBlankLine) {
+            BLANK_LINE_ROW_SPACING_UNITS
+        } else {
+            when (style) {
+                NoteBlockStyle.CHECKLIST -> CHECKLIST_ROW_SPACING_UNITS
+                NoteBlockStyle.BULLET -> BULLET_ROW_SPACING_UNITS
+                NoteBlockStyle.HEADING -> HEADING_ROW_SPACING_UNITS
+                NoteBlockStyle.BODY -> BODY_ROW_SPACING_UNITS
+            }
+        }
+        return units * safeScale
+    }
+
+    /**
+     * Unified fixed placeholder height (in pixels) for an empty paragraph-separator line,
+     * shared across floating display, inline editor, loupe, and export.
+     */
+    fun computeBlankLineHeightPx(
+        baseFontSizeSp: Float,
+        canvasWidthPx: Float
+    ): Float {
+        val scale = computeCanvasScale(canvasWidthPx)
+        val bodyFontSizePx = PaperNoteFormatter.effectiveFontSizeSp(baseFontSizeSp, NoteBlockStyle.BODY) * scale
+        return bodyFontSizePx * composeLineHeightMultiplier(NoteBlockStyle.BODY)
+    }
+
+    fun isBlankLine(line: ParsedNoteLine): Boolean =
+        line.style == NoteBlockStyle.BODY && line.text.isBlank()
+
+    fun isBlankRow(row: NoteEditableListRow): Boolean =
+        row.style == NoteBlockStyle.BODY && row.text.isBlank()
+
+    /**
+     * Parses persisted note text into per-line [ParsedNoteLine] entries while:
+     * 1. Losslessly decoding [LITERAL_BODY_ESCAPE_PREFIX]-escaped body lines back to literal BODY text.
+     * 2. Preserving paragraph blank lines (and optionally trimming only leading/trailing invalid blank lines).
+     * 3. Maintaining 100% backward compatibility with historical unescaped plain-text notes.
+     */
+    fun parseMixedLines(
+        text: String,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY,
+        trimEdgeBlankLines: Boolean = false
+    ): List<ParsedNoteLine> {
+        if (text.isEmpty()) return emptyList()
+        val lines = text.split("\n")
+        val parsed = ArrayList<ParsedNoteLine>(lines.size)
+        lines.forEachIndexed { idx, rawLine ->
+            when {
+                rawLine.startsWith(LITERAL_BODY_ESCAPE_PREFIX) -> {
+                    parsed.add(
+                        ParsedNoteLine(
+                            lineIndex = idx,
+                            style = NoteBlockStyle.BODY,
+                            text = rawLine.removePrefix(LITERAL_BODY_ESCAPE_PREFIX),
+                            checked = false
+                        )
+                    )
+                }
+                rawLine.isBlank() -> {
+                    parsed.add(
+                        ParsedNoteLine(
+                            lineIndex = idx,
+                            style = NoteBlockStyle.BODY,
+                            text = "",
+                            checked = false
+                        )
+                    )
+                }
+                else -> {
+                    val explicit = PaperNoteFormatter.detectExplicitLineStyle(rawLine)
+                    if (explicit != null) {
+                        parsed.add(
+                            ParsedNoteLine(
+                                lineIndex = idx,
+                                style = explicit.first,
+                                text = PaperNoteFormatter.stripPrefix(rawLine),
+                                checked = explicit.second
+                            )
+                        )
+                    } else {
+                        val content = when (fallbackBlockStyle) {
+                            NoteBlockStyle.CHECKLIST, NoteBlockStyle.BULLET -> rawLine.trim()
+                            NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> rawLine
+                        }
+                        parsed.add(
+                            ParsedNoteLine(
+                                lineIndex = idx,
+                                style = fallbackBlockStyle,
+                                text = content,
+                                checked = false
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return if (trimEdgeBlankLines) {
+            parsed.dropWhile { isBlankLine(it) }.dropLastWhile { isBlankLine(it) }
+        } else {
+            parsed
+        }
+    }
+
+    /**
+     * Unified parser for rendered note surfaces (floating note, loupe, and export):
+     * preserves all intermediate paragraph blank lines while trimming only leading/trailing blank lines.
+     */
+    fun parseRenderedLines(
+        text: String,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY
+    ): List<ParsedNoteLine> = parseMixedLines(
+        text = text,
+        fallbackBlockStyle = fallbackBlockStyle,
+        trimEdgeBlankLines = true
+    )
 
     fun computeCanvasScale(canvasWidthPx: Float): Float {
         val safeWidth = if (canvasWidthPx.isFinite() && canvasWidthPx > 0f) {
@@ -404,6 +543,7 @@ data class NoteListDragStepResult(
 )
 
 object PaperNoteListEditorModel {
+    private val headingPrefixRegex = Regex("^\\s*#(?:\\s+(.*)|\\s+)$")
     private val checkedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
     private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[\\s?\\]\\s*(.*)$")
     private val bulletPrefixRegex = Regex("^\\s*(?:[•·●▪◦]|[-*])\\s+(.*)$")
@@ -413,6 +553,23 @@ object PaperNoteListEditorModel {
 
     private fun stripRawPrefix(line: String): String {
         return PaperNoteFormatter.stripPrefix(line)
+    }
+
+    /**
+     * Strips ONLY the structural prefix belonging to [style] itself.
+     * Never strips user-typed prefixes from [NoteBlockStyle.BODY] lines.
+     */
+    internal fun stripOwnStylePrefix(text: String, style: NoteBlockStyle): String {
+        return when (style) {
+            NoteBlockStyle.BODY -> text
+            NoteBlockStyle.HEADING -> headingPrefixRegex.matchEntire(text)?.groupValues?.get(1) ?: text
+            NoteBlockStyle.BULLET -> bulletPrefixRegex.matchEntire(text)?.groupValues?.get(1) ?: text
+            NoteBlockStyle.CHECKLIST -> {
+                checkedPrefixRegex.matchEntire(text)?.groupValues?.get(1)
+                    ?: uncheckedPrefixRegex.matchEntire(text)?.groupValues?.get(1)
+                    ?: text
+            }
+        }
     }
 
     /**
@@ -428,10 +585,10 @@ object PaperNoteListEditorModel {
         if (rawText.isEmpty()) {
             return listOf(NoteEditableListRow(id = startId, text = "", checked = false, style = fallbackBlockStyle))
         }
-        val parsed = PaperNoteFormatter.parseLines(
+        val parsed = PaperNoteLayoutSpec.parseMixedLines(
             text = rawText,
             fallbackBlockStyle = fallbackBlockStyle,
-            skipBlankLines = false
+            trimEdgeBlankLines = false
         )
         if (parsed.isEmpty()) {
             return listOf(NoteEditableListRow(id = startId, text = "", checked = false, style = fallbackBlockStyle))
@@ -449,10 +606,12 @@ object PaperNoteListEditorModel {
 
     /**
      * Serializes mixed-style [rows] back into line-prefixed text and computes the card-level
-     * summary [NoteBlockStyle]. Returns `"" to NoteBlockStyle.BODY` when all rows are blank.
+     * summary [NoteBlockStyle]. Trims only leading/trailing invalid blank lines while preserving
+     * all intermediate paragraph blank lines. Losslessly preserves user-typed syntax prefixes on
+     * [NoteBlockStyle.BODY] lines without adding escape markers to normal text.
      */
     fun serializeMixedRows(rows: List<NoteEditableListRow>): Pair<String, NoteBlockStyle> {
-        val trimmed = rows.dropLastWhile { it.text.isBlank() }
+        val trimmed = rows.dropWhile { it.text.isBlank() }.dropLastWhile { it.text.isBlank() }
         if (trimmed.isEmpty() || trimmed.all { it.text.isBlank() }) {
             return "" to NoteBlockStyle.BODY
         }
@@ -460,16 +619,50 @@ object PaperNoteListEditorModel {
             if (row.text.isBlank()) {
                 ""
             } else {
-                PaperNoteFormatter.formatLineWithStyle(
-                    content = stripRawPrefix(row.text),
-                    style = row.style,
-                    checked = row.checked
-                )
+                when (row.style) {
+                    NoteBlockStyle.BODY -> {
+                        val needsEscape = row.text.startsWith(PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX) ||
+                            PaperNoteFormatter.detectExplicitLineStyle(row.text) != null
+                        if (needsEscape) {
+                            "${PaperNoteLayoutSpec.LITERAL_BODY_ESCAPE_PREFIX}${row.text}"
+                        } else {
+                            row.text
+                        }
+                    }
+                    NoteBlockStyle.HEADING -> "# ${stripOwnStylePrefix(row.text, NoteBlockStyle.HEADING)}"
+                    NoteBlockStyle.BULLET -> "• ${stripOwnStylePrefix(row.text, NoteBlockStyle.BULLET)}"
+                    NoteBlockStyle.CHECKLIST -> {
+                        val clean = stripOwnStylePrefix(row.text, NoteBlockStyle.CHECKLIST)
+                        if (row.checked) "- [x] $clean" else "- [ ] $clean"
+                    }
+                }
             }
         }
         val joined = serializedLines.joinToString("\n")
         val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(joined)
         return joined to summaryStyle
+    }
+
+    /**
+     * Cycles only the line at [lineIndex] while preserving escaped literal BODY prefixes
+     * and leaving blank paragraph separator lines untouched.
+     */
+    fun cycleLineStyleLossless(
+        text: String,
+        lineIndex: Int,
+        forward: Boolean = true,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY
+    ): Pair<String, NoteBlockStyle> {
+        if (text.isEmpty()) return "" to NoteBlockStyle.BODY
+        val rows = parseEditableMixedRows(text, fallbackBlockStyle)
+        if (lineIndex !in rows.indices) {
+            return text to PaperNoteFormatter.resolveNoteSummaryBlockStyle(text, fallbackBlockStyle)
+        }
+        if (PaperNoteLayoutSpec.isBlankRow(rows[lineIndex])) {
+            return text to PaperNoteFormatter.resolveNoteSummaryBlockStyle(text, fallbackBlockStyle)
+        }
+        val updated = cycleRowStyle(rows, lineIndex, forward)
+        return serializeMixedRows(updated)
     }
 
     fun setRowStyle(
@@ -559,7 +752,7 @@ object PaperNoteListEditorModel {
             } else {
                 NoteEditableListRow(
                     id = allocateRowId(),
-                    text = if (parts.size > 2) stripRawPrefix(part) else part,
+                    text = part,
                     checked = false,
                     style = continuationStyle
                 )
@@ -759,10 +952,49 @@ object PaperNoteListEditorModel {
     }
 
     /**
+     * Moves the non-blank row at [fromIndex] by [nonBlankStepDelta] positions among non-blank rows
+     * while keeping all blank paragraph-separator rows anchored at their original indices.
+     */
+    fun moveRowPreservingBlankPositions(
+        rows: List<NoteEditableListRow>,
+        fromIndex: Int,
+        nonBlankStepDelta: Int
+    ): List<NoteEditableListRow> {
+        if (rows.size <= 1 || nonBlankStepDelta == 0 || fromIndex !in rows.indices) {
+            return rows
+        }
+        if (PaperNoteLayoutSpec.isBlankRow(rows[fromIndex])) {
+            return rows
+        }
+        val nonBlankIndices = ArrayList<Int>(rows.size)
+        val nonBlankRows = ArrayList<NoteEditableListRow>(rows.size)
+        rows.forEachIndexed { idx, row ->
+            if (!PaperNoteLayoutSpec.isBlankRow(row)) {
+                nonBlankIndices.add(idx)
+                nonBlankRows.add(row)
+            }
+        }
+        if (nonBlankRows.size <= 1) return rows
+        val currentPos = nonBlankIndices.indexOf(fromIndex)
+        if (currentPos == -1) return rows
+        val targetPos = (currentPos + nonBlankStepDelta).coerceIn(0, nonBlankRows.lastIndex)
+        if (targetPos == currentPos) return rows
+        val reorderedNonBlanks = moveRow(nonBlankRows, currentPos, targetPos)
+        val result = rows.toMutableList()
+        nonBlankIndices.forEachIndexed { i, originalIndex ->
+            result[originalIndex] = reorderedNonBlanks[i]
+        }
+        return result
+    }
+
+    /**
      * Evaluates whether the row with [draggingRowId] displaced by [dragOffsetY] has crossed the
      * midline of an adjacent row using each row's measured pixel height in [rowHeightsPx] plus
-     * [rowSpacingPx]. Uses a slight hysteresis factor (0.52f) to prevent boundary flicker on
-     * multi-line wrapped rows and adjusts [dragOffsetY] by each crossed row's stride.
+     * per-row spacing from [spacingAfterProvider] (falling back to [rowSpacingPx]). Uses a slight
+     * hysteresis factor (0.52f) to prevent boundary flicker on multi-line wrapped rows and adjusts
+     * [dragOffsetY] by each crossed row's stride. When [preserveBlankPositions] is true, blank
+     * paragraph-separator rows stay anchored at their original indices and only non-blank rows
+     * reorder across them.
      */
     fun resolveVerticalDragStep(
         rows: List<NoteEditableListRow>,
@@ -770,7 +1002,9 @@ object PaperNoteListEditorModel {
         dragOffsetY: Float,
         rowHeightsPx: Map<Long, Int>,
         rowSpacingPx: Float,
-        fallbackRowHeightPx: Float
+        fallbackRowHeightPx: Float,
+        spacingAfterProvider: ((Int, NoteEditableListRow) -> Float)? = null,
+        preserveBlankPositions: Boolean = false
     ): NoteListDragStepResult {
         if (rows.size <= 1) {
             return NoteListDragStepResult(rows = rows, adjustedDragOffsetY = dragOffsetY, swapped = false)
@@ -780,37 +1014,88 @@ object PaperNoteListEditorModel {
         if (currentIndex == -1) {
             return NoteListDragStepResult(rows = rows, adjustedDragOffsetY = dragOffsetY, swapped = false)
         }
+        if (preserveBlankPositions && PaperNoteLayoutSpec.isBlankRow(currentRows[currentIndex])) {
+            return NoteListDragStepResult(rows = rows, adjustedDragOffsetY = dragOffsetY, swapped = false)
+        }
         var remainingOffset = dragOffsetY
         var swapped = false
         val safeSpacing = rowSpacingPx.coerceAtLeast(0f)
         val safeFallbackHeight = fallbackRowHeightPx.coerceAtLeast(1f)
         val hysteresisFactor = 0.52f
 
+        fun spacingAfter(idx: Int, row: NoteEditableListRow): Float {
+            return (spacingAfterProvider?.invoke(idx, row) ?: safeSpacing).coerceAtLeast(0f)
+        }
+
         while (remainingOffset > 0f && currentIndex < currentRows.lastIndex) {
-            val nextRow = currentRows[currentIndex + 1]
-            val nextHeight = (rowHeightsPx[nextRow.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
-            val stride = nextHeight + safeSpacing
-            if (remainingOffset >= stride * hysteresisFactor) {
-                currentRows = moveRow(currentRows, currentIndex, currentIndex + 1)
-                currentIndex += 1
-                remainingOffset -= stride
-                swapped = true
+            if (preserveBlankPositions) {
+                var targetIndex = currentIndex + 1
+                while (targetIndex <= currentRows.lastIndex && PaperNoteLayoutSpec.isBlankRow(currentRows[targetIndex])) {
+                    targetIndex++
+                }
+                if (targetIndex > currentRows.lastIndex) break
+                var stride = 0f
+                for (i in (currentIndex + 1)..targetIndex) {
+                    val rowAtI = currentRows[i]
+                    val h = (rowHeightsPx[rowAtI.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
+                    stride += h + spacingAfter(i - 1, currentRows[i - 1])
+                }
+                if (remainingOffset >= stride * hysteresisFactor) {
+                    currentRows = moveRowPreservingBlankPositions(currentRows, currentIndex, nonBlankStepDelta = 1)
+                    currentIndex = targetIndex
+                    remainingOffset -= stride
+                    swapped = true
+                } else {
+                    break
+                }
             } else {
-                break
+                val nextRow = currentRows[currentIndex + 1]
+                val nextHeight = (rowHeightsPx[nextRow.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
+                val stride = nextHeight + spacingAfter(currentIndex, currentRows[currentIndex])
+                if (remainingOffset >= stride * hysteresisFactor) {
+                    currentRows = moveRow(currentRows, currentIndex, currentIndex + 1)
+                    currentIndex += 1
+                    remainingOffset -= stride
+                    swapped = true
+                } else {
+                    break
+                }
             }
         }
 
         while (remainingOffset < 0f && currentIndex > 0) {
-            val prevRow = currentRows[currentIndex - 1]
-            val prevHeight = (rowHeightsPx[prevRow.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
-            val stride = prevHeight + safeSpacing
-            if (remainingOffset <= -stride * hysteresisFactor) {
-                currentRows = moveRow(currentRows, currentIndex, currentIndex - 1)
-                currentIndex -= 1
-                remainingOffset += stride
-                swapped = true
+            if (preserveBlankPositions) {
+                var targetIndex = currentIndex - 1
+                while (targetIndex >= 0 && PaperNoteLayoutSpec.isBlankRow(currentRows[targetIndex])) {
+                    targetIndex--
+                }
+                if (targetIndex < 0) break
+                var stride = 0f
+                for (i in targetIndex until currentIndex) {
+                    val rowAtI = currentRows[i]
+                    val h = (rowHeightsPx[rowAtI.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
+                    stride += h + spacingAfter(i, rowAtI)
+                }
+                if (remainingOffset <= -stride * hysteresisFactor) {
+                    currentRows = moveRowPreservingBlankPositions(currentRows, currentIndex, nonBlankStepDelta = -1)
+                    currentIndex = targetIndex
+                    remainingOffset += stride
+                    swapped = true
+                } else {
+                    break
+                }
             } else {
-                break
+                val prevRow = currentRows[currentIndex - 1]
+                val prevHeight = (rowHeightsPx[prevRow.id]?.toFloat() ?: safeFallbackHeight).coerceAtLeast(1f)
+                val stride = prevHeight + spacingAfter(currentIndex - 1, prevRow)
+                if (remainingOffset <= -stride * hysteresisFactor) {
+                    currentRows = moveRow(currentRows, currentIndex, currentIndex - 1)
+                    currentIndex -= 1
+                    remainingOffset += stride
+                    swapped = true
+                } else {
+                    break
+                }
             }
         }
 
