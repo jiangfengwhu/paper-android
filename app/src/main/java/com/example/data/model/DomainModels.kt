@@ -89,11 +89,19 @@ data class BulletLineItem(
     val text: String
 )
 
+data class ParsedNoteLine(
+    val lineIndex: Int,
+    val style: NoteBlockStyle,
+    val text: String,
+    val checked: Boolean = false
+)
+
 /**
  * Shared Paper 3.0 text note formatting & checklist helper guaranteeing 1:1 WYSIWYG parity
  * across 2D Canvas, 3D book offscreen textures, and ExportEngine PNG/JPG/PDF rendering.
  */
 object PaperNoteFormatter {
+    private val headingPrefixRegex = Regex("^\\s*#(?:\\s+(.*)|\\s+)$")
     private val checkedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[[xX✓✔]\\]\\s*(.*)$")
     private val uncheckedPrefixRegex = Regex("^\\s*(?:[-*•·●▪◦]\\s*)?\\[\\s?\\]\\s*(.*)$")
     private val bulletPrefixRegex = Regex("^\\s*(?:[•·●▪◦]|[-*])\\s+(.*)$")
@@ -122,8 +130,144 @@ object PaperNoteFormatter {
     private fun stripLinePrefix(line: String): String {
         checkedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
         uncheckedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
+        headingPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
         bulletPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
         return line
+    }
+
+    fun stripPrefix(line: String): String = stripLinePrefix(line)
+
+    /**
+     * Detects whether a single raw line carries an explicit per-line style prefix
+     * (`# `, `• `, `- [ ] `, `- [x] `). Returns null for unprefixed plain text lines.
+     */
+    fun detectExplicitLineStyle(rawLine: String): Pair<NoteBlockStyle, Boolean>? {
+        if (checkedPrefixRegex.matches(rawLine)) return NoteBlockStyle.CHECKLIST to true
+        if (uncheckedPrefixRegex.matches(rawLine)) return NoteBlockStyle.CHECKLIST to false
+        if (headingPrefixRegex.matches(rawLine)) return NoteBlockStyle.HEADING to false
+        if (bulletPrefixRegex.matches(rawLine)) return NoteBlockStyle.BULLET to false
+        return null
+    }
+
+    fun hasExplicitLinePrefix(text: String): Boolean {
+        if (text.isEmpty()) return false
+        return text.split("\n").any { detectExplicitLineStyle(it) != null }
+    }
+
+    fun formatLineWithStyle(
+        content: String,
+        style: NoteBlockStyle,
+        checked: Boolean = false
+    ): String {
+        val clean = stripLinePrefix(content)
+        return when (style) {
+            NoteBlockStyle.HEADING -> "# $clean"
+            NoteBlockStyle.BULLET -> "• $clean"
+            NoteBlockStyle.CHECKLIST -> if (checked) "- [x] $clean" else "- [ ] $clean"
+            NoteBlockStyle.BODY -> clean
+        }
+    }
+
+    /**
+     * Parses a note's text into per-line structured items (`# ` heading, `• ` bullet,
+     * `- [ ] ` / `- [x] ` checklist, or plain body).
+     * For backward compatibility with legacy notes that relied solely on card-level [fallbackBlockStyle]
+     * without line prefixes, unprefixed non-blank lines inherit [fallbackBlockStyle] when it is not BODY.
+     */
+    fun parseLines(
+        text: String,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY,
+        skipBlankLines: Boolean = true
+    ): List<ParsedNoteLine> {
+        if (text.isEmpty()) return emptyList()
+        val lines = text.split("\n")
+        val parsed = mutableListOf<ParsedNoteLine>()
+        lines.forEachIndexed { idx, rawLine ->
+            val explicit = detectExplicitLineStyle(rawLine)
+            if (explicit != null) {
+                val (style, checked) = explicit
+                val content = stripLinePrefix(rawLine)
+                if (skipBlankLines && content.isBlank() && rawLine.isBlank()) return@forEachIndexed
+                parsed.add(
+                    ParsedNoteLine(
+                        lineIndex = idx,
+                        style = style,
+                        text = content,
+                        checked = checked
+                    )
+                )
+            } else {
+                if (skipBlankLines && rawLine.isBlank()) return@forEachIndexed
+                val effectiveStyle = if (rawLine.isBlank()) {
+                    NoteBlockStyle.BODY
+                } else {
+                    fallbackBlockStyle
+                }
+                val content = when (effectiveStyle) {
+                    NoteBlockStyle.CHECKLIST, NoteBlockStyle.BULLET -> rawLine.trim()
+                    NoteBlockStyle.BODY, NoteBlockStyle.HEADING -> rawLine
+                }
+                parsed.add(
+                    ParsedNoteLine(
+                        lineIndex = idx,
+                        style = effectiveStyle,
+                        text = content,
+                        checked = false
+                    )
+                )
+            }
+        }
+        return parsed
+    }
+
+    /**
+     * Cycles only the line at [lineIndex] to the next/previous [NoteBlockStyle], leaving all other
+     * lines untouched. If the note was stored in legacy card-level [fallbackBlockStyle] without
+     * explicit prefixes, sibling non-blank lines are materialized with their explicit prefixes so
+     * their visual styling is preserved when the note becomes mixed.
+     */
+    fun cycleLineBlockStyle(
+        text: String,
+        lineIndex: Int,
+        forward: Boolean = true,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY
+    ): String {
+        val lines = text.split("\n").toMutableList()
+        if (lineIndex !in lines.indices) return text
+
+        if (fallbackBlockStyle != NoteBlockStyle.BODY) {
+            for (i in lines.indices) {
+                if (i == lineIndex) continue
+                val raw = lines[i]
+                if (raw.isNotBlank() && detectExplicitLineStyle(raw) == null) {
+                    lines[i] = formatLineWithStyle(raw, fallbackBlockStyle, checked = false)
+                }
+            }
+        }
+
+        val targetRaw = lines[lineIndex]
+        val explicit = detectExplicitLineStyle(targetRaw)
+        val currentStyle = explicit?.first
+            ?: if (targetRaw.isBlank()) NoteBlockStyle.BODY else fallbackBlockStyle
+        val nextStyle = cycleBlockStyle(currentStyle, forward)
+        val cleanContent = stripLinePrefix(targetRaw)
+        lines[lineIndex] = formatLineWithStyle(cleanContent, nextStyle, checked = false)
+        return lines.joinToString("\n")
+    }
+
+    /**
+     * Resolves the card-level summary [NoteBlockStyle] for persistence compatibility:
+     * returns the shared style when all non-blank lines have the same style, or [NoteBlockStyle.BODY]
+     * when the note contains mixed per-line styles.
+     */
+    fun resolveNoteSummaryBlockStyle(
+        text: String,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY
+    ): NoteBlockStyle {
+        val parsed = parseLines(text, fallbackBlockStyle, skipBlankLines = true)
+        if (parsed.isEmpty()) return fallbackBlockStyle
+        val firstStyle = parsed.first().style
+        return if (parsed.all { it.style == firstStyle }) firstStyle else NoteBlockStyle.BODY
     }
 
     fun parseChecklistItems(text: String): List<ChecklistLineItem> {

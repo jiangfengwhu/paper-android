@@ -826,6 +826,9 @@ internal fun SpaceHudHost(
         onCreatePageWithPhotoInJournal = { jId, uri ->
             viewModel.createPageWithPhoto(jId, uri, openImmediately = true)
         },
+        onQuickCreateTextPageInJournal = { jId ->
+            viewModel.createQuickNotePage(jId)
+        },
         onCreatePageWithNoteInJournal = { jId, text, style ->
             val targetTemplate = PaperTemplate.entries.firstOrNull {
                 it.name == journals.firstOrNull { j -> j.id == jId }?.defaultTemplate
@@ -938,6 +941,9 @@ internal fun PagesHudHost(
         },
         onCreatePageWithPhoto = { uri ->
             viewModel.createPageWithPhoto(targetJournalId, uri, openImmediately = true)
+        },
+        onQuickCreateTextPage = {
+            viewModel.createQuickNotePage(targetJournalId)
         },
         onCreatePageWithNote = { text, style ->
             val targetTemplate = PaperTemplate.entries.firstOrNull {
@@ -1078,6 +1084,8 @@ internal fun CanvasLayerHost(
         canUndo = canUndo,
         canRedo = canRedo,
         isPageLoading = isPageLoading,
+        autoOpenNewNote = canvasTier.autoOpenNewNote,
+        onConsumeAutoOpenNewNote = { viewModel.consumeAutoOpenNewNote() },
         onBackToPages = {
             // Explicit close button / system back: retain smooth 110ms fade-out + 1f -> 0f zoom-out
             onSkipExitFadeChanged(false)

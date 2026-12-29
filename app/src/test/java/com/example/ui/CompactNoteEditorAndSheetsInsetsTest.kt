@@ -103,8 +103,8 @@ class CompactNoteEditorAndSheetsInsetsTest {
         composeRule.onNodeWithTag("inline_note_delete_button").assertIsDisplayed()
         composeRule.onNodeWithTag("inline_note_done_button").assertIsDisplayed().performClick()
 
-        assertEquals(NoteBlockStyle.BULLET, savedStyle)
         assertTrue(savedText?.contains("• 第 1 行紧凑屏长便签测试内容") == true)
+        assertTrue(savedText?.contains("\n第 2 行紧凑屏长便签测试内容") == true)
 
         // Verify pinned delete button is directly clickable as well
         composeRule.onNodeWithTag("inline_note_delete_button").performClick()

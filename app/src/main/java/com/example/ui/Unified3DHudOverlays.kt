@@ -235,7 +235,8 @@ fun SpaceHudOverlay(
     onUpdateJournalWithTemplate: ((JournalEntity, String, String, String, PaperTemplate) -> Unit)? = null,
     editingJournalPages: List<PageEntity> = emptyList(),
     onRequestJournalPages: (String) -> Unit = {},
-    onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null
+    onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
+    onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     SpaceHudOverlay(
@@ -278,7 +279,8 @@ fun SpaceHudOverlay(
         onUpdateJournalWithTemplate = onUpdateJournalWithTemplate,
         editingJournalPages = editingJournalPages,
         onRequestJournalPages = onRequestJournalPages,
-        onRenderPageAsCover = onRenderPageAsCover
+        onRenderPageAsCover = onRenderPageAsCover,
+        onQuickCreateTextPageInJournal = onQuickCreateTextPageInJournal
     )
 }
 
@@ -324,12 +326,12 @@ fun SpaceHudOverlay(
     onUpdateJournalWithTemplate: ((JournalEntity, String, String, String, PaperTemplate) -> Unit)? = null,
     editingJournalPages: List<PageEntity> = emptyList(),
     onRequestJournalPages: (String) -> Unit = {},
-    onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null
+    onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
+    onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
     var showCreateSheet by remember { mutableStateOf(false) }
-    var showQuickNoteDialog by remember { mutableStateOf(false) }
     var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var confirmingPermanentDeleteJournal by remember { mutableStateOf<JournalEntity?>(null) }
@@ -679,7 +681,9 @@ fun SpaceHudOverlay(
                 testTag = "space_new_note_button",
                 enabled = hasFocusedJournal,
                 onClick = {
-                    if (focusedJournal != null) showQuickNoteDialog = true
+                    if (focusedJournal != null) {
+                        onQuickCreateTextPageInJournal?.invoke(focusedJournal.id)
+                    }
                 }
             )
 
@@ -691,18 +695,6 @@ fun SpaceHudOverlay(
                 onClick = { showCreateSheet = true }
             )
         }
-    }
-
-    if (showQuickNoteDialog && focusedJournal != null) {
-        QuickNoteCreationDialog(
-            title = "在《${focusedJournal.title}》新建文字页",
-            inputTestTag = "space_quick_note_input",
-            onDismiss = { showQuickNoteDialog = false },
-            onConfirm = { content, noteStyle ->
-                showQuickNoteDialog = false
-                onCreatePageWithNoteInJournal(focusedJournal.id, content, noteStyle)
-            }
-        )
     }
 
     // MODALS & DIALOGS
@@ -1228,7 +1220,8 @@ fun PagesHudOverlay(
     onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
     onDuplicatePageWithCallback: ((PageEntity, (PageEntity) -> Unit) -> Unit)? = null,
     onFocusPageWhenAvailable: (String) -> Unit = {},
-    onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null
+    onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null,
+    onQuickCreateTextPage: (() -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     PagesHudOverlay(
@@ -1276,7 +1269,8 @@ fun PagesHudOverlay(
         onTestWebDav = onTestWebDav,
         onDuplicatePageWithCallback = onDuplicatePageWithCallback,
         onFocusPageWhenAvailable = onFocusPageWhenAvailable,
-        onSetPageAsJournalCover = onSetPageAsJournalCover
+        onSetPageAsJournalCover = onSetPageAsJournalCover,
+        onQuickCreateTextPage = onQuickCreateTextPage
     )
 }
 
@@ -1327,7 +1321,8 @@ fun PagesHudOverlay(
     onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
     onDuplicatePageWithCallback: ((PageEntity, (PageEntity) -> Unit) -> Unit)? = null,
     onFocusPageWhenAvailable: (String) -> Unit = {},
-    onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null
+    onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null,
+    onQuickCreateTextPage: (() -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("PagesHudOverlay")
 
@@ -1356,7 +1351,6 @@ fun PagesHudOverlay(
     var showPageMenu by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
-    var showQuickNoteDialog by remember { mutableStateOf(false) }
 
     val gridPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -1790,7 +1784,7 @@ fun PagesHudOverlay(
                         SerifTextCircleButton(
                             contentDescription = "新建文字便签页",
                             testTag = "grid_new_note_button",
-                            onClick = { showQuickNoteDialog = true }
+                            onClick = { onQuickCreateTextPage?.invoke() }
                         )
                         WhiteActionCircleButton(
                             icon = Icons.Rounded.Add,
@@ -1915,19 +1909,6 @@ fun PagesHudOverlay(
                 onSetMultiSelect(false)
             },
             onDismiss = { pendingBatchDeletePages = emptyList() }
-        )
-    }
-
-    // QUICK NOTE CREATION DIALOG (shared with SpaceHudOverlay)
-    if (showQuickNoteDialog) {
-        QuickNoteCreationDialog(
-            title = "新建文字便签页",
-            inputTestTag = "grid_quick_note_input",
-            onDismiss = { showQuickNoteDialog = false },
-            onConfirm = { content, noteStyle ->
-                showQuickNoteDialog = false
-                onCreatePageWithNote(content, noteStyle)
-            }
         )
     }
 
@@ -2915,67 +2896,6 @@ internal fun ScrollableHudListDialog(
         confirmButton = confirmButton,
         dismissButton = dismissButton
     )
-}
-
-@Composable
-private fun QuickNoteCreationDialog(
-    title: String,
-    inputTestTag: String,
-    onDismiss: () -> Unit,
-    onConfirm: (text: String, style: NoteFontStyle) -> Unit
-) {
-    var noteText by remember { mutableStateOf("") }
-    var noteStyle by remember { mutableStateOf(NoteFontStyle.SERIF) }
-    ScrollableHudDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title, style = MaterialTheme.typography.headlineMedium, color = InkCharcoal) },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val content = noteText.trim().ifEmpty { "灵感速记" }
-                    onConfirm(content, noteStyle)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
-            ) { Text("创建并打开") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
-    ) {
-        OutlinedTextField(
-            value = noteText,
-            onValueChange = { noteText = it },
-            placeholder = { Text("写下一段灵感、日程或诗句…") },
-            minLines = 3,
-            maxLines = 6,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag(inputTestTag)
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            NoteFontStyle.entries.forEach { style ->
-                val selected = noteStyle == style
-                Surface(
-                    onClick = { noteStyle = style },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (selected) InkCharcoal else Color.White,
-                    border = BorderStroke(1.dp, if (selected) InkCharcoal else StudioTrayBorder)
-                ) {
-                    Text(
-                        text = style.label,
-                        color = if (selected) Color.White else InkCharcoal,
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
-                }
-            }
-        }
-    }
 }
 
 /**

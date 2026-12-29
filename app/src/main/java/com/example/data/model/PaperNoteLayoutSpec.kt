@@ -326,16 +326,67 @@ object PaperNoteLayoutSpec {
             CHECKED_TEXT_COLOR_SOFT_CHARCOAL_ARGB
         }
     }
+
+    /**
+     * Computes staggered, non-overlapping normalized landing coordinates for a newly created
+     * text note on a page that already contains [existingNotes]. Steps diagonally by
+     * `(0.05f, 0.06f)` from `(0.16f, 0.24f)` and wraps within safe canvas bounds while
+     * avoiding collisions with existing note anchors.
+     */
+    fun computeNextNotePlacement(existingNotes: List<CanvasTextNote>): Pair<Float, Float> {
+        val baseX = 0.16f
+        val baseY = 0.24f
+        val stepX = 0.05f
+        val stepY = 0.06f
+        val minX = 0.12f
+        val maxX = 0.56f
+        val minY = 0.18f
+        val maxY = 0.68f
+        val spanX = maxX - minX
+        val spanY = maxY - minY
+        val collisionThreshold = 0.03f
+
+        fun candidateFor(step: Int): Pair<Float, Float> {
+            val rawX = baseX + step * stepX
+            val rawY = baseY + step * stepY
+            val wrappedX = if (rawX <= maxX) {
+                rawX
+            } else {
+                minX + ((rawX - minX) % spanX)
+            }
+            val wrappedY = if (rawY <= maxY) {
+                rawY
+            } else {
+                minY + ((rawY - minY) % spanY)
+            }
+            return wrappedX.coerceIn(minX, maxX) to wrappedY.coerceIn(minY, maxY)
+        }
+
+        val startStep = existingNotes.size
+        for (offset in 0 until 48) {
+            val (cx, cy) = candidateFor(startStep + offset)
+            val collides = existingNotes.any { note ->
+                kotlin.math.abs(note.x - cx) < collisionThreshold &&
+                    kotlin.math.abs(note.y - cy) < collisionThreshold
+            }
+            if (!collides) {
+                return cx to cy
+            }
+        }
+        return candidateFor(startStep)
+    }
 }
 
 /**
- * Structured row representation for syntax-free WYSIWYG checklist and bullet editing.
- * Raw prefixes such as `- [ ] `, `- [x] `, and `• ` are stripped on parse and restored on serialize.
+ * Structured row representation for syntax-free WYSIWYG per-line editing (heading, body,
+ * bullet, and checklist). Raw prefixes (`# `, `• `, `- [ ] `, `- [x] `) are stripped on parse
+ * and restored on serialize.
  */
 data class NoteEditableListRow(
     val id: Long,
     val text: String,
-    val checked: Boolean = false
+    val checked: Boolean = false,
+    val style: NoteBlockStyle = NoteBlockStyle.BODY
 )
 
 data class NoteListEditResult(
@@ -361,10 +412,213 @@ object PaperNoteListEditorModel {
         blockStyle == NoteBlockStyle.CHECKLIST || blockStyle == NoteBlockStyle.BULLET
 
     private fun stripRawPrefix(line: String): String {
-        checkedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
-        uncheckedPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
-        bulletPrefixRegex.matchEntire(line)?.let { return it.groupValues[1] }
-        return line
+        return PaperNoteFormatter.stripPrefix(line)
+    }
+
+    /**
+     * Parses persisted [rawText] into per-line [NoteEditableListRow] items with individual
+     * [NoteBlockStyle] metadata, preserving legacy card-level [fallbackBlockStyle] when
+     * no explicit line prefixes are present. Always returns at least one editable row.
+     */
+    fun parseEditableMixedRows(
+        rawText: String,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY,
+        startId: Long = 1L
+    ): List<NoteEditableListRow> {
+        if (rawText.isEmpty()) {
+            return listOf(NoteEditableListRow(id = startId, text = "", checked = false, style = fallbackBlockStyle))
+        }
+        val parsed = PaperNoteFormatter.parseLines(
+            text = rawText,
+            fallbackBlockStyle = fallbackBlockStyle,
+            skipBlankLines = false
+        )
+        if (parsed.isEmpty()) {
+            return listOf(NoteEditableListRow(id = startId, text = "", checked = false, style = fallbackBlockStyle))
+        }
+        var nextId = startId
+        return parsed.map { line ->
+            NoteEditableListRow(
+                id = nextId++,
+                text = line.text,
+                checked = line.checked,
+                style = line.style
+            )
+        }
+    }
+
+    /**
+     * Serializes mixed-style [rows] back into line-prefixed text and computes the card-level
+     * summary [NoteBlockStyle]. Returns `"" to NoteBlockStyle.BODY` when all rows are blank.
+     */
+    fun serializeMixedRows(rows: List<NoteEditableListRow>): Pair<String, NoteBlockStyle> {
+        val trimmed = rows.dropLastWhile { it.text.isBlank() }
+        if (trimmed.isEmpty() || trimmed.all { it.text.isBlank() }) {
+            return "" to NoteBlockStyle.BODY
+        }
+        val serializedLines = trimmed.map { row ->
+            if (row.text.isBlank()) {
+                ""
+            } else {
+                PaperNoteFormatter.formatLineWithStyle(
+                    content = stripRawPrefix(row.text),
+                    style = row.style,
+                    checked = row.checked
+                )
+            }
+        }
+        val joined = serializedLines.joinToString("\n")
+        val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(joined)
+        return joined to summaryStyle
+    }
+
+    fun setRowStyle(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int,
+        targetStyle: NoteBlockStyle
+    ): List<NoteEditableListRow> {
+        if (rowIndex !in rows.indices) return rows
+        return rows.mapIndexed { idx, row ->
+            if (idx == rowIndex) {
+                row.copy(
+                    style = targetStyle,
+                    checked = if (targetStyle == NoteBlockStyle.CHECKLIST) row.checked else false
+                )
+            } else {
+                row
+            }
+        }
+    }
+
+    fun cycleRowStyle(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int,
+        forward: Boolean = true
+    ): List<NoteEditableListRow> {
+        if (rowIndex !in rows.indices) return rows
+        val nextStyle = PaperNoteFormatter.cycleBlockStyle(rows[rowIndex].style, forward)
+        return setRowStyle(rows, rowIndex, nextStyle)
+    }
+
+    /**
+     * Applies a text edit to [rowIndex] in mixed-style per-line mode, handling Enter-to-continue
+     * for list rows, Enter-on-blank list row to downgrade to BODY, Enter-on-HEADING to start
+     * a BODY line below, and multi-line paste with explicit prefix parsing.
+     */
+    fun applyMixedRowTextChange(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int,
+        newText: String,
+        allocateRowId: () -> Long
+    ): NoteListEditResult {
+        if (rowIndex !in rows.indices) {
+            return NoteListEditResult(rows = rows, blockStyle = NoteBlockStyle.BODY)
+        }
+        val normalizedNewText = newText.replace("\r\n", "\n").replace('\r', '\n')
+        val currentRow = rows[rowIndex]
+        if (!normalizedNewText.contains('\n')) {
+            val updated = rows.toMutableList()
+            updated[rowIndex] = currentRow.copy(text = normalizedNewText)
+            return NoteListEditResult(
+                rows = updated,
+                blockStyle = currentRow.style,
+                focusedRowIndex = rowIndex
+            )
+        }
+
+        val isBlankRowEnter = currentRow.text.isBlank() && normalizedNewText.replace("\n", "").isBlank()
+        if (isBlankRowEnter && isListStyle(currentRow.style)) {
+            val updated = rows.toMutableList()
+            updated[rowIndex] = currentRow.copy(text = "", checked = false, style = NoteBlockStyle.BODY)
+            return NoteListEditResult(
+                rows = updated,
+                blockStyle = NoteBlockStyle.BODY,
+                focusedRowIndex = rowIndex,
+                focusedCursorOffset = 0
+            )
+        }
+
+        val parts = normalizedNewText.split('\n')
+        val updated = rows.toMutableList()
+        updated[rowIndex] = currentRow.copy(text = parts.first())
+
+        val continuationStyle = when (currentRow.style) {
+            NoteBlockStyle.CHECKLIST -> NoteBlockStyle.CHECKLIST
+            NoteBlockStyle.BULLET -> NoteBlockStyle.BULLET
+            NoteBlockStyle.HEADING, NoteBlockStyle.BODY -> NoteBlockStyle.BODY
+        }
+        val insertedRows = parts.drop(1).map { part ->
+            val explicit = if (parts.size > 2) PaperNoteFormatter.detectExplicitLineStyle(part) else null
+            if (explicit != null) {
+                NoteEditableListRow(
+                    id = allocateRowId(),
+                    text = stripRawPrefix(part),
+                    checked = explicit.second,
+                    style = explicit.first
+                )
+            } else {
+                NoteEditableListRow(
+                    id = allocateRowId(),
+                    text = if (parts.size > 2) stripRawPrefix(part) else part,
+                    checked = false,
+                    style = continuationStyle
+                )
+            }
+        }
+        updated.addAll(rowIndex + 1, insertedRows)
+
+        val nextFocusIdx = rowIndex + insertedRows.size
+        val nextCursorOffset = if (parts.size == 2) 0 else updated[nextFocusIdx].text.length
+        return NoteListEditResult(
+            rows = updated,
+            blockStyle = updated[nextFocusIdx].style,
+            focusedRowIndex = nextFocusIdx,
+            focusedCursorOffset = nextCursorOffset
+        )
+    }
+
+    /**
+     * Handles Backspace at offset 0 of [rowIndex] in mixed-style per-line mode:
+     * - If the row has a non-BODY style (HEADING/BULLET/CHECKLIST), downgrades that row to BODY.
+     * - Else if [rowIndex] > 0, merges the current row's text onto the end of the previous row.
+     */
+    fun handleMixedBackspaceAtRowStart(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int
+    ): NoteListEditResult {
+        if (rowIndex !in rows.indices) {
+            return NoteListEditResult(rows = rows, blockStyle = NoteBlockStyle.BODY)
+        }
+        val currentRow = rows[rowIndex]
+        if (currentRow.style != NoteBlockStyle.BODY) {
+            val updated = rows.toMutableList()
+            updated[rowIndex] = currentRow.copy(style = NoteBlockStyle.BODY, checked = false)
+            return NoteListEditResult(
+                rows = updated,
+                blockStyle = NoteBlockStyle.BODY,
+                focusedRowIndex = rowIndex,
+                focusedCursorOffset = 0
+            )
+        }
+        if (rowIndex == 0) {
+            return NoteListEditResult(
+                rows = rows,
+                blockStyle = currentRow.style,
+                focusedRowIndex = 0,
+                focusedCursorOffset = 0
+            )
+        }
+        val prevRow = rows[rowIndex - 1]
+        val joinOffset = prevRow.text.length
+        val updated = rows.toMutableList()
+        updated[rowIndex - 1] = prevRow.copy(text = prevRow.text + currentRow.text)
+        updated.removeAt(rowIndex)
+        return NoteListEditResult(
+            rows = updated,
+            blockStyle = prevRow.style,
+            focusedRowIndex = rowIndex - 1,
+            focusedCursorOffset = joinOffset
+        )
     }
 
     /**
