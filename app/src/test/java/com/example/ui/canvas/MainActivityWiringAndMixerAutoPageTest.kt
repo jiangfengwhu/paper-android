@@ -350,4 +350,48 @@ class MainActivityWiringAndMixerAutoPageTest {
         composeRule.onNodeWithTag("mixer_palette_slot_1")
             .assertContentDescriptionEquals("空色板槽位 2")
     }
+
+    @Test
+    fun dispatchBackupRestoreTextureInvalidation_invalidatesAffectedCoversAndPagesAndRequestsRender() {
+        val invalidatedCovers = mutableListOf<String>()
+        val invalidatedPages = mutableListOf<String>()
+        var renderRequests = 0
+
+        com.example.dispatchBackupRestoreTextureInvalidation(
+            event = com.example.ui.BackupRestoreTextureInvalidationEvent(
+                version = 1L,
+                affectedJournalIds = setOf("j1", "j2"),
+                affectedPageIds = setOf("p1", "p2", "p3")
+            ),
+            fallbackJournalIds = listOf("fallback_j"),
+            fallbackPageIds = listOf("fallback_p"),
+            invalidateCover = { invalidatedCovers += it },
+            invalidatePage = { invalidatedPages += it },
+            requestRender = { renderRequests++ }
+        )
+
+        assertEquals(listOf("j1", "j2"), invalidatedCovers)
+        assertEquals(listOf("p1", "p2", "p3"), invalidatedPages)
+        assertEquals(1, renderRequests)
+
+        // When event carries empty affected sets, falls back to visible shelf/page IDs
+        invalidatedCovers.clear()
+        invalidatedPages.clear()
+        com.example.dispatchBackupRestoreTextureInvalidation(
+            event = com.example.ui.BackupRestoreTextureInvalidationEvent(
+                version = 2L,
+                affectedJournalIds = emptySet(),
+                affectedPageIds = emptySet()
+            ),
+            fallbackJournalIds = listOf("visible_j1"),
+            fallbackPageIds = listOf("visible_p1"),
+            invalidateCover = { invalidatedCovers += it },
+            invalidatePage = { invalidatedPages += it },
+            requestRender = { renderRequests++ }
+        )
+
+        assertEquals(listOf("visible_j1"), invalidatedCovers)
+        assertEquals(listOf("visible_p1"), invalidatedPages)
+        assertEquals(2, renderRequests)
+    }
 }

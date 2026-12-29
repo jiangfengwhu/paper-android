@@ -669,7 +669,7 @@ class BackupRestoreSecurityTest {
     }
 
     @Test
-    fun applyStagedBackup_postCommitMediaMigrationRunsOutsideTransactionAndSkipsPruneOnFailure() = runBlocking {
+    fun applyStagedBackup_preCommitMediaMigrationRunsOutsideTransactionAndPreservesDbOnFailure() = runBlocking {
         val oldOrphanCover = File(context.filesDir, "covers/preexisting_orphan.jpg").apply {
             parentFile?.mkdirs()
             writeText("OLD_ORPHAN")
@@ -690,25 +690,145 @@ class BackupRestoreSecurityTest {
         )
 
         var sawTransactionActiveDuringMigration = true
-        var dbReadableDuringMigration = false
+        var dbAlreadyCommittedDuringMigration = true
         repo.mediaFileMigrator = { _, _ ->
             sawTransactionActiveDuringMigration = db.inTransaction()
-            // Verify DB is already committed and readable concurrently without write-lock contention
-            dbReadableDuringMigration = runBlocking { dao.getJournalById("j_mig")?.title == "迁移测试手帐" }
-            throw java.io.IOException("simulated disk full during post-commit migration")
+            // Verify DB has NOT been committed yet during pre-commit media migration
+            dbAlreadyCommittedDuringMigration = runBlocking { dao.getJournalById("j_mig") != null }
+            throw java.io.IOException("simulated disk full during pre-commit migration")
         }
 
         val staged = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
         val result = repo.applyStagedBackup(staged, RestoreConflictStrategy.OVERWRITE_ALL)
 
-        assertTrue("Post-commit media migration failure must return Result.failure", result.isFailure)
+        assertTrue("Pre-commit media migration failure must return Result.failure", result.isFailure)
         assertFalse("Media migration must execute outside Room transaction", sawTransactionActiveDuringMigration)
-        assertTrue("Committed DB rows should be readable during media migration", dbReadableDuringMigration)
+        assertFalse("DB must NOT be committed before media migration succeeds", dbAlreadyCommittedDuringMigration)
+        assertEquals("Failed media migration must leave DB untouched", 0, dao.getAllJournalsOnce().size)
+        assertEquals("Failed media migration must leave pages untouched", 0, dao.getAllPagesOnce().size)
         assertFalse("Staging dir must still be cleaned up in finally", staged.stagingDir.exists())
         assertTrue(
-            "pruneOrphanedMediaFiles must NOT run when post-commit media migration fails",
+            "pruneOrphanedMediaFiles must NOT run when media migration fails",
             oldOrphanCover.exists()
         )
+    }
+
+    @Test
+    fun applyStagedBackup_rollsBackAlreadyMigratedFilesAndPreservesDbWhenSecondMediaFails() = runBlocking {
+        val originalCover = File(context.filesDir, "covers/shared_cover.jpg").apply {
+            parentFile?.mkdirs()
+            writeText("ORIGINAL_COVER_BYTES")
+        }
+        dao.upsertJournals(
+            listOf(
+                JournalEntity("j1", "原始手帐", "CUSTOM_PHOTO", originalCover.absolutePath, PaperTemplate.PURE_WHITE.name, 0, 1000L, 2000L)
+            )
+        )
+
+        val backupJson = serializePayload(
+            journals = listOf(
+                BackupJournalDto("j1", "恢复手帐", "CUSTOM_PHOTO", "covers/shared_cover.jpg", PaperTemplate.PURE_WHITE.name, 0, 1000L, 9000L)
+            ),
+            pages = listOf(
+                BackupPageDto(
+                    id = "p1",
+                    journalId = "j1",
+                    pageIndex = 0,
+                    title = "恢复页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    paperGrainEnabled = true,
+                    contentJson = repo.serializePageContent(
+                        PageContent(
+                            photos = listOf(
+                                CollagePhotoItem("ph1", "collage/new_collage.jpg", 0.5f, 0.5f)
+                            )
+                        )
+                    ),
+                    updatedAt = 9000L
+                )
+            )
+        )
+        val zipBytes = buildZipBytes(
+            libraryJson = backupJson,
+            entries = linkedMapOf(
+                "assets/covers/shared_cover.jpg" to "OVERWRITTEN_COVER_BYTES".toByteArray(),
+                "assets/collage/new_collage.jpg" to "NEW_COLLAGE_BYTES".toByteArray()
+            )
+        )
+
+        var migrationCalls = 0
+        repo.mediaFileMigrator = { stagedFile, destFile ->
+            migrationCalls++
+            if (migrationCalls == 1) {
+                repo.defaultMigrateStagedMediaFile(stagedFile, destFile)
+            } else {
+                throw java.io.IOException("simulated disk full on second media file")
+            }
+        }
+
+        val staged = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        val result = repo.applyStagedBackup(staged, RestoreConflictStrategy.OVERWRITE_ALL)
+
+        assertTrue("Second media migration failure must return Result.failure", result.isFailure)
+        assertEquals("Existing overwritten cover must be rolled back", "ORIGINAL_COVER_BYTES", originalCover.readText())
+        assertFalse("Newly migrated collage must not remain after rollback", File(context.filesDir, "collage/new_collage.jpg").exists())
+        assertEquals("DB journal title must remain unchanged", "原始手帐", dao.getJournalById("j1")?.title)
+        assertEquals("DB pages must remain untouched", 0, dao.getAllPagesOnce().size)
+        assertFalse("Staging dir must be cleaned up", staged.stagingDir.exists())
+    }
+
+    @Test
+    fun applyStagedBackup_verifiesMediaLengthAndReportsAffectedJournalAndPageIds() = runBlocking {
+        val backupJson = serializePayload(
+            journals = listOf(
+                BackupJournalDto("j_ok", "校验手帐", "CUSTOM_PHOTO", "covers/ok_cover.jpg", PaperTemplate.PURE_WHITE.name, 0, 1000L, 6000L)
+            ),
+            pages = listOf(
+                BackupPageDto(
+                    id = "p_ok",
+                    journalId = "j_ok",
+                    pageIndex = 0,
+                    title = "校验页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    paperGrainEnabled = true,
+                    contentJson = repo.serializePageContent(
+                        PageContent(
+                            photos = listOf(
+                                CollagePhotoItem("ph_ok", "collage/ok_collage.jpg", 0.5f, 0.5f)
+                            )
+                        )
+                    ),
+                    updatedAt = 6000L
+                )
+            )
+        )
+        val zipBytes = buildZipBytes(
+            libraryJson = backupJson,
+            entries = mapOf(
+                "assets/covers/ok_cover.jpg" to "FULL_COVER_PAYLOAD".toByteArray(),
+                "assets/collage/ok_collage.jpg" to "FULL_COLLAGE_PAYLOAD".toByteArray()
+            )
+        )
+
+        // 1. Truncated write must fail verification and leave DB untouched
+        repo.mediaFileMigrator = { _, destFile ->
+            destFile.parentFile?.mkdirs()
+            destFile.writeText("SHORT")
+        }
+        val stagedBad = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        val badResult = repo.applyStagedBackup(stagedBad, RestoreConflictStrategy.OVERWRITE_ALL)
+        assertTrue("Truncated media file must fail verification", badResult.isFailure)
+        assertEquals("DB must remain empty after verification failure", 0, dao.getAllJournalsOnce().size)
+        assertFalse("Truncated file must be rolled back", File(context.filesDir, "covers/ok_cover.jpg").exists())
+
+        // 2. Normal migration succeeds and reports affected IDs
+        repo.mediaFileMigrator = repo::defaultMigrateStagedMediaFile
+        val stagedOk = repo.stageBackupForRestore(ByteArrayInputStream(zipBytes)).getOrThrow()
+        val okResult = repo.applyStagedBackup(stagedOk, RestoreConflictStrategy.OVERWRITE_ALL).getOrThrow()
+        assertEquals(setOf("j_ok"), okResult.affectedJournalIds)
+        assertEquals(setOf("p_ok"), okResult.affectedPageIds)
+        assertEquals("FULL_COVER_PAYLOAD", File(context.filesDir, "covers/ok_cover.jpg").readText())
+        assertEquals("FULL_COLLAGE_PAYLOAD", File(context.filesDir, "collage/ok_collage.jpg").readText())
     }
 
     @Test

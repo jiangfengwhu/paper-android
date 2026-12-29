@@ -106,7 +106,9 @@ data class BackupApplyResult(
     val appliedJournalCount: Int,
     val appliedPageCount: Int,
     val skippedOrphanPageCount: Int = 0,
-    val affectedJournalCount: Int = appliedJournalCount
+    val affectedJournalCount: Int = appliedJournalCount,
+    val affectedJournalIds: Set<String> = emptySet(),
+    val affectedPageIds: Set<String> = emptySet()
 )
 
 data class StagedBackupRestore(
@@ -1613,15 +1615,52 @@ class InkPaperRepository(
     }
 
     /**
-     * Phase 2 of safe restore: applies a previously staged backup inside a Room transaction using
-     * the chosen conflict strategy, migrates referenced asset files atomically after DB validation,
-     * and always cleans up the staging directory in `finally`.
+     * Phase 2 of safe restore: validates staged assets and conflict merge plan, migrates and verifies
+     * referenced media files to `filesDir` with rollback protection BEFORE committing the Room
+     * transaction, rolls back migrated files if either migration or DB commit fails, prunes orphaned
+     * media only after commit succeeds, and always cleans up the staging directory in `finally`.
      */
     suspend fun applyStagedBackup(
         staged: StagedBackupRestore,
         strategy: RestoreConflictStrategy = RestoreConflictStrategy.KEEP_NEWER,
         protectedMediaPaths: Set<String> = emptySet()
     ): Result<BackupApplyResult> = withContext(Dispatchers.IO) {
+        data class MigratedFileRollback(
+            val destFile: File,
+            val backupCopy: File?
+        )
+
+        val migratedRollbacks = ArrayList<MigratedFileRollback>()
+        fun rollbackMigratedFiles() {
+            for (index in migratedRollbacks.lastIndex downTo 0) {
+                val entry = migratedRollbacks[index]
+                val backupCopy = entry.backupCopy
+                if (backupCopy != null && backupCopy.exists()) {
+                    runCatching {
+                        entry.destFile.parentFile?.mkdirs()
+                        if (entry.destFile.exists()) {
+                            entry.destFile.delete()
+                        }
+                        if (!backupCopy.renameTo(entry.destFile)) {
+                            FileInputStream(backupCopy).use { input ->
+                                FileOutputStream(entry.destFile).use { output ->
+                                    input.copyTo(output, BACKUP_STREAM_BUFFER_SIZE)
+                                    output.flush()
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    runCatching {
+                        if (entry.destFile.exists()) {
+                            entry.destFile.delete()
+                        }
+                    }
+                }
+            }
+            migratedRollbacks.clear()
+        }
+
         try {
             if (!staged.stagingDir.exists()) {
                 error("恢复暂存文件已失效，请重新选择备份")
@@ -1655,10 +1694,15 @@ class InkPaperRepository(
 
             val hasCollageAssets = destByRelPath.keys.any { it.startsWith("collage/") }
 
+            val initialLocalJournals = if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
+                dao.getAllJournalsOnce()
+            } else {
+                emptyList()
+            }
             val initialLocalJournalUpdatedAt: Map<String, Long>
             val initialLocalPageUpdatedAt: Map<String, Long>
             if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
-                initialLocalJournalUpdatedAt = dao.getAllJournalsOnce().associate { it.id to it.updatedAt }
+                initialLocalJournalUpdatedAt = initialLocalJournals.associate { it.id to it.updatedAt }
                 initialLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
             } else {
                 initialLocalJournalUpdatedAt = emptyMap()
@@ -1775,79 +1819,119 @@ class InkPaperRepository(
                 ) to pageReferencedRelPaths
             }
 
-            val (applyResult, relPathsToMigrate) = inTransaction {
-                val existingLocalJournals = dao.getAllJournalsOnce()
-                val existingLocalJournalIds = existingLocalJournals.mapTo(HashSet()) { it.id }
-                val survivingJournals: List<Pair<JournalEntity, String?>>
-                val survivingPages: List<Pair<PageEntity, Set<String>>>
-                if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
-                    val latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
-                    val latestLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
-                    survivingJournals = preparedJournals.filter { (entity, _) ->
-                        val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
-                        localUpdatedAt == null || entity.updatedAt > localUpdatedAt
+            val plannedRelPathsToMigrate = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
+                destByRelPath.keys.toList()
+            } else {
+                val plannedValidJournalIds = buildSet(initialLocalJournals.size + preparedJournals.size) {
+                    initialLocalJournals.forEach { add(it.id) }
+                    preparedJournals.forEach { (entity, _) -> add(entity.id) }
+                }
+                buildSet {
+                    preparedJournals.forEach { (_, coverRel) ->
+                        if (coverRel != null) add(coverRel)
                     }
-                    survivingPages = preparedPages.filter { (entity, _) ->
-                        val localUpdatedAt = latestLocalPageUpdatedAt[entity.id]
-                        localUpdatedAt == null || entity.updatedAt > localUpdatedAt
-                    }
-                } else {
-                    survivingJournals = preparedJournals
-                    survivingPages = preparedPages
-                }
-
-                val journalsToUpsert = survivingJournals.map { it.first }
-                val validJournalIds = buildSet(existingLocalJournalIds.size + journalsToUpsert.size) {
-                    addAll(existingLocalJournalIds)
-                    journalsToUpsert.forEach { add(it.id) }
-                }
-                val validSurvivingPages = ArrayList<Pair<PageEntity, Set<String>>>(survivingPages.size)
-                var skippedOrphanPageCount = 0
-                survivingPages.forEach { pair ->
-                    if (pair.first.journalId in validJournalIds) {
-                        validSurvivingPages.add(pair)
-                    } else {
-                        skippedOrphanPageCount++
-                    }
-                }
-                val pagesToUpsert = validSurvivingPages.map { it.first }
-                if (journalsToUpsert.isNotEmpty()) {
-                    dao.upsertJournals(journalsToUpsert)
-                }
-                if (pagesToUpsert.isNotEmpty()) {
-                    dao.upsertPages(pagesToUpsert)
-                }
-
-                val relPaths = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
-                    destByRelPath.keys.toList()
-                } else {
-                    buildSet {
-                        survivingJournals.forEach { (_, coverRel) ->
-                            if (coverRel != null) add(coverRel)
-                        }
-                        validSurvivingPages.forEach { (_, collageRels) ->
+                    preparedPages.forEach { (entity, collageRels) ->
+                        if (entity.journalId in plannedValidJournalIds) {
                             addAll(collageRels)
                         }
-                    }.toList()
-                }
-                val affectedJournalIds = buildSet {
-                    journalsToUpsert.forEach { add(it.id) }
-                    pagesToUpsert.forEach { add(it.journalId) }
-                }
-                BackupApplyResult(
-                    appliedJournalCount = journalsToUpsert.size,
-                    appliedPageCount = pagesToUpsert.size,
-                    skippedOrphanPageCount = skippedOrphanPageCount,
-                    affectedJournalCount = affectedJournalIds.size
-                ) to relPaths
+                    }
+                }.toList()
             }
 
-            relPathsToMigrate.forEach { rel ->
-                val stagedFile = validatedStagedAssetsByRelPath[rel] ?: return@forEach
-                val destFile = destByRelPath[rel] ?: return@forEach
-                if (stagedFile.exists() && stagedFile.isFile) {
+            val rollbackBackupDir = File(canonicalStageRoot, ".restore_rollback_backup")
+            val applyResult = try {
+                // Step 1: Migrate and verify all required media files BEFORE committing DB metadata.
+                plannedRelPathsToMigrate.forEach { rel ->
+                    val stagedFile = validatedStagedAssetsByRelPath[rel] ?: return@forEach
+                    val destFile = destByRelPath[rel] ?: return@forEach
+                    if (!stagedFile.exists() || !stagedFile.isFile) return@forEach
+
+                    val expectedLength = stagedFile.length()
+                    val backupCopy = if (destFile.exists() && destFile.isFile) {
+                        if (!rollbackBackupDir.exists() && !rollbackBackupDir.mkdirs() && !rollbackBackupDir.isDirectory) {
+                            throw IOException("恢复媒体文件失败：无法创建回滚保护目录")
+                        }
+                        val copyFile = File(rollbackBackupDir, "bak_${migratedRollbacks.size}_${destFile.name}")
+                        FileInputStream(destFile).use { input ->
+                            FileOutputStream(copyFile).use { output ->
+                                input.copyTo(output, BACKUP_STREAM_BUFFER_SIZE)
+                                output.flush()
+                            }
+                        }
+                        copyFile
+                    } else {
+                        null
+                    }
+                    migratedRollbacks.add(MigratedFileRollback(destFile = destFile, backupCopy = backupCopy))
+
                     mediaFileMigrator(stagedFile, destFile)
+
+                    if (!destFile.exists() || !destFile.isFile || destFile.length() != expectedLength) {
+                        throw IOException("恢复媒体文件校验失败：${destFile.name} 未完整落盘")
+                    }
                 }
+
+                // Step 2: Commit journals and pages atomically in Room only after media files are safely on disk.
+                inTransaction {
+                    val existingLocalJournals = dao.getAllJournalsOnce()
+                    val existingLocalJournalIds = existingLocalJournals.mapTo(HashSet()) { it.id }
+                    val survivingJournals: List<Pair<JournalEntity, String?>>
+                    val survivingPages: List<Pair<PageEntity, Set<String>>>
+                    if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
+                        val latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
+                        val latestLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
+                        survivingJournals = preparedJournals.filter { (entity, _) ->
+                            val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
+                            localUpdatedAt == null || entity.updatedAt > localUpdatedAt
+                        }
+                        survivingPages = preparedPages.filter { (entity, _) ->
+                            val localUpdatedAt = latestLocalPageUpdatedAt[entity.id]
+                            localUpdatedAt == null || entity.updatedAt > localUpdatedAt
+                        }
+                    } else {
+                        survivingJournals = preparedJournals
+                        survivingPages = preparedPages
+                    }
+
+                    val journalsToUpsert = survivingJournals.map { it.first }
+                    val validJournalIds = buildSet(existingLocalJournalIds.size + journalsToUpsert.size) {
+                        addAll(existingLocalJournalIds)
+                        journalsToUpsert.forEach { add(it.id) }
+                    }
+                    val validSurvivingPages = ArrayList<Pair<PageEntity, Set<String>>>(survivingPages.size)
+                    var skippedOrphanPageCount = 0
+                    survivingPages.forEach { pair ->
+                        if (pair.first.journalId in validJournalIds) {
+                            validSurvivingPages.add(pair)
+                        } else {
+                            skippedOrphanPageCount++
+                        }
+                    }
+                    val pagesToUpsert = validSurvivingPages.map { it.first }
+                    if (journalsToUpsert.isNotEmpty()) {
+                        dao.upsertJournals(journalsToUpsert)
+                    }
+                    if (pagesToUpsert.isNotEmpty()) {
+                        dao.upsertPages(pagesToUpsert)
+                    }
+
+                    val affectedJournalIds = buildSet {
+                        journalsToUpsert.forEach { add(it.id) }
+                        pagesToUpsert.forEach { add(it.journalId) }
+                    }
+                    val affectedPageIds = pagesToUpsert.mapTo(LinkedHashSet()) { it.id }
+                    BackupApplyResult(
+                        appliedJournalCount = journalsToUpsert.size,
+                        appliedPageCount = pagesToUpsert.size,
+                        skippedOrphanPageCount = skippedOrphanPageCount,
+                        affectedJournalCount = affectedJournalIds.size,
+                        affectedJournalIds = affectedJournalIds,
+                        affectedPageIds = affectedPageIds
+                    )
+                }
+            } catch (t: Throwable) {
+                rollbackMigratedFiles()
+                throw t
             }
 
             pruneOrphanedMediaFiles(protectedPaths = protectedMediaPaths)

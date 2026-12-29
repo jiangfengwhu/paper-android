@@ -1124,4 +1124,177 @@ class LodTextureManagerTest {
         assertTrue("selectRingBadgeTex must be deleted on GL thread", fakeGl.deletedIds.contains(ringTex))
         assertTrue("selectCheckedBadgeTex must be deleted on GL thread", fakeGl.deletedIds.contains(checkedTex))
     }
+
+    @Test
+    fun `invalidateCover retains stale cover texture until fresh generation uploads and atomically replaces it`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var coverRenderCount = 0
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ ->
+                coverRenderCount++
+                tinyBitmap()
+            },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val journal = sampleJournal("j-cover-retain")
+        // First load has no cache yet -> must fall back to whiteFallbackTex
+        assertEquals(manager.whiteFallbackTex, manager.getCoverTexture(journal))
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val texV1 = manager.getCoverTexture(journal)
+        assertNotEquals(manager.whiteFallbackTex, texV1)
+        assertEquals(1, manager.l0CoverCacheSize)
+        assertTrue(fakeGl.deletedIds.isEmpty())
+
+        // Invalidate cover: next GL tick must keep stale cover resident (no white flash, no premature delete)
+        manager.invalidateCover(journal.id)
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        assertEquals(1, manager.l0CoverCacheSize)
+        assertTrue("Old cover GPU handle must not be deleted before replacement uploads", fakeGl.deletedIds.isEmpty())
+
+        // Requesting invalidated cover returns stale texV1 (never whiteFallbackTex) while scheduling background refresh
+        val duringRefresh = manager.getCoverTexture(journal)
+        assertEquals("Invalidated cover must retain old texId until replacement uploads", texV1, duringRefresh)
+        assertNotEquals(manager.whiteFallbackTex, duringRefresh)
+
+        // Fresh generation completes and atomically replaces texV1 on GL thread
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val texV2 = manager.getCoverTexture(journal)
+        assertNotEquals(texV1, texV2)
+        assertEquals(1, manager.l0CoverCacheSize)
+        assertTrue("Superseded cover GPU handle must be deleted upon atomic replacement", fakeGl.deletedIds.contains(texV1))
+        assertEquals(2, coverRenderCount)
+    }
+
+    @Test
+    fun `repeated invalidateCover cancels superseded in-flight cover jobs and discards stale uploads`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var coverRenderCount = 0
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ ->
+                coverRenderCount++
+                tinyBitmap()
+            },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+        val journal = sampleJournal("j-cover-cancel")
+
+        // Warm v1
+        manager.getCoverTexture(journal)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val texV1 = manager.getCoverTexture(journal)
+        assertEquals(1, coverRenderCount)
+
+        // Trigger gen 1 refresh, then immediately invalidate again before gen 1 coroutine executes -> gen 1 job cancelled
+        manager.invalidateCover(journal.id)
+        assertEquals(texV1, manager.getCoverTexture(journal))
+        manager.invalidateCover(journal.id)
+        assertEquals(texV1, manager.getCoverTexture(journal))
+
+        dispatcher.scheduler.advanceUntilIdle()
+        assertEquals("Cancelled superseded cover coroutine must not render", 2, coverRenderCount)
+
+        // Even if an older generation already queued its PendingUpload, a newer invalidateCover intercepts via isStaleUpload
+        val uploadsBeforeStaleDrain = fakeGl.uploadedIds.size
+        manager.invalidateCover(journal.id)
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        assertEquals("Stale queued cover upload must be discarded without GL upload", uploadsBeforeStaleDrain, fakeGl.uploadedIds.size)
+        assertEquals("Resident stale cover stays visible after stale upload is discarded", texV1, manager.getCoverTexture(journal))
+
+        // Latest generation renders and replaces texV1 cleanly
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val texLatest = manager.getCoverTexture(journal)
+        assertNotEquals(texV1, texLatest)
+        assertTrue("Old cover handle must be deleted once latest generation uploads", fakeGl.deletedIds.contains(texV1))
+    }
+
+    @Test
+    fun `cover renderer failure retains old texture without handle leak and allows retry, eviction, and release`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var shouldFailRender = false
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            maxL0CoverCapacity = 2,
+            coverRenderer = { _, _ ->
+                if (shouldFailRender) throw IllegalStateException("simulated decode error")
+                tinyBitmap()
+            },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+        val systemTextureCount = fakeGl.uploadedIds.size
+
+        val j1 = sampleJournal("j-fail-1")
+        manager.getCoverTexture(j1)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val texV1 = manager.getCoverTexture(j1)
+        assertNotEquals(manager.whiteFallbackTex, texV1)
+
+        // Invalidate and fail render -> old texture retained, inFlightKeys cleaned, no GPU handle leak
+        shouldFailRender = true
+        manager.invalidateCover(j1.id)
+        assertEquals(texV1, manager.getCoverTexture(j1))
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        assertEquals("Failed re-render must preserve old cover texture", texV1, manager.getCoverTexture(j1))
+        assertTrue("Failed re-render must not delete old cover texture", fakeGl.deletedIds.isEmpty())
+
+        // Retry after transient failure recovers cleanly
+        shouldFailRender = false
+        assertEquals(texV1, manager.getCoverTexture(j1))
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val texV2 = manager.getCoverTexture(j1)
+        assertNotEquals(texV1, texV2)
+        assertTrue(fakeGl.deletedIds.contains(texV1))
+
+        // Eviction still reclaims LRU covers when capacity (2) is exceeded
+        val j2 = sampleJournal("j-fail-2")
+        val j3 = sampleJournal("j-fail-3")
+        manager.getCoverTexture(j2)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        manager.getCoverTexture(j3)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        assertEquals(2, manager.l0CoverCacheSize)
+        assertEquals(1, manager.l0CoverEvictionCount)
+        assertTrue("LRU cover texV2 must be evicted and deleted", fakeGl.deletedIds.contains(texV2))
+
+        // releaseOnGlThread reclaims all remaining cover textures
+        manager.releaseOnGlThread()
+        assertEquals(0, manager.l0CoverCacheSize)
+        val liveNonSystem = (fakeGl.uploadedIds.size - systemTextureCount) -
+            (fakeGl.deletedIds.size - systemTextureCount)
+        assertEquals("Zero GPU handle leaks after releaseOnGlThread", 0, liveNonSystem)
+    }
 }
