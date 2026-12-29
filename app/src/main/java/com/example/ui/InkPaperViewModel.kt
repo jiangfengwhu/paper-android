@@ -196,6 +196,12 @@ data class PendingWebDavOverwrite(
     val targetUrl: String
 )
 
+data class BackupRestoreTextureInvalidationEvent(
+    val version: Long,
+    val affectedJournalIds: Set<String>,
+    val affectedPageIds: Set<String>
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class InkPaperViewModel internal constructor(
     application: Application,
@@ -579,6 +585,10 @@ class InkPaperViewModel internal constructor(
 
     private val _exportEvent = MutableSharedFlow<ExportResultEvent>(extraBufferCapacity = 4)
     val exportEvent = _exportEvent.asSharedFlow()
+
+    private val _backupRestoreTextureInvalidation = MutableStateFlow<BackupRestoreTextureInvalidationEvent?>(null)
+    val backupRestoreTextureInvalidation: StateFlow<BackupRestoreTextureInvalidationEvent?> =
+        _backupRestoreTextureInvalidation.asStateFlow()
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
@@ -3367,6 +3377,7 @@ class InkPaperViewModel internal constructor(
                         )
                     }
                     syncActiveStateAfterRestore()
+                    emitBackupRestoreTextureInvalidation(applyResult)
                     showSnackbar(formatBackupRestoreMessage(applyResult))
                 }.onFailure {
                     showSnackbar("备份恢复失败：${InkPaperRepository.sanitizeSensitiveText(it.message)}")
@@ -3440,6 +3451,15 @@ class InkPaperViewModel internal constructor(
                 )
             }
         }
+    }
+
+    private fun emitBackupRestoreTextureInvalidation(result: com.example.data.local.BackupApplyResult) {
+        val nextVersion = (_backupRestoreTextureInvalidation.value?.version ?: 0L) + 1L
+        _backupRestoreTextureInvalidation.value = BackupRestoreTextureInvalidationEvent(
+            version = nextVersion,
+            affectedJournalIds = result.affectedJournalIds,
+            affectedPageIds = result.affectedPageIds
+        )
     }
 
     private fun formatBackupRestoreMessage(result: com.example.data.local.BackupApplyResult): String {

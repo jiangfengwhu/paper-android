@@ -205,6 +205,7 @@ class LodTextureManager internal constructor(
     private val pendingUploads = ConcurrentLinkedDeque<PendingUpload>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
     private val inFlightPageJobs = ConcurrentHashMap<String, MutableSet<Job>>()
+    private val inFlightCoverJobs = ConcurrentHashMap<String, MutableSet<Job>>()
     private val latestRequestedSignatures = ConcurrentHashMap<String, String>()
     private val cachedL1Signatures = ConcurrentHashMap<String, String>()
     private val invalidationGenerations = ConcurrentHashMap<String, Long>()
@@ -317,10 +318,19 @@ class LodTextureManager internal constructor(
         }
         inFlightKeys.clear()
         inFlightPageJobs.clear()
+        inFlightCoverJobs.clear()
     }
 
     private fun trackPageJob(pageId: String, job: Job) {
         val jobs = inFlightPageJobs.computeIfAbsent(pageId) { ConcurrentHashMap.newKeySet() }
+        jobs.add(job)
+        job.invokeOnCompletion {
+            jobs.remove(job)
+        }
+    }
+
+    private fun trackCoverJob(journalId: String, job: Job) {
+        val jobs = inFlightCoverJobs.computeIfAbsent(journalId) { ConcurrentHashMap.newKeySet() }
         jobs.add(job)
         job.invokeOnCompletion {
             jobs.remove(job)
@@ -451,27 +461,33 @@ class LodTextureManager internal constructor(
         val activeScope = activeScopeOrNull()
         val flightKey = buildInFlightKey(stableKey, signature, gen)
         if (activeScope != null && inFlightKeys.add(flightKey)) {
-            activeScope.launch {
+            val job = activeScope.launch {
+                var bmp: Bitmap? = null
                 try {
-                    val bmp = coverRenderer(context, journal)
+                    val rendered = coverRenderer(context, journal)
+                    bmp = rendered
                     pendingUploads.addLast(
                         PendingUpload(
                             key = stableKey,
                             signature = signature,
                             inFlightKey = flightKey,
                             tier = TIER_L0_COVER,
-                            bitmap = bmp,
+                            bitmap = rendered,
                             invalidationGeneration = gen
                         )
                     )
+                    bmp = null
                     onTextureReady()
                 } catch (ce: CancellationException) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(flightKey)
                     throw ce
                 } catch (_: Throwable) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(flightKey)
                 }
             }
+            trackCoverJob(journal.id, job)
         }
         return cached?.texId ?: whiteFallbackTex
     }
@@ -800,41 +816,29 @@ class LodTextureManager internal constructor(
         cachedL1Signatures.remove(buildL1Key(pageId, matchViewportAspect = true))
     }
 
+    /**
+     * Invalidates a journal's cached 3D shelf cover texture using stale-retain-until-replacement:
+     * bumps the cover's invalidation generation and cancels superseded in-flight rasterization jobs
+     * while keeping the resident GPU texture visible until the fresh generation uploads and
+     * atomically replaces/deletes the old handle on the GL thread (zero white-cover flash).
+     */
     fun invalidateCover(journalId: String) {
         coverInvalidationGenerations.compute(journalId) { _, prev -> (prev ?: 0L) + 1L }
+        inFlightCoverJobs.remove(journalId)?.forEach { it.cancel() }
         val coverPrefix = "${buildCoverKey(journalId)}#"
         inFlightKeys.removeAll { it.startsWith(coverPrefix) }
-        pendingInvalidatedCoverJournalIds.offer(journalId)
     }
 
     private fun drainInvalidatedCoversOnGlThread() {
-        while (true) {
-            val journalId = pendingInvalidatedCoverJournalIds.poll() ?: break
-            val currentGen = coverInvalidationGenerations[journalId] ?: 0L
-            removeInvalidatedEntry(l0CoverTextures, buildCoverKey(journalId), currentGen)
-        }
+        // Stale-retain-until-replacement policy: keep resident stale cover GPU texture
+        // visible until the newer generation's PendingUpload atomically replaces and deletes it.
+        pendingInvalidatedCoverJournalIds.clear()
     }
 
     private fun drainInvalidatedPagesOnGlThread() {
         // Stale-retain-until-replacement policy: keep resident stale L0/L1 GPU textures
         // visible until the newer generation's PendingUpload atomically replaces and deletes them.
         pendingInvalidatedPageIds.clear()
-    }
-
-    private fun removeInvalidatedEntry(
-        cache: LinkedHashMap<String, CachedTexture>,
-        stableKey: String,
-        currentGeneration: Long,
-        trackL1Signatures: Boolean = false
-    ) {
-        val existing = cache[stableKey] ?: return
-        if (existing.invalidationGeneration < currentGeneration) {
-            cache.remove(stableKey)
-            if (trackL1Signatures) {
-                cachedL1Signatures.remove(stableKey)
-            }
-            enqueueTextureDelete(existing.texId)
-        }
     }
 
     private fun evictExcessL0Covers() {
@@ -899,6 +903,7 @@ class LodTextureManager internal constructor(
         }
         inFlightKeys.clear()
         inFlightPageJobs.clear()
+        inFlightCoverJobs.clear()
         latestRequestedSignatures.clear()
         cachedL1Signatures.clear()
         pendingInvalidatedPageIds.clear()

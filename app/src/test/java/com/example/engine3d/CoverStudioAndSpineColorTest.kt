@@ -17,6 +17,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -188,19 +189,20 @@ class CoverStudioAndSpineColorTest {
         val firstTexId = manager.getCoverTexture(journal)
         assertEquals(uploaded.first(), firstTexId)
 
-        // Invalidate cover -> next GL pass deletes old handle and removes entry
+        // Invalidate cover -> retains stale cover texture on next GL pass (zero white flash)
         manager.invalidateCover(journal.id)
         manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
-        assertEquals(0, manager.l0CoverCacheSize)
-        assertTrue("Old cover texture handle must be deleted on GL thread", firstTexId in deleted)
+        assertEquals(1, manager.l0CoverCacheSize)
+        assertFalse("Stale cover texture must not be deleted before replacement uploads", firstTexId in deleted)
 
-        // Requesting again re-renders and uploads a fresh texture handle
-        manager.getCoverTexture(journal)
+        // Requesting again returns stale cover handle while triggering background re-render
+        assertEquals(firstTexId, manager.getCoverTexture(journal))
         dispatcher.scheduler.advanceUntilIdle()
         manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
         assertEquals(1, manager.l0CoverCacheSize)
         val secondTexId = manager.getCoverTexture(journal)
         assertNotEquals("Invalidated cover must upload a fresh GL texture", firstTexId, secondTexId)
+        assertTrue("Old cover texture handle must be deleted once replaced on GL thread", firstTexId in deleted)
         assertEquals("Live cover handles must match resident cache entries", 1, uploaded.size - deleted.size)
     }
 

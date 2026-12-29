@@ -257,6 +257,37 @@ internal fun dispatchCrossJournalPagesDropped(
     requestRender()
 }
 
+internal fun dispatchBackupRestoreTextureInvalidation(
+    event: com.example.ui.BackupRestoreTextureInvalidationEvent,
+    fallbackJournalIds: Collection<String> = emptyList(),
+    fallbackPageIds: Collection<String> = emptyList(),
+    invalidateCover: (String) -> Unit,
+    invalidatePage: (String) -> Unit,
+    requestRender: () -> Unit
+) {
+    val journalIds = if (event.affectedJournalIds.isNotEmpty()) {
+        event.affectedJournalIds
+    } else {
+        fallbackJournalIds
+    }
+    val pageIds = if (event.affectedPageIds.isNotEmpty()) {
+        event.affectedPageIds
+    } else {
+        fallbackPageIds
+    }
+    journalIds.forEach { journalId ->
+        if (journalId.isNotBlank()) {
+            invalidateCover(journalId)
+        }
+    }
+    pageIds.forEach { pageId ->
+        if (pageId.isNotBlank()) {
+            invalidatePage(pageId)
+        }
+    }
+    requestRender()
+}
+
 internal class MainCanvasLivePinchExitCoordinator(
     private val invalidatePageTexture: (String) -> Unit,
     private val resume3DRendering: () -> Unit,
@@ -634,6 +665,23 @@ private fun InkPaperAppRoot(
                 onStreamReady = { input -> viewModel.importInkPaperBackup(input) },
                 onError = { message -> viewModel.showUserMessage(message) }
             )
+        }
+    }
+
+    var lastHandledRestoreInvalidationVersion by remember { mutableStateOf(0L) }
+    LaunchedEffect(viewModel, paper3DView) {
+        viewModel.backupRestoreTextureInvalidation.collect { event ->
+            if (event != null && event.version > lastHandledRestoreInvalidationVersion) {
+                lastHandledRestoreInvalidationVersion = event.version
+                dispatchBackupRestoreTextureInvalidation(
+                    event = event,
+                    fallbackJournalIds = viewModel.activeJournals.value.map { it.id },
+                    fallbackPageIds = viewModel.targetJournalPages.value.map { it.id },
+                    invalidateCover = { journalId -> paper3DView.lodTextures.invalidateCover(journalId) },
+                    invalidatePage = { pageId -> paper3DView.lodTextures.invalidatePage(pageId) },
+                    requestRender = { paper3DView.requestRender() }
+                )
+            }
         }
     }
 

@@ -263,6 +263,99 @@ class RestoreFlushAndMediaCleanupTest {
             listOf("restored_backup_stroke"),
             finalContent.strokes.map { it.id }
         )
+        val invalidation = vm.backupRestoreTextureInvalidation.value
+        assertNotNull("Restore success must emit 3D texture cache invalidation event", invalidation)
+        assertEquals(1L, invalidation!!.version)
+        assertTrue(journal.id in invalidation.affectedJournalIds)
+        assertTrue(page.id in invalidation.affectedPageIds)
+    }
+
+    @Test
+    fun confirmPendingRestore_doesNotEmitTextureInvalidationWhenMediaMigrationFails() = runBlocking {
+        val vm = InkPaperViewModel(
+            application = application,
+            autoSeed = false,
+            preferencesRepository = prefs
+        ).apply {
+            lastLocationSaver = { _, _ -> }
+        }
+
+        val journal = vm.repository.createJournal(
+            title = "失败不广播手账",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val page = vm.repository.getPagesOnce(journal.id).single()
+
+        val zipBaos = ByteArrayOutputStream()
+        val adapter = vm.repository.moshi.adapter(InkPaperBackupPayload::class.java)
+        val payloadJson = adapter.toJson(
+            InkPaperBackupPayload(
+                formatVersion = 1,
+                exportedAt = fakeNowMs,
+                journals = listOf(
+                    BackupJournalDto(
+                        id = journal.id,
+                        title = "迁移失败手账",
+                        coverType = "CUSTOM_PHOTO",
+                        coverValue = "covers/fail_cover.jpg",
+                        defaultTemplate = journal.defaultTemplate,
+                        sortOrder = 0,
+                        createdAt = journal.createdAt,
+                        updatedAt = fakeNowMs + 1000L
+                    )
+                ),
+                pages = listOf(
+                    BackupPageDto(
+                        id = page.id,
+                        journalId = journal.id,
+                        pageIndex = 0,
+                        title = page.title,
+                        paperTemplate = page.paperTemplate,
+                        paperGrainEnabled = page.paperGrainEnabled,
+                        contentJson = page.contentJson,
+                        updatedAt = fakeNowMs + 1000L
+                    )
+                )
+            )
+        )
+        ZipOutputStream(zipBaos).use { zos ->
+            zos.putNextEntry(ZipEntry("library.json"))
+            zos.write(payloadJson.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("assets/covers/fail_cover.jpg"))
+            zos.write("FAIL_COVER".toByteArray())
+            zos.closeEntry()
+        }
+
+        vm.repository.mediaFileMigrator = { _, _ ->
+            throw java.io.IOException("simulated disk full")
+        }
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val collector = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        vm.importInkPaperBackup(ByteArrayInputStream(zipBaos.toByteArray()))
+        withTimeout(3_000) {
+            while (vm.pendingRestore.value == null) {
+                delay(10)
+            }
+        }
+
+        vm.confirmPendingRestore(RestoreConflictStrategy.OVERWRITE_ALL)
+        withTimeout(5_000) {
+            while (vm.isBusy.value || snackbars.isEmpty()) {
+                delay(10)
+            }
+        }
+        collector.cancel()
+
+        assertNull("Failed restore must not emit 3D texture invalidation event", vm.backupRestoreTextureInvalidation.value)
+        assertTrue(snackbars.any { it.message.contains("备份恢复失败") })
+        assertEquals("失败不广播手账", vm.repository.getJournalOnce(journal.id)?.title)
     }
 
     @Test
