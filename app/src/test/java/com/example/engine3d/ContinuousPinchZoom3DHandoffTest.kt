@@ -464,6 +464,57 @@ class ContinuousPinchZoom3DHandoffTest {
     }
 
     @Test
+    fun `live pinch exit flushes debounced save before invalidating texture and enables 3D frame updates`() {
+        val controller = createController()
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.syncToCanvasSession("j-0", "j-0-p-1")
+
+        val events = mutableListOf<String>()
+        var livePinchExitActive = false
+
+        val coordinator = MainCanvasLivePinchExitCoordinator(
+            invalidatePageTexture = { pageId -> events.add("invalidate:$pageId") },
+            resume3DRendering = { events.add("resume3d") },
+            pause3DRendering = { events.add("pause3d") },
+            sceneController = controller,
+            onSkipExitFadeChanged = {},
+            onBackToPages = { events.add("backToPages") },
+            flushPendingPageSave = { events.add("flushSave") },
+            onLivePinchExitActiveChanged = { active ->
+                livePinchExitActive = active
+                events.add("active:$active")
+            }
+        )
+
+        val canvasTier = com.example.ui.AppTier.Canvas("j-0", "j-0-p-1")
+        assertFalse(
+            "Idle Canvas tier must not request 3D frames when live pinch exit is inactive",
+            com.example.shouldRequestSceneFrameOnDataUpdate(canvasTier, livePinchExitActive)
+        )
+
+        coordinator.onStart("j-0", "j-0-p-1")
+        assertTrue("Live pinch exit must activate state onStart", livePinchExitActive)
+        assertTrue(
+            "Canvas tier must request 3D frames while live pinch exit is active",
+            com.example.shouldRequestSceneFrameOnDataUpdate(canvasTier, livePinchExitActive)
+        )
+        assertEquals(
+            listOf("active:true", "flushSave", "invalidate:j-0-p-1", "resume3d"),
+            events
+        )
+
+        // Cancel pinch exit -> deactivates live pinch state and pauses 3D rendering
+        coordinator.onEnd(committed = false, releaseZoomVelocity = 0f)
+        assertFalse("Cancelling live pinch exit must reset active state", livePinchExitActive)
+        assertFalse(
+            "After cancelling live pinch exit, Canvas tier must stop requesting 3D frames",
+            com.example.shouldRequestSceneFrameOnDataUpdate(canvasTier, livePinchExitActive)
+        )
+        assertEquals("pause3d", events.last())
+    }
+
+    @Test
     fun `core invariants remain intact - cover tap opens fan spread and fan boards disabled`() {
         val controller = createController()
         controller.onSingleTap(540f, 960f)

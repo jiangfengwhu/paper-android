@@ -172,7 +172,7 @@ class LodTextureManagerTest {
     }
 
     @Test
-    fun `invalidatePage deletes old L0 and L1 GPU texture handles on the next GL frame`() {
+    fun `invalidatePage retains stale L0 and L1 GPU textures until fresh generation uploads and replaces them`() {
         val dispatcher = StandardTestDispatcher()
         val fakeGl = FakeGlTextureOps()
 
@@ -200,16 +200,92 @@ class LodTextureManagerTest {
         assertEquals(1, manager.l1CacheSize)
         assertTrue(fakeGl.deletedIds.isEmpty())
 
-        // Invalidate from UI thread: must NOT call glDeleteTextures immediately off GL thread
+        // Invalidate from UI thread: must NOT delete resident textures immediately or on the next GL tick
         manager.invalidatePage("page-edit")
         assertTrue("glDeleteTextures must not be called before GL thread tick", fakeGl.deletedIds.isEmpty())
 
-        // Next GL frame consumes the invalidation and deletion queue
         manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
-        assertEquals(0, manager.l0CacheSize)
-        assertEquals(0, manager.l1CacheSize)
-        assertTrue("Old L0 texture handle must be deleted on next GL frame", fakeGl.deletedIds.contains(l0TexV1))
-        assertTrue("Old L1 texture handle must be deleted on next GL frame", fakeGl.deletedIds.contains(l1TexV1))
+        assertEquals("Stale L0 texture must stay resident until replacement uploads", 1, manager.l0CacheSize)
+        assertEquals("Stale L1 texture must stay resident until replacement uploads", 1, manager.l1CacheSize)
+        assertTrue("Stale GPU handles must not be deleted prematurely", fakeGl.deletedIds.isEmpty())
+
+        // Requesting the invalidated page triggers background re-rasterization while returning resident stale L1 (no white flash)
+        val duringRefresh = manager.getPageTexture(pageV1, requestHighRes = true)
+        assertEquals("Invalidated page must return resident stale L1 instead of whiteFallbackTex", l1TexV1, duringRefresh)
+        assertNotEquals(manager.whiteFallbackTex, duringRefresh)
+
+        // Once the new generation finishes rendering & uploading on GL thread, cache entries are replaced and old handles deleted
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        val l0TexV2 = manager.getPageTexture(pageV1, requestHighRes = false)
+        val l1TexV2 = manager.getPageTexture(pageV1, requestHighRes = true)
+        assertNotEquals(l0TexV1, l0TexV2)
+        assertNotEquals(l1TexV1, l1TexV2)
+        assertEquals(1, manager.l0CacheSize)
+        assertEquals(1, manager.l1CacheSize)
+        assertTrue("Old L0 texture handle must be deleted once replaced", fakeGl.deletedIds.contains(l0TexV1))
+        assertTrue("Old L1 texture handle must be deleted once replaced", fakeGl.deletedIds.contains(l1TexV1))
+    }
+
+    @Test
+    fun `stale viewport L1 falls back in priority order viewport L1 to 4 to 3 L1 to L0 while enforcing orientation bucket guard`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        var renderCalls = 0
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, w, h ->
+                renderCalls++
+                Bitmap.createBitmap(w.coerceAtMost(32), h.coerceAtMost(32), Bitmap.Config.ARGB_8888)
+            }
+        )
+
+        manager.initSystemTextures()
+        val page = samplePage("page-fallback-order", updatedAt = 10L)
+
+        // Portrait viewport: warm both 4:3 L1 (with derived L0) and viewport-aspect L1
+        manager.setViewportAspectRatio(1080, 1920)
+        manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = false)
+        manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 8)
+
+        val tex43V1 = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = false).texId
+        val texVpV1 = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true).texId
+        assertNotEquals(manager.whiteFallbackTex, tex43V1)
+        assertNotEquals(manager.whiteFallbackTex, texVpV1)
+        assertNotEquals(tex43V1, texVpV1)
+
+        // 1. Invalidate in the SAME portrait orientation -> returns stale viewport L1 first (zero white flash)
+        manager.invalidatePage(page.id)
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val staleSameOrientation = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
+        assertEquals("Matching orientation bucket must prefer stale viewport L1", texVpV1, staleSameOrientation.texId)
+
+        // 2. Rotate to landscape BEFORE the portrait re-render uploads -> invalidate cancels old job;
+        //    stale portrait viewport L1 must NOT be reused, falling back to crisp 4:3 L1 instead of whiteFallbackTex
+        val rendersBeforeCancel = renderCalls
+        manager.invalidatePage(page.id)
+        manager.setViewportAspectRatio(1920, 1080)
+        val staleAfterRotate = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
+        assertNotEquals("Stale portrait viewport L1 must never be reused in landscape", texVpV1, staleAfterRotate.texId)
+        assertEquals("Mismatched orientation bucket must fall back to resident 4:3 L1", tex43V1, staleAfterRotate.texId)
+
+        // Advance dispatcher: cancelled portrait job must not have rendered; only landscape job renders & replaces texVpV1
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 8)
+        assertEquals("Only the post-invalidation landscape render job should execute", rendersBeforeCancel + 1, renderCalls)
+        val freshLandscapeVp = manager.getPageTextureWithAspect(page, requestHighRes = true, matchViewportAspect = true)
+        assertNotEquals(texVpV1, freshLandscapeVp.texId)
+        assertNotEquals(tex43V1, freshLandscapeVp.texId)
+        assertTrue("Replaced stale viewport L1 handle must be deleted on GL thread", fakeGl.deletedIds.contains(texVpV1))
     }
 
     @Test

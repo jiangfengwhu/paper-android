@@ -176,9 +176,10 @@ class OverlayBackAndClickInterceptionTest {
     }
 
     @Test
-    fun renderErrorRecoveryOverlay_consumesBackPressAndBlocksBackdropClicks() {
+    fun renderErrorRecoveryOverlay_backPressAndExitButtonInvokeOnExitWhileBlockingBackdropClicks() {
         var showOverlay by mutableStateOf(true)
         var retryCalls = 0
+        var exitCalls = 0
         var underlyingBackCalls = 0
         var underlyingClicks = 0
 
@@ -196,6 +197,7 @@ class OverlayBackAndClickInterceptionTest {
                         RenderErrorRecoveryOverlay(
                             errorMessage = "EGL 上下文初始化失败",
                             onRetry = { retryCalls++ },
+                            onExit = { exitCalls++ },
                             modifier = Modifier
                                 .fillMaxSize()
                                 .testTag("render_error_overlay_root")
@@ -207,18 +209,27 @@ class OverlayBackAndClickInterceptionTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("3D 视图加载失败").assertIsDisplayed()
+        composeRule.onNodeWithTag("render_error_exit_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("render_error_retry_button").assertIsDisplayed()
 
-        // System back must be consumed without reaching underlying BackHandler or triggering retry
+        // System back invokes onExit without reaching underlying BackHandler or triggering retry
         pressSystemBack()
+        assertEquals(1, exitCalls)
         assertEquals(0, underlyingBackCalls)
         assertEquals(0, retryCalls)
 
-        // Clicking outside the recovery card (top-left backdrop corner) must be intercepted
+        // Clicking outside the recovery card (top-left backdrop corner) must still be intercepted
         composeRule.onNodeWithTag("render_error_overlay_root").performTouchInput {
             click(Offset(4f, 4f))
         }
         composeRule.waitForIdle()
         assertEquals(0, underlyingClicks)
+        assertEquals(0, retryCalls)
+        assertEquals(1, exitCalls)
+
+        // Explicit secondary exit button invokes onExit
+        composeRule.onNodeWithText("退出应用").performClick()
+        assertEquals(2, exitCalls)
         assertEquals(0, retryCalls)
 
         // Retry button inside the card remains clickable
