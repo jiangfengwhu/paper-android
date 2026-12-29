@@ -71,6 +71,7 @@ class ExportEngineRobustnessTest {
     }
 
     private val defaultPdfSessionFactory = ExportEngine.pdfSessionFactory
+    private val defaultPdfPageRenderer = ExportEngine.pdfPageRenderer
     private val createdPdfSessions = mutableListOf<FakePdfDocumentSession>()
 
     @Before
@@ -79,11 +80,13 @@ class ExportEngineRobustnessTest {
         ExportEngine.pdfSessionFactory = {
             FakePdfDocumentSession().also { createdPdfSessions += it }
         }
+        ExportEngine.pdfPageRenderer = defaultPdfPageRenderer
     }
 
     @After
     fun tearDownPdfSessionFactory() {
         ExportEngine.pdfSessionFactory = defaultPdfSessionFactory
+        ExportEngine.pdfPageRenderer = defaultPdfPageRenderer
     }
 
     private fun writeSolidPng(color: Int, width: Int = 240, height: Int = 180): File {
@@ -575,5 +578,278 @@ class ExportEngineRobustnessTest {
         } finally {
             listBmp.recycle()
         }
+    }
+
+    private class StrictPdfDocumentSession : ExportEngine.PdfDocumentSession {
+        var startedPages = 0
+        var finishedPages = 0
+        var closed = false
+        var activePage: ExportEngine.PdfPageHandle? = null
+        private val backingBitmaps = mutableListOf<Bitmap>()
+
+        override fun startPage(width: Int, height: Int, pageNumber: Int): ExportEngine.PdfPageHandle {
+            check(activePage == null) { "Current page not finished!" }
+            startedPages++
+            val bmp = Bitmap.createBitmap(width.coerceAtMost(64), height.coerceAtMost(64), Bitmap.Config.ARGB_8888)
+            backingBitmaps += bmp
+            val c = Canvas(bmp)
+            val handle = object : ExportEngine.PdfPageHandle {
+                override val canvas: Canvas = c
+            }
+            activePage = handle
+            return handle
+        }
+
+        override fun finishPage(page: ExportEngine.PdfPageHandle) {
+            check(activePage === page) { "No matching active page to finish!" }
+            activePage = null
+            finishedPages++
+        }
+
+        override fun writeTo(out: FileOutputStream) {
+            check(activePage == null) { "Current page not finished!" }
+            out.write("%PDF-1.4\n%%pages=$finishedPages\n".toByteArray())
+        }
+
+        override fun close() {
+            closed = true
+            backingBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            backingBitmaps.clear()
+            if (activePage != null) {
+                throw IllegalStateException("Current page not finished!")
+            }
+        }
+    }
+
+    @Test
+    fun exportJournalPdf_singlePageRenderException_preservesOriginalErrorWithoutUnfinishedPage() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports")
+        val title = "单页渲染异常回归_${System.nanoTime()}"
+        val expectedOutFile = File(exportDir, "${title}_single.pdf")
+        val session = StrictPdfDocumentSession()
+        ExportEngine.pdfSessionFactory = { session }
+
+        val renderCalls = AtomicInteger(0)
+        val expectedError = IllegalStateException("模拟第2页渲染失败")
+        ExportEngine.pdfPageRenderer = { ctx, content, template, grain, width, height ->
+            if (renderCalls.incrementAndGet() == 2) {
+                throw expectedError
+            }
+            defaultPdfPageRenderer(ctx, content, template, grain, width, height)
+        }
+
+        val pages = listOf(
+            samplePageEntity("p1", 0) to PageContent(),
+            samplePageEntity("p2", 1) to PageContent()
+        )
+        val result = ExportEngine.exportJournalPdfWithReport(
+            context = context,
+            journalTitle = title,
+            pages = pages,
+            twoPageSpread = false
+        )
+
+        assertTrue("Export must fail on render error", result.isFailure)
+        assertEquals(expectedError, result.exceptionOrNull())
+        assertEquals(1, session.startedPages)
+        assertEquals(1, session.finishedPages)
+        assertEquals(null, session.activePage)
+        assertTrue("Session must be closed", session.closed)
+        assertFalse("Failed export must not leave output PDF", expectedOutFile.exists())
+        val leftoverTemps = exportDir.listFiles()?.filter { it.name.startsWith(".tmp_") && it.name.contains(title) }.orEmpty()
+        assertTrue("Failed export must not leave temp files", leftoverTemps.isEmpty())
+    }
+
+    @Test
+    fun exportJournalPdf_twoPageSpreadCancelledBeforeRightPage_recyclesLeftBitmapAndRethrowsCancellation() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports")
+        val title = "双页右页取消回归_${System.nanoTime()}"
+        val expectedOutFile = File(exportDir, "${title}_spread.pdf")
+        val session = StrictPdfDocumentSession()
+        ExportEngine.pdfSessionFactory = { session }
+
+        var capturedLeftBitmap: Bitmap? = null
+        var rightPageRenderAttempted = false
+        val renderCalls = AtomicInteger(0)
+        val expectedCancel = CancellationException("cancel-before-right-page")
+        lateinit var exportJob: kotlinx.coroutines.Deferred<Result<ExportEngine.ExportFileResult>>
+
+        ExportEngine.pdfPageRenderer = { ctx, content, template, grain, width, height ->
+            val callIndex = renderCalls.incrementAndGet()
+            if (callIndex == 1) {
+                val rendered = defaultPdfPageRenderer(ctx, content, template, grain, width, height)
+                capturedLeftBitmap = rendered.bitmap
+                exportJob.cancel(expectedCancel)
+                rendered
+            } else {
+                rightPageRenderAttempted = true
+                defaultPdfPageRenderer(ctx, content, template, grain, width, height)
+            }
+        }
+
+        val pages = listOf(
+            samplePageEntity("p_left", 0) to PageContent(),
+            samplePageEntity("p_right", 1) to PageContent()
+        )
+
+        exportJob = async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            ExportEngine.exportJournalPdfWithReport(
+                context = context,
+                journalTitle = title,
+                pages = pages,
+                twoPageSpread = true
+            )
+        }
+        exportJob.start()
+
+        var thrown: Throwable? = null
+        try {
+            exportJob.await()
+        } catch (t: Throwable) {
+            thrown = t
+        }
+
+        assertTrue("CancellationException must propagate instead of being masked by close()", thrown is CancellationException)
+        assertEquals("cancel-before-right-page", thrown?.message)
+        assertFalse("Right page must not be rendered after cancellation", rightPageRenderAttempted)
+        assertTrue("Left bitmap must be recycled when cancelled before right page", capturedLeftBitmap?.isRecycled == true)
+        assertEquals("No PDF page should be started before both spread bitmaps are ready", 0, session.startedPages)
+        assertEquals(0, session.finishedPages)
+        assertEquals(null, session.activePage)
+        assertTrue("Session must be closed", session.closed)
+        assertFalse("Cancelled export must not leave output PDF", expectedOutFile.exists())
+        val leftoverTemps = exportDir.listFiles()?.filter { it.name.startsWith(".tmp_") && it.name.contains(title) }.orEmpty()
+        assertTrue("Cancelled export must not leave temp files", leftoverTemps.isEmpty())
+    }
+
+    @Test
+    fun exportJournalPdf_drawPhaseFailureAndCancellation_finishActivePageAndPreservePrimaryThrowable() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports")
+
+        // Case 1: Drawing throws a runtime error, while finishPage() and close() also throw
+        val renderFailTitle = "绘制异常兜底_${System.nanoTime()}"
+        val renderFailOut = File(exportDir, "${renderFailTitle}_single.pdf")
+        var finishAttempted1 = false
+        var closeAttempted1 = false
+        val drawError = RuntimeException("绘制阶段底层异常")
+        ExportEngine.pdfSessionFactory = {
+            object : ExportEngine.PdfDocumentSession {
+                override fun startPage(width: Int, height: Int, pageNumber: Int): ExportEngine.PdfPageHandle =
+                    object : ExportEngine.PdfPageHandle {
+                        override val canvas: Canvas
+                            get() = throw drawError
+                    }
+
+                override fun finishPage(page: ExportEngine.PdfPageHandle) {
+                    finishAttempted1 = true
+                    throw IllegalStateException("finishPage secondary error")
+                }
+
+                override fun writeTo(out: FileOutputStream) = Unit
+
+                override fun close() {
+                    closeAttempted1 = true
+                    throw IllegalStateException("Current page not finished!")
+                }
+            }
+        }
+
+        val failRes = ExportEngine.exportJournalPdfWithReport(
+            context = context,
+            journalTitle = renderFailTitle,
+            pages = listOf(samplePageEntity("p_draw_err", 0) to PageContent()),
+            twoPageSpread = false
+        )
+        assertTrue(failRes.isFailure)
+        assertEquals("Primary draw error must not be overwritten by finishPage/close", drawError, failRes.exceptionOrNull())
+        assertTrue("finishPage must be attempted in finally", finishAttempted1)
+        assertTrue("close must be attempted in finally", closeAttempted1)
+        assertFalse(renderFailOut.exists())
+        assertTrue(exportDir.listFiles()?.none { it.name.startsWith(".tmp_") && it.name.contains(renderFailTitle) } ?: true)
+
+        // Case 2: CancellationException during drawing with close() throwing IllegalStateException("Current page not finished!")
+        val cancelTitle = "绘制取消透传_${System.nanoTime()}"
+        val cancelOut = File(exportDir, "${cancelTitle}_single.pdf")
+        var finishAttempted2 = false
+        var closeAttempted2 = false
+        val drawCancel = CancellationException("cancel-during-draw")
+        ExportEngine.pdfSessionFactory = {
+            object : ExportEngine.PdfDocumentSession {
+                override fun startPage(width: Int, height: Int, pageNumber: Int): ExportEngine.PdfPageHandle =
+                    object : ExportEngine.PdfPageHandle {
+                        override val canvas: Canvas
+                            get() = throw drawCancel
+                    }
+
+                override fun finishPage(page: ExportEngine.PdfPageHandle) {
+                    finishAttempted2 = true
+                    throw IllegalStateException("finishPage secondary error")
+                }
+
+                override fun writeTo(out: FileOutputStream) = Unit
+
+                override fun close() {
+                    closeAttempted2 = true
+                    throw IllegalStateException("Current page not finished!")
+                }
+            }
+        }
+
+        var caughtCancel: Throwable? = null
+        try {
+            ExportEngine.exportJournalPdfWithReport(
+                context = context,
+                journalTitle = cancelTitle,
+                pages = listOf(samplePageEntity("p_draw_cancel", 0) to PageContent()),
+                twoPageSpread = false
+            )
+        } catch (t: Throwable) {
+            caughtCancel = t
+        }
+        assertTrue("CancellationException must be rethrown verbatim", caughtCancel is CancellationException)
+        assertEquals("cancel-during-draw", caughtCancel?.message)
+        assertTrue("finishPage must be attempted in finally", finishAttempted2)
+        assertTrue("close must be attempted in finally", closeAttempted2)
+        assertFalse(cancelOut.exists())
+        assertTrue(exportDir.listFiles()?.none { it.name.startsWith(".tmp_") && it.name.contains(cancelTitle) } ?: true)
+    }
+
+    @Test
+    fun exportJournalPdf_normalPathCloseException_isNotSuppressed() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports")
+        val title = "正常关闭异常暴露_${System.nanoTime()}"
+        val outFile = File(exportDir, "${title}_single.pdf")
+        val closeError = IllegalStateException("pdf close failed on normal path")
+        ExportEngine.pdfSessionFactory = {
+            object : ExportEngine.PdfDocumentSession {
+                private val delegate = StrictPdfDocumentSession()
+                override fun startPage(width: Int, height: Int, pageNumber: Int) =
+                    delegate.startPage(width, height, pageNumber)
+
+                override fun finishPage(page: ExportEngine.PdfPageHandle) = delegate.finishPage(page)
+
+                override fun writeTo(out: FileOutputStream) = delegate.writeTo(out)
+
+                override fun close() {
+                    delegate.close()
+                    throw closeError
+                }
+            }
+        }
+
+        val res = ExportEngine.exportJournalPdfWithReport(
+            context = context,
+            journalTitle = title,
+            pages = listOf(samplePageEntity("p_close_err", 0) to PageContent()),
+            twoPageSpread = false
+        )
+
+        assertTrue("Normal-path close() failure must still be surfaced", res.isFailure)
+        assertEquals(closeError, res.exceptionOrNull())
+        assertFalse("Output file must be cleaned up if close() fails", outFile.exists())
     }
 }

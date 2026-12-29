@@ -858,14 +858,21 @@ object ExportEngine {
 
     private class AndroidPdfDocumentSession : PdfDocumentSession {
         private val pdf = PdfDocument()
+        private var activePage: AndroidPdfPageHandle? = null
 
         override fun startPage(width: Int, height: Int, pageNumber: Int): PdfPageHandle {
             val pageInfo = PdfDocument.PageInfo.Builder(width, height, pageNumber).create()
-            return AndroidPdfPageHandle(pdf.startPage(pageInfo))
+            return AndroidPdfPageHandle(pdf.startPage(pageInfo)).also {
+                activePage = it
+            }
         }
 
         override fun finishPage(page: PdfPageHandle) {
-            pdf.finishPage((page as AndroidPdfPageHandle).raw)
+            val handle = page as AndroidPdfPageHandle
+            pdf.finishPage(handle.raw)
+            if (activePage === handle) {
+                activePage = null
+            }
         }
 
         override fun writeTo(out: FileOutputStream) {
@@ -873,11 +880,56 @@ object ExportEngine {
         }
 
         override fun close() {
+            activePage?.let { page ->
+                activePage = null
+                runCatching { pdf.finishPage(page.raw) }
+            }
             pdf.close()
         }
     }
 
     internal var pdfSessionFactory: () -> PdfDocumentSession = { AndroidPdfDocumentSession() }
+
+    internal var pdfPageRenderer: (
+        context: Context,
+        content: PageContent,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        width: Int,
+        height: Int
+    ) -> RenderedPageBitmap = { context, content, template, grainEnabled, width, height ->
+        renderPageToBitmapWithReport(
+            context = context,
+            content = content,
+            template = template,
+            grainEnabled = grainEnabled,
+            transparentBackground = false,
+            width = width,
+            height = height
+        )
+    }
+
+    private inline fun PdfDocumentSession.withPage(
+        width: Int,
+        height: Int,
+        pageNumber: Int,
+        draw: (PdfPageHandle) -> Unit
+    ) {
+        val pdfPage = startPage(width, height, pageNumber)
+        var pageFailure: Throwable? = null
+        try {
+            draw(pdfPage)
+        } catch (t: Throwable) {
+            pageFailure = t
+            throw t
+        } finally {
+            if (pageFailure != null) {
+                runCatching { finishPage(pdfPage) }
+            } else {
+                finishPage(pdfPage)
+            }
+        }
+    }
 
     suspend fun exportJournalPdf(
         context: Context,
@@ -923,31 +975,32 @@ object ExportEngine {
             val totalPages = pages.size
             var totalPhotos = 0
             var failedPhotos = 0
+            var primaryFailure: Throwable? = null
 
             try {
                 if (!twoPageSpread) {
                     pages.forEachIndexed { idx, (entity, content) ->
                         currentCoroutineContext().ensureActive()
                         val (pageW, pageH) = computePdfPageSize(content.canvasAspectRatio)
-                        val pdfPage = pdf.startPage(pageW, pageH, idx + 1)
                         val template = PaperTemplate.entries.firstOrNull { it.name == entity.paperTemplate }
                             ?: PaperTemplate.PURE_WHITE
                         var renderedBitmap: Bitmap? = null
                         try {
-                            val rendered = renderPageToBitmapWithReport(
-                                context = context,
-                                content = content,
-                                template = template,
-                                grainEnabled = entity.paperGrainEnabled,
-                                transparentBackground = false,
-                                width = pageW,
-                                height = pageH
+                            val rendered = pdfPageRenderer(
+                                context,
+                                content,
+                                template,
+                                entity.paperGrainEnabled,
+                                pageW,
+                                pageH
                             )
                             renderedBitmap = rendered.bitmap
                             totalPhotos += rendered.report.totalPhotos
                             failedPhotos += rendered.report.failedPhotos
-                            pdfPage.canvas.drawBitmap(rendered.bitmap, 0f, 0f, null)
-                            pdf.finishPage(pdfPage)
+                            currentCoroutineContext().ensureActive()
+                            pdf.withPage(pageW, pageH, idx + 1) { pdfPage ->
+                                pdfPage.canvas.drawBitmap(rendered.bitmap, 0f, 0f, null)
+                            }
                         } finally {
                             if (renderedBitmap != null && !renderedBitmap.isRecycled) {
                                 renderedBitmap.recycle()
@@ -962,8 +1015,6 @@ object ExportEngine {
                     var i = 0
                     while (i < pages.size) {
                         currentCoroutineContext().ensureActive()
-                        val pdfPage = pdf.startPage(spreadW, slotH, sheetNumber++)
-
                         val (leftEntity, leftContent) = pages[i]
                         val leftTemplate = PaperTemplate.entries.firstOrNull { it.name == leftEntity.paperTemplate }
                             ?: PaperTemplate.PURE_WHITE
@@ -972,82 +1023,48 @@ object ExportEngine {
                         var blankBitmap: Bitmap? = null
                         try {
                             val (leftW, leftH) = computePdfPageSize(leftContent.canvasAspectRatio)
-                            val leftRendered = renderPageToBitmapWithReport(
-                                context = context,
-                                content = leftContent,
-                                template = leftTemplate,
-                                grainEnabled = leftEntity.paperGrainEnabled,
-                                transparentBackground = false,
-                                width = leftW,
-                                height = leftH
+                            val leftRendered = pdfPageRenderer(
+                                context,
+                                leftContent,
+                                leftTemplate,
+                                leftEntity.paperGrainEnabled,
+                                leftW,
+                                leftH
                             )
                             leftBitmap = leftRendered.bitmap
                             totalPhotos += leftRendered.report.totalPhotos
                             failedPhotos += leftRendered.report.failedPhotos
-                            if (leftW == slotW && leftH == slotH) {
-                                pdfPage.canvas.drawBitmap(leftRendered.bitmap, 0f, 0f, null)
-                            } else {
-                                drawSpreadSlotBackdrop(
-                                    canvas = pdfPage.canvas,
-                                    slotLeft = 0f,
-                                    slotWidth = slotW.toFloat(),
-                                    slotHeight = slotH.toFloat(),
-                                    template = leftTemplate,
-                                    grainEnabled = leftEntity.paperGrainEnabled,
-                                    customTintArgb = leftContent.pageBackgroundArgb
-                                )
-                                val leftDest = computeCenterFitRect(
-                                    contentWidth = leftW.toFloat(),
-                                    contentHeight = leftH.toFloat(),
-                                    slotLeft = 0f,
-                                    slotTop = 0f,
-                                    slotWidth = slotW.toFloat(),
-                                    slotHeight = slotH.toFloat()
-                                )
-                                pdfPage.canvas.drawBitmap(leftRendered.bitmap, null, leftDest, bitmapFitPaint)
-                            }
 
+                            var rightEntity: PageEntity? = null
+                            var rightContent: PageContent? = null
+                            var rightTemplate: PaperTemplate? = null
+                            var rightW = 0
+                            var rightH = 0
                             if (i + 1 < pages.size) {
                                 currentCoroutineContext().ensureActive()
-                                val (rightEntity, rightContent) = pages[i + 1]
-                                val rightTemplate = PaperTemplate.entries.firstOrNull { it.name == rightEntity.paperTemplate }
-                                    ?: PaperTemplate.PURE_WHITE
-                                val (rightW, rightH) = computePdfPageSize(rightContent.canvasAspectRatio)
-                                val rightRendered = renderPageToBitmapWithReport(
-                                    context = context,
-                                    content = rightContent,
-                                    template = rightTemplate,
-                                    grainEnabled = rightEntity.paperGrainEnabled,
-                                    transparentBackground = false,
-                                    width = rightW,
-                                    height = rightH
+                                val pair = pages[i + 1]
+                                rightEntity = pair.first
+                                rightContent = pair.second
+                                val resolvedRightTemplate = PaperTemplate.entries.firstOrNull {
+                                    it.name == rightEntity.paperTemplate
+                                } ?: PaperTemplate.PURE_WHITE
+                                rightTemplate = resolvedRightTemplate
+                                val (rw, rh) = computePdfPageSize(rightContent.canvasAspectRatio)
+                                rightW = rw
+                                rightH = rh
+                                val rightRendered = pdfPageRenderer(
+                                    context,
+                                    rightContent,
+                                    resolvedRightTemplate,
+                                    rightEntity.paperGrainEnabled,
+                                    rightW,
+                                    rightH
                                 )
                                 rightBitmap = rightRendered.bitmap
                                 totalPhotos += rightRendered.report.totalPhotos
                                 failedPhotos += rightRendered.report.failedPhotos
-                                if (rightW == slotW && rightH == slotH) {
-                                    pdfPage.canvas.drawBitmap(rightRendered.bitmap, slotW.toFloat(), 0f, null)
-                                } else {
-                                    drawSpreadSlotBackdrop(
-                                        canvas = pdfPage.canvas,
-                                        slotLeft = slotW.toFloat(),
-                                        slotWidth = slotW.toFloat(),
-                                        slotHeight = slotH.toFloat(),
-                                        template = rightTemplate,
-                                        grainEnabled = rightEntity.paperGrainEnabled,
-                                        customTintArgb = rightContent.pageBackgroundArgb
-                                    )
-                                    val rightDest = computeCenterFitRect(
-                                        contentWidth = rightW.toFloat(),
-                                        contentHeight = rightH.toFloat(),
-                                        slotLeft = slotW.toFloat(),
-                                        slotTop = 0f,
-                                        slotWidth = slotW.toFloat(),
-                                        slotHeight = slotH.toFloat()
-                                    )
-                                    pdfPage.canvas.drawBitmap(rightRendered.bitmap, null, rightDest, bitmapFitPaint)
-                                }
                             } else {
+                                currentCoroutineContext().ensureActive()
                                 // Clean matching blank facing sheet
                                 blankBitmap = Bitmap.createBitmap(slotW, slotH, Bitmap.Config.ARGB_8888)
                                 PaperRenderer.drawPaperBackground(
@@ -1059,21 +1076,73 @@ object ExportEngine {
                                     isSpreadGutter = false,
                                     customTintArgb = leftContent.pageBackgroundArgb
                                 )
-                                pdfPage.canvas.drawBitmap(blankBitmap, slotW.toFloat(), 0f, null)
                             }
 
-                            // Draw subtle bookbinding gutter shadow down center
-                            val gutterPaint = Paint().apply {
-                                shader = android.graphics.LinearGradient(
-                                    slotW - 28f, 0f, slotW + 28f, 0f,
-                                    intArrayOf(Color.TRANSPARENT, Color.argb(42, 40, 30, 20), Color.TRANSPARENT),
-                                    floatArrayOf(0f, 0.5f, 1f),
-                                    android.graphics.Shader.TileMode.CLAMP
-                                )
-                            }
-                            pdfPage.canvas.drawRect(slotW - 28f, 0f, slotW + 28f, slotH.toFloat(), gutterPaint)
+                            currentCoroutineContext().ensureActive()
+                            pdf.withPage(spreadW, slotH, sheetNumber++) { pdfPage ->
+                                val readyLeft = leftBitmap!!
+                                if (leftW == slotW && leftH == slotH) {
+                                    pdfPage.canvas.drawBitmap(readyLeft, 0f, 0f, null)
+                                } else {
+                                    drawSpreadSlotBackdrop(
+                                        canvas = pdfPage.canvas,
+                                        slotLeft = 0f,
+                                        slotWidth = slotW.toFloat(),
+                                        slotHeight = slotH.toFloat(),
+                                        template = leftTemplate,
+                                        grainEnabled = leftEntity.paperGrainEnabled,
+                                        customTintArgb = leftContent.pageBackgroundArgb
+                                    )
+                                    val leftDest = computeCenterFitRect(
+                                        contentWidth = leftW.toFloat(),
+                                        contentHeight = leftH.toFloat(),
+                                        slotLeft = 0f,
+                                        slotTop = 0f,
+                                        slotWidth = slotW.toFloat(),
+                                        slotHeight = slotH.toFloat()
+                                    )
+                                    pdfPage.canvas.drawBitmap(readyLeft, null, leftDest, bitmapFitPaint)
+                                }
 
-                            pdf.finishPage(pdfPage)
+                                val readyRight = rightBitmap
+                                if (readyRight != null && rightEntity != null && rightContent != null && rightTemplate != null) {
+                                    if (rightW == slotW && rightH == slotH) {
+                                        pdfPage.canvas.drawBitmap(readyRight, slotW.toFloat(), 0f, null)
+                                    } else {
+                                        drawSpreadSlotBackdrop(
+                                            canvas = pdfPage.canvas,
+                                            slotLeft = slotW.toFloat(),
+                                            slotWidth = slotW.toFloat(),
+                                            slotHeight = slotH.toFloat(),
+                                            template = rightTemplate,
+                                            grainEnabled = rightEntity.paperGrainEnabled,
+                                            customTintArgb = rightContent.pageBackgroundArgb
+                                        )
+                                        val rightDest = computeCenterFitRect(
+                                            contentWidth = rightW.toFloat(),
+                                            contentHeight = rightH.toFloat(),
+                                            slotLeft = slotW.toFloat(),
+                                            slotTop = 0f,
+                                            slotWidth = slotW.toFloat(),
+                                            slotHeight = slotH.toFloat()
+                                        )
+                                        pdfPage.canvas.drawBitmap(readyRight, null, rightDest, bitmapFitPaint)
+                                    }
+                                } else {
+                                    pdfPage.canvas.drawBitmap(blankBitmap!!, slotW.toFloat(), 0f, null)
+                                }
+
+                                // Draw subtle bookbinding gutter shadow down center
+                                val gutterPaint = Paint().apply {
+                                    shader = android.graphics.LinearGradient(
+                                        slotW - 28f, 0f, slotW + 28f, 0f,
+                                        intArrayOf(Color.TRANSPARENT, Color.argb(42, 40, 30, 20), Color.TRANSPARENT),
+                                        floatArrayOf(0f, 0.5f, 1f),
+                                        android.graphics.Shader.TileMode.CLAMP
+                                    )
+                                }
+                                pdfPage.canvas.drawRect(slotW - 28f, 0f, slotW + 28f, slotH.toFloat(), gutterPaint)
+                            }
                         } finally {
                             if (leftBitmap != null && !leftBitmap.isRecycled) leftBitmap.recycle()
                             if (rightBitmap != null && !rightBitmap.isRecycled) rightBitmap.recycle()
@@ -1095,8 +1164,15 @@ object ExportEngine {
                     tempFile.copyTo(outFile, overwrite = true)
                     tempFile.delete()
                 }
+            } catch (t: Throwable) {
+                primaryFailure = t
+                throw t
             } finally {
-                pdf.close()
+                if (primaryFailure != null) {
+                    runCatching { pdf.close() }
+                } else {
+                    pdf.close()
+                }
             }
 
             Result.success(
