@@ -16,6 +16,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
@@ -122,7 +123,9 @@ class CanvasUiPolishTest {
         }
         composeRule.waitForIdle()
         assertFalse(toolState.trayExpanded)
-        composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
         assertTrue(toolState.trayExpanded)
     }
 

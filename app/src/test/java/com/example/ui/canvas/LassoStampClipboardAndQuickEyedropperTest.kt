@@ -21,6 +21,7 @@ import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
@@ -1163,5 +1164,137 @@ class LassoStampClipboardAndQuickEyedropperTest {
 
         down.recycle()
         bmp.recycle()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun loupeQuickEyedropperAndNoteSampling_mapsMagnifiedCoordsSkipsBezelAndEditingNote() {
+        // Place a vivid green stroke at canvas x=0.52 (520px on 1000x1000).
+        // With loupe centered at (500, 500) at 2.5x magnification:
+        // screenX = 500 + (520 - 500) * 2.5 = 550 maps to canvasX = 520 (green stroke),
+        // whereas at 1x viewport mapping screenX = 550 would map to canvasX = 550 (white paper).
+        val greenStroke = makeStroke(
+            id = "green_fine_detail",
+            points = listOf(StrokePoint(0.52f, 0.45f), StrokePoint(0.52f, 0.55f)),
+            colorArgb = 0xFF16A34AL,
+            tool = BrushTool.MARKER
+        ).copy(baseSize = 14f)
+
+        val yellowBgNote = CanvasTextNote(
+            id = "note_colored",
+            text = "便签取色测试",
+            x = 0.10f,
+            y = 0.12f,
+            colorArgb = 0xFF1D4ED8L,
+            backgroundTintArgb = 0xFFFDE047L,
+            fontSizeSp = 18f
+        )
+        val editingNote = CanvasTextNote(
+            id = "note_editing",
+            text = "编辑中跳过",
+            x = 0.70f,
+            y = 0.12f,
+            colorArgb = 0xFFDC2626L,
+            backgroundTintArgb = 0xFFEF4444L,
+            fontSizeSp = 18f
+        )
+
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = listOf(greenStroke),
+            tool = BrushTool.FOUNTAIN_PEN,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            loupeActive = true
+        )
+        var pickedColor: Long? = null
+        var strokesCompleted = 0
+        view.onEyedropperColorPicked = { pickedColor = it }
+        view.onStrokeCompleted = { strokesCompleted++ }
+        view.updateState(
+            strokes = listOf(greenStroke),
+            notes = listOf(yellowBgNote, editingNote),
+            editingNoteId = editingNote.id,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 2.5f
+        )
+
+        // 1. Long-press inside loupe (INSIDE_DRAW) at (550, 500) arms & triggers quick eyedropper
+        // and samples the magnified green stroke at canvasX=520 instead of white paper at canvasX=550.
+        val insideDown = singleTouchEvent(1000L, 1000L, MotionEvent.ACTION_DOWN, 550f, 500f)
+        view.onTouchEvent(insideDown)
+        assertTrue("INSIDE_DRAW inside loupe must arm quick eyedropper", view.isQuickEyedropperPendingForTest())
+        view.triggerQuickEyedropperHoldForTest()
+        assertTrue("Quick eyedropper must activate inside loupe", view.isQuickEyedropperActiveForTest())
+        val sampledInside = view.getEyedropperSampledColorForTest()
+        assertTrue(
+            "Magnified loupe sample at screenX=550 should hit green stroke at canvasX=520, got #${Integer.toHexString(sampledInside)}",
+            Color.green(sampledInside) > Color.red(sampledInside) + 40 &&
+                Color.green(sampledInside) > Color.blue(sampledInside) + 30
+        )
+        val insideUp = singleTouchEvent(1000L, 1600L, MotionEvent.ACTION_UP, 550f, 500f)
+        view.onTouchEvent(insideUp)
+        assertTrue("Releasing quick eyedropper should deliver picked green color", pickedColor != null)
+        assertEquals("Quick eyedropper sampling must not emit a stroke mutation", 0, strokesCompleted)
+        insideDown.recycle()
+        insideUp.recycle()
+
+        // 2. Touching loupe bezel (BEZEL_DRAG) must NOT arm quick eyedropper
+        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val loupeRadius = CanvasZoomMath.computeLoupeRadiusPx(1000f, 1000f, density)
+        val bezelDown = singleTouchEvent(2000L, 2000L, MotionEvent.ACTION_DOWN, 500f + loupeRadius, 500f)
+        view.onTouchEvent(bezelDown)
+        assertFalse("Loupe bezel drag must not arm quick eyedropper", view.isQuickEyedropperPendingForTest())
+        val bezelUp = singleTouchEvent(2000L, 2050L, MotionEvent.ACTION_UP, 500f + loupeRadius, 500f)
+        view.onTouchEvent(bezelUp)
+        bezelDown.recycle()
+        bezelUp.recycle()
+
+        // 3. Two-finger pinch on loupe cancels pending quick eyedropper
+        val pinchDown1 = singleTouchEvent(3000L, 3000L, MotionEvent.ACTION_DOWN, 500f, 500f)
+        view.onTouchEvent(pinchDown1)
+        assertTrue(view.isQuickEyedropperPendingForTest())
+        val pinchDown2 = twoFingerEvent(
+            3000L,
+            3020L,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            480f,
+            500f,
+            520f,
+            500f
+        )
+        view.onTouchEvent(pinchDown2)
+        assertFalse("Two-finger pinch on loupe must cancel pending quick eyedropper", view.isQuickEyedropperPendingForTest())
+        pinchDown1.recycle()
+        pinchDown2.recycle()
+
+        // 4. Sampling outside the loupe circle falls back to 1x viewport mapping and composites non-editing note background
+        val sampledNoteBg = view.sampleCompositedColorAt(120f, 130f)
+        assertTrue(
+            "Sampling over non-editing yellow note background should return yellow, got #${Integer.toHexString(sampledNoteBg)}",
+            Color.red(sampledNoteBg) > 200 && Color.green(sampledNoteBg) > 180 && Color.blue(sampledNoteBg) < 120
+        )
+
+        // 5. Sampling over editingNoteId skips the inline-editing note and returns underlying white paper
+        val sampledEditingNote = view.sampleCompositedColorAt(720f, 130f)
+        assertEquals(
+            "Sampling over editingNoteId must skip editing note and return paper color",
+            0xFFFFFFFF.toInt(),
+            sampledEditingNote
+        )
     }
 }

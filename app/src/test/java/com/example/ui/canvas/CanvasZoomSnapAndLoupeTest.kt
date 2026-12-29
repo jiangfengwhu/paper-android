@@ -1741,6 +1741,76 @@ class CanvasZoomSnapAndLoupeTest {
         assertFalse(surface.getLoupeStateForTest().active)
     }
 
+    @Test
+    fun togglingToolbarEyedropper_preservesActiveLoupeAndMagnification() {
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = true))
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1 / 1",
+                    content = PageContent(),
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { false },
+                    onRedo = { false },
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        val surface = findDrawingSurfaceView(composeRule.activity.window.decorView)!!
+
+        // Enable magnifier loupe and verify default 2.5x badge
+        composeRule.onNodeWithTag("canvas_loupe_toggle_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertTrue(surface.getLoupeStateForTest().active)
+        composeRule.onNodeWithTag("loupe_magnification_button").assertTextEquals("2.5×")
+
+        // Open color drawer and toggle toolbar eyedropper
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_eyedropper_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        // Loupe must remain active with the same magnification
+        assertTrue("Toggling toolbar eyedropper must keep loupe active", surface.getLoupeStateForTest().active)
+        composeRule.onNodeWithTag("loupe_magnification_button").assertIsDisplayed().assertTextEquals("2.5×")
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

@@ -1,17 +1,23 @@
 package com.example.ui.canvas
 
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
@@ -25,9 +31,13 @@ import com.example.data.local.CustomPaletteWriteResult
 import com.example.data.local.applyCustomPaletteSlotAssignment
 import com.example.data.local.applyCustomPaletteSlotRemove
 import com.example.data.local.applyCustomPaletteSlotSwap
+import com.example.R
 import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
+import com.example.data.model.EraserSoftness
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
+import com.example.data.model.StylusPreset
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.InkPaperTheme
 import org.junit.Assert.assertEquals
@@ -37,6 +47,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -77,8 +88,9 @@ class PhysicalToolTrayGestureTest {
     }
 
     @Test
-    fun collapsedCapsule_supportsSwipeUpToExpandAndClickToExpand() {
+    fun collapsedTray_keepsAccessibleExpandNodeWithoutVisualCapsule() {
         var toolState by mutableStateOf(CanvasToolState(trayExpanded = false))
+        val expectedDesc = RuntimeEnvironment.getApplication().getString(R.string.action_show_tray)
 
         composeRule.setContent {
             InkPaperTheme {
@@ -112,41 +124,17 @@ class PhysicalToolTrayGestureTest {
             }
         }
 
-        // Short upward drag (past touchSlop, but < 24.dp drag distance) should NOT expand the tray
-        composeRule.onNodeWithTag("show_tray_button")
+        val showTrayNode = composeRule.onNodeWithTag("show_tray_button")
+        showTrayNode
             .assertIsDisplayed()
-            .performTouchInput {
-                val start = center
-                swipeUp(
-                    startY = start.y,
-                    endY = start.y - (viewConfiguration.touchSlop + 12.dp.toPx()),
-                    durationMillis = 120
-                )
-            }
+            .assertContentDescriptionEquals(expectedDesc)
+        assertTrue(
+            "Collapsed accessibility node should have no visual child nodes",
+            showTrayNode.fetchSemanticsNode().children.isEmpty()
+        )
+        showTrayNode.performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
-        assertFalse("Short upward swipe below 24dp must keep tray collapsed", toolState.trayExpanded)
-
-        // Upward drag (> 24.dp beyond touchSlop) should expand the tray
-        composeRule.onNodeWithTag("show_tray_button")
-            .performTouchInput {
-                val start = center
-                swipeUp(
-                    startY = start.y,
-                    endY = start.y - (viewConfiguration.touchSlop + 36.dp.toPx()),
-                    durationMillis = 160
-                )
-            }
-        composeRule.waitForIdle()
-        assertTrue("Upward swipe over 24dp should expand tray", toolState.trayExpanded)
-
-        // Collapse via state, then verify tap-to-expand still works
-        composeRule.runOnUiThread {
-            toolState = toolState.copy(trayExpanded = false)
-        }
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-        assertTrue("Click on collapsed capsule must still expand tray", toolState.trayExpanded)
+        assertTrue("Accessibility OnClick action must expand tray", toolState.trayExpanded)
     }
 
     @Test
@@ -862,5 +850,209 @@ class PhysicalToolTrayGestureTest {
         composeRule.waitForIdle()
         assertEquals(red, slotPages[0][0])
         assertEquals(blue, slotPages[1][0])
+    }
+
+    @Test
+    fun expandedDrawersBodyAndColorOrb_downwardSwipeCollapsesTray() {
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = true))
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // 1. Color drawer body downward swipe collapses tray
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("color_drawer_body")
+            .assertIsDisplayed()
+            .performTouchInput {
+                val start = Offset(centerX, centerY)
+                swipeDown(
+                    startY = start.y,
+                    endY = start.y + 92.dp.toPx(),
+                    durationMillis = 180
+                )
+            }
+        composeRule.waitForIdle()
+        assertFalse("Downward swipe on color drawer body should collapse tray", toolState.trayExpanded)
+
+        // 2. Color orb downward swipe while color drawer is open also collapses tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = true) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("color_drawer_body").assertIsDisplayed()
+        composeRule.onNodeWithTag("color_mixer_button")
+            .performTouchInput {
+                val start = Offset(centerX, centerY)
+                swipeDown(
+                    startY = start.y,
+                    endY = start.y + 92.dp.toPx(),
+                    durationMillis = 180
+                )
+            }
+        composeRule.waitForIdle()
+        assertFalse("Downward swipe on color orb while color drawer is open should collapse tray", toolState.trayExpanded)
+
+        // 3. Photo drawer body downward swipe collapses tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = true) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_add_photo_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_drawer_body")
+            .assertIsDisplayed()
+            .performTouchInput {
+                val start = Offset(centerX, centerY)
+                swipeDown(
+                    startY = start.y,
+                    endY = start.y + 92.dp.toPx(),
+                    durationMillis = 180
+                )
+            }
+        composeRule.waitForIdle()
+        assertFalse("Downward swipe on photo drawer body should collapse tray", toolState.trayExpanded)
+
+        // 4. Template/paper drawer body downward swipe collapses tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = true) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_template_drawer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("template_drawer_body")
+            .assertIsDisplayed()
+            .performTouchInput {
+                val start = Offset(centerX, centerY)
+                swipeDown(
+                    startY = start.y,
+                    endY = start.y + 92.dp.toPx(),
+                    durationMillis = 180
+                )
+            }
+        composeRule.waitForIdle()
+        assertFalse("Downward swipe on paper template drawer body should collapse tray", toolState.trayExpanded)
+    }
+
+    @Test
+    fun drawingSurfaceView_bottomEdgeArbitration_expandsWithoutStrokeAndReplaysHorizontalTapAndStylus() {
+        val context = RuntimeEnvironment.getApplication()
+        val view = DrawingSurfaceView(context)
+        val widthPx = 1000
+        val heightPx = 1000
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+        )
+        view.layout(0, 0, widthPx, heightPx)
+
+        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val bottomInsetPx = 48f
+        val hotzoneY = heightPx - bottomInsetPx - 12f * density
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(8f)
+
+        var expandRequests = 0
+        val completedStrokes = mutableListOf<CanvasStroke>()
+        view.onRequestExpandTray = { expandRequests++ }
+        view.onStrokeCompleted = { completedStrokes.add(it) }
+        view.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            trayExpanded = false,
+            bottomEdgeInsetPx = bottomInsetPx
+        )
+
+        fun dispatchTouch(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float, toolType: Int = MotionEvent.TOOL_TYPE_FINGER) {
+            val props = arrayOf(MotionEvent.PointerProperties().apply {
+                id = 0
+                this.toolType = toolType
+            })
+            val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0.6f
+                size = 0.1f
+            })
+            val ev = MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+            view.onTouchEvent(ev)
+            ev.recycle()
+        }
+
+        // 1. Pure upward swipe from 28dp bottom hotzone expands tray with zero residual ink strokes
+        dispatchTouch(1000L, 1000L, MotionEvent.ACTION_DOWN, 500f, hotzoneY)
+        assertFalse("Deferred bottom-edge down must not start stroke immediately", view.isDrawingStrokeForTest())
+        dispatchTouch(1000L, 1020L, MotionEvent.ACTION_MOVE, 500f, hotzoneY - (touchSlop + 24f))
+        dispatchTouch(1000L, 1040L, MotionEvent.ACTION_UP, 500f, hotzoneY - (touchSlop + 48f))
+        assertEquals("Pure upward swipe from bottom hotzone should request tray expand", 1, expandRequests)
+        assertTrue("Bottom-edge tray expand swipe must not add any stroke", completedStrokes.isEmpty())
+
+        // 2. Horizontal stroke in bottom hotzone replays original down coordinate and draws normally
+        dispatchTouch(2000L, 2000L, MotionEvent.ACTION_DOWN, 300f, hotzoneY)
+        dispatchTouch(2000L, 2020L, MotionEvent.ACTION_MOVE, 300f + touchSlop + 40f, hotzoneY)
+        dispatchTouch(2000L, 2040L, MotionEvent.ACTION_UP, 300f + touchSlop + 80f, hotzoneY)
+        assertEquals("Horizontal drag in bottom hotzone must not expand tray", 1, expandRequests)
+        assertEquals("Horizontal drag in bottom hotzone must commit a stroke", 1, completedStrokes.size)
+        assertEquals(0.3f, completedStrokes.last().points.first().x, 0.02f)
+
+        // 3. Short tap in bottom hotzone replays down and commits a tap dot stroke
+        dispatchTouch(3000L, 3000L, MotionEvent.ACTION_DOWN, 420f, hotzoneY)
+        dispatchTouch(3000L, 3030L, MotionEvent.ACTION_UP, 420f, hotzoneY)
+        assertEquals("Tap in bottom hotzone must not expand tray", 1, expandRequests)
+        assertEquals("Tap in bottom hotzone must commit a stroke", 2, completedStrokes.size)
+
+        // 4. Stylus upward drag in bottom hotzone prioritizes drawing over expanding tray
+        dispatchTouch(4000L, 4000L, MotionEvent.ACTION_DOWN, 600f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
+        assertTrue("Stylus down in bottom hotzone should start drawing immediately", view.isDrawingStrokeForTest())
+        dispatchTouch(4000L, 4020L, MotionEvent.ACTION_MOVE, 600f, hotzoneY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchTouch(4000L, 4040L, MotionEvent.ACTION_UP, 600f, hotzoneY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_STYLUS)
+        assertEquals("Stylus upward swipe in bottom hotzone must not expand tray", 1, expandRequests)
+        assertEquals("Stylus upward swipe in bottom hotzone must commit a stroke", 3, completedStrokes.size)
+
+        // 5. Touch inside system gesture inset (below safeBottomY) does not trigger tray expand
+        val insideSystemGestureY = heightPx - 8f
+        dispatchTouch(5000L, 5000L, MotionEvent.ACTION_DOWN, 500f, insideSystemGestureY)
+        dispatchTouch(5000L, 5020L, MotionEvent.ACTION_MOVE, 500f, insideSystemGestureY - (touchSlop + 40f))
+        dispatchTouch(5000L, 5040L, MotionEvent.ACTION_UP, 500f, insideSystemGestureY - (touchSlop + 80f))
+        assertEquals("Swipe starting inside system gesture inset must not expand tray", 1, expandRequests)
+        assertEquals(4, completedStrokes.size)
     }
 }
