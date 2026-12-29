@@ -1579,22 +1579,6 @@ fun PhysicalToolTray(
                                 onAddTextNote()
                             }
                         )
-                        val rulerLabel = stringResource(R.string.action_ruler)
-                        val rulerContentDesc = stringResource(
-                            if (isRulerActive) R.string.cd_ruler_hide else R.string.cd_ruler_show
-                        )
-                        DarkDrawerActionCard(
-                            icon = Icons.Rounded.Straighten,
-                            label = rulerLabel,
-                            contentDescription = rulerContentDesc,
-                            highlighted = isRulerActive,
-                            testTag = "drawer_ruler_toggle",
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                CanvasRulerSelection.toggle()
-                                openDrawer = TrayDrawer.NONE
-                            }
-                        )
                         DarkDrawerActionCard(
                             icon = Icons.Outlined.IosShare,
                             label = stringResource(R.string.action_export_image),
@@ -2129,7 +2113,7 @@ fun PhysicalToolTray(
                             .widthIn(max = 840.dp)
                             .fillMaxWidth()
                             .height(86.dp)
-                            .padding(start = 6.dp, end = 4.dp),
+                            .padding(start = 2.dp, end = 2.dp),
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.Center
                     ) {
@@ -2319,19 +2303,69 @@ fun PhysicalToolTray(
                             }
                         }
 
-                        // Right pinned utility cluster (Divider + Color Well + Photo + Paper Template)
+                        // Right pinned utility cluster (Divider + Ruler + Color Well + Photo + Paper Template)
                         Row(
                             verticalAlignment = Alignment.Bottom,
                             horizontalArrangement = Arrangement.spacedBy(0.dp)
                         ) {
-                            // Subtle vertical studio divider separating drawing instruments from Color/Photo/Template cluster
+                            // Subtle vertical studio divider separating drawing instruments from Ruler/Color/Photo/Template cluster
                             Box(
                                 modifier = Modifier
-                                    .padding(bottom = 17.dp, start = 2.dp, end = 2.dp)
+                                    .padding(bottom = 17.dp, start = 1.dp, end = 1.dp)
                                     .width(1.dp)
                                     .height(36.dp)
                                     .background(Color.White.copy(alpha = 0.12f))
                             )
+
+                            // 8.5 PHYSICAL RULER QUICK TOGGLE BUTTON (pinned in main toolbar right next to divider)
+                            val rulerBtnScale by animateFloatAsState(
+                                targetValue = if (isRulerActive) 1.07f else 1.0f,
+                                animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+                                label = "rulerBtnScale"
+                            )
+                            val rulerActionLabel = stringResource(R.string.action_ruler)
+                            val rulerContentDesc = stringResource(
+                                if (isRulerActive) R.string.cd_ruler_hide else R.string.cd_ruler_show
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 18.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .graphicsLayer {
+                                        scaleX = rulerBtnScale
+                                        scaleY = rulerBtnScale
+                                    }
+                                    .width(36.dp)
+                                    .height(32.dp)
+                                    .shadow(if (isRulerActive) 6.dp else 2.dp, RoundedCornerShape(7.dp))
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(
+                                        if (isRulerActive) {
+                                            Brush.verticalGradient(listOf(Color(0xFF3A8CF5), Color(0xFF256FD6)))
+                                        } else {
+                                            Brush.verticalGradient(listOf(Color(0xFF45454F), Color(0xFF32323A)))
+                                        }
+                                    )
+                                    .border(
+                                        width = if (isRulerActive) 1.5.dp else 1.dp,
+                                        color = if (isRulerActive) Color.White else Color.White.copy(alpha = 0.24f),
+                                        shape = RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable(onClickLabel = rulerActionLabel) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        CanvasRulerSelection.toggle()
+                                        openDrawer = TrayDrawer.NONE
+                                    }
+                                    .testTag("canvas_ruler_toggle_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Straighten,
+                                    contentDescription = rulerContentDesc,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
 
                             // 9. CIRCULAR BEVELED COLOR WELL (right group — tap toggles Color Swatch Drawer, drag drops color directly into custom palette slot!)
                             val colorWellScale by animateFloatAsState(

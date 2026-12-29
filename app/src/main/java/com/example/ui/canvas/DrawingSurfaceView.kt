@@ -1201,6 +1201,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return rulerState
     }
 
+    internal fun getScreenRulerStateForTest(): CanvasRulerState {
+        syncRulerSelectionState(triggerInvalidate = false)
+        return currentScreenRulerState()
+    }
+
     internal fun setRulerStateForTest(state: CanvasRulerState) {
         rulerState = state
         rulerInitializedForView = state.halfLengthPx > 0f && state.halfThicknessPx > 0f
@@ -3490,7 +3495,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
             changed = true
         }
-        if ((CanvasRulerSelection.currentPhotoEditMode || loupeState.active || isQuickEyedropperActive) &&
+        if ((CanvasRulerSelection.currentPhotoEditMode || isQuickEyedropperActive) &&
             (isSingleFingerRulerDragging || isTwoFingerRulerTransforming || activeStrokeRulerEdge != null)
         ) {
             resetSingleFingerRulerDrag()
@@ -3514,15 +3519,27 @@ class DrawingSurfaceView(context: Context) : View(context) {
             !CanvasRulerSelection.currentPhotoEditMode &&
             !isEyedropperActive &&
             !isQuickEyedropperActive &&
-            !loupeState.active &&
             width > 0 &&
             height > 0 &&
             rulerState.halfLengthPx > 0f &&
             rulerState.halfThicknessPx > 0f
     }
 
+    private fun currentScreenRulerState(): CanvasRulerState {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        return CanvasRulerMath.projectStateToScreen(
+            worldState = rulerState,
+            viewScale = viewScale,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            density = density,
+            viewWidth = width.toFloat(),
+            viewHeight = height.toFloat()
+        )
+    }
+
     private fun drawPhysicalRuler(canvas: Canvas) {
-        val state = rulerState
+        val state = currentScreenRulerState()
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val halfLen = state.halfLengthPx
         val halfThick = state.halfThicknessPx
@@ -3756,7 +3773,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         !hitsSelectedLasso &&
                         isRulerEffective() &&
                         activeTool != BrushTool.CUT_LASSO &&
-                        CanvasRulerMath.isPointInsideRulerBody(downX, downY, rulerState)
+                        CanvasRulerMath.isPointInsideRulerBody(downX, downY, currentScreenRulerState())
                     if (!hitsLoupeBezel && !hitsSelectedLasso && !hitsRulerBody) {
                         isMultiTouchTransforming = true
                         prevFocusX = downX
@@ -3861,7 +3878,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                 y0 = event.getY(0),
                                 x1 = event.getX(1),
                                 y1 = event.getY(1),
-                                state = rulerState,
+                                state = currentScreenRulerState(),
                                 paddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
                                     resources.displayMetrics.density.coerceAtLeast(1f)
                             ))
@@ -4037,8 +4054,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
                     val wF = width.toFloat().coerceAtLeast(1f)
                     val hF = height.toFloat().coerceAtLeast(1f)
-                    val nextCx = (rulerState.centerX + dx).coerceIn(0f, wF)
-                    val nextCy = (rulerState.centerY + dy).coerceIn(0f, hF)
+                    val safeScale = viewScale.coerceAtLeast(CanvasRulerMath.MIN_VIEWPORT_SCALE)
+                    val nextCx = (rulerState.centerX + dx / safeScale).coerceIn(0f, wF)
+                    val nextCy = (rulerState.centerY + dy / safeScale).coerceIn(0f, hF)
                     rulerState = rulerState.copy(
                         centerX = nextCx,
                         centerY = nextCy
@@ -4074,8 +4092,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                     val wF = width.toFloat().coerceAtLeast(1f)
                     val hF = height.toFloat().coerceAtLeast(1f)
-                    val nextCx = (rulerState.centerX + focusDx).coerceIn(0f, wF)
-                    val nextCy = (rulerState.centerY + focusDy).coerceIn(0f, hF)
+                    val safeScale = viewScale.coerceAtLeast(CanvasRulerMath.MIN_VIEWPORT_SCALE)
+                    val nextCx = (rulerState.centerX + focusDx / safeScale).coerceIn(0f, wF)
+                    val nextCy = (rulerState.centerY + focusDy / safeScale).coerceIn(0f, hF)
                     rulerState = rulerState.copy(
                         centerX = nextCx,
                         centerY = nextCy,
@@ -4402,6 +4421,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
 
                     val lockedRulerEdge = activeStrokeRulerEdge
+                    val screenRulerState = if (lockedRulerEdge != null) currentScreenRulerState() else null
                     val quickSlopPx = if (quickEyedropperPending) quickEyedropperMoveSlopPx() else 0f
                     val histSize = event.historySize
 
@@ -4415,8 +4435,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             gestureMoved = true
                         }
                     }
-                    val (curScreenX, curScreenY) = if (lockedRulerEdge != null) {
-                        CanvasRulerMath.projectPointToEdge(rawCurScreenX, rawCurScreenY, rulerState, lockedRulerEdge)
+                    val (curScreenX, curScreenY) = if (lockedRulerEdge != null && screenRulerState != null) {
+                        CanvasRulerMath.projectPointToEdge(rawCurScreenX, rawCurScreenY, screenRulerState, lockedRulerEdge)
                     } else {
                         rawCurScreenX to rawCurScreenY
                     }
@@ -4433,8 +4453,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             for (h in 0 until histSize) {
                                 val rawHxScreen = event.getHistoricalX(strokeIndex, h)
                                 val rawHyScreen = event.getHistoricalY(strokeIndex, h)
-                                val (hxScreen, hyScreen) = if (lockedRulerEdge != null) {
-                                    CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
+                                val (hxScreen, hyScreen) = if (lockedRulerEdge != null && screenRulerState != null) {
+                                    CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, screenRulerState, lockedRulerEdge)
                                 } else {
                                     rawHxScreen to rawHyScreen
                                 }
@@ -4460,8 +4480,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             cancelPendingQuickEyedropper()
                             notifyDrawingActiveIfPending()
                         }
-                        val (hxScreen, hyScreen) = if (lockedRulerEdge != null) {
-                            CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, rulerState, lockedRulerEdge)
+                        val (hxScreen, hyScreen) = if (lockedRulerEdge != null && screenRulerState != null) {
+                            CanvasRulerMath.projectPointToEdge(rawHxScreen, rawHyScreen, screenRulerState, lockedRulerEdge)
                         } else {
                             rawHxScreen to rawHyScreen
                         }
@@ -5011,9 +5031,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             null
         }
-        if (isRulerEffective() &&
+        val screenRulerState = if (isRulerEffective()) currentScreenRulerState() else null
+        if (screenRulerState != null &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
-            CanvasRulerMath.isPointInsideRulerBody(px, py, rulerState)
+            CanvasRulerMath.isPointInsideRulerBody(px, py, screenRulerState)
         ) {
             cancelPendingQuickEyedropper()
             activeStrokeRulerEdge = null
@@ -5027,19 +5048,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
             return
         }
         val lockedRulerEdge = if (
-            isRulerEffective() &&
-            activeDrawingTool != BrushTool.CUT_LASSO &&
-            activeDrawingTool != BrushTool.FILL
+            screenRulerState != null &&
+            activeDrawingTool != BrushTool.CUT_LASSO
         ) {
             val lockThresholdPx = CanvasRulerMath.EDGE_LOCK_THRESHOLD_DP *
                 resources.displayMetrics.density.coerceAtLeast(1f)
-            CanvasRulerMath.findNearestLockEdge(px, py, rulerState, lockThresholdPx)
+            CanvasRulerMath.findNearestLockEdge(px, py, screenRulerState, lockThresholdPx)
         } else {
             null
         }
         activeStrokeRulerEdge = lockedRulerEdge
-        val (startScreenX, startScreenY) = if (lockedRulerEdge != null) {
-            CanvasRulerMath.projectPointToEdge(px, py, rulerState, lockedRulerEdge)
+        val (startScreenX, startScreenY) = if (lockedRulerEdge != null && screenRulerState != null) {
+            CanvasRulerMath.projectPointToEdge(px, py, screenRulerState, lockedRulerEdge)
         } else {
             px to py
         }
@@ -5072,9 +5092,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lastMovementY = startScreenY
         val rulerHitPaddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
             resources.displayMetrics.density.coerceAtLeast(1f)
-        val hitsPhysicalRuler = isRulerEffective() && (
+        val hitsPhysicalRuler = screenRulerState != null && (
             lockedRulerEdge != null ||
-                CanvasRulerMath.isPointOnRuler(px, py, rulerState, rulerHitPaddingPx)
+                CanvasRulerMath.isPointOnRuler(px, py, screenRulerState, rulerHitPaddingPx)
             )
         val isTiltedStylus = isStylus &&
             event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex) > STYLUS_TILT_IMMEDIATE_INK_THRESHOLD
