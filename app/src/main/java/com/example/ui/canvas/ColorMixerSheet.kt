@@ -76,16 +76,22 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -115,6 +121,7 @@ private val MixerErrorRed = Color(0xFFFF5C5C)
 
 private enum class MixerFeedbackTone {
     SUCCESS,
+    INFO,
     DUPLICATE,
     ERROR
 }
@@ -642,8 +649,7 @@ fun InlineColorMixerPanel(
     )
 
     val canUndo = mixerHistory.isNotEmpty()
-    val canReset = mixerHistory.isNotEmpty() ||
-        targetColorA.toArgb() != sessionInitialColor.toArgb() ||
+    val canReset = targetColorA.toArgb() != sessionInitialColor.toArgb() ||
         targetColorB != null ||
         mixRatio > 1e-4f
 
@@ -654,16 +660,32 @@ fun InlineColorMixerPanel(
         targetColorB = previous.colorB
         mixRatio = previous.mixRatio
         activeSlot = previous.activeSlot
+        if (savedFeedbackTone == MixerFeedbackTone.INFO) {
+            showSavedBadge = false
+        }
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
     fun resetMixerBowl() {
         if (!canReset) return
-        mixerHistory.clear()
+        val before = currentBowlSnapshot()
+        val after = MixerBowlSnapshot(
+            colorA = sessionInitialColor,
+            colorB = null,
+            mixRatio = 0f,
+            activeSlot = 1
+        )
+        if (!before.isEquivalentTo(after)) {
+            mixerHistory.pushBoundedSnapshot(before)
+        }
         targetColorA = sessionInitialColor
         targetColorB = null
         mixRatio = 0f
         activeSlot = 1
+        duplicateHighlightSlotIndex = null
+        savedFeedbackTone = MixerFeedbackTone.INFO
+        savedFeedbackLabel = "已重置，可撤销"
+        savedFeedbackPulse += 1
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
@@ -905,6 +927,11 @@ fun InlineColorMixerPanel(
                     Color(0xFF9DE0AD),
                     "mixer_saved_feedback_badge"
                 )
+                MixerFeedbackTone.INFO -> Triple(
+                    MixerAccentBlue,
+                    Color(0xFFA8CCFF),
+                    "mixer_reset_feedback_badge"
+                )
                 MixerFeedbackTone.DUPLICATE -> Triple(
                     MixerDuplicateAmber,
                     Color(0xFFFFE082),
@@ -936,9 +963,20 @@ fun InlineColorMixerPanel(
 
         @Composable
         fun HeaderRow(singleLineCompact: Boolean) {
-            val buttonSize = if (singleLineCompact) 28.dp else 34.dp
             val actionIconSize = if (singleLineCompact) 17.dp else 18.dp
             val isSuccessFeedbackVisible = showSavedBadge && savedFeedbackTone == MixerFeedbackTone.SUCCESS
+            val headerActionButtonModifier = if (singleLineCompact) {
+                Modifier.layout { measurable, _ ->
+                    val hitPx = 48.dp.roundToPx()
+                    val layoutHeightPx = 32.dp.roundToPx()
+                    val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
+                    layout(hitPx, layoutHeightPx) {
+                        placeable.place(0, (layoutHeightPx - hitPx) / 2)
+                    }
+                }
+            } else {
+                Modifier.size(48.dp)
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -996,13 +1034,12 @@ fun InlineColorMixerPanel(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (singleLineCompact) 2.dp else 0.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     IconButton(
                         onClick = { undoMixerStep() },
                         enabled = canUndo,
-                        modifier = Modifier
-                            .size(buttonSize)
+                        modifier = headerActionButtonModifier
                             .testTag("mixer_undo_button")
                     ) {
                         Icon(
@@ -1012,11 +1049,18 @@ fun InlineColorMixerPanel(
                             modifier = Modifier.size(actionIconSize)
                         )
                     }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = if (singleLineCompact) 4.dp else 5.dp)
+                            .width(1.dp)
+                            .height(if (singleLineCompact) 14.dp else 16.dp)
+                            .background(Color.White.copy(alpha = 0.22f))
+                            .testTag("mixer_undo_reset_divider")
+                    )
                     IconButton(
                         onClick = { resetMixerBowl() },
                         enabled = canReset,
-                        modifier = Modifier
-                            .size(buttonSize)
+                        modifier = headerActionButtonModifier
                             .testTag("mixer_reset_button")
                     ) {
                         Icon(
@@ -1028,8 +1072,7 @@ fun InlineColorMixerPanel(
                     }
                     IconButton(
                         onClick = { triggerSaveFavorite(mixedArgb) },
-                        modifier = Modifier
-                            .size(buttonSize)
+                        modifier = headerActionButtonModifier
                             .testTag("mixer_save_favorite_button")
                     ) {
                         Icon(
@@ -1044,8 +1087,7 @@ fun InlineColorMixerPanel(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onClose()
                         },
-                        modifier = Modifier
-                            .size(buttonSize)
+                        modifier = headerActionButtonModifier
                             .testTag("mixer_close_button")
                     ) {
                         Icon(
@@ -1510,10 +1552,10 @@ fun InlineColorMixerPanel(
                         shape = RoundedCornerShape(14.dp)
                     )
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .padding(horizontal = 2.dp, vertical = 0.dp)
                     .testTag("mixer_swatch_strip"),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(0.dp)
             ) {
                 baseChoices.forEach { argb ->
                     val swatchColor = Color(argb)
@@ -1525,35 +1567,16 @@ fun InlineColorMixerPanel(
                     Box(
                         modifier = Modifier
                             .onGloballyPositioned { beadPosInRoot = it.positionInRoot() }
-                            .then(
-                                if (layoutSpec.isCompactHeight) {
-                                    Modifier.size(34.dp)
-                                } else {
-                                    Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(32.dp)
-                                }
-                            )
-                            .clip(CircleShape)
-                            .then(
-                                if (isSlotColor) {
-                                    Modifier
-                                        .border(2.dp, Color.White, CircleShape)
-                                        .padding(3.dp)
-                                } else if (isFavorite) {
-                                    Modifier
-                                        .border(1.4.dp, Color(0xFFFFD166).copy(alpha = 0.85f), CircleShape)
-                                        .padding(2.dp)
-                                } else {
-                                    Modifier.padding(1.5.dp)
-                                }
-                            )
-                            .clip(CircleShape)
-                            .background(swatchColor)
-                            .border(0.9.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
                             .testTag("mixer_swatch_$swatchHex")
                             .semantics {
+                                role = Role.Button
                                 contentDescription = if (isFavorite) "收藏色球 #$swatchHex" else "色球 #$swatchHex"
+                                onClick(label = "选用此颜色") {
+                                    currentTapSwatch(argb)
+                                    true
+                                }
                             }
                             .pointerInput(argb) {
                                 val touchSlop = viewConfiguration.touchSlop
@@ -1641,8 +1664,31 @@ fun InlineColorMixerPanel(
                                         )
                                     }
                                 }
-                            }
-                    )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .then(
+                                    if (isSlotColor) {
+                                        Modifier
+                                            .border(2.dp, Color.White, CircleShape)
+                                            .padding(3.dp)
+                                    } else if (isFavorite) {
+                                        Modifier
+                                            .border(1.4.dp, Color(0xFFFFD166).copy(alpha = 0.85f), CircleShape)
+                                            .padding(2.dp)
+                                    } else {
+                                        Modifier.padding(1.5.dp)
+                                    }
+                                )
+                                .clip(CircleShape)
+                                .background(swatchColor)
+                                .border(0.9.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                        )
+                    }
                 }
             }
         }
@@ -1654,9 +1700,9 @@ fun InlineColorMixerPanel(
             val canGoNext = safeCustomPageIndex < resolvedSlotPages.lastIndex
             Row(
                 modifier = modifier
-                    .clip(RoundedCornerShape(12.dp))
                     .background(
-                        if (isDraggingMixedBead) Color(0xFF2E323A) else Color(0xFF26262C)
+                        color = if (isDraggingMixedBead) Color(0xFF2E323A) else Color(0xFF26262C),
+                        shape = RoundedCornerShape(12.dp)
                     )
                     .border(
                         width = if (isDraggingMixedBead) 1.dp else 0.7.dp,
@@ -1675,29 +1721,47 @@ fun InlineColorMixerPanel(
                 if (hasMultiplePages) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.testTag("mixer_palette_page_switcher")
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
+                                .layout { measurable, _ ->
+                                    val hitPx = 48.dp.roundToPx()
+                                    val layoutWPx = 24.dp.roundToPx()
+                                    val layoutHPx = 26.dp.roundToPx()
+                                    val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
+                                    layout(layoutWPx, layoutHPx) {
+                                        placeable.place(
+                                            x = (layoutWPx - hitPx) / 2,
+                                            y = (layoutHPx - hitPx) / 2
+                                        )
+                                    }
+                                }
                                 .clip(CircleShape)
-                                .background(
-                                    if (canGoPrev) Color(0xFF3A3A44) else Color.Transparent
-                                )
-                                .clickable(enabled = canGoPrev) {
+                                .clickable(enabled = canGoPrev, role = Role.Button) {
                                     selectCustomPage(safeCustomPageIndex - 1)
                                 }
                                 .semantics { contentDescription = "上一页自定义色板" }
                                 .testTag("mixer_palette_prev_page_button"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ChevronLeft,
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = if (canGoPrev) 0.9f else 0.28f),
-                                modifier = Modifier.size(15.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (canGoPrev) Color(0xFF3A3A44) else Color.Transparent
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronLeft,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = if (canGoPrev) 0.9f else 0.28f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
                         Text(
                             text = "${safeCustomPageIndex + 1}/${resolvedSlotPages.size}",
@@ -1706,28 +1770,49 @@ fun InlineColorMixerPanel(
                             color = if (isDraggingMixedBead) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.84f),
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.testTag("mixer_palette_page_indicator")
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .widthIn(min = 24.dp)
+                                .testTag("mixer_palette_page_indicator")
                         )
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
+                                .layout { measurable, _ ->
+                                    val hitPx = 48.dp.roundToPx()
+                                    val layoutWPx = 24.dp.roundToPx()
+                                    val layoutHPx = 26.dp.roundToPx()
+                                    val placeable = measurable.measure(Constraints.fixed(hitPx, hitPx))
+                                    layout(layoutWPx, layoutHPx) {
+                                        placeable.place(
+                                            x = (layoutWPx - hitPx) / 2,
+                                            y = (layoutHPx - hitPx) / 2
+                                        )
+                                    }
+                                }
                                 .clip(CircleShape)
-                                .background(
-                                    if (canGoNext) Color(0xFF3A3A44) else Color.Transparent
-                                )
-                                .clickable(enabled = canGoNext) {
+                                .clickable(enabled = canGoNext, role = Role.Button) {
                                     selectCustomPage(safeCustomPageIndex + 1)
                                 }
                                 .semantics { contentDescription = "下一页自定义色板" }
                                 .testTag("mixer_palette_next_page_button"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ChevronRight,
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = if (canGoNext) 0.9f else 0.28f),
-                                modifier = Modifier.size(15.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (canGoNext) Color(0xFF3A3A44) else Color.Transparent
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = if (canGoNext) 0.9f else 0.28f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
                     }
                 } else {
@@ -1740,92 +1825,128 @@ fun InlineColorMixerPanel(
                         modifier = Modifier.testTag("mixer_palette_page_indicator")
                     )
                 }
-                Spacer(modifier = Modifier.width(if (layoutSpec.isCompactWidth) 4.dp else 6.dp))
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
+                Spacer(
+                    modifier = Modifier.width(
+                        when {
+                            hasMultiplePages -> 12.dp
+                            layoutSpec.isCompactWidth -> 4.dp
+                            else -> 6.dp
+                        }
+                    )
+                )
+                BoxWithConstraints(modifier = Modifier.weight(1f)) {
                     val slotSize = if (layoutSpec.isCompactWidth || layoutSpec.isCompactHeight) 22.dp else 24.dp
-                    for (slotIdx in 0 until resolvedSlotCount) {
-                        val slotColorArgb = activePageSlots.getOrNull(slotIdx)
-                        val isHovered = hoveredPaletteSlotIndex == slotIdx
-                        val isDuplicateHighlighted = duplicateHighlightSlotIndex == slotIdx
-                        val slotScale by animateFloatAsState(
-                            targetValue = when {
-                                isHovered -> 1.24f
-                                isDuplicateHighlighted -> 1.22f
-                                else -> 1.0f
-                            },
-                            animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
-                            label = "paletteSlotDropScale_$slotIdx"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(slotSize + 4.dp)
-                                .onGloballyPositioned { slotBoundsInRoot[slotIdx] = it.boundsInRoot() }
-                                .graphicsLayer {
-                                    scaleX = slotScale
-                                    scaleY = slotScale
-                                }
-                                .clip(CircleShape)
-                                .then(
-                                    when {
-                                        isHovered -> Modifier
-                                            .border(2.dp, MixerSaveGreen, CircleShape)
-                                            .padding(2.dp)
-                                        isDuplicateHighlighted -> Modifier
-                                            .border(2.2.dp, MixerDuplicateAmber, CircleShape)
-                                            .padding(2.dp)
-                                        else -> Modifier.padding(2.dp)
-                                    }
-                                )
-                                .clip(CircleShape)
-                                .background(
-                                    if (slotColorArgb != null) Color(slotColorArgb) else Color(0xFF34343D)
-                                )
-                                .border(
-                                    width = if (isHovered || isDuplicateHighlighted) 1.2.dp else 0.9.dp,
-                                    color = when {
-                                        isHovered -> Color.White
-                                        isDuplicateHighlighted -> MixerDuplicateAmber
-                                        slotColorArgb != null -> Color.White.copy(alpha = 0.35f)
-                                        else -> Color.White.copy(alpha = 0.24f)
-                                    },
-                                    shape = CircleShape
-                                )
-                                .clickable {
-                                    if (slotColorArgb != null) {
-                                        currentTapSwatch(slotColorArgb)
-                                    } else {
-                                        currentTriggerAssignToSlot(slotIdx, currentMixedArgb)
-                                    }
-                                }
-                                .testTag("mixer_palette_slot_$slotIdx")
-                                .semantics {
-                                    contentDescription = when {
-                                        isDuplicateHighlighted -> "色板槽位 ${slotIdx + 1}，当前页已有此色"
-                                        slotColorArgb != null -> "色板槽位 ${slotIdx + 1}"
-                                        else -> "空色板槽位 ${slotIdx + 1}"
-                                    }
+                    val visualSlotOuter = slotSize + 4.dp
+                    val slotPitch = maxWidth / resolvedSlotCount
+                    val slotHitWidth = minOf(48.dp, slotPitch).coerceAtLeast(visualSlotOuter)
+                    val slotHitHeight = maxOf(48.dp, visualSlotOuter)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        for (slotIdx in 0 until resolvedSlotCount) {
+                            val slotColorArgb = activePageSlots.getOrNull(slotIdx)
+                            val isHovered = hoveredPaletteSlotIndex == slotIdx
+                            val isDuplicateHighlighted = duplicateHighlightSlotIndex == slotIdx
+                            val slotScale by animateFloatAsState(
+                                targetValue = when {
+                                    isHovered -> 1.24f
+                                    isDuplicateHighlighted -> 1.22f
+                                    else -> 1.0f
                                 },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (slotColorArgb == null) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = null,
-                                    tint = if (isHovered) MixerSaveGreen else Color.White.copy(alpha = 0.55f),
-                                    modifier = Modifier.size(12.dp)
-                                )
-                            } else if (isDuplicateHighlighted) {
+                                animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+                                label = "paletteSlotDropScale_$slotIdx"
+                            )
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(6.dp)
+                                        .layout { measurable, _ ->
+                                            val visualPx = visualSlotOuter.roundToPx().coerceAtLeast(1)
+                                            val hitWPx = slotHitWidth.roundToPx().coerceAtLeast(visualPx)
+                                            val hitHPx = slotHitHeight.roundToPx().coerceAtLeast(visualPx)
+                                            val placeable = measurable.measure(Constraints.fixed(hitWPx, hitHPx))
+                                            layout(visualPx, visualPx) {
+                                                placeable.place(
+                                                    x = (visualPx - hitWPx) / 2,
+                                                    y = (visualPx - hitHPx) / 2
+                                                )
+                                            }
+                                        }
+                                        .onGloballyPositioned { slotBoundsInRoot[slotIdx] = it.boundsInRoot() }
                                         .clip(CircleShape)
-                                        .background(MixerDuplicateAmber)
-                                        .testTag("mixer_palette_slot_duplicate_marker_$slotIdx")
-                                )
+                                        .clickable(role = Role.Button) {
+                                            if (slotColorArgb != null) {
+                                                currentTapSwatch(slotColorArgb)
+                                            } else {
+                                                currentTriggerAssignToSlot(slotIdx, currentMixedArgb)
+                                            }
+                                        }
+                                        .testTag("mixer_palette_slot_$slotIdx")
+                                        .semantics {
+                                            contentDescription = when {
+                                                isDuplicateHighlighted -> "色板槽位 ${slotIdx + 1}，当前页已有此色"
+                                                slotColorArgb != null -> "色板槽位 ${slotIdx + 1}"
+                                                else -> "空色板槽位 ${slotIdx + 1}"
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(visualSlotOuter)
+                                            .graphicsLayer {
+                                                scaleX = slotScale
+                                                scaleY = slotScale
+                                            }
+                                            .clip(CircleShape)
+                                            .then(
+                                                when {
+                                                    isHovered -> Modifier
+                                                        .border(2.dp, MixerSaveGreen, CircleShape)
+                                                        .padding(2.dp)
+                                                    isDuplicateHighlighted -> Modifier
+                                                        .border(2.2.dp, MixerDuplicateAmber, CircleShape)
+                                                        .padding(2.dp)
+                                                    else -> Modifier.padding(2.dp)
+                                                }
+                                            )
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (slotColorArgb != null) Color(slotColorArgb) else Color(0xFF34343D)
+                                            )
+                                            .border(
+                                                width = if (isHovered || isDuplicateHighlighted) 1.2.dp else 0.9.dp,
+                                                color = when {
+                                                    isHovered -> Color.White
+                                                    isDuplicateHighlighted -> MixerDuplicateAmber
+                                                    slotColorArgb != null -> Color.White.copy(alpha = 0.35f)
+                                                    else -> Color.White.copy(alpha = 0.24f)
+                                                },
+                                                shape = CircleShape
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (slotColorArgb == null) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Add,
+                                                contentDescription = null,
+                                                tint = if (isHovered) MixerSaveGreen else Color.White.copy(alpha = 0.55f),
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        } else if (isDuplicateHighlighted) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MixerDuplicateAmber)
+                                                    .testTag("mixer_palette_slot_duplicate_marker_$slotIdx")
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

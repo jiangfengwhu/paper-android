@@ -11,14 +11,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onChild
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
@@ -722,7 +729,7 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
 
-        // Mix again across multiple steps, then verify Reset restores initialBlue and clears history
+        // Mix again across multiple steps, then verify Reset is undoable and preserves full history
         composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             val radius = minOf(width, height) * 0.42f
@@ -734,15 +741,52 @@ class ColorMixerBlendTest {
             }
             up()
         }
+        composeRule.waitForIdle()
+        val mixedBeforeRed = activeColor
+        assertNotEquals(initialBlue, mixedBeforeRed)
+
         composeRule.onNodeWithTag("mixer_swatch_$redHex").performClick()
         composeRule.waitForIdle()
-        assertNotEquals(initialBlue, activeColor)
+        val preResetColor = activeColor
+        assertEquals(mixedBeforeRed, preResetColor)
 
+        // Reset restores initialBlue, displays undoable feedback badge, and keeps Undo enabled
         composeRule.onNodeWithTag("mixer_reset_button").performClick()
         composeRule.waitForIdle()
         assertEquals(initialBlue, activeColor)
         composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
         composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        composeRule.onNodeWithTag("mixer_reset_feedback_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_reset_feedback_badge").onChild().assertTextContains("已重置，可撤销")
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
+
+        // First Undo after Reset restores the exact pre-reset recipe (green base A + red B at 0%)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(preResetColor, activeColor)
+        val preResetHex = String.format("#%06X", preResetColor and 0xFFFFFFL)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("$preResetHex · 0%")
+        composeRule.onNodeWithTag("mixer_reset_button").assertIsEnabled()
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+
+        // Second Undo continues unwinding earlier steps (pre-red swirled blue+yellow state)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(mixedBeforeRed, activeColor)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains(preResetHex, substring = true)
+
+        // Third Undo restores pre-swirl state (pure blue at 0% with yellow loaded as B)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
+        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#0000FF · 0%")
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsEnabled()
+
+        // Fourth Undo restores initial clean state
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
         composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("mixer_reset_button").assertIsNotEnabled()
     }
@@ -769,6 +813,7 @@ class ColorMixerBlendTest {
 
         composeRule.onNodeWithTag("mixer_undo_button").assertIsDisplayed()
         composeRule.onNodeWithTag("mixer_reset_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mixer_undo_reset_divider").assertIsDisplayed()
         composeRule.onNodeWithTag("mixer_save_favorite_button").assertIsDisplayed()
         composeRule.onNodeWithTag("mixer_close_button").assertIsDisplayed()
 
@@ -778,6 +823,24 @@ class ColorMixerBlendTest {
         val saveBounds = composeRule.onNodeWithTag("mixer_save_favorite_button").getUnclippedBoundsInRoot()
         val closeBounds = composeRule.onNodeWithTag("mixer_close_button").getUnclippedBoundsInRoot()
 
+        for ((name, bounds) in listOf(
+            "undo" to undoBounds,
+            "reset" to resetBounds,
+            "save" to saveBounds,
+            "close" to closeBounds
+        )) {
+            assertTrue("Expected compact $name button width >= 48.dp, got ${bounds.width}", bounds.width >= 47.5.dp)
+            assertTrue("Expected compact $name button height >= 48.dp, got ${bounds.height}", bounds.height >= 47.5.dp)
+        }
+
+        val undoResetGap = resetBounds.left - undoBounds.right
+        val undoResetCenterDist = (resetBounds.left + resetBounds.width / 2) - (undoBounds.left + undoBounds.width / 2)
+        assertTrue("Expected clear gap (>= 8.dp) between undo and reset buttons, got $undoResetGap", undoResetGap >= 8.dp)
+        assertTrue(
+            "Expected center distance between undo and reset >= 56.dp, got $undoResetCenterDist",
+            undoResetCenterDist >= 56.dp
+        )
+
         assertTrue("Expected undo button left of reset button", undoBounds.right <= resetBounds.left + 1.dp)
         assertTrue("Expected reset button left of save button", resetBounds.right <= saveBounds.left + 1.dp)
         assertTrue("Expected save button left of close button", saveBounds.right <= closeBounds.left + 1.dp)
@@ -785,5 +848,128 @@ class ColorMixerBlendTest {
             "Expected all header action buttons inside panel width, close.right=${closeBounds.right}, panel.right=${panelBounds.right}",
             closeBounds.right <= panelBounds.right + 1.dp
         )
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
+    fun inlineColorMixer_portraitHeaderAndPaletteControlsMeet48dpTargetsAndNonOverlappingNarrowSlots() {
+        val slotPages = listOf(
+            listOf(0xFFE63946L, 0xFF457B9DL, null, null, null, null, null, null),
+            List(8) { null }
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.size(width = 411.dp, height = 891.dp),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    InlineColorMixerPanel(
+                        initialColorArgb = 0xFF3A86FFL,
+                        favoriteColors = listOf(0xFFE63946L),
+                        onColorChanged = {},
+                        onSaveFavorite = {},
+                        onClose = {},
+                        customPaletteSlotPages = slotPages,
+                        selectedCustomPageIndex = 0
+                    )
+                }
+            }
+        }
+
+        // Verify all 4 portrait header buttons meet 48dp x 48dp and undo-reset spacing is clear
+        for (tag in listOf(
+            "mixer_undo_button",
+            "mixer_reset_button",
+            "mixer_save_favorite_button",
+            "mixer_close_button"
+        )) {
+            val bounds = composeRule.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+            assertTrue("Expected $tag width >= 48.dp, got ${bounds.width}", bounds.width >= 47.5.dp)
+            assertTrue("Expected $tag height >= 48.dp, got ${bounds.height}", bounds.height >= 47.5.dp)
+        }
+        val undoBounds = composeRule.onNodeWithTag("mixer_undo_button").getUnclippedBoundsInRoot()
+        val resetBounds = composeRule.onNodeWithTag("mixer_reset_button").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Expected portrait undo-reset gap >= 10.dp, got ${resetBounds.left - undoBounds.right}",
+            resetBounds.left - undoBounds.right >= 10.dp
+        )
+
+        // Verify palette prev/next page buttons meet 48dp x 48dp without overlapping each other
+        val prevBounds = composeRule.onNodeWithTag("mixer_palette_prev_page_button").getUnclippedBoundsInRoot()
+        val nextBounds = composeRule.onNodeWithTag("mixer_palette_next_page_button").getUnclippedBoundsInRoot()
+        assertTrue("Expected prev page button width >= 48.dp, got ${prevBounds.width}", prevBounds.width >= 47.5.dp)
+        assertTrue("Expected prev page button height >= 48.dp, got ${prevBounds.height}", prevBounds.height >= 47.5.dp)
+        assertTrue("Expected next page button width >= 48.dp, got ${nextBounds.width}", nextBounds.width >= 47.5.dp)
+        assertTrue("Expected next page button height >= 48.dp, got ${nextBounds.height}", nextBounds.height >= 47.5.dp)
+        assertTrue(
+            "Expected prev and next page buttons not to overlap, prev.right=${prevBounds.right}, next.left=${nextBounds.left}",
+            prevBounds.right <= nextBounds.left + 1.dp
+        )
+
+        // Verify 8 slots on phone width have >= 48dp height and width clamped to pitch without overlap
+        val slot0Bounds = composeRule.onNodeWithTag("mixer_palette_slot_0").getUnclippedBoundsInRoot()
+        val slot1Bounds = composeRule.onNodeWithTag("mixer_palette_slot_1").getUnclippedBoundsInRoot()
+        val slotPitch = (slot1Bounds.left + slot1Bounds.width / 2) - (slot0Bounds.left + slot0Bounds.width / 2)
+        assertTrue("Expected slot 0 height >= 48.dp, got ${slot0Bounds.height}", slot0Bounds.height >= 47.5.dp)
+        assertTrue("Expected slot 1 height >= 48.dp, got ${slot1Bounds.height}", slot1Bounds.height >= 47.5.dp)
+        assertTrue(
+            "Expected slot 0 width (${slot0Bounds.width}) <= pitch ($slotPitch) + 1.dp to prevent overlap",
+            slot0Bounds.width <= slotPitch + 1.dp
+        )
+        assertTrue(
+            "Expected adjacent palette slots not to overlap, slot0.right=${slot0Bounds.right}, slot1.left=${slot1Bounds.left}",
+            slot0Bounds.right <= slot1Bounds.left + 1.dp
+        )
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w800dp-h360dp-xxhdpi")
+    fun inlineColorMixer_widePaletteSlotsAndCompactSwatchesMeet48dpAndA11yButtonOnClickSemantics() {
+        val initialBlue = 0xFF0000FFL
+        val yellow = 0xFFFFFF00L
+        val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.size(width = 800.dp, height = 360.dp),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    InlineColorMixerPanel(
+                        initialColorArgb = initialBlue,
+                        favoriteColors = listOf(yellow),
+                        onColorChanged = {},
+                        onSaveFavorite = {},
+                        onClose = {},
+                        paletteSlotColors = listOf(0xFFE63946L, 0xFF457B9DL),
+                        paletteSlotCount = 4
+                    )
+                }
+            }
+        }
+
+        // On wide layout with 4 slots, each palette slot reaches full 48dp x 48dp touch target
+        val slot0Bounds = composeRule.onNodeWithTag("mixer_palette_slot_0").getUnclippedBoundsInRoot()
+        assertTrue("Expected wide palette slot 0 width >= 48.dp, got ${slot0Bounds.width}", slot0Bounds.width >= 47.5.dp)
+        assertTrue("Expected wide palette slot 0 height >= 48.dp, got ${slot0Bounds.height}", slot0Bounds.height >= 47.5.dp)
+
+        // In compact height mode, source pigment swatches still preserve >= 48dp x 48dp touch target
+        val swatchNode = composeRule.onNodeWithTag("mixer_swatch_$yellowHex")
+        swatchNode.assertIsDisplayed()
+        val swatchBounds = swatchNode.getUnclippedBoundsInRoot()
+        assertTrue("Expected compact swatch width >= 48.dp, got ${swatchBounds.width}", swatchBounds.width >= 47.5.dp)
+        assertTrue("Expected compact swatch height >= 48.dp, got ${swatchBounds.height}", swatchBounds.height >= 47.5.dp)
+
+        // Verify Role.Button and OnClick semantics action with label "选用此颜色"
+        swatchNode.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        val onClickAction = swatchNode.fetchSemanticsNode().config[SemanticsActions.OnClick]
+        assertEquals("选用此颜色", onClickAction.label)
+
+        // Executing accessibility OnClick action loads the pigment into the bowl
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        swatchNode.performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
     }
 }
