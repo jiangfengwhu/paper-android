@@ -488,10 +488,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var rulerState = CanvasRulerState()
     private var rulerInitializedForView = false
     private var isSingleFingerRulerDragging = false
+    private var rulerDragStartedInLoupe = false
     private var rulerDragPointerId = MotionEvent.INVALID_POINTER_ID
     private var rulerDragLastX = 0f
     private var rulerDragLastY = 0f
     private var isTwoFingerRulerTransforming = false
+    private var isStylusBlockedOnRulerBody = false
     private var rawRulerAngleDeg = 0f
     private var lastRulerSnapTargetDeg: Float? = null
     private var activeStrokeRulerEdge: CanvasRulerMath.RulerEdge? = null
@@ -516,6 +518,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         color = Color.argb(215, 200, 93, 62)
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
+    }
+    private val rulerBodyBlockedBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(185, 200, 93, 62)
+        style = Paint.Style.STROKE
     }
     private val rulerTickMinorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(115, 58, 55, 50)
@@ -1312,6 +1318,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
         syncRulerSelectionState(triggerInvalidate = false)
         return currentScreenRulerState()
     }
+
+    internal fun getLoupeScreenRulerStateForTest(): CanvasRulerState? {
+        syncRulerSelectionState(triggerInvalidate = false)
+        if (!loupeState.active || width <= 0 || height <= 0) return null
+        return currentLoupeScreenRulerState(
+            loupeCx = loupeState.centerXNorm * width.toFloat(),
+            loupeCy = loupeState.centerYNorm * height.toFloat()
+        )
+    }
+
+    internal fun isStylusBlockedOnRulerBodyForTest(): Boolean = isStylusBlockedOnRulerBody
 
     internal fun setRulerStateForTest(state: CanvasRulerState) {
         rulerState = state
@@ -4412,6 +4429,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lastLoupeRenderUsedHdVectorForTest = useHdVector
         lastLoupeRenderedNoteCountForTest = 0
 
+        canvas.save()
         canvas.translate(loupeCx, loupeCy)
         canvas.scale(effectiveScale, effectiveScale)
         canvas.translate(-focusCanvasX, -focusCanvasY)
@@ -4436,6 +4454,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hoverPoint?.let { hp ->
             val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
             canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
+        }
+        canvas.restore()
+
+        // Synchronized screen-space physical ruler projection inside the circular loupe clip.
+        // Never written to dryInkBitmap or exported; zero extra draw calls when ruler is inactive.
+        if (isRulerEffective()) {
+            val loupeMag = loupeState.magnification.coerceAtLeast(1f)
+            drawPhysicalRuler(
+                canvas = canvas,
+                state = currentLoupeScreenRulerState(loupeCx, loupeCy),
+                visualScale = loupeMag
+            )
         }
         canvas.restoreToCount(saveCount)
 
@@ -4506,15 +4536,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (!desiredActive) {
                 resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
+                isStylusBlockedOnRulerBody = false
                 activeStrokeRulerEdge = null
             }
             changed = true
         }
         if ((CanvasRulerSelection.currentPhotoEditMode || isQuickEyedropperActive) &&
-            (isSingleFingerRulerDragging || isTwoFingerRulerTransforming || activeStrokeRulerEdge != null)
+            (isSingleFingerRulerDragging || isTwoFingerRulerTransforming || isStylusBlockedOnRulerBody || activeStrokeRulerEdge != null)
         ) {
             resetSingleFingerRulerDrag()
             isTwoFingerRulerTransforming = false
+            isStylusBlockedOnRulerBody = false
             activeStrokeRulerEdge = null
             changed = true
         }
@@ -4553,12 +4585,36 @@ class DrawingSurfaceView(context: Context) : View(context) {
         )
     }
 
-    private fun drawPhysicalRuler(canvas: Canvas) {
-        val state = currentScreenRulerState()
+    private fun currentLoupeScreenRulerState(loupeCx: Float, loupeCy: Float): CanvasRulerState {
+        return CanvasRulerMath.projectScreenStateToLoupe(
+            screenState = currentScreenRulerState(),
+            loupeCenterX = loupeCx,
+            loupeCenterY = loupeCy,
+            magnification = loupeState.magnification.coerceAtLeast(1f)
+        )
+    }
+
+    private fun activeRulerStateForStroke(useLoupeMapping: Boolean): CanvasRulerState {
+        if (useLoupeMapping && loupeState.active && width > 0 && height > 0) {
+            return currentLoupeScreenRulerState(
+                loupeCx = loupeState.centerXNorm * width.toFloat(),
+                loupeCy = loupeState.centerYNorm * height.toFloat()
+            )
+        }
+        return currentScreenRulerState()
+    }
+
+    private fun drawPhysicalRuler(
+        canvas: Canvas,
+        state: CanvasRulerState = currentScreenRulerState(),
+        visualScale: Float = 1f
+    ) {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val safeVisualScale = if (visualScale.isFinite()) visualScale.coerceAtLeast(1f) else 1f
+        val strokeVisualScale = safeVisualScale.coerceAtMost(2f)
         val halfLen = state.halfLengthPx
         val halfThick = state.halfThicknessPx
-        val cornerRadius = 4f * density
+        val cornerRadius = 4f * density * safeVisualScale
 
         canvas.save()
         canvas.translate(state.centerX, state.centerY)
@@ -4566,8 +4622,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // 1. Soft layered elevation shadow beneath the translucent straightedge
         for (i in 3 downTo 1) {
-            val spread = i * 2.2f * density
-            val yShift = i * 1.6f * density
+            val spread = i * 2.2f * density * strokeVisualScale
+            val yShift = i * 1.6f * density * strokeVisualScale
             rulerShadowPaint.color = Color.argb((4 - i) * 14, 0, 0, 0)
             rulerBodyRect.set(
                 -halfLen - spread,
@@ -4585,12 +4641,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         canvas.drawRect(rulerBodyRect, rulerInnerHighlightPaint)
 
         // 3. Crisp millimeter-style tick marks along both long edges
-        val minorStep = 5f * density
-        val minorLen = 4.5f * density
-        val mediumLen = 7.5f * density
-        val majorLen = 11f * density
-        rulerTickMinorPaint.strokeWidth = 0.85f * density
-        rulerTickMajorPaint.strokeWidth = 1.25f * density
+        val minorStep = 5f * density * safeVisualScale
+        val minorLen = 4.5f * density * safeVisualScale
+        val mediumLen = 7.5f * density * safeVisualScale
+        val majorLen = 11f * density * safeVisualScale
+        rulerTickMinorPaint.strokeWidth = 0.85f * density * strokeVisualScale
+        rulerTickMajorPaint.strokeWidth = 1.25f * density * strokeVisualScale
 
         val maxSteps = (halfLen / minorStep).toInt().coerceAtMost(400)
         for (idx in -maxSteps..maxSteps) {
@@ -4608,24 +4664,30 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.drawLine(tx, halfThick, tx, halfThick - tickLen, paint)
         }
 
-        // 4. Hairline border & active locked-edge accent glow
-        rulerBorderPaint.strokeWidth = 1.1f * density
+        // 4. Hairline border, stylus-blocked feedback rim, & active locked-edge accent glow
+        rulerBorderPaint.strokeWidth = 1.1f * density * strokeVisualScale
         rulerBodyRect.set(-halfLen, -halfThick, halfLen, halfThick)
         canvas.drawRoundRect(rulerBodyRect, cornerRadius, cornerRadius, rulerBorderPaint)
 
+        if (isStylusBlockedOnRulerBody) {
+            rulerBodyBlockedBorderPaint.strokeWidth = 2.2f * density * strokeVisualScale
+            canvas.drawRoundRect(rulerBodyRect, cornerRadius, cornerRadius, rulerBodyBlockedBorderPaint)
+        }
+
         activeStrokeRulerEdge?.let { lockedEdge ->
             val edgeY = lockedEdge.normalSign * halfThick
-            rulerLockedEdgePaint.strokeWidth = 2.4f * density
+            rulerLockedEdgePaint.strokeWidth = 2.4f * density * strokeVisualScale
             canvas.drawLine(-halfLen, edgeY, halfLen, edgeY, rulerLockedEdgePaint)
         }
 
         // 5. Centered upright angle readout badge (e.g. "45°")
         val snapInfo = CanvasRulerMath.snapAngle(state.angleDeg)
         val badgeLabel = CanvasRulerMath.formatAngleLabel(state.angleDeg)
+        val badgeScale = safeVisualScale.coerceAtMost(1.5f)
         canvas.save()
         canvas.rotate(-state.angleDeg)
-        val badgeHalfW = 24f * density
-        val badgeHalfH = 12.5f * density
+        val badgeHalfW = 24f * density * badgeScale
+        val badgeHalfH = 12.5f * density * badgeScale
         rulerBadgeRect.set(-badgeHalfW, -badgeHalfH, badgeHalfW, badgeHalfH)
         if (snapInfo.snapped) {
             rulerBadgeFillPaint.color = Color.argb(232, 36, 36, 41)
@@ -4636,10 +4698,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
             rulerBadgeBorderPaint.color = Color.argb(110, 44, 42, 39)
             rulerBadgeTextPaint.color = Color.rgb(36, 35, 32)
         }
-        rulerBadgeBorderPaint.strokeWidth = 1.2f * density
+        rulerBadgeBorderPaint.strokeWidth = 1.2f * density * badgeScale
         canvas.drawRoundRect(rulerBadgeRect, badgeHalfH, badgeHalfH, rulerBadgeFillPaint)
         canvas.drawRoundRect(rulerBadgeRect, badgeHalfH, badgeHalfH, rulerBadgeBorderPaint)
-        rulerBadgeTextPaint.textSize = 11.5f * density
+        rulerBadgeTextPaint.textSize = 11.5f * density * badgeScale
         val textBaseline = -(rulerBadgeTextPaint.descent() + rulerBadgeTextPaint.ascent()) * 0.5f
         canvas.drawText(badgeLabel, 0f, textBaseline, rulerBadgeTextPaint)
         canvas.restore()
@@ -4725,6 +4787,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 lassoTapMaxDisplacementPx = 0f
                 resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
+                isStylusBlockedOnRulerBody = false
                 activeStrokeRulerEdge = null
                 isDraggingLoupe = false
                 isPinchingLoupe = false
@@ -4860,6 +4923,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         invalidate()
                         return true
                     }
+                    if (loupeState.active &&
+                        !isEyedropperActive &&
+                        !isQuickEyedropperActive &&
+                        width > 0 &&
+                        height > 0 &&
+                        (wasDraggingLoupe || isTwoFingerGestureHittingCurrentLoupe(event))
+                    ) {
+                        if (isMultiTouchTransforming) {
+                            isMultiTouchTransforming = false
+                            onViewportTransformingChanged?.invoke(false)
+                        }
+                        isPinchingLoupe = true
+                        hasTriggeredLoupeCloseHaptic = CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
+                        prevSpan = getTwoFingerSpan(event)
+                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
+                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
+                        gestureStartSpan = prevSpan
+                        gestureStartFocusX = prevFocusX
+                        gestureStartFocusY = prevFocusY
+                        invalidate()
+                        return true
+                    }
                     if (isRulerEffective() &&
                         activeTool != BrushTool.CUT_LASSO &&
                         (wasSingleFingerRulerDragging ||
@@ -4881,28 +4966,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
                         prevAngle = getTwoFingerAngle(event)
                         cumulativeRewindAngle = 0f
-                        invalidate()
-                        return true
-                    }
-                    if (loupeState.active &&
-                        !isEyedropperActive &&
-                        !isQuickEyedropperActive &&
-                        width > 0 &&
-                        height > 0 &&
-                        (wasDraggingLoupe || isTwoFingerGestureHittingCurrentLoupe(event))
-                    ) {
-                        if (isMultiTouchTransforming) {
-                            isMultiTouchTransforming = false
-                            onViewportTransformingChanged?.invoke(false)
-                        }
-                        isPinchingLoupe = true
-                        hasTriggeredLoupeCloseHaptic = CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
-                        prevSpan = getTwoFingerSpan(event)
-                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
-                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
-                        gestureStartSpan = prevSpan
-                        gestureStartFocusX = prevFocusX
-                        gestureStartFocusY = prevFocusY
                         invalidate()
                         return true
                     }
@@ -5070,8 +5133,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val wF = width.toFloat().coerceAtLeast(1f)
                     val hF = height.toFloat().coerceAtLeast(1f)
                     val safeScale = viewScale.coerceAtLeast(CanvasRulerMath.MIN_VIEWPORT_SCALE)
-                    val nextCx = (rulerState.centerX + dx / safeScale).coerceIn(0f, wF)
-                    val nextCy = (rulerState.centerY + dy / safeScale).coerceIn(0f, hF)
+                    val dragEffectiveScale = if (rulerDragStartedInLoupe && loupeState.active) {
+                        safeScale * loupeState.magnification.coerceAtLeast(1f)
+                    } else {
+                        safeScale
+                    }
+                    val nextCx = (rulerState.centerX + dx / dragEffectiveScale).coerceIn(0f, wF)
+                    val nextCy = (rulerState.centerY + dy / dragEffectiveScale).coerceIn(0f, hF)
                     rulerState = rulerState.copy(
                         centerX = nextCx,
                         centerY = nextCy
@@ -5436,7 +5504,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     }
 
                     val lockedRulerEdge = activeStrokeRulerEdge
-                    val screenRulerState = if (lockedRulerEdge != null) currentScreenRulerState() else null
+                    val screenRulerState = if (lockedRulerEdge != null) {
+                        activeRulerStateForStroke(strokeStartedInLoupe)
+                    } else {
+                        null
+                    }
                     val quickSlopPx = if (quickEyedropperPending || photoLongPressPending) quickEyedropperMoveSlopPx() else 0f
                     val histSize = event.historySize
 
@@ -5509,7 +5581,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         val (hCanvasX, hCanvasY) = screenToCanvasCoords(
                             hxScreen,
                             hyScreen,
-                            strokeStartedInLoupe
+                            strokeStartedInLoupe,
+                            clampToLoupeRadius = (lockedRulerEdge == null)
                         )
                         val hx = hCanvasX / width.toFloat().coerceAtLeast(1f)
                         val hy = hCanvasY / height.toFloat().coerceAtLeast(1f)
@@ -5545,7 +5618,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         event = event,
                         index = strokeIndex,
                         isStylus = strokeIsStylus,
-                        useLoupeMapping = strokeStartedInLoupe
+                        useLoupeMapping = strokeStartedInLoupe,
+                        clampToLoupeRadius = (lockedRulerEdge == null)
                     )
                     activePoints.add(cur)
 
@@ -5584,6 +5658,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
+                if (isStylusBlockedOnRulerBody && isStylusAtIndex(event, event.actionIndex)) {
+                    isStylusBlockedOnRulerBody = false
+                    invalidate()
+                }
                 if (suppressRemainingPointersUntilUp) {
                     return true
                 }
@@ -5695,6 +5773,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val hadStylusRulerBlock = isStylusBlockedOnRulerBody
+                if (hadStylusRulerBlock) {
+                    isStylusBlockedOnRulerBody = false
+                    invalidate()
+                }
                 if (pendingBottomEdgeSwipeDownEvent != null) {
                     if (action == MotionEvent.ACTION_UP) {
                         replayPendingBottomEdgeDown()
@@ -5971,6 +6054,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lassoTapMaxDisplacementPx = 0f
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
+        isStylusBlockedOnRulerBody = false
         activeStrokeRulerEdge = null
         if (isDrawingStroke) {
             cancelActiveStroke()
@@ -6052,7 +6136,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 !hitsSelectedLasso &&
                 isRulerEffective() &&
                 activeTool != BrushTool.CUT_LASSO &&
-                CanvasRulerMath.isPointInsideRulerBody(downX, downY, currentScreenRulerState())
+                CanvasRulerMath.isPointInsideRulerBody(
+                    downX,
+                    downY,
+                    activeRulerStateForStroke(loupeHitZone == CanvasZoomMath.LoupeHitZone.INSIDE_DRAW)
+                )
             if (!hitsLoupeBezel && !hitsSelectedLasso && !hitsRulerBody) {
                 isMultiTouchTransforming = true
                 prevFocusX = downX
@@ -6140,7 +6228,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             null
         }
-        val screenRulerState = if (isRulerEffective()) currentScreenRulerState() else null
+        val screenRulerState = if (isRulerEffective()) {
+            activeRulerStateForStroke(strokeStartedInLoupe)
+        } else {
+            null
+        }
         if (screenRulerState != null &&
             activeDrawingTool != BrushTool.CUT_LASSO &&
             CanvasRulerMath.isPointInsideRulerBody(px, py, screenRulerState)
@@ -6149,9 +6241,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
             activeStrokeRulerEdge = null
             if (!isStylus && event.pointerCount == 1) {
                 isSingleFingerRulerDragging = true
+                rulerDragStartedInLoupe = strokeStartedInLoupe
                 rulerDragPointerId = event.getPointerId(pointerIndex)
                 rulerDragLastX = px
                 rulerDragLastY = py
+            } else if (isStylus) {
+                isStylusBlockedOnRulerBody = true
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             }
             invalidate()
             return
@@ -6179,7 +6275,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 event = event,
                 index = pointerIndex,
                 isStylus = isStylus,
-                useLoupeMapping = strokeStartedInLoupe
+                useLoupeMapping = strokeStartedInLoupe,
+                clampToLoupeRadius = false
             )
         } else {
             normPt
@@ -6551,6 +6648,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun resetSingleFingerRulerDrag() {
         isSingleFingerRulerDragging = false
+        rulerDragStartedInLoupe = false
         rulerDragPointerId = MotionEvent.INVALID_POINTER_ID
         rulerDragLastX = 0f
         rulerDragLastY = 0f
@@ -6565,6 +6663,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isMultiTouchTransforming = false
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
+        isStylusBlockedOnRulerBody = false
         lassoTapCandidate = false
         lassoTapMaxDisplacementPx = 0f
         activeStrokeRulerEdge = null
@@ -6795,7 +6894,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return false
     }
 
-    private fun screenToCanvasCoords(screenX: Float, screenY: Float, useLoupeMapping: Boolean): Pair<Float, Float> {
+    private fun screenToCanvasCoords(
+        screenX: Float,
+        screenY: Float,
+        useLoupeMapping: Boolean,
+        clampToLoupeRadius: Boolean = true
+    ): Pair<Float, Float> {
         if (useLoupeMapping && loupeState.active && width > 0 && height > 0) {
             val wF = width.toFloat()
             val hF = height.toFloat()
@@ -6803,12 +6907,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
             val loupeRadius = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
             val loupeCx = loupeState.centerXNorm * wF
             val loupeCy = loupeState.centerYNorm * hF
-            val dx = screenX - loupeCx
-            val dy = screenY - loupeCy
-            val dist = hypot(dx, dy)
-            val (mappedX, mappedY) = if (dist > loupeRadius && dist > 0.001f) {
-                val ratio = loupeRadius / dist
-                (loupeCx + dx * ratio) to (loupeCy + dy * ratio)
+            val (mappedX, mappedY) = if (clampToLoupeRadius) {
+                val dx = screenX - loupeCx
+                val dy = screenY - loupeCy
+                val dist = hypot(dx, dy)
+                if (dist > loupeRadius && dist > 0.001f) {
+                    val ratio = loupeRadius / dist
+                    (loupeCx + dx * ratio) to (loupeCy + dy * ratio)
+                } else {
+                    screenX to screenY
+                }
             } else {
                 screenX to screenY
             }
@@ -6849,9 +6957,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         event: MotionEvent,
         index: Int,
         isStylus: Boolean,
-        useLoupeMapping: Boolean = false
+        useLoupeMapping: Boolean = false,
+        clampToLoupeRadius: Boolean = true
     ): StrokePoint {
-        val (canvasX, canvasY) = screenToCanvasCoords(screenX, screenY, useLoupeMapping)
+        val (canvasX, canvasY) = screenToCanvasCoords(screenX, screenY, useLoupeMapping, clampToLoupeRadius)
         val x = canvasX / width.toFloat().coerceAtLeast(1f)
         val y = canvasY / height.toFloat().coerceAtLeast(1f)
         val pressure = calibratePressure(event.getPressure(index), isStylus)

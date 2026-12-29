@@ -134,6 +134,45 @@ class CanvasCrossToolConflictTest {
         )
     }
 
+    private fun multiPointerEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        coords: List<Pair<Float, Float>>,
+        toolTypes: List<Int> = List(coords.size) { MotionEvent.TOOL_TYPE_FINGER }
+    ): MotionEvent {
+        val props = Array(coords.size) { i ->
+            MotionEvent.PointerProperties().apply {
+                id = i
+                toolType = toolTypes[i]
+            }
+        }
+        val pointerCoords = Array(coords.size) { i ->
+            MotionEvent.PointerCoords().apply {
+                x = coords[i].first
+                y = coords[i].second
+                pressure = 0.7f
+                size = 1f
+            }
+        }
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            coords.size,
+            props,
+            pointerCoords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            0,
+            0
+        )
+    }
+
     @Test
     fun rulerWithCircularLoupe_keepsRulerEffectiveAndLocksEdgeForPrecisionStrokes() {
         val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
@@ -141,7 +180,7 @@ class CanvasCrossToolConflictTest {
         assertTrue("Ruler should be effective before loupe is enabled", view.isRulerEffective())
 
         val ruler = view.getRulerStateForTest()
-        val nearTopEdgeY = ruler.centerY - ruler.halfThicknessPx - 6f
+        val expectedTopEdgeNormY = (ruler.centerY - ruler.halfThicknessPx) / 1000f
 
         // Enable circular zoom loupe centered directly over the ruler region
         view.setLoupeStateForTest(
@@ -154,23 +193,27 @@ class CanvasCrossToolConflictTest {
         )
         assertTrue("isRulerEffective() must remain true while circular loupe is active", view.isRulerEffective())
 
+        val loupeRuler = view.getLoupeScreenRulerStateForTest()
+        assertNotNull("Loupe-projected ruler state must be available when loupe is active", loupeRuler)
+        val nearMagnifiedTopEdgeY = loupeRuler!!.centerY - loupeRuler.halfThicknessPx - 10f
+
         var committed: CanvasStroke? = null
         view.onStrokeCompleted = { committed = it }
 
         val t0 = SystemClock.uptimeMillis()
-        val down = singleTouch(t0, t0, MotionEvent.ACTION_DOWN, ruler.centerX - 30f, nearTopEdgeY)
+        val down = singleTouch(t0, t0, MotionEvent.ACTION_DOWN, loupeRuler.centerX - 60f, nearMagnifiedTopEdgeY)
         view.onTouchEvent(down)
         assertEquals(
-            "Loupe stroke near ruler edge should lock to NEGATIVE ruler edge",
+            "Loupe stroke near magnified ruler top edge should lock to NEGATIVE ruler edge",
             CanvasRulerMath.RulerEdge.NEGATIVE,
             view.getActiveStrokeRulerEdgeForTest()
         )
 
-        val move1 = singleTouch(t0, t0 + 16, MotionEvent.ACTION_MOVE, ruler.centerX, nearTopEdgeY - 12f)
+        val move1 = singleTouch(t0, t0 + 16, MotionEvent.ACTION_MOVE, loupeRuler.centerX, nearMagnifiedTopEdgeY - 14f)
         view.onTouchEvent(move1)
-        val move2 = singleTouch(t0, t0 + 32, MotionEvent.ACTION_MOVE, ruler.centerX + 30f, nearTopEdgeY + 8f)
+        val move2 = singleTouch(t0, t0 + 32, MotionEvent.ACTION_MOVE, loupeRuler.centerX + 60f, nearMagnifiedTopEdgeY + 8f)
         view.onTouchEvent(move2)
-        val up = singleTouch(t0, t0 + 48, MotionEvent.ACTION_UP, ruler.centerX + 30f, nearTopEdgeY + 8f)
+        val up = singleTouch(t0, t0 + 48, MotionEvent.ACTION_UP, loupeRuler.centerX + 60f, nearMagnifiedTopEdgeY + 8f)
         view.onTouchEvent(up)
 
         down.recycle()
@@ -180,9 +223,329 @@ class CanvasCrossToolConflictTest {
 
         val stroke = committed
         assertNotNull("Stroke drawn inside loupe along ruler should commit cleanly", stroke)
-        val minY = stroke!!.points.minOf { it.y }
-        val maxY = stroke.points.maxOf { it.y }
-        assertTrue("Ruler-guided stroke inside loupe should remain straight along edge", (maxY - minY) < 0.005f)
+        for (pt in stroke!!.points) {
+            assertEquals(
+                "Every point of loupe ruler-guided stroke must align strictly with true world ruler edge",
+                expectedTopEdgeNormY,
+                pt.y,
+                0.002f
+            )
+        }
+
+        // Verify angled (45°) ruler under zoomed+panned viewport also aligns strictly in world space
+        view.setViewportForTest(scale = 1.5f, ox = -150f, oy = -200f)
+        val angledWorldRuler = CanvasRulerState(
+            active = true,
+            centerX = 360f,
+            centerY = 440f,
+            angleDeg = 45f,
+            halfLengthPx = 300f,
+            halfThicknessPx = 36f
+        )
+        view.setRulerStateForTest(angledWorldRuler)
+        val mainScreenAngled = view.getScreenRulerStateForTest()
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = (mainScreenAngled.centerX / 800f).coerceIn(0.25f, 0.75f),
+                centerYNorm = (mainScreenAngled.centerY / 1000f).coerceIn(0.25f, 0.75f),
+                magnification = 2.0f
+            )
+        )
+        val loupeAngled = view.getLoupeScreenRulerStateForTest()!!
+        // Pick a point just outside the POSITIVE normal of the 45° ruler inside the loupe
+        val rad45 = (45.0 * PI / 180.0)
+        val ux = cos(rad45).toFloat()
+        val uy = sin(rad45).toFloat()
+        val nx = -uy
+        val ny = ux
+        val startX = loupeAngled.centerX - 30f * ux + (loupeAngled.halfThicknessPx + 12f) * nx
+        val startY = loupeAngled.centerY - 30f * uy + (loupeAngled.halfThicknessPx + 12f) * ny
+        val endX = loupeAngled.centerX + 40f * ux + (loupeAngled.halfThicknessPx + 20f) * nx
+        val endY = loupeAngled.centerY + 40f * uy + (loupeAngled.halfThicknessPx + 20f) * ny
+
+        committed = null
+        val t1 = t0 + 200
+        val a0 = singleTouch(t1, t1, MotionEvent.ACTION_DOWN, startX, startY)
+        val a1 = singleTouch(t1, t1 + 16, MotionEvent.ACTION_MOVE, endX, endY)
+        val a2 = singleTouch(t1, t1 + 32, MotionEvent.ACTION_UP, endX, endY)
+        view.onTouchEvent(a0)
+        assertEquals(CanvasRulerMath.RulerEdge.POSITIVE, view.getActiveStrokeRulerEdgeForTest())
+        view.onTouchEvent(a1)
+        view.onTouchEvent(a2)
+        a0.recycle(); a1.recycle(); a2.recycle()
+
+        val angledStroke = committed
+        assertNotNull("Angled loupe ruler stroke under zoomed viewport should commit", angledStroke)
+        for (pt in angledStroke!!.points) {
+            val worldX = pt.x * 800f
+            val worldY = pt.y * 1000f
+            val (mainX, mainY) = CanvasRulerMath.canvasToScreenPoint(worldX, worldY, 1.5f, -150f, -200f)
+            val distPx = CanvasRulerMath.distanceToLongEdge(
+                x = mainX,
+                y = mainY,
+                state = mainScreenAngled,
+                edge = CanvasRulerMath.RulerEdge.POSITIVE
+            )
+            assertTrue(
+                "Angled loupe stroke point must lie on true main-viewport ruler edge (dist=$distPx)",
+                distPx < 1.0f
+            )
+        }
+    }
+
+    @Test
+    fun rulerWithCircularLoupe_rendersMagnifiedRulerInsideLoupeClipOnly() {
+        val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.45f,
+                magnification = 2.5f
+            )
+        )
+        val withoutRulerBmp = Bitmap.createBitmap(800, 1000, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(withoutRulerBmp))
+
+        CanvasRulerSelection.setActive(true)
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 450f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 40f
+            )
+        )
+        val withRulerBmp = Bitmap.createBitmap(800, 1000, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(withRulerBmp))
+
+        // Sample inside the loupe over the magnified ruler body (top edge tick area at y = 450 - 100 + 8 = 358)
+        var changedPixelsInsideLoupe = 0
+        for (x in 340..460 step 4) {
+            for (y in 352..445 step 4) {
+                if (withoutRulerBmp.getPixel(x, y) != withRulerBmp.getPixel(x, y)) {
+                    changedPixelsInsideLoupe++
+                }
+            }
+        }
+        withoutRulerBmp.recycle()
+        withRulerBmp.recycle()
+
+        assertTrue(
+            "Magnified physical ruler must visibly render inside the circular loupe clip (changedPixels=$changedPixelsInsideLoupe)",
+            changedPixelsInsideLoupe > 50
+        )
+    }
+
+    @Test
+    fun rulerWithCircularLoupe_stylusBodyHitProvidesVisibleFeedbackAndOutsideMagnifiedBodyDrawsFreely() {
+        val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
+        CanvasRulerSelection.setActive(true)
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 450f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 40f
+            )
+        )
+        // Loupe positioned slightly above ruler:
+        // Main-viewport ruler spans y in [410..490].
+        // Magnified (2.5x) loupe ruler centered at 380 + (450-380)*2.5 = 555, halfThickness = 100 -> y in [455..655].
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 400f / 800f,
+                centerYNorm = 380f / 1000f,
+                magnification = 2.5f
+            )
+        )
+
+        var committedCount = 0
+        view.onStrokeCompleted = { committedCount++ }
+
+        // 1. Stylus landing INSIDE the magnified ruler body inside the loupe (y = 500 in [455..655])
+        //    must not silently swallow without feedback: sets visible blocked feedback and clears on UP
+        val t0 = SystemClock.uptimeMillis()
+        val bodyDown = multiPointerEvent(
+            t0, t0, MotionEvent.ACTION_DOWN,
+            listOf(400f to 500f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val bodyUp = multiPointerEvent(
+            t0, t0 + 24, MotionEvent.ACTION_UP,
+            listOf(400f to 500f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        view.onTouchEvent(bodyDown)
+        assertFalse("Stylus inside magnified ruler body must not start ink stroke", view.isDrawingStrokeForTest())
+        assertFalse("Stylus inside magnified ruler body must not drag ruler", view.isSingleFingerRulerDraggingForTest())
+        assertTrue(
+            "Stylus inside magnified ruler body must activate visible blocked feedback",
+            view.isStylusBlockedOnRulerBodyForTest()
+        )
+        view.onTouchEvent(bodyUp)
+        assertFalse(
+            "Stylus blocked feedback must clear on ACTION_UP",
+            view.isStylusBlockedOnRulerBodyForTest()
+        )
+        bodyDown.recycle(); bodyUp.recycle()
+        assertEquals(0, committedCount)
+
+        // 2. Stylus landing at (400, 360) -> inside loupe draw zone, OUTSIDE magnified ruler body ([455..655])
+        //    and outside 24dp snap band (455 - 72 = 383), must draw freely without being swallowed.
+        //    Even at (400, 420) which WOULD have hit the unmagnified main-viewport ruler [410..490],
+        //    it is strictly outside the magnified ruler body (y=420 < 455) and within its 24dp snap band,
+        //    so it locks to the visible NEGATIVE edge instead of being silently swallowed!
+        val t1 = t0 + 100
+        val edgeDown = multiPointerEvent(
+            t1, t1, MotionEvent.ACTION_DOWN,
+            listOf(370f to 420f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val edgeMove = multiPointerEvent(
+            t1, t1 + 16, MotionEvent.ACTION_MOVE,
+            listOf(430f to 420f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        val edgeUp = multiPointerEvent(
+            t1, t1 + 32, MotionEvent.ACTION_UP,
+            listOf(430f to 420f),
+            toolTypes = listOf(MotionEvent.TOOL_TYPE_STYLUS)
+        )
+        view.onTouchEvent(edgeDown)
+        assertTrue("Stylus outside magnified ruler body must start stroke instead of being swallowed", view.isDrawingStrokeForTest())
+        assertEquals(CanvasRulerMath.RulerEdge.NEGATIVE, view.getActiveStrokeRulerEdgeForTest())
+        view.onTouchEvent(edgeMove)
+        view.onTouchEvent(edgeUp)
+        edgeDown.recycle(); edgeMove.recycle(); edgeUp.recycle()
+        assertEquals("Stroke outside magnified ruler body must commit cleanly", 1, committedCount)
+    }
+
+    @Test
+    fun rulerWithCircularLoupe_twoFingerPinchPrioritizesLoupeOverOverlappingRulerAndAllowsOutsideRulerTransform() {
+        val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
+        CanvasRulerSelection.setActive(true)
+        val initialRuler = CanvasRulerState(
+            active = true,
+            centerX = 400f,
+            centerY = 500f,
+            angleDeg = 0f,
+            halfLengthPx = 340f,
+            halfThicknessPx = 50f
+        )
+        view.setRulerStateForTest(initialRuler)
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.5f,
+                magnification = 2.5f
+            )
+        )
+
+        // 1. Two-finger pinch directly inside the overlapping loupe must control the loupe, NOT the ruler behind it
+        val t0 = SystemClock.uptimeMillis()
+        val p0Down = multiPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(340f to 500f))
+        val p1Down = multiPointerEvent(
+            t0, t0 + 8,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(340f to 500f, 460f to 500f)
+        )
+        // Spread fingers outward to increase loupe magnification and slightly rotate (which would rotate ruler if hijacked)
+        val pMove = multiPointerEvent(
+            t0, t0 + 24,
+            MotionEvent.ACTION_MOVE,
+            listOf(300f to 470f, 500f to 530f)
+        )
+        val p1Up = multiPointerEvent(
+            t0, t0 + 40,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(300f to 470f, 500f to 530f)
+        )
+        val p0Up = multiPointerEvent(t0, t0 + 48, MotionEvent.ACTION_UP, listOf(300f to 470f))
+
+        view.onTouchEvent(p0Down)
+        view.onTouchEvent(p1Down)
+        assertTrue("Overlapping two-finger pinch must be owned by top-most loupe", view.isPinchingLoupeForTest())
+        assertFalse("Behind ruler must NOT hijack two-finger pinch over loupe", view.isTwoFingerRulerTransformingForTest())
+        view.onTouchEvent(pMove)
+        view.onTouchEvent(p1Up)
+        view.onTouchEvent(p0Up)
+        listOf(p0Down, p1Down, pMove, p1Up, p0Up).forEach { it.recycle() }
+
+        assertTrue(
+            "Loupe magnification should increase after outward pinch (got ${view.getLoupeStateForTest().magnification})",
+            view.getLoupeStateForTest().magnification > 2.8f
+        )
+        val rulerAfterLoupePinch = view.getRulerStateForTest()
+        assertEquals("Ruler centerX must remain unchanged during loupe pinch", initialRuler.centerX, rulerAfterLoupePinch.centerX, 0.01f)
+        assertEquals("Ruler centerY must remain unchanged during loupe pinch", initialRuler.centerY, rulerAfterLoupePinch.centerY, 0.01f)
+        assertEquals("Ruler angle must remain unchanged during loupe pinch", initialRuler.angleDeg, rulerAfterLoupePinch.angleDeg, 0.01f)
+
+        // 2. Move loupe to top-left corner and perform two-finger rotate+translate on the exposed ruler outside the loupe
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.20f,
+                centerYNorm = 0.20f,
+                magnification = 2.5f
+            )
+        )
+        val rulerOutside = CanvasRulerState(
+            active = true,
+            centerX = 480f,
+            centerY = 720f,
+            angleDeg = 0f,
+            halfLengthPx = 300f,
+            halfThicknessPx = 50f
+        )
+        view.setRulerStateForTest(rulerOutside)
+        val loupeBeforeOutsideGesture = view.getLoupeStateForTest()
+
+        val t1 = t0 + 200
+        val r0Down = multiPointerEvent(t1, t1, MotionEvent.ACTION_DOWN, listOf(400f to 720f))
+        val r1Down = multiPointerEvent(
+            t1, t1 + 8,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(400f to 720f, 560f to 720f)
+        )
+        val rMove = multiPointerEvent(
+            t1, t1 + 24,
+            MotionEvent.ACTION_MOVE,
+            listOf(420f to 680f, 580f to 780f)
+        )
+        val r1Up = multiPointerEvent(
+            t1, t1 + 40,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(420f to 680f, 580f to 780f)
+        )
+        val r0Up = multiPointerEvent(t1, t1 + 48, MotionEvent.ACTION_UP, listOf(420f to 680f))
+
+        view.onTouchEvent(r0Down)
+        view.onTouchEvent(r1Down)
+        assertTrue("Two-finger gesture on ruler outside loupe must transform ruler", view.isTwoFingerRulerTransformingForTest())
+        assertFalse("Loupe must not capture two-finger gesture outside loupe", view.isPinchingLoupeForTest())
+        view.onTouchEvent(rMove)
+        view.onTouchEvent(r1Up)
+        view.onTouchEvent(r0Up)
+        listOf(r0Down, r1Down, rMove, r1Up, r0Up).forEach { it.recycle() }
+
+        val rulerAfterTransform = view.getRulerStateForTest()
+        assertTrue("Ruler should rotate when manipulated outside loupe", rulerAfterTransform.angleDeg > 10f)
+        assertTrue("Ruler should translate when manipulated outside loupe", abs(rulerAfterTransform.centerX - rulerOutside.centerX) > 10f)
+        assertEquals("Loupe magnification must remain unchanged", loupeBeforeOutsideGesture.magnification, view.getLoupeStateForTest().magnification, 0.001f)
+        assertEquals(
+            "Loupe-projected ruler angle must stay immediately synchronized with updated ruler",
+            rulerAfterTransform.angleDeg,
+            view.getLoupeScreenRulerStateForTest()!!.angleDeg,
+            0.01f
+        )
     }
 
     @Test
