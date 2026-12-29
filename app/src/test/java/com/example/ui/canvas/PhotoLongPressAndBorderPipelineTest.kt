@@ -13,6 +13,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -742,5 +744,104 @@ class PhotoLongPressAndBorderPipelineTest {
             deleteCameraTempFileQuietly(tempFile)
         }
         assertFalse("Temp camera file must be deleted cleanly", tempFile.exists())
+    }
+
+    @Test
+    fun canvasScreen_fullBleedPhotoSuppressesBorderButtonAndRestoresOnFitPage() {
+        val polaroidPhoto = CollagePhotoItem(
+            id = "ph_fullbleed_capsule",
+            filePath = "/tmp/nonexistent_fullbleed.png",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 16f / 9f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_RECT,
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_POLAROID
+        )
+        var content by mutableStateOf(PageContent(photos = listOf(polaroidPhoto)))
+        var autoEditPhotoId by mutableStateOf<String?>("ph_fullbleed_capsule")
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = PageEntity(
+                        id = "p_fullbleed_border",
+                        journalId = "j1",
+                        title = "",
+                        pageIndex = 0,
+                        paperTemplate = PaperTemplate.PURE_WHITE.name,
+                        updatedAt = 1L
+                    ),
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = CanvasToolState(),
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    autoEditPhotoId = autoEditPhotoId,
+                    onConsumeAutoEditPhotoId = { autoEditPhotoId = null },
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { false },
+                    onRedo = { false },
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = { updated ->
+                        content = content.copy(
+                            photos = content.photos.map { if (it.id == updated.id) updated else it }
+                        )
+                    },
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        // Before Fill Page: Polaroid border button is enabled and active
+        composeRule.onNodeWithTag("photo_edit_border_ph_fullbleed_capsule")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+
+        // Tap Fill Page -> photo covers page, border button becomes disabled (suppressed),
+        // while persisted borderStyle remains POLAROID
+        composeRule.onNodeWithTag("photo_edit_fill_page_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(CollagePhotoRenderer.BORDER_STYLE_POLAROID, content.photos.single().borderStyle)
+        composeRule.onNodeWithTag("photo_edit_border_ph_fullbleed_capsule")
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+
+        // Tap Fit Page -> photo shrinks below full-bleed, border button automatically re-enables
+        // with POLAROID style intact
+        composeRule.onNodeWithTag("photo_edit_fit_page_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(CollagePhotoRenderer.BORDER_STYLE_POLAROID, content.photos.single().borderStyle)
+        composeRule.onNodeWithTag("photo_edit_border_ph_fullbleed_capsule")
+            .assertIsDisplayed()
+            .assertIsEnabled()
     }
 }

@@ -4,14 +4,18 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Path
+import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NormalizedPoint
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -561,5 +565,270 @@ class CollagePhotoRendererTest {
         val expected45 = ((t0.widthPx + t0.heightPx) / kotlin.math.sqrt(2.0)).toFloat()
         assertEquals(expected45, b45.widthPx, 0.1f)
         assertEquals(expected45, b45.heightPx, 0.1f)
+    }
+
+    @Test
+    fun drawCollagePhotos_freehandPolygonPolaroid_rendersVisibleOutwardStickerBorderWithRoundJoinsAndExportParity() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val photoColor = Color.rgb(20, 140, 220)
+        val bgColor = Color.rgb(215, 200, 175)
+        val photoFile = writeSolidPng(photoColor, width = 200, height = 200)
+        val photoBmp = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(photoColor)
+        }
+
+        // Centered isosceles triangle with a sharp top apex at normalized (0.5, 0.15)
+        val trianglePoly = listOf(
+            NormalizedPoint(0.5f, 0.15f),
+            NormalizedPoint(0.85f, 0.85f),
+            NormalizedPoint(0.15f, 0.85f)
+        )
+        val stickerItem = CollagePhotoItem(
+            id = "ph_freehand_sticker",
+            filePath = photoFile.absolutePath,
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f,
+            rotationDeg = 0f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+            cropPolygon = trianglePoly,
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_POLAROID
+        )
+        val borderlessItem = stickerItem.copy(
+            id = "ph_freehand_plain",
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_NONE
+        )
+
+        try {
+            // 1. Low-res (400x400): photoW = 200, border = 6.4px; base y = 100 + 0.85 * 200 = 270; apex y = 100 + 0.15 * 200 = 130
+            val lowRes = Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888)
+            Canvas(lowRes).apply {
+                drawColor(bgColor)
+                CollagePhotoRenderer.drawCollagePhotos(this, listOf(stickerItem), 400f, 400f, drawShadow = false) { photoBmp }
+            }
+            try {
+                // Inside triangle (200, 220): blue photo intact
+                val insidePx = lowRes.getPixel(200, 220)
+                assertTrue(
+                    "Inside freehand polygon must show blue photo, got ${Integer.toHexString(insidePx)}",
+                    Color.blue(insidePx) > 180 && Color.red(insidePx) < 60
+                )
+                // Just below bottom edge (200, 273) -> 3px outside polygon (< 6.4px border): pure white sticker border
+                val belowEdgePx = lowRes.getPixel(200, 273)
+                assertTrue(
+                    "Outward sticker border below bottom edge must be visible white, got ${Integer.toHexString(belowEdgePx)}",
+                    Color.red(belowEdgePx) > 245 && Color.green(belowEdgePx) > 245 && Color.blue(belowEdgePx) > 245
+                )
+                // Just above sharp apex (200, 127) -> 3px above apex (< 6.4px round join): pure white sticker border
+                val aboveApexPx = lowRes.getPixel(200, 127)
+                assertTrue(
+                    "Outward sticker border above apex must be visible white, got ${Integer.toHexString(aboveApexPx)}",
+                    Color.red(aboveApexPx) > 245 && Color.green(aboveApexPx) > 245 && Color.blue(aboveApexPx) > 245
+                )
+                // Round join check: 9px above apex (200, 121) > 6.4px radius -> must NOT have a sharp miter spike!
+                val beyondApexRoundPx = lowRes.getPixel(200, 121)
+                assertEquals(
+                    "Sharp apex must use round join with no miter spike beyond border radius",
+                    bgColor,
+                    beyondApexRoundPx
+                )
+            } finally {
+                lowRes.recycle()
+            }
+
+            // 2. High-res (1200x1200): photoW = 600, border = 19.2px (3x scale -> identical relative width)
+            val highRes = Bitmap.createBitmap(1200, 1200, Bitmap.Config.ARGB_8888)
+            Canvas(highRes).apply {
+                drawColor(bgColor)
+                CollagePhotoRenderer.drawCollagePhotos(this, listOf(stickerItem), 1200f, 1200f, drawShadow = false) { photoBmp }
+            }
+            try {
+                // Bottom edge at y = 300 + 0.85 * 600 = 810; 10px below (y = 820) must be white, 24px below (y = 834) must be bg
+                val highResBorderPx = highRes.getPixel(600, 820)
+                assertTrue(
+                    "High-res sticker border must scale proportionally, got ${Integer.toHexString(highResBorderPx)}",
+                    Color.red(highResBorderPx) > 245 && Color.green(highResBorderPx) > 245 && Color.blue(highResBorderPx) > 245
+                )
+                val highResOutsidePx = highRes.getPixel(600, 834)
+                assertEquals("High-res pixel outside proportional sticker border must remain background", bgColor, highResOutsidePx)
+            } finally {
+                highRes.recycle()
+            }
+
+            // 3. Borderless freehand polygon has no white border outside polygon edge
+            val plainBmp = Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888)
+            Canvas(plainBmp).apply {
+                drawColor(bgColor)
+                CollagePhotoRenderer.drawCollagePhotos(this, listOf(borderlessItem), 400f, 400f, drawShadow = false) { photoBmp }
+            }
+            try {
+                assertEquals("Borderless freehand polygon must not draw white border", bgColor, plainBmp.getPixel(200, 273))
+            } finally {
+                plainBmp.recycle()
+            }
+
+            // 4. ExportEngine parity: exported bitmap shows identical visible white sticker border
+            val tintedBg = 0xFFD7C8AFL
+            val exported = ExportEngine.renderPageToBitmap(
+                context = context,
+                content = PageContent(photos = listOf(stickerItem), pageBackgroundArgb = tintedBg),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                width = 400,
+                height = 400
+            )
+            try {
+                val expBorderPx = exported.getPixel(200, 273)
+                assertTrue(
+                    "Exported freehand Polaroid photo must show white sticker border, got ${Integer.toHexString(expBorderPx)}",
+                    Color.red(expBorderPx) > 245 && Color.green(expBorderPx) > 245 && Color.blue(expBorderPx) > 245
+                )
+                val expInsidePx = exported.getPixel(200, 220)
+                assertTrue(
+                    "Exported freehand Polaroid interior must show blue photo, got ${Integer.toHexString(expInsidePx)}",
+                    Color.blue(expInsidePx) > 180 && Color.red(expInsidePx) < 60
+                )
+            } finally {
+                exported.recycle()
+            }
+        } finally {
+            photoBmp.recycle()
+        }
+    }
+
+    @Test
+    fun computePhotoGeometryAndScreenTransform_unifiesFullBleedSuppressionAndFreehandSymmetricPadding() {
+        val canvasW = 1080f
+        val canvasH = 1920f
+
+        // 1. Full-bleed RECT photo with persisted BORDER_STYLE_POLAROID: border suppressed across geometry & screen transform
+        val basePolaroid = CollagePhotoItem(
+            id = "ph_full_polaroid",
+            filePath = "mem://full",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 16f / 9f,
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_POLAROID
+        )
+        val fullBleed = CollagePhotoRenderer.computeFillPageItem(basePolaroid, canvasW, canvasH)
+        assertEquals(CollagePhotoRenderer.BORDER_STYLE_POLAROID, fullBleed.borderStyle)
+        assertTrue(CollagePhotoRenderer.isPhotoCoveringPage(fullBleed, canvasW, canvasH))
+        assertFalse(CollagePhotoRenderer.hasPolaroidBorder(fullBleed, canvasW, canvasH))
+
+        for (rot in listOf(0f, 180f)) {
+            val rotatedFull = fullBleed.copy(rotationDeg = rot)
+            val geom = CollagePhotoRenderer.computePhotoGeometry(rotatedFull, canvasW, canvasH)
+            assertEquals("Full-bleed geometry must suppress border to 0", 0f, geom.border, 0.0001f)
+            assertEquals(geom.innerRect, geom.outerRect)
+
+            val scale = 4.0f
+            val offsetX = -320f
+            val offsetY = -480f
+            val transform = CollagePhotoRenderer.computeScreenTransform(rotatedFull, canvasW, canvasH, scale, offsetX, offsetY)
+            assertEquals("Full-bleed screen transform must have borderPx == 0", 0f, transform.borderPx, 0.0001f)
+            assertEquals("Full-bleed RECT screen transform must have sharp corners (0px)", 0f, transform.cornerRadiusPx, 0.0001f)
+            assertEquals(geom.photoW * scale, transform.widthPx, 0.01f)
+            assertEquals(geom.photoH * scale, transform.heightPx, 0.01f)
+            assertEquals(0.5f, transform.pivotFractionX, 0.0001f)
+            assertEquals(0.5f, transform.pivotFractionY, 0.0001f)
+        }
+
+        // 2. Shrinking back via Fit Page automatically restores effective Polaroid border without losing borderStyle
+        val fitted = CollagePhotoRenderer.computeFitPageItem(fullBleed, canvasW, canvasH)
+        assertEquals(CollagePhotoRenderer.BORDER_STYLE_POLAROID, fitted.borderStyle)
+        assertFalse(CollagePhotoRenderer.isPhotoCoveringPage(fitted, canvasW, canvasH))
+        assertTrue(CollagePhotoRenderer.hasPolaroidBorder(fitted, canvasW, canvasH))
+        val fittedGeom = CollagePhotoRenderer.computePhotoGeometry(fitted, canvasW, canvasH)
+        assertEquals(fittedGeom.photoW * 0.032f, fittedGeom.border, 0.01f)
+        // Regular RECT Polaroid retains 2x bottom chin
+        assertEquals(fittedGeom.photoH * 0.5f + fittedGeom.border * 2.0f, fittedGeom.outerRect.bottom, 0.01f)
+
+        // 3. Freehand polygon Polaroid uses symmetric sticker padding (1x bottom, centered pivot)
+        val freehandPolaroid = CollagePhotoItem(
+            id = "ph_freehand_geom",
+            filePath = "mem://freehand",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+            cropPolygon = listOf(
+                NormalizedPoint(0.2f, 0.2f),
+                NormalizedPoint(0.8f, 0.2f),
+                NormalizedPoint(0.5f, 0.8f)
+            ),
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_POLAROID
+        )
+        val freehandGeom = CollagePhotoRenderer.computePhotoGeometry(freehandPolaroid, 1000f, 1000f)
+        assertEquals(500f * 0.032f, freehandGeom.border, 0.01f)
+        assertEquals(freehandGeom.photoH * 0.5f + freehandGeom.border, freehandGeom.outerRect.bottom, 0.01f)
+        val freehandTransform = CollagePhotoRenderer.computeScreenTransform(freehandPolaroid, 1000f, 1000f, 4.0f, -200f, -150f)
+        assertEquals(0.5f, freehandTransform.pivotFractionX, 0.0001f)
+        assertEquals(0.5f, freehandTransform.pivotFractionY, 0.0001f)
+        assertEquals(freehandGeom.border * 4.0f, freehandTransform.borderPx, 0.01f)
+    }
+
+    @Test
+    fun buildFreehandOutlinePath_andHitTest_alignWithStickerBorderAndBorderlessPolygon() {
+        val polyItem = CollagePhotoItem(
+            id = "ph_outline",
+            filePath = "mem://outline",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+            cropPolygon = listOf(
+                NormalizedPoint(0.2f, 0.2f),
+                NormalizedPoint(0.8f, 0.2f),
+                NormalizedPoint(0.8f, 0.8f),
+                NormalizedPoint(0.2f, 0.8f)
+            ),
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_POLAROID
+        )
+        val photoW = 200f
+        val photoH = 200f
+        val outset = 10f
+
+        val plainPath = Path()
+        assertTrue(CollagePhotoRenderer.buildFreehandOutlinePath(polyItem, photoW, photoH, 0f, plainPath, originX = 0f, originY = 0f))
+        val plainBounds = RectF()
+        plainPath.computeBounds(plainBounds, true)
+        assertEquals(40f, plainBounds.left, 0.5f)
+        assertEquals(40f, plainBounds.top, 0.5f)
+        assertEquals(160f, plainBounds.right, 0.5f)
+        assertEquals(160f, plainBounds.bottom, 0.5f)
+
+        val expandedPath = Path()
+        assertTrue(CollagePhotoRenderer.buildFreehandOutlinePath(polyItem, photoW, photoH, outset, expandedPath, originX = outset, originY = outset))
+        val expandedBounds = RectF()
+        expandedPath.computeBounds(expandedBounds, true)
+        assertEquals(40f, expandedBounds.left, 1.0f)
+        assertEquals(40f, expandedBounds.top, 1.0f)
+        assertEquals(180f, expandedBounds.right, 1.0f)
+        assertEquals(180f, expandedBounds.bottom, 1.0f)
+
+        // Hit-test on 1000x1000 canvas: photoW = 500, border = 16; polygon spans [350, 650] x [350, 650]
+        // Point (500, 658) is 8px outside bottom edge (inside 16px white sticker border)
+        assertTrue(
+            "Point inside visible white sticker border must hit Polaroid freehand photo",
+            CollagePhotoRenderer.isPointInsidePhoto(polyItem, 500f, 658f, 1000f, 1000f)
+        )
+        assertFalse(
+            "Point outside white sticker border must miss Polaroid freehand photo",
+            CollagePhotoRenderer.isPointInsidePhoto(polyItem, 500f, 672f, 1000f, 1000f)
+        )
+        assertFalse(
+            "Same sticker margin point must miss when borderStyle is NONE",
+            CollagePhotoRenderer.isPointInsidePhoto(
+                polyItem.copy(borderStyle = CollagePhotoRenderer.BORDER_STYLE_NONE),
+                500f,
+                658f,
+                1000f,
+                1000f
+            )
+        )
     }
 }
