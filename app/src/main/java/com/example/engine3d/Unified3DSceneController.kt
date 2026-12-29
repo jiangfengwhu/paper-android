@@ -135,7 +135,9 @@ class Unified3DSceneController(
         val settlingDragPageIds: List<String> = emptyList(),
         val isCrossJournalShelfDrag: Boolean = false,
         val crossJournalHoveredJournalId: String? = null,
-        val dragStackPages: List<PageEntity> = emptyList()
+        val dragStackPages: List<PageEntity> = emptyList(),
+        val gridReorderOffsetX: Map<String, Float> = emptyMap(),
+        val gridReorderOffsetY: Map<String, Float> = emptyMap()
     )
 
     // Reusable matrices (GL thread)
@@ -260,6 +262,31 @@ class Unified3DSceneController(
     private var focusedCoverBadgeObb: Obb3D? = null
     private val gridObbList = ArrayList<Obb3D>(64)
     private var fanSpreadObb: Obb3D? = null
+
+    // Lightweight internal counters for unit-test verification of O(1) layout/OBB/lock paths
+    @Volatile internal var debugFanLayoutComputeCount: Int = 0
+        private set
+    @Volatile internal var debugShelfObbUpdateCount: Int = 0
+        private set
+    @Volatile internal var debugGridObbUpdateCount: Int = 0
+        private set
+    @Volatile internal var debugFanObbUpdateCount: Int = 0
+        private set
+    @Volatile internal var debugGridReorderOffsetLockCount: Int = 0
+        private set
+    @Volatile internal var debugGridCardSlotComputeCount: Int = 0
+        private set
+
+    internal fun resetDebugPerfCounters() {
+        debugFanLayoutComputeCount = 0
+        debugShelfObbUpdateCount = 0
+        debugGridObbUpdateCount = 0
+        debugFanObbUpdateCount = 0
+        debugGridReorderOffsetLockCount = 0
+        debugGridCardSlotComputeCount = 0
+    }
+
+    internal fun debugGridObbCount(): Int = synchronized(lock) { gridObbList.size }
 
     private var lastEmittedHud: SceneHudSnapshot? = null
 
@@ -1213,7 +1240,9 @@ class Unified3DSceneController(
                 settlingDragPageIds = settlingDragPageIds,
                 isCrossJournalShelfDrag = isCrossJournalShelfDrag,
                 crossJournalHoveredJournalId = crossJournalHoveredJournalId,
-                dragStackPages = dragStackPages
+                dragStackPages = dragStackPages,
+                gridReorderOffsetX = if (gridReorderOffsetX.isEmpty()) emptyMap() else HashMap(gridReorderOffsetX),
+                gridReorderOffsetY = if (gridReorderOffsetY.isEmpty()) emptyMap() else HashMap(gridReorderOffsetY)
             )
         }
 
@@ -1257,6 +1286,7 @@ class Unified3DSceneController(
 
     fun getGridReorderOffset(pageId: String): Pair<Float, Float> {
         synchronized(lock) {
+            debugGridReorderOffsetLockCount++
             return (gridReorderOffsetX[pageId] ?: 0f) to (gridReorderOffsetY[pageId] ?: 0f)
         }
     }
@@ -1383,8 +1413,17 @@ class Unified3DSceneController(
         val activeSpreadMinX: Float,
         val activeSpreadMaxX: Float,
         val bookMinX: Float,
-        val bookMaxX: Float
-    )
+        val bookMaxX: Float,
+        val windowStartIdx: Int = 0
+    ) {
+        val windowEndIdx: Int
+            get() = if (spreads.isEmpty()) -1 else windowStartIdx + spreads.size - 1
+
+        fun spreadAt(spreadIndex: Int): AccordionSpreadPose? {
+            val localIdx = spreadIndex - windowStartIdx
+            return if (localIdx in spreads.indices) spreads[localIdx] else null
+        }
+    }
 
     fun visibleWorldSizeAtZ0(): Pair<Float, Float> {
         val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
@@ -1458,6 +1497,7 @@ class Unified3DSceneController(
     }
 
     fun computeGridCardSlot(index: Int): GridCardSlot {
+        debugGridCardSlotComputeCount++
         val (visW, visH) = visibleWorldSizeAtZ0()
         val cols = computeGridColumns()
         val marginX = visW * 0.045f
@@ -1473,6 +1513,48 @@ class Unified3DSceneController(
         val cx = startX + col * (cardW + gap)
         val cy = topStartY - row * (cardH + gap) + gridScrollSpring.value
         return GridCardSlot(index = index, cx = cx, cy = cy, cz = 0f, w = cardW, h = cardH)
+    }
+
+    /**
+     * Analytically computes the inclusive grid row range `[firstVisibleRow, lastVisibleRow]` whose
+     * card center Y satisfies `abs(cy) <= visH * cullHalfHeightMultiplier`, avoiding O(N) full-grid
+     * slot iteration prior to frustum culling.
+     */
+    internal fun computeVisibleGridRowRange(
+        pageCount: Int = this.pages.size,
+        gridScroll: Float = gridScrollSpring.value,
+        cullHalfHeightMultiplier: Float = 0.85f
+    ): IntRange {
+        if (pageCount <= 0) return IntRange.EMPTY
+        val (visW, visH) = visibleWorldSizeAtZ0()
+        val cols = computeGridColumns()
+        val marginX = visW * 0.045f
+        val gap = visW * 0.028f
+        val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
+        val cardH = cardW / 1.33f
+        val rowStride = (cardH + gap).coerceAtLeast(1e-4f)
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
+        val topStartY = topSafeY - cardH * 0.5f
+        val halfBandY = visH * cullHalfHeightMultiplier
+        val maxRow = (pageCount - 1) / cols
+
+        val rawFirstRow = floor((topStartY + gridScroll - halfBandY) / rowStride).toInt()
+        val rawLastRow = ceil((topStartY + gridScroll + halfBandY) / rowStride).toInt()
+        if (rawLastRow < 0 || rawFirstRow > maxRow) return IntRange.EMPTY
+        return rawFirstRow.coerceIn(0, maxRow)..rawLastRow.coerceIn(0, maxRow)
+    }
+
+    internal fun computeVisibleGridIndexRange(
+        pageCount: Int = this.pages.size,
+        gridScroll: Float = gridScrollSpring.value,
+        cullHalfHeightMultiplier: Float = 0.85f
+    ): IntRange {
+        val rowRange = computeVisibleGridRowRange(pageCount, gridScroll, cullHalfHeightMultiplier)
+        if (rowRange.isEmpty()) return IntRange.EMPTY
+        val cols = computeGridColumns()
+        val firstIdx = (rowRange.first * cols).coerceIn(0, pageCount - 1)
+        val lastIdx = ((rowRange.last + 1) * cols - 1).coerceIn(firstIdx, pageCount - 1)
+        return firstIdx..lastIdx
     }
 
     fun isLandscapeViewport(): Boolean = viewportW.toFloat() > viewportH.coerceAtLeast(1).toFloat() * 1.05f
@@ -1719,7 +1801,39 @@ class Unified3DSceneController(
         fanPos: Float = fanPageSpring.value,
         unfoldProgress: Float = 1f,
         pageCount: Int = this.pages.size
+    ): SteppedFanLayout = computeSteppedFanLayoutInternal(
+        fanPos = fanPos,
+        unfoldProgress = unfoldProgress,
+        pageCount = pageCount,
+        windowRadius = null
+    )
+
+    /**
+     * Computes the Moving-Spine Accordion / Concertina layout restricted to the visible window
+     * `[baseIdx - windowRadius, nextIdx + windowRadius]` (at most 18 spreads for default radius 8).
+     * Because `computeSpreadSpineOffset` saturates at `abs(d) >= 7.5f`, radius 8 preserves exact
+     * `deskZ`, `bookMinX`, `bookMaxX`, active spread bounds, and adjacent wing spacing while reducing
+     * per-frame complexity from O(N) to O(1).
+     */
+    fun computeVisibleSteppedFanLayout(
+        fanPos: Float = fanPageSpring.value,
+        unfoldProgress: Float = 1f,
+        pageCount: Int = this.pages.size,
+        windowRadius: Int = DEFAULT_FAN_LAYOUT_WINDOW_RADIUS
+    ): SteppedFanLayout = computeSteppedFanLayoutInternal(
+        fanPos = fanPos,
+        unfoldProgress = unfoldProgress,
+        pageCount = pageCount,
+        windowRadius = windowRadius.coerceAtLeast(0)
+    )
+
+    private fun computeSteppedFanLayoutInternal(
+        fanPos: Float,
+        unfoldProgress: Float,
+        pageCount: Int,
+        windowRadius: Int?
     ): SteppedFanLayout {
+        debugFanLayoutComputeCount++
         val fm = computeFanSpreadMetrics()
         val count = pageCount.coerceAtLeast(0)
         val unfold = unfoldProgress.coerceIn(0f, 1f)
@@ -1741,7 +1855,8 @@ class Unified3DSceneController(
                 activeSpreadMinX = -fm.leafW,
                 activeSpreadMaxX = fm.leafW,
                 bookMinX = -fm.leafW,
-                bookMaxX = fm.leafW
+                bookMaxX = fm.leafW,
+                windowStartIdx = 0
             )
         }
 
@@ -1753,6 +1868,9 @@ class Unified3DSceneController(
         val nextIdx = (baseIdx + 1).coerceAtMost(count - 1)
         val frac = (clampedPos - baseIdx).coerceIn(0f, 1f)
         val hasTurnPair = baseIdx != nextIdx
+
+        val startIdx = if (windowRadius != null) (baseIdx - windowRadius).coerceAtLeast(0) else 0
+        val endIdx = if (windowRadius != null) (nextIdx + windowRadius).coerceAtMost(count - 1) else (count - 1)
 
         val overscrollShiftX = -boundaryOverscroll * leafW * 0.55f * unfold
         val fanCenterX = computeFanSpreadCenterX(clampedPos, pageCount = count) * unfold + overscrollShiftX
@@ -1787,10 +1905,10 @@ class Unified3DSceneController(
             mountainZ = baseSpineZ + (leafW * kotlin.math.sin(halfVRad)).toFloat()
         }
 
-        val spreads = ArrayList<AccordionSpreadPose>(count)
+        val spreads = ArrayList<AccordionSpreadPose>(endIdx - startIdx + 1)
         var minSpineZ = baseSpineZ
 
-        for (i in 0 until count) {
+        for (i in startIdx..endIdx) {
             val d = i.toFloat() - clampedPos
             val absD = abs(d)
             val (rawOffX, rawOffZ) = computeSpreadSpineOffset(d, leafW, dx0, dz0)
@@ -1991,17 +2109,17 @@ class Unified3DSceneController(
             )
         }
 
-        val nearestIdx = clampedPos.roundToInt().coerceIn(0, count - 1)
-        val activeSpread = spreads[nearestIdx]
+        val nearestIdx = clampedPos.roundToInt().coerceIn(startIdx, endIdx)
+        val activeSpread = spreads[nearestIdx - startIdx]
         val activeMinX = min(activeSpread.leftPanel.tipX, activeSpread.spineX)
         val activeMaxX = max(activeSpread.rightPanel.tipX, activeSpread.spineX)
 
-        val visStart = (nearestIdx - 6).coerceAtLeast(0)
-        val visEnd = (nearestIdx + 6).coerceAtMost(count - 1)
+        val visStart = (nearestIdx - 6).coerceAtLeast(startIdx)
+        val visEnd = (nearestIdx + 6).coerceAtMost(endIdx)
         var bookMinX = activeMinX
         var bookMaxX = activeMaxX
         for (i in visStart..visEnd) {
-            val sp = spreads[i]
+            val sp = spreads[i - startIdx]
             if (sp.leftPanel.visible) {
                 bookMinX = min(bookMinX, min(sp.leftPanel.hingeX, sp.leftPanel.tipX))
                 bookMaxX = max(bookMaxX, max(sp.leftPanel.hingeX, sp.leftPanel.tipX))
@@ -2028,7 +2146,8 @@ class Unified3DSceneController(
             activeSpreadMinX = activeMinX,
             activeSpreadMaxX = activeMaxX,
             bookMinX = bookMinX,
-            bookMaxX = bookMaxX
+            bookMaxX = bookMaxX,
+            windowStartIdx = startIdx
         )
     }
 
@@ -2214,67 +2333,87 @@ class Unified3DSceneController(
 
     fun updateRaycastObbTables() {
         synchronized(lock) {
-            shelfObbList.clear()
-            focusedCoverBadgeObb = null
-            val focusedIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
-
-            for (i in journals.indices) {
-                val s = computeShelfSlot(i)
-                val sw = s.width * s.scale
-                val sh = s.height * s.scale
-                shelfObbList.add(
-                    Obb3D(
-                        id = journals[i].id,
-                        index = i,
-                        center = Float3(s.centerX, s.bottomY + sh * 0.5f, s.z),
-                        halfExtents = Float3(sw * 0.52f, sh * 0.52f, 0.30f)
-                    )
-                )
-                if (i == focusedIdx && s.focusAmount > 0.55f && bookOpenSpring.value < 0.12f) {
-                    val badgeHitHalf = max(sw * 0.125f, 0.17f)
-                    focusedCoverBadgeObb = Obb3D(
-                        id = journals[i].id,
-                        index = i,
-                        center = Float3(
-                            s.centerX + sw * 0.362f,
-                            s.bottomY + sh * 0.892f,
-                            s.z + s.depth * s.scale * 0.52f
-                        ),
-                        halfExtents = Float3(badgeHitHalf, badgeHitHalf, 0.20f)
-                    )
-                }
-            }
-
-            gridObbList.clear()
-            for (i in pages.indices) {
-                val g = computeGridCardSlot(i)
-                gridObbList.add(
-                    Obb3D(
-                        id = pages[i].id,
-                        index = i,
-                        center = Float3(g.cx, g.cy, g.cz),
-                        halfExtents = Float3(g.w * 0.52f, g.h * 0.52f, 0.20f)
-                    )
-                )
-            }
-
-            val fanLayout = computeSteppedFanLayout(fanPageSpring.value)
-            val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-            val curId = pages.getOrNull(curIdx)?.id
-            fanSpreadObb = if (curId != null && curIdx < fanLayout.spreads.size) {
-                val activeSpread = fanLayout.spreads[curIdx]
-                val activeCenterX = (fanLayout.activeSpreadMinX + fanLayout.activeSpreadMaxX) * 0.5f
-                val activeHalfW = ((fanLayout.activeSpreadMaxX - fanLayout.activeSpreadMinX) * 0.5f)
-                    .coerceAtLeast(fanLayout.leafW * 0.45f)
-                val activeZ = (activeSpread.leftPanel.centerZ + activeSpread.rightPanel.centerZ) * 0.5f
-                Obb3D(
-                    id = curId,
-                    index = curIdx,
-                    center = Float3(activeCenterX, fanLayout.centerY, activeZ),
-                    halfExtents = Float3(activeHalfW * 1.02f, fanLayout.leafH * 0.52f, 0.55f)
-                )
-            } else null
+            updateShelfRaycastObbsLocked()
+            updateGridRaycastObbsLocked(visibleOnly = true)
+            updateFanRaycastObbLocked()
         }
+    }
+
+    internal fun updateShelfRaycastObbsLocked() {
+        debugShelfObbUpdateCount++
+        shelfObbList.clear()
+        focusedCoverBadgeObb = null
+        val focusedIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+
+        for (i in journals.indices) {
+            val s = computeShelfSlot(i)
+            val sw = s.width * s.scale
+            val sh = s.height * s.scale
+            shelfObbList.add(
+                Obb3D(
+                    id = journals[i].id,
+                    index = i,
+                    center = Float3(s.centerX, s.bottomY + sh * 0.5f, s.z),
+                    halfExtents = Float3(sw * 0.52f, sh * 0.52f, 0.30f)
+                )
+            )
+            if (i == focusedIdx && s.focusAmount > 0.55f && bookOpenSpring.value < 0.12f) {
+                val badgeHitHalf = max(sw * 0.125f, 0.17f)
+                focusedCoverBadgeObb = Obb3D(
+                    id = journals[i].id,
+                    index = i,
+                    center = Float3(
+                        s.centerX + sw * 0.362f,
+                        s.bottomY + sh * 0.892f,
+                        s.z + s.depth * s.scale * 0.52f
+                    ),
+                    halfExtents = Float3(badgeHitHalf, badgeHitHalf, 0.20f)
+                )
+            }
+        }
+    }
+
+    internal fun updateGridRaycastObbsLocked(visibleOnly: Boolean = true) {
+        debugGridObbUpdateCount++
+        gridObbList.clear()
+        if (pages.isEmpty()) return
+        val indexRange = if (visibleOnly) {
+            computeVisibleGridIndexRange(pageCount = pages.size, gridScroll = gridScrollSpring.value)
+        } else {
+            pages.indices
+        }
+        for (i in indexRange) {
+            val g = computeGridCardSlot(i)
+            gridObbList.add(
+                Obb3D(
+                    id = pages[i].id,
+                    index = i,
+                    center = Float3(g.cx, g.cy, g.cz),
+                    halfExtents = Float3(g.w * 0.52f, g.h * 0.52f, 0.20f)
+                )
+            )
+        }
+    }
+
+    internal fun updateFanRaycastObbLocked(): SteppedFanLayout {
+        debugFanObbUpdateCount++
+        val fanLayout = computeVisibleSteppedFanLayout(fanPageSpring.value)
+        val curIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        val curId = pages.getOrNull(curIdx)?.id
+        val activeSpread = fanLayout.spreadAt(curIdx)
+        fanSpreadObb = if (curId != null && activeSpread != null) {
+            val activeCenterX = (fanLayout.activeSpreadMinX + fanLayout.activeSpreadMaxX) * 0.5f
+            val activeHalfW = ((fanLayout.activeSpreadMaxX - fanLayout.activeSpreadMinX) * 0.5f)
+                .coerceAtLeast(fanLayout.leafW * 0.45f)
+            val activeZ = (activeSpread.leftPanel.centerZ + activeSpread.rightPanel.centerZ) * 0.5f
+            Obb3D(
+                id = curId,
+                index = curIdx,
+                center = Float3(activeCenterX, fanLayout.centerY, activeZ),
+                halfExtents = Float3(activeHalfW * 1.02f, fanLayout.leafH * 0.52f, 0.55f)
+            )
+        } else null
+        return fanLayout
     }
 
     // endregion
@@ -2285,11 +2424,11 @@ class Unified3DSceneController(
         var badgeTappedJournalId: String? = null
         synchronized(lock) {
             if (isDraggingReorderItem) return
-            updateRaycastObbTables()
             val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
 
             when (mode) {
                 SceneMode.SHELF -> {
+                    updateShelfRaycastObbsLocked()
                     val badgeBox = focusedCoverBadgeObb
                     if (badgeBox != null && Math3D.rayIntersectsBox(ray, badgeBox) != null) {
                         badgeTappedJournalId = badgeBox.id
@@ -2305,6 +2444,7 @@ class Unified3DSceneController(
                     }
                 }
                 SceneMode.GRID -> {
+                    updateGridRaycastObbsLocked(visibleOnly = true)
                     val hit = pickClosest(ray, gridObbList) ?: return
                     if (isMultiSelectMode) {
                         selectedPageIds = if (hit.id in selectedPageIds) {
@@ -2318,12 +2458,12 @@ class Unified3DSceneController(
                     }
                 }
                 SceneMode.FAN_SPREAD -> {
+                    val fanLayout = updateFanRaycastObbLocked()
                     val box = fanSpreadObb ?: return
                     if (Math3D.rayIntersectsBox(ray, box) != null) {
                         zoomIntoPage(box.id)
                     } else if (pages.size > 1 && abs(ray.dir.z) > 1e-5f) {
                         // Tapping the stepped left or right wing stack smoothly flips to the adjacent spread
-                        val fanLayout = computeSteppedFanLayout(fanPageSpring.value)
                         val tPlane = -ray.origin.z / ray.dir.z
                         if (tPlane > 0f) {
                             val wx = ray.origin.x + ray.dir.x * tPlane
@@ -2414,7 +2554,7 @@ class Unified3DSceneController(
             crossJournalHoveredJournalId = null
             return
         }
-        updateRaycastObbTables()
+        updateShelfRaycastObbsLocked()
         val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
         var hitId = pickClosest(ray, shelfObbList)?.id
 
@@ -2504,7 +2644,7 @@ class Unified3DSceneController(
             when (mode) {
                 SceneMode.SHELF -> {
                     if (journals.size < 2 || bookOpenSpring.value >= 0.08f) return
-                    updateRaycastObbTables()
+                    updateShelfRaycastObbsLocked()
                     val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
                     val hit = pickClosest(ray, shelfObbList) ?: return
 
@@ -2526,7 +2666,7 @@ class Unified3DSceneController(
                 SceneMode.GRID -> {
                     if (pages.isEmpty()) return
                     if (bookOpenSpring.value < 0.92f || gridFanSpring.value < 0.92f) return
-                    updateRaycastObbTables()
+                    updateGridRaycastObbsLocked(visibleOnly = true)
                     val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
                     val hit = pickClosest(ray, gridObbList) ?: return
                     val slot = computeGridCardSlot(hit.index)
@@ -2568,7 +2708,7 @@ class Unified3DSceneController(
                     if (pages.isEmpty() || isDragging || isPinching) return
                     if (pages.size < 2 && journals.size < 2) return
                     if (bookOpenSpring.value < 0.92f || gridFanSpring.value > 0.08f) return
-                    updateRaycastObbTables()
+                    updateFanRaycastObbLocked()
                     val ray = Math3D.screenPointToRay(screenX, screenY, viewportW, viewportH, invViewProjMatrix)
                     val box = fanSpreadObb ?: return
                     if (Math3D.rayIntersectsBox(ray, box) == null) return
@@ -3259,10 +3399,10 @@ class Unified3DSceneController(
             pinchAccumScale = 1f
             pinchTargetJournalId = null
 
-            updateRaycastObbTables()
             val ray = Math3D.screenPointToRay(focusX, focusY, viewportW, viewportH, invViewProjMatrix)
             pinchTargetPageId = when (mode) {
                 SceneMode.SHELF -> {
+                    updateShelfRaycastObbsLocked()
                     val focused = focusedJournal()
                     val hit = pickClosest(ray, shelfObbList)
                     if (focused != null) {
@@ -3275,8 +3415,14 @@ class Unified3DSceneController(
                     }
                     null
                 }
-                SceneMode.GRID -> pickClosest(ray, gridObbList)?.id ?: pages.firstOrNull()?.id
-                SceneMode.FAN_SPREAD -> fanSpreadObb?.id ?: pages.firstOrNull()?.id
+                SceneMode.GRID -> {
+                    updateGridRaycastObbsLocked(visibleOnly = true)
+                    pickClosest(ray, gridObbList)?.id ?: pages.firstOrNull()?.id
+                }
+                SceneMode.FAN_SPREAD -> {
+                    updateFanRaycastObbLocked()
+                    fanSpreadObb?.id ?: pages.firstOrNull()?.id
+                }
                 else -> null
             }
         }
@@ -3668,6 +3814,7 @@ class Unified3DSceneController(
             }
             return moves
         }
+        const val DEFAULT_FAN_LAYOUT_WINDOW_RADIUS: Int = 8
         const val FAN_MULTI_PAGE_FLING_MIN_VEL: Float = 3.20f
         const val FAN_MULTI_PAGE_VEL_STEP: Float = 1.65f
         const val FAN_MAX_MULTI_PAGE_SPAN: Int = 6
