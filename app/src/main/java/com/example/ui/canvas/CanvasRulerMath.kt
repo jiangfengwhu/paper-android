@@ -121,6 +121,32 @@ object CanvasRulerMath {
         )
     }
 
+    /**
+     * Projects a main-viewport screen-space [CanvasRulerState] into the circular zoom loupe's
+     * screen-space coordinate frame centered at ([loupeCenterX], [loupeCenterY]) with optical
+     * [magnification]. Half-length and half-thickness scale linearly by [magnification] without
+     * re-clamping so both long edges map back to the exact same world coordinates as the main
+     * viewport ruler.
+     */
+    fun projectScreenStateToLoupe(
+        screenState: CanvasRulerState,
+        loupeCenterX: Float,
+        loupeCenterY: Float,
+        magnification: Float
+    ): CanvasRulerState {
+        val safeMag = if (magnification.isFinite()) magnification.coerceAtLeast(1f) else 1f
+        val safeLoupeCx = if (loupeCenterX.isFinite()) loupeCenterX else 0f
+        val safeLoupeCy = if (loupeCenterY.isFinite()) loupeCenterY else 0f
+        val loupeRulerCx = safeLoupeCx + (screenState.centerX - safeLoupeCx) * safeMag
+        val loupeRulerCy = safeLoupeCy + (screenState.centerY - safeLoupeCy) * safeMag
+        return screenState.copy(
+            centerX = loupeRulerCx,
+            centerY = loupeRulerCy,
+            halfLengthPx = screenState.halfLengthPx * safeMag,
+            halfThicknessPx = screenState.halfThicknessPx * safeMag
+        )
+    }
+
     enum class RulerEdge(val normalSign: Float) {
         POSITIVE(1f),
         NEGATIVE(-1f)

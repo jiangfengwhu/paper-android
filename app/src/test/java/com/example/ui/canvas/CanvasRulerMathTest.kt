@@ -314,4 +314,83 @@ class CanvasRulerMathTest {
             0.01f
         )
     }
+
+    @Test
+    fun projectScreenStateToLoupe_preservesWorldEdgeAlignmentAcrossAnglesAndZoom() {
+        val density = 3.0f
+        val viewScale = 1.75f
+        val offsetX = -210f
+        val offsetY = -140f
+        val loupeCx = 420f
+        val loupeCy = 460f
+        val magnification = 2.5f
+
+        for (angleDeg in listOf(0f, 37.5f, 45f, 90f, 135f)) {
+            val worldRuler = CanvasRulerState(
+                active = true,
+                centerX = 360f,
+                centerY = 340f,
+                angleDeg = angleDeg,
+                halfLengthPx = 320f,
+                halfThicknessPx = 32f
+            )
+            val mainScreenRuler = CanvasRulerMath.projectStateToScreen(
+                worldState = worldRuler,
+                viewScale = viewScale,
+                offsetX = offsetX,
+                offsetY = offsetY,
+                density = density,
+                viewWidth = 800f,
+                viewHeight = 1000f
+            )
+            val loupeRuler = CanvasRulerMath.projectScreenStateToLoupe(
+                screenState = mainScreenRuler,
+                loupeCenterX = loupeCx,
+                loupeCenterY = loupeCy,
+                magnification = magnification
+            )
+
+            assertEquals(mainScreenRuler.angleDeg, loupeRuler.angleDeg, 0.0001f)
+            assertEquals(mainScreenRuler.halfLengthPx * magnification, loupeRuler.halfLengthPx, 0.01f)
+            assertEquals(mainScreenRuler.halfThicknessPx * magnification, loupeRuler.halfThicknessPx, 0.01f)
+
+            for (edge in listOf(CanvasRulerMath.RulerEdge.NEGATIVE, CanvasRulerMath.RulerEdge.POSITIVE)) {
+                val (projLoupeX, projLoupeY) = CanvasRulerMath.projectPointToEdge(
+                    x = loupeCx + 24f,
+                    y = loupeCy - 18f,
+                    state = loupeRuler,
+                    edge = edge
+                )
+                val (worldX, worldY) = CanvasZoomMath.mapLoupeTouchToCanvas(
+                    touchX = projLoupeX,
+                    touchY = projLoupeY,
+                    loupeCx = loupeCx,
+                    loupeCy = loupeCy,
+                    viewScale = viewScale,
+                    offsetX = offsetX,
+                    offsetY = offsetY,
+                    magnification = magnification
+                )
+                val (backMainScreenX, backMainScreenY) = CanvasRulerMath.canvasToScreenPoint(
+                    canvasX = worldX,
+                    canvasY = worldY,
+                    viewScale = viewScale,
+                    offsetX = offsetX,
+                    offsetY = offsetY
+                )
+                val distToMainEdge = CanvasRulerMath.distanceToLongEdge(
+                    x = backMainScreenX,
+                    y = backMainScreenY,
+                    state = mainScreenRuler,
+                    edge = edge
+                )
+                assertEquals(
+                    "Loupe projected $edge edge at angle $angleDeg must map back to exact main-viewport ruler edge",
+                    0f,
+                    distToMainEdge,
+                    0.02f
+                )
+            }
+        }
+    }
 }
