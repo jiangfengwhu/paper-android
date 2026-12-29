@@ -851,6 +851,9 @@ internal fun SpaceHudHost(
     val trashedJournals by viewModel.trashedJournals.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val searchTotalCount by viewModel.searchTotalCount.collectAsStateWithLifecycle()
+    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
+    val resolvedSearchQuery by viewModel.resolvedSearchQuery.collectAsStateWithLifecycle()
+    val isSearchLoadingMore by viewModel.isSearchLoadingMore.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
@@ -864,6 +867,9 @@ internal fun SpaceHudHost(
         journalPageCounts = journalPageCounts,
         searchResults = searchResults,
         searchTotalCount = searchTotalCount,
+        isSearching = isSearching,
+        resolvedSearchQuery = resolvedSearchQuery,
+        isSearchLoadingMore = isSearchLoadingMore,
         onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
         onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
         settings = settings,
@@ -970,6 +976,9 @@ internal fun PagesHudHost(
     LocalHudRecompositionTracker.current?.invoke("PagesHudHost")
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val searchTotalCount by viewModel.searchTotalCount.collectAsStateWithLifecycle()
+    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
+    val resolvedSearchQuery by viewModel.resolvedSearchQuery.collectAsStateWithLifecycle()
+    val isSearchLoadingMore by viewModel.isSearchLoadingMore.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
 
     PagesHudOverlay(
@@ -979,6 +988,9 @@ internal fun PagesHudHost(
         allJournals = allJournals,
         searchResults = searchResults,
         searchTotalCount = searchTotalCount,
+        isSearching = isSearching,
+        resolvedSearchQuery = resolvedSearchQuery,
+        isSearchLoadingMore = isSearchLoadingMore,
         onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
         onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
         settings = settings,
