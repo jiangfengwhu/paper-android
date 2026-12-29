@@ -4,8 +4,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
+import android.os.Build
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
 import kotlin.math.PI
 import kotlin.math.abs
@@ -663,5 +666,427 @@ class StrokeRendererExpressiveParityTest {
 
         wetBmp.recycle()
         backing.recycle()
+    }
+
+    private fun pixelLuma(argb: Int): Float =
+        0.299f * Color.red(argb) + 0.587f * Color.green(argb) + 0.114f * Color.blue(argb)
+
+    @Test
+    fun marker_lightPaperOpticalMultiply_preservesCrispBlackLineworkInDryLiveAndTailPreview() {
+        val lightPaper = PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
+        val darkPaper = 0xFF1E2430.toInt()
+        assertEquals(
+            StrokeRenderer.WatercolorBlendMode.OPTICAL_MULTIPLY,
+            StrokeRenderer.resolveMarkerBlendMode(lightPaper, sdkInt = Build.VERSION_CODES.Q)
+        )
+        assertEquals(
+            StrokeRenderer.WatercolorBlendMode.API24_DARKEN_FALLBACK,
+            StrokeRenderer.resolveMarkerBlendMode(lightPaper, sdkInt = Build.VERSION_CODES.O)
+        )
+        assertEquals(
+            StrokeRenderer.WatercolorBlendMode.DARK_PAPER_SRC_OVER,
+            StrokeRenderer.resolveMarkerBlendMode(darkPaper, sdkInt = Build.VERSION_CODES.Q)
+        )
+
+        val w = 256
+        val h = 256
+        val blackLine = CanvasStroke(
+            id = "black_pen_line",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF000000L,
+            baseSize = 18f,
+            opacity = 1f,
+            points = List(12) { i ->
+                StrokePoint(0.5f, 0.15f + i * 0.065f, pressure = 0.85f, timestamp = 100L + i * 15L)
+            }
+        )
+        val markerPts = List(12) { i ->
+            StrokePoint(0.15f + i * 0.065f, 0.5f, pressure = 0.75f, timestamp = 500L + i * 15L)
+        }
+
+        // 1. Dry-ink yellow & cyan marker strokes over black fountain pen linework
+        for (markerColor in listOf(0xFFFFEB3BL, 0xFF00E5FFL)) {
+            val inkBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val inkCanvas = Canvas(inkBmp)
+            StrokeRenderer.renderStroke(inkCanvas, blackLine, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+            val markerStroke = CanvasStroke(
+                id = "marker_$markerColor",
+                tool = BrushTool.MARKER.name,
+                colorArgb = markerColor,
+                baseSize = 36f,
+                opacity = 1f,
+                points = markerPts
+            )
+            StrokeRenderer.renderStroke(inkCanvas, markerStroke, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+
+            val compositeBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val compositeCanvas = Canvas(compositeBmp)
+            compositeCanvas.drawColor(lightPaper)
+            compositeCanvas.drawBitmap(inkBmp, 0f, 0f, null)
+
+            // Intersection of black pen line and bright marker must remain crisp pure black (not milky gray)
+            val crossPx = compositeBmp.getPixel(w / 2, h / 2)
+            assertTrue(
+                "Expected dry marker (0x${markerColor.toString(16)}) over black line to keep black crisp (luma=${pixelLuma(crossPx)})",
+                pixelLuma(crossPx) < 16f
+            )
+            // Marker region away from black line must show vivid marker tint and clean transparent outside
+            val markerOnlyPx = inkBmp.getPixel((w * 0.25f).toInt(), h / 2)
+            assertTrue("Expected marker-only region to have visible alpha", Color.alpha(markerOnlyPx) > 40)
+            assertEquals("Blank corner of transparent ink bitmap must stay fully transparent", 0, Color.alpha(inkBmp.getPixel(4, 4)))
+
+            // Verify eraser cleanly clears marker on transparent ink layer
+            val eraserStroke = CanvasStroke(
+                id = "eraser_marker",
+                tool = BrushTool.ERASER.name,
+                colorArgb = 0xFF000000L,
+                baseSize = 44f,
+                opacity = 1f,
+                points = listOf(
+                    StrokePoint(0.25f, 0.45f, pressure = 0.8f, timestamp = 900L),
+                    StrokePoint(0.25f, 0.55f, pressure = 0.8f, timestamp = 920L)
+                )
+            )
+            StrokeRenderer.renderStroke(inkCanvas, eraserStroke, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+            assertEquals(
+                "Eraser must cleanly restore full transparency on marker ink layer",
+                0,
+                Color.alpha(inkBmp.getPixel((w * 0.25f).toInt(), h / 2))
+            )
+
+            inkBmp.recycle()
+            compositeBmp.recycle()
+        }
+
+        // 2. Live wet-ink compositeWetInkAndTail + standalone drawLiveTailPreview over black linework
+        val liveBaseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val liveBaseCanvas = Canvas(liveBaseBmp)
+        liveBaseCanvas.drawColor(lightPaper)
+        StrokeRenderer.renderStroke(liveBaseCanvas, blackLine, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(
+            tool = BrushTool.MARKER,
+            colorArgb = 0xFFFFEB3BL,
+            baseSize = 36f,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            paperBaseColorArgb = lightPaper
+        )
+        val active = ArrayList<StrokePoint>(markerPts.size)
+        for (pt in markerPts) {
+            active.add(pt)
+            session.appendPoints(wetCanvas, active, includeTail = false)
+        }
+        session.compositeWetInkAndTail(
+            canvas = liveBaseCanvas,
+            wetBitmap = wetBmp,
+            wetHasContent = true,
+            rawPoints = active,
+            viewWidth = w.toFloat(),
+            viewHeight = h.toFloat(),
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            destRect = RectF(),
+            includeTailPreview = true
+        )
+        val liveCrossPx = liveBaseBmp.getPixel(w / 2, h / 2)
+        assertTrue(
+            "Expected live marker compositeWetInkAndTail over black line to keep black crisp (luma=${pixelLuma(liveCrossPx)})",
+            pixelLuma(liveCrossPx) < 16f
+        )
+
+        // Standalone drawLiveTailPreview crossing the black line
+        val tailBaseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val tailBaseCanvas = Canvas(tailBaseBmp)
+        tailBaseCanvas.drawColor(lightPaper)
+        StrokeRenderer.renderStroke(tailBaseCanvas, blackLine, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+        val tailWetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val tailSession = StrokeRenderer.LiveStrokeSession()
+        tailSession.begin(
+            tool = BrushTool.MARKER,
+            colorArgb = 0xFFFFEB3BL,
+            baseSize = 36f,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            paperBaseColorArgb = lightPaper
+        )
+        val tailSpan = listOf(
+            StrokePoint(0.35f, 0.5f, pressure = 0.8f, timestamp = 100L),
+            StrokePoint(0.65f, 0.5f, pressure = 0.8f, timestamp = 120L)
+        )
+        tailSession.appendPoints(Canvas(tailWetBmp), tailSpan, includeTail = false)
+        tailSession.drawLiveTailPreview(tailBaseCanvas, tailSpan, w.toFloat(), h.toFloat(), applyCompositeAlpha = true)
+        val tailCrossPx = tailBaseBmp.getPixel(w / 2, h / 2)
+        assertTrue(
+            "Expected standalone marker drawLiveTailPreview over black line to keep black crisp (luma=${pixelLuma(tailCrossPx)})",
+            pixelLuma(tailCrossPx) < 16f
+        )
+
+        liveBaseBmp.recycle()
+        wetBmp.recycle()
+        tailBaseBmp.recycle()
+        tailWetBmp.recycle()
+    }
+
+    @Test
+    fun marker_darkPaperFallback_usesSrcOverAndKeepsLightHighlightVisible() {
+        val darkPaper = 0xFF1E2430.toInt()
+        assertTrue(PaperRenderer.isDarkColor(darkPaper))
+        assertEquals(
+            StrokeRenderer.WatercolorBlendMode.DARK_PAPER_SRC_OVER,
+            StrokeRenderer.resolveMarkerBlendMode(darkPaper)
+        )
+
+        val w = 240
+        val h = 240
+        val pts = List(10) { i ->
+            StrokePoint(0.2f + i * 0.065f, 0.5f, pressure = 0.8f, timestamp = 100L + i * 16L)
+        }
+
+        // Dry-ink light yellow marker over dark paper
+        val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val dryCanvas = Canvas(dryBmp)
+        dryCanvas.drawColor(darkPaper)
+        val paperLuma = pixelLuma(dryBmp.getPixel(8, 8))
+        StrokeRenderer.renderStroke(
+            dryCanvas,
+            CanvasStroke("marker_dark_dry", BrushTool.MARKER.name, 0xFFFFF176L, 38f, points = pts),
+            w.toFloat(),
+            h.toFloat(),
+            paperBaseColorArgb = darkPaper
+        )
+        val dryCenterLuma = pixelLuma(dryBmp.getPixel(w / 2, h / 2))
+        assertTrue(
+            "Light marker on dark paper ($dryCenterLuma) must stay clearly brighter than dark paper ($paperLuma)",
+            dryCenterLuma > paperLuma + 45f
+        )
+
+        // Live wet-ink light yellow marker over dark paper
+        val liveBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val liveCanvas = Canvas(liveBmp)
+        liveCanvas.drawColor(darkPaper)
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(
+            tool = BrushTool.MARKER,
+            colorArgb = 0xFFFFF176L,
+            baseSize = 38f,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            paperBaseColorArgb = darkPaper
+        )
+        val active = ArrayList<StrokePoint>(pts.size)
+        for (pt in pts) {
+            active.add(pt)
+            session.appendPoints(wetCanvas, active, includeTail = false)
+        }
+        session.compositeWetInkAndTail(
+            canvas = liveCanvas,
+            wetBitmap = wetBmp,
+            wetHasContent = true,
+            rawPoints = active,
+            viewWidth = w.toFloat(),
+            viewHeight = h.toFloat(),
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            destRect = RectF(),
+            includeTailPreview = true
+        )
+        val liveCenterLuma = pixelLuma(liveBmp.getPixel(w / 2, h / 2))
+        assertTrue(
+            "Live light marker on dark paper ($liveCenterLuma) must stay clearly brighter than dark paper ($paperLuma)",
+            liveCenterLuma > paperLuma + 45f
+        )
+
+        dryBmp.recycle()
+        liveBmp.recycle()
+        wetBmp.recycle()
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun marker_api26LightPaperFallback_usesDarkenWithoutAlphaLoss() {
+        val lightPaper = PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
+        assertEquals(
+            StrokeRenderer.WatercolorBlendMode.API24_DARKEN_FALLBACK,
+            StrokeRenderer.resolveMarkerBlendMode(lightPaper)
+        )
+
+        val w = 200
+        val h = 200
+        val inkBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val inkCanvas = Canvas(inkBmp)
+        val blackLine = CanvasStroke(
+            id = "black_line_26",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF000000L,
+            baseSize = 24f,
+            points = List(12) { i ->
+                StrokePoint(0.5f, 0.15f + i * 0.065f, pressure = 0.85f, timestamp = 100L + i * 15L)
+            }
+        )
+        val yellowMarker = CanvasStroke(
+            id = "marker_26",
+            tool = BrushTool.MARKER.name,
+            colorArgb = 0xFFFFEB3BL,
+            baseSize = 36f,
+            points = listOf(
+                StrokePoint(0.2f, 0.5f, 0.8f, timestamp = 200L),
+                StrokePoint(0.8f, 0.5f, 0.8f, timestamp = 260L)
+            )
+        )
+        StrokeRenderer.renderStroke(inkCanvas, blackLine, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+        StrokeRenderer.renderStroke(inkCanvas, yellowMarker, w.toFloat(), h.toFloat(), paperBaseColorArgb = lightPaper)
+
+        val markerOnlyAlpha = Color.alpha(inkBmp.getPixel((w * 0.28f).toInt(), h / 2))
+        assertTrue("API 26 transparent ink bitmap must retain visible marker alpha ($markerOnlyAlpha)", markerOnlyAlpha > 40)
+
+        val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val outCanvas = Canvas(outBmp)
+        outCanvas.drawColor(lightPaper)
+        outCanvas.drawBitmap(inkBmp, 0f, 0f, null)
+        val crossPx = outBmp.getPixel(w / 2, h / 2)
+        assertTrue(
+            "API 26 DARKEN fallback must keep black line crisp under yellow marker (luma=${pixelLuma(crossPx)})",
+            pixelLuma(crossPx) < 16f
+        )
+
+        inkBmp.recycle()
+        outBmp.recycle()
+    }
+
+    @Test
+    fun marker_dynamicChiselAngle_followsStylusOrientationAndDirectionWithoutDegeneration() {
+        // 1. Stylus orientation smoothly follows input and crosses ±PI along shortest arc
+        val orientA = StrokeRenderer.resolveMarkerChiselAngleRad(orientationRad = 0.35f, dx = 20f, dy = 0f, prevAngleRad = null)
+        val orientB = StrokeRenderer.resolveMarkerChiselAngleRad(orientationRad = 1.75f, dx = 20f, dy = 0f, prevAngleRad = null)
+        assertTrue("Distinct stylus orientations must yield distinct chisel angles", abs(orientA - orientB) > 0.8f)
+
+        val prevNearPi = 3.05f
+        val targetOrientForNegPi = -1.48f // -1.48 - PI/2 ≈ -3.05 rad
+        val steppedAcrossPi = StrokeRenderer.resolveMarkerChiselAngleRad(targetOrientForNegPi, 10f, 0f, prevNearPi)
+        assertTrue("Shortest-arc step across ±PI must remain near ±PI (got $steppedAcrossPi)", abs(steppedAcrossPi) > 2.8f)
+        val stepArc = abs(StrokeRenderer.wrapAngleRad(steppedAcrossPi - prevNearPi))
+        assertTrue("Single-step angular velocity must be clamped <= 18.5° (got $stepArc rad)", stepArc <= (18.5 * PI / 180.0).toFloat())
+
+        // 2. Finger input (orientation == 0) modulates gently around -35° and is symmetric under reversal
+        val horizRight = StrokeRenderer.resolveMarkerChiselAngleRad(0f, 30f, 0f, null)
+        val horizLeft = StrokeRenderer.resolveMarkerChiselAngleRad(0f, -30f, 0f, null)
+        val vertDown = StrokeRenderer.resolveMarkerChiselAngleRad(0f, 0f, 30f, null)
+        assertEquals("Reversing stroke direction must not flip chisel target angle", horizRight, horizLeft, 1e-4f)
+        assertTrue(
+            "Horizontal ($horizRight) and vertical ($vertDown) strokes must modulate chisel angle noticeably",
+            abs(horizRight - vertDown) > 0.35f
+        )
+        assertTrue(
+            "Finger modulation must remain anchored gently around -35°",
+            abs(horizRight - StrokeRenderer.DEFAULT_CHISEL_ANGLE_RAD) < 0.35f &&
+                abs(vertDown - StrokeRenderer.DEFAULT_CHISEL_ANGLE_RAD) < 0.35f
+        )
+
+        // 3. Zero-displacement and NaN/Infinite inputs must stay finite without degeneration
+        val zeroStep = StrokeRenderer.resolveMarkerChiselAngleRad(0f, 0f, 0f, horizRight)
+        assertEquals("Zero-displacement step must preserve previous angle", horizRight, zeroStep, 1e-5f)
+        val nanGuard = StrokeRenderer.resolveMarkerChiselAngleRad(Float.NaN, Float.POSITIVE_INFINITY, Float.NaN, Float.NaN)
+        assertTrue("NaN/Infinite inputs must resolve to a finite angle", nanGuard.isFinite())
+
+        // 4. Rendered stylus chisel dot bounds respond to stylus orientation
+        fun measureDotBounds(orientationRad: Float): Pair<Int, Int> {
+            val bmp = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+            val stroke = CanvasStroke(
+                id = "marker_orient_$orientationRad",
+                tool = BrushTool.MARKER.name,
+                colorArgb = 0xFF1F4E79L,
+                baseSize = 48f,
+                points = listOf(StrokePoint(0.5f, 0.5f, pressure = 0.8f, orientation = orientationRad, timestamp = 100L))
+            )
+            StrokeRenderer.renderStroke(Canvas(bmp), stroke, 200f, 200f)
+            var minX = 200; var maxX = -1; var minY = 200; var maxY = -1
+            for (y in 0 until 200) {
+                for (x in 0 until 200) {
+                    if (Color.alpha(bmp.getPixel(x, y)) > 0) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            bmp.recycle()
+            return (maxX - minX + 1) to (maxY - minY + 1)
+        }
+
+        // orientation = +PI/2 -> chisel axis 0 rad (horizontal: width > height)
+        val (wHoriz, hHoriz) = measureDotBounds((PI / 2.0).toFloat())
+        assertTrue("Expected wider horizontal chisel at orientation=+PI/2 (w=$wHoriz, h=$hHoriz)", wHoriz > hHoriz * 1.8f)
+        // orientation = PI -> chisel axis +PI/2 rad (vertical: height > width)
+        val (wVert, hVert) = measureDotBounds(PI.toFloat())
+        assertTrue("Expected taller vertical chisel at orientation=PI (w=$wVert, h=$hVert)", hVert > wVert * 1.8f)
+
+        // 5. Sharp corners, rotating stylus, and zero-displacement duplicate points render cleanly with live/dry parity
+        val complexPts = listOf(
+            StrokePoint(0.20f, 0.30f, pressure = 0.7f, orientation = 0.3f, timestamp = 100L),
+            StrokePoint(0.20f, 0.30f, pressure = 0.7f, orientation = 0.3f, timestamp = 110L), // zero displacement
+            StrokePoint(0.50f, 0.30f, pressure = 0.75f, orientation = 1.2f, timestamp = 130L),
+            StrokePoint(0.50f, 0.70f, pressure = 0.8f, orientation = 2.9f, timestamp = 150L),
+            StrokePoint(0.25f, 0.65f, pressure = 0.7f, orientation = -2.9f, timestamp = 170L), // crosses ±PI
+            StrokePoint(0.75f, 0.45f, pressure = 0.85f, orientation = -1.1f, timestamp = 190L)
+        )
+        val w = 256
+        val h = 256
+        val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        StrokeRenderer.renderStroke(
+            Canvas(dryBmp),
+            CanvasStroke("marker_complex_dry", BrushTool.MARKER.name, 0xFF1F4E79L, 32f, points = complexPts),
+            w.toFloat(),
+            h.toFloat()
+        )
+        val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(BrushTool.MARKER, 0xFF1F4E79L, 32f, 1f, false, w.toFloat(), h.toFloat())
+        val active = ArrayList<StrokePoint>(complexPts.size)
+        for (i in complexPts.indices) {
+            active.add(complexPts[i])
+            session.appendPoints(wetCanvas, active, includeTail = (i == complexPts.lastIndex))
+        }
+        val liveBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        session.compositeWetInkAndTail(
+            canvas = Canvas(liveBmp),
+            wetBitmap = wetBmp,
+            wetHasContent = true,
+            rawPoints = active,
+            viewWidth = w.toFloat(),
+            viewHeight = h.toFloat(),
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            destRect = RectF(),
+            includeTailPreview = false
+        )
+
+        var dryOpaque = 0
+        var liveOpaque = 0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (Color.alpha(dryBmp.getPixel(x, y)) > 20) dryOpaque++
+                if (Color.alpha(liveBmp.getPixel(x, y)) > 20) liveOpaque++
+            }
+        }
+        assertTrue("Expected substantial rendered marker coverage for complex stroke (dry=$dryOpaque)", dryOpaque > 1000)
+        assertTrue(
+            "Expected live ($liveOpaque) and dry ($dryOpaque) dynamic chisel coverage to match closely",
+            abs(dryOpaque - liveOpaque) <= dryOpaque * 0.05f
+        )
+
+        dryBmp.recycle()
+        wetBmp.recycle()
+        liveBmp.recycle()
     }
 }
