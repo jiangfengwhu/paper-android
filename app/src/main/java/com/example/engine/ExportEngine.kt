@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PorterDuff
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
@@ -16,6 +17,7 @@ import com.example.R
 import com.example.data.local.PageEntity
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasAspectRatioSpec
+import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NoteBlockStyle
@@ -340,25 +342,40 @@ object ExportEngine {
             // 1. Collage photos underneath ink (with realistic paper shadow & explicit load reporting)
             val photoReport = drawCollagePhotos(canvas, content.photos, wF, hF)
 
-            // 2. Ink layer rendered onto dedicated transparent bitmap so Eraser CLEAR preserves paper & photos!
-            val inkBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            try {
-                val inkCanvas = Canvas(inkBitmap)
-                for (stroke in content.strokes) {
-                    StrokeRenderer.renderStroke(
-                        canvas = inkCanvas,
-                        stroke = stroke,
-                        width = wF,
-                        height = hF,
-                        sourceInkBitmap = inkBitmap,
-                        paperGrainEnabled = grainEnabled,
-                        paperBaseColorArgb = paperBaseColorArgb
-                    )
-                }
-                canvas.drawBitmap(inkBitmap, 0f, 0f, null)
-            } finally {
-                if (!inkBitmap.isRecycled) {
-                    inkBitmap.recycle()
+            // 2. Ink layer rendered onto dedicated transparent bitmap(s) so Eraser CLEAR preserves paper & photos,
+            //    while light-paper Watercolor segments composite back with optical MULTIPLY/DARKEN matching live wet-ink.
+            val useWatercolorMultiplySegments = !transparentBackground &&
+                !PaperRenderer.isDarkColor(paperBaseColorArgb) &&
+                content.strokes.any { it.tool == BrushTool.WATERCOLOR.name }
+            if (useWatercolorMultiplySegments) {
+                renderSegmentedInkToCanvas(
+                    targetCanvas = canvas,
+                    strokes = content.strokes,
+                    width = width,
+                    height = height,
+                    grainEnabled = grainEnabled,
+                    paperBaseColorArgb = paperBaseColorArgb
+                )
+            } else {
+                val inkBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    val inkCanvas = Canvas(inkBitmap)
+                    for (stroke in content.strokes) {
+                        StrokeRenderer.renderStroke(
+                            canvas = inkCanvas,
+                            stroke = stroke,
+                            width = wF,
+                            height = hF,
+                            sourceInkBitmap = inkBitmap,
+                            paperGrainEnabled = grainEnabled,
+                            paperBaseColorArgb = paperBaseColorArgb
+                        )
+                    }
+                    canvas.drawBitmap(inkBitmap, 0f, 0f, null)
+                } finally {
+                    if (!inkBitmap.isRecycled) {
+                        inkBitmap.recycle()
+                    }
                 }
             }
 
@@ -381,6 +398,160 @@ object ExportEngine {
                 result.recycle()
             }
             throw t
+        }
+    }
+
+    private class ExportInkSegment(
+        var isWatercolorMultiply: Boolean,
+        val bitmap: Bitmap,
+        val canvas: Canvas
+    )
+
+    private fun renderSegmentedInkToCanvas(
+        targetCanvas: Canvas,
+        strokes: List<CanvasStroke>,
+        width: Int,
+        height: Int,
+        grainEnabled: Boolean,
+        paperBaseColorArgb: Int
+    ) {
+        val wF = width.toFloat()
+        val hF = height.toFloat()
+        val lastEraserIndex = strokes.indexOfLast { it.tool == BrushTool.ERASER.name }
+        val hasSmudge = strokes.any { it.tool == BrushTool.SMUDGE.name }
+
+        val openSegments = ArrayList<ExportInkSegment>()
+        var smudgeSourceBitmap: Bitmap? = null
+        var smudgeSourceCanvas: Canvas? = null
+        val wcCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun compositeSegment(segment: ExportInkSegment) {
+            if (segment.bitmap.isRecycled) return
+            val paint = if (segment.isWatercolorMultiply) {
+                StrokeRenderer.configureWatercolorCompositePaint(
+                    paint = wcCompositePaint,
+                    alpha = 255,
+                    paperBaseColorArgb = paperBaseColorArgb
+                )
+            } else {
+                null
+            }
+            targetCanvas.drawBitmap(segment.bitmap, 0f, 0f, paint)
+        }
+
+        fun flushAndRecycleAllOpenSegments() {
+            for (seg in openSegments) {
+                compositeSegment(seg)
+                if (!seg.bitmap.isRecycled) {
+                    seg.bitmap.recycle()
+                }
+            }
+            openSegments.clear()
+        }
+
+        try {
+            if (hasSmudge) {
+                smudgeSourceBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                smudgeSourceCanvas = Canvas(smudgeSourceBitmap)
+            }
+
+            for (i in strokes.indices) {
+                val stroke = strokes[i]
+                val tool = BrushTool.entries.firstOrNull { it.name == stroke.tool } ?: BrushTool.FOUNTAIN_PEN
+                if (tool == BrushTool.SPOTLIGHT || tool == BrushTool.CUT_LASSO) continue
+
+                if (tool == BrushTool.ERASER) {
+                    for (seg in openSegments) {
+                        StrokeRenderer.renderStroke(
+                            canvas = seg.canvas,
+                            stroke = stroke,
+                            width = wF,
+                            height = hF,
+                            sourceInkBitmap = seg.bitmap,
+                            paperGrainEnabled = grainEnabled,
+                            paperBaseColorArgb = paperBaseColorArgb
+                        )
+                    }
+                    val smudgeCvs = smudgeSourceCanvas
+                    val smudgeBmp = smudgeSourceBitmap
+                    if (smudgeCvs != null && smudgeBmp != null) {
+                        StrokeRenderer.renderStroke(
+                            canvas = smudgeCvs,
+                            stroke = stroke,
+                            width = wF,
+                            height = hF,
+                            sourceInkBitmap = smudgeBmp,
+                            paperGrainEnabled = grainEnabled,
+                            paperBaseColorArgb = paperBaseColorArgb
+                        )
+                    }
+                    if (i == lastEraserIndex) {
+                        flushAndRecycleAllOpenSegments()
+                    }
+                    continue
+                }
+
+                val isWatercolor = tool == BrushTool.WATERCOLOR
+                val targetSeg = if (i > lastEraserIndex) {
+                    // No erasers follow: stream using a single reusable transparent bitmap
+                    if (openSegments.isEmpty()) {
+                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        ExportInkSegment(isWatercolor, bmp, Canvas(bmp)).also { openSegments.add(it) }
+                    } else {
+                        val current = openSegments.last()
+                        if (current.isWatercolorMultiply != isWatercolor) {
+                            compositeSegment(current)
+                            current.canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                            current.isWatercolorMultiply = isWatercolor
+                        }
+                        current
+                    }
+                } else {
+                    // Erasers still follow: keep ordered open segments so later CLEAR erases all layers
+                    if (openSegments.isEmpty() || openSegments.last().isWatercolorMultiply != isWatercolor) {
+                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        ExportInkSegment(isWatercolor, bmp, Canvas(bmp)).also { openSegments.add(it) }
+                    } else {
+                        openSegments.last()
+                    }
+                }
+
+                val sourceForStroke = smudgeSourceBitmap ?: targetSeg.bitmap
+                StrokeRenderer.renderStroke(
+                    canvas = targetSeg.canvas,
+                    stroke = stroke,
+                    width = wF,
+                    height = hF,
+                    sourceInkBitmap = sourceForStroke,
+                    paperGrainEnabled = grainEnabled,
+                    paperBaseColorArgb = paperBaseColorArgb
+                )
+                val smudgeCvs = smudgeSourceCanvas
+                val smudgeBmp = smudgeSourceBitmap
+                if (smudgeCvs != null && smudgeBmp != null) {
+                    StrokeRenderer.renderStroke(
+                        canvas = smudgeCvs,
+                        stroke = stroke,
+                        width = wF,
+                        height = hF,
+                        sourceInkBitmap = smudgeBmp,
+                        paperGrainEnabled = grainEnabled,
+                        paperBaseColorArgb = paperBaseColorArgb
+                    )
+                }
+            }
+
+            flushAndRecycleAllOpenSegments()
+        } finally {
+            for (seg in openSegments) {
+                if (!seg.bitmap.isRecycled) {
+                    seg.bitmap.recycle()
+                }
+            }
+            openSegments.clear()
+            smudgeSourceBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
         }
     }
 
