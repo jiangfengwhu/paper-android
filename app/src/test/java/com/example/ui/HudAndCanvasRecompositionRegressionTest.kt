@@ -3,26 +3,42 @@ package com.example.ui
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.CanvasLayerHost
+import com.example.GlobalOverlayHost
 import com.example.SceneHudStateHolder
 import com.example.SceneHudVisibilityHost
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
+import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
+import com.example.engine.ExportEngine
+import com.example.engine3d.Paper3DTextureView
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
+import com.example.engine3d.Unified3DSceneController
 import com.example.ui.canvas.CanvasScreen
 import com.example.ui.canvas.DrawingSurfaceView
 import com.example.ui.theme.InkPaperTheme
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -370,5 +386,277 @@ class HudAndCanvasRecompositionRegressionTest {
             0,
             fadeInAnimationRedundantUpdates
         )
+    }
+
+    @Test
+    fun canvasScreen_withFloatingTextNotes_viewportPanZoom60Frames_causesZeroTopContainerRecompositionsAndZeroRedundantUpdateState() {
+        val pageMetadata = ActivePageMetadata(
+            id = "j-1-p-0",
+            journalId = "j-1",
+            title = "第 1 页",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            paperGrainEnabled = true
+        )
+        val content = PageContent(
+            notes = listOf(
+                CanvasTextNote(
+                    id = "note-top",
+                    text = "顶部标题便签",
+                    x = 0.12f,
+                    y = 0.04f
+                ),
+                CanvasTextNote(
+                    id = "note-mid",
+                    text = "正文便签",
+                    x = 0.25f,
+                    y = 0.35f
+                )
+            )
+        )
+        val recompositionCounts = LinkedHashMap<String, Int>()
+
+        composeRule.mainClock.autoAdvance = true
+        composeRule.setContent {
+            CompositionLocalProvider(
+                LocalHudRecompositionTracker provides { tag ->
+                    recompositionCounts[tag] = (recompositionCounts[tag] ?: 0) + 1
+                }
+            ) {
+                InkPaperTheme {
+                    CanvasScreen(
+                        pageMetadata = pageMetadata,
+                        pageIndexLabel = "1 / 4",
+                        content = content,
+                        toolState = CanvasToolState(),
+                        settings = StudioSettings(),
+                        canUndo = true,
+                        canRedo = false,
+                        onBackToPages = {},
+                        onFlipPage = {},
+                        onStrokeCompleted = {},
+                        onUndo = { true },
+                        onRedo = { true },
+                        onClearCanvas = {},
+                        onSelectTool = {},
+                        onToggleEraserSoftness = {},
+                        onSelectColor = {},
+                        onSelectPaletteIndex = {},
+                        onSetTrayExpanded = {},
+                        onToggleSpreadMode = {},
+                        onSetDrawingActive = {},
+                        onSetColorMixerVisible = {},
+                        onSaveFavoriteColor = {},
+                        onSmartShapeBanner = {},
+                        onRewindDelta = {},
+                        onLassoSelectionChanged = {},
+                        onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                        onDuplicateLasso = {},
+                        onDeleteLasso = {},
+                        onTogglePalmRejection = {},
+                        onApplyTemplate = { _, _ -> },
+                        onToggleGrain = {},
+                        onSetPageBackgroundTint = {},
+                        onAddCollagePhoto = {},
+                        onUpdateCollagePhoto = {},
+                        onDeleteCollagePhoto = {},
+                        onSaveTextNote = { _, _, _, _, _, _ -> },
+                        onMoveTextNote = { _, _, _ -> },
+                        onDeleteTextNote = {},
+                        onExportImage = { _, _ -> }
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        val surfaceView = findDrawingSurfaceView(composeRule.activity.window.decorView)
+        assertNotNull("Expected DrawingSurfaceView in CanvasScreen hierarchy", surfaceView)
+        surfaceView!!
+
+        val baselineTopContainer = recompositionCounts["CanvasScreenTopContainer"] ?: 0
+        val baselineUpdateCalls = surfaceView.updateStateCallCountForTest
+
+        composeRule.runOnIdle {
+            surfaceView.onViewportTransformingChanged?.invoke(true)
+        }
+        composeRule.waitForIdle()
+
+        // First move out of 100% display mode band (scale > 1.08f)
+        for (frame in 1..10) {
+            val scale = 1.0f + frame * 0.02f
+            composeRule.runOnIdle {
+                surfaceView.onViewportChanged?.invoke(scale, frame * 4f, -frame * 3f)
+            }
+            composeRule.waitForIdle()
+        }
+        val notesLayerAfterLeaving100Percent = recompositionCounts["FloatingTextNotesLayer"] ?: 0
+
+        // Remaining 50 frames well outside 100% display mode: derivedStateOf must suppress recomposition
+        for (frame in 11..60) {
+            val scale = 1.20f + (frame - 10) * 0.03f
+            composeRule.runOnIdle {
+                surfaceView.onViewportChanged?.invoke(scale, frame * 4f, -frame * 3f)
+            }
+            composeRule.waitForIdle()
+        }
+        val notesLayerDeltaOutsideBand =
+            (recompositionCounts["FloatingTextNotesLayer"] ?: 0) - notesLayerAfterLeaving100Percent
+
+        composeRule.runOnIdle {
+            surfaceView.onViewportTransformingChanged?.invoke(false)
+        }
+        composeRule.waitForIdle()
+
+        val topContainerDelta = (recompositionCounts["CanvasScreenTopContainer"] ?: 0) - baselineTopContainer
+        val updateStateDelta = surfaceView.updateStateCallCountForTest - baselineUpdateCalls
+
+        assertEquals(
+            "60 pan/zoom frames with floating notes must trigger 0 CanvasScreen top container recompositions",
+            0,
+            topContainerDelta
+        )
+        assertEquals(
+            "60 pan/zoom frames with floating notes must trigger 0 redundant DrawingSurfaceView.updateState calls",
+            0,
+            updateStateDelta
+        )
+        assertEquals(
+            "derivedStateOf must suppress FloatingTextNotesLayer recompositions once outside 100% display band",
+            0,
+            notesLayerDeltaOutsideBand
+        )
+    }
+
+    @Test
+    fun rootStateHosts_canvasAndGlobalOverlayFlowUpdates_causeZeroCrossHostRecompositions() {
+        val journal = sampleJournal("j-iso")
+        val pages = samplePages(journal.id, count = 2)
+        val viewModel = InkPaperViewModel(
+            application = composeRule.activity.application,
+            autoSeed = false,
+            parseDispatcher = Dispatchers.Unconfined
+        ).apply {
+            pageSaveDebounceMillis = 60_000L
+            lastLocationSaver = { _, _ -> }
+            pageLoader = { pageId -> pages.firstOrNull { it.id == pageId } }
+            journalPagesLoader = { pages }
+            pageContentSaver = { _, _ -> }
+        }
+        val exportGate = CompletableDeferred<ExportEngine.ExportFileResult>()
+        val tempExportFile = File(composeRule.activity.cacheDir, "recomp_test_export.png").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        viewModel.singlePageExporter = { _, _, _, _, _, _ ->
+            runCatching { exportGate.await() }
+        }
+
+        val sceneController = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        val paper3DView = Paper3DTextureView(
+            context = composeRule.activity,
+            controller = sceneController,
+            parsePageContent = { PageContent() }
+        )
+        val recompositionCounts = LinkedHashMap<String, Int>()
+
+        composeRule.setContent {
+            CompositionLocalProvider(
+                LocalHudRecompositionTracker provides { tag ->
+                    recompositionCounts[tag] = (recompositionCounts[tag] ?: 0) + 1
+                }
+            ) {
+                InkPaperTheme {
+                    LocalHudRecompositionTracker.current?.invoke("TestRootHost")
+                    val tier by viewModel.tier.collectAsStateWithLifecycle()
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        val canvasTier = tier as? AppTier.Canvas
+                        if (canvasTier != null) {
+                            CanvasLayerHost(
+                                viewModel = viewModel,
+                                canvasTier = canvasTier,
+                                fallbackTargetPages = pages,
+                                paper3DView = paper3DView,
+                                sceneController = sceneController,
+                                onSkipExitFadeChanged = {},
+                                onLivePinchExitActiveChanged = {}
+                            )
+                        }
+                        GlobalOverlayHost(viewModel = viewModel)
+                    }
+                }
+            }
+        }
+
+        composeRule.runOnIdle {
+            viewModel.openPageCanvas(journal.id, pages.first().id)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            viewModel.loadedPageId.value == pages.first().id && !viewModel.isPageLoading.value
+        }
+        composeRule.waitForIdle()
+
+        val rootBaseline = recompositionCounts["TestRootHost"] ?: 0
+        val canvasHostBaseline = recompositionCounts["CanvasLayerHost"] ?: 0
+        val globalHostBaseline = recompositionCounts["GlobalOverlayHost"] ?: 0
+
+        // High-frequency canvas mutations: strokes, tool switch, color switch, undo/redo
+        composeRule.runOnIdle {
+            viewModel.addStroke(
+                CanvasStroke(
+                    id = "s-iso-1",
+                    tool = BrushTool.FOUNTAIN_PEN.name,
+                    colorArgb = 0xFF1F1C19L,
+                    baseSize = 4f,
+                    points = listOf(StrokePoint(0.1f, 0.2f, 0.5f, 0f), StrokePoint(0.4f, 0.5f, 0.6f, 0f))
+                )
+            )
+            viewModel.selectTool(BrushTool.WATERCOLOR)
+            viewModel.selectColor(0xFF8B2635L)
+            viewModel.undo()
+            viewModel.redo()
+        }
+        composeRule.waitForIdle()
+
+        val rootDeltaAfterCanvasEdits = (recompositionCounts["TestRootHost"] ?: 0) - rootBaseline
+        val globalDeltaAfterCanvasEdits = (recompositionCounts["GlobalOverlayHost"] ?: 0) - globalHostBaseline
+        val canvasDeltaAfterCanvasEdits = (recompositionCounts["CanvasLayerHost"] ?: 0) - canvasHostBaseline
+
+        assertEquals("Canvas mutations must cause 0 root recompositions", 0, rootDeltaAfterCanvasEdits)
+        assertEquals("Canvas mutations must cause 0 GlobalOverlayHost recompositions", 0, globalDeltaAfterCanvasEdits)
+        assertTrue("CanvasLayerHost should recompose for canvas state updates", canvasDeltaAfterCanvasEdits > 0)
+
+        // Global overlay mutation: exportProgress active -> cleared
+        val rootBeforeExport = recompositionCounts["TestRootHost"] ?: 0
+        val canvasBeforeExport = recompositionCounts["CanvasLayerHost"] ?: 0
+        val globalBeforeExport = recompositionCounts["GlobalOverlayHost"] ?: 0
+
+        composeRule.runOnIdle {
+            viewModel.exportCurrentPage(asPng = true, transparentBackground = false)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            viewModel.exportProgress.value != null
+        }
+        composeRule.waitForIdle()
+
+        exportGate.complete(ExportEngine.ExportFileResult(file = tempExportFile, failedPhotos = 0))
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            viewModel.exportProgress.value == null
+        }
+        composeRule.waitForIdle()
+
+        val rootDeltaAfterExport = (recompositionCounts["TestRootHost"] ?: 0) - rootBeforeExport
+        val canvasDeltaAfterExport = (recompositionCounts["CanvasLayerHost"] ?: 0) - canvasBeforeExport
+        val globalDeltaAfterExport = (recompositionCounts["GlobalOverlayHost"] ?: 0) - globalBeforeExport
+
+        assertEquals("Export progress updates must cause 0 root recompositions", 0, rootDeltaAfterExport)
+        assertEquals("Export progress updates must cause 0 CanvasLayerHost recompositions", 0, canvasDeltaAfterExport)
+        assertTrue("GlobalOverlayHost should recompose for export progress updates", globalDeltaAfterExport > 0)
+        tempExportFile.delete()
     }
 }

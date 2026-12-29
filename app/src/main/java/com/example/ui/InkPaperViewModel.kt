@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.net.Uri
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.DeletedPagesSnapshot
@@ -51,6 +52,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -59,6 +61,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -79,6 +82,39 @@ sealed class AppTier {
     data object Space : AppTier()
     data class Pages(val journalId: String) : AppTier()
     data class Canvas(val journalId: String, val pageId: String) : AppTier()
+}
+
+@Immutable
+data class ActivePageMetadata(
+    val id: String,
+    val journalId: String,
+    val title: String,
+    val paperTemplate: String = PaperTemplate.PURE_WHITE.name,
+    val paperGrainEnabled: Boolean = true
+)
+
+fun PageEntity.toActivePageMetadata(): ActivePageMetadata = ActivePageMetadata(
+    id = id,
+    journalId = journalId,
+    title = title,
+    paperTemplate = paperTemplate,
+    paperGrainEnabled = paperGrainEnabled
+)
+
+@Immutable
+data class CanvasPageOrderSnapshot(
+    val journalId: String = "",
+    val pageIds: List<String> = emptyList(),
+    val currentPageId: String? = null
+) {
+    val currentIndex: Int
+        get() = currentPageId?.let { id -> pageIds.indexOf(id) }?.takeIf { it >= 0 } ?: 0
+
+    val totalCount: Int
+        get() = pageIds.size.coerceAtLeast(1)
+
+    val pageIndexLabel: String
+        get() = "${currentIndex + 1} / $totalCount"
 }
 
 data class CanvasToolState(
@@ -200,14 +236,30 @@ class InkPaperViewModel internal constructor(
     private val _tier = MutableStateFlow<AppTier>(AppTier.Space)
     val tier: StateFlow<AppTier> = _tier.asStateFlow()
 
+    private val isCanvasTier: Flow<Boolean> = _tier
+        .map { it is AppTier.Canvas }
+        .distinctUntilChanged()
+
+    internal var journalPageCountsSource: () -> Flow<Map<String, Int>> = {
+        repository.journalPageCounts.map { list -> list.associate { it.journalId to it.pageCount } }
+    }
+    internal var targetJournalPagesSource: (String) -> Flow<List<PageEntity>> = { journalId ->
+        repository.observePages(journalId)
+    }
+    internal var activePageSource: (String) -> Flow<PageEntity?> = { pageId ->
+        repository.observePage(pageId)
+    }
+
     val activeJournals: StateFlow<List<JournalEntity>> = repository.activeJournals
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val trashedJournals: StateFlow<List<JournalEntity>> = repository.trashedJournals
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val journalPageCounts: StateFlow<Map<String, Int>> = repository.journalPageCounts
-        .map { list -> list.associate { it.journalId to it.pageCount } }
+    val journalPageCounts: StateFlow<Map<String, Int>> = isCanvasTier
+        .flatMapLatest { inCanvas ->
+            if (inCanvas) emptyFlow() else journalPageCountsSource()
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val settings: StateFlow<StudioSettings> = preferencesRepository.settingsFlow
@@ -230,9 +282,17 @@ class InkPaperViewModel internal constructor(
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val targetJournalPages: StateFlow<List<PageEntity>> = targetJournalId
-        .flatMapLatest { id ->
-            if (id == null) flowOf(emptyList()) else repository.observePages(id)
+    val targetJournalPages: StateFlow<List<PageEntity>> = combine(
+        targetJournalId,
+        isCanvasTier
+    ) { id, inCanvas -> id to inCanvas }
+        .distinctUntilChanged()
+        .flatMapLatest { (id, inCanvas) ->
+            when {
+                inCanvas -> emptyFlow()
+                id == null -> flowOf(emptyList())
+                else -> targetJournalPagesSource(id)
+            }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -339,11 +399,26 @@ class InkPaperViewModel internal constructor(
     }
 
     private val _activePageId = MutableStateFlow<String?>(null)
-    val activePageEntity: StateFlow<PageEntity?> = _activePageId
-        .flatMapLatest { id ->
-            if (id == null) flowOf(null) else repository.observePage(id)
+    val activePageEntity: StateFlow<PageEntity?> = combine(
+        _activePageId,
+        isCanvasTier
+    ) { id, inCanvas -> id to inCanvas }
+        .distinctUntilChanged()
+        .flatMapLatest { (id, inCanvas) ->
+            when {
+                inCanvas -> emptyFlow()
+                id == null -> flowOf(null)
+                else -> activePageSource(id)
+            }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // Lightweight in-memory metadata & page order snapshot driving CanvasScreen without live Room observers
+    private val _activePageMetadata = MutableStateFlow<ActivePageMetadata?>(null)
+    val activePageMetadata: StateFlow<ActivePageMetadata?> = _activePageMetadata.asStateFlow()
+
+    private val _canvasPageOrder = MutableStateFlow(CanvasPageOrderSnapshot())
+    val canvasPageOrder: StateFlow<CanvasPageOrderSnapshot> = _canvasPageOrder.asStateFlow()
 
     // In-memory live PageContent for zero-latency drawing & lossless 60-step Undo/Redo
     private val _livePageContent = MutableStateFlow(PageContent())
@@ -393,6 +468,7 @@ class InkPaperViewModel internal constructor(
 
     private var pageLoadJob: Job? = null
     private var lastLocationClearJob: Job? = null
+    private var canvasPageOrderLoadJob: Job? = null
     private var deferredMediaCleanupJob: Job? = null
     private val pageWriteChannel = Channel<PageWriteCommand>(Channel.UNLIMITED)
     private val pendingSaveLock = Any()
@@ -410,6 +486,12 @@ class InkPaperViewModel internal constructor(
 
     internal var pageLoader: suspend (String) -> PageEntity? = { pageId ->
         repository.getPageOnce(pageId)
+    }
+    internal var canvasPageOrderLoader: suspend (String) -> List<String> = { journalId ->
+        repository.getPagesOnce(journalId).map { it.id }
+    }
+    internal var pageCreator: suspend (String) -> PageEntity = { journalId ->
+        repository.createPage(journalId)
     }
     internal var pageContentSaver: suspend (String, PageContent) -> Unit = { pageId, content ->
         repository.savePageContent(pageId, content)
@@ -1009,13 +1091,54 @@ class InkPaperViewModel internal constructor(
         }
     }
 
+    private fun seedCanvasPageOrder(journalId: String, pageId: String): Boolean {
+        val existingOrder = _canvasPageOrder.value
+        if (existingOrder.journalId == journalId && pageId in existingOrder.pageIds) {
+            if (existingOrder.currentPageId != pageId) {
+                _canvasPageOrder.value = existingOrder.copy(currentPageId = pageId)
+            }
+            return true
+        }
+        val cachedPages = targetJournalPages.value
+        if (cachedPages.isNotEmpty() && cachedPages.first().journalId == journalId) {
+            val cachedIds = cachedPages.map { it.id }
+            if (pageId in cachedIds) {
+                _canvasPageOrder.value = CanvasPageOrderSnapshot(
+                    journalId = journalId,
+                    pageIds = cachedIds,
+                    currentPageId = pageId
+                )
+                return true
+            }
+        }
+        _canvasPageOrder.value = CanvasPageOrderSnapshot(
+            journalId = journalId,
+            pageIds = listOf(pageId),
+            currentPageId = pageId
+        )
+        return false
+    }
+
+    private fun updateActivePageMetadataIfMatches(
+        pageId: String,
+        transform: (ActivePageMetadata) -> ActivePageMetadata
+    ) {
+        _activePageMetadata.update { meta ->
+            if (meta?.id == pageId) transform(meta) else meta
+        }
+    }
+
     fun openJournalPages(journalId: String) {
         flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
+        canvasPageOrderLoadJob?.cancel()
+        canvasPageOrderLoadJob = null
         _loadedPageId.value = null
         _isPageLoading.value = false
         _activePageId.value = null
+        _activePageMetadata.value = null
+        _canvasPageOrder.value = CanvasPageOrderSnapshot()
         _livePageContent.value = PageContent()
         resetTransientCanvasToolState()
         _activeJournalId.value = journalId
@@ -1027,11 +1150,26 @@ class InkPaperViewModel internal constructor(
         lastLocationClearJob?.cancel()
         lastLocationClearJob = null
         pageLoadJob?.cancel()
+        canvasPageOrderLoadJob?.cancel()
+        canvasPageOrderLoadJob = null
         _loadedPageId.value = null
         _isPageLoading.value = true
         _livePageContent.value = PageContent()
         _activeJournalId.value = journalId
         _activePageId.value = pageId
+        val cachedPage = targetJournalPages.value.firstOrNull { it.id == pageId }
+        if (cachedPage != null) {
+            _activePageMetadata.value = cachedPage.toActivePageMetadata()
+        } else if (_activePageMetadata.value?.id != pageId) {
+            _activePageMetadata.value = ActivePageMetadata(
+                id = pageId,
+                journalId = journalId,
+                title = "",
+                paperTemplate = currentPageTemplate.name,
+                paperGrainEnabled = currentPageGrainEnabled
+            )
+        }
+        val hasCompletePageOrder = seedCanvasPageOrder(journalId, pageId)
         _tier.value = AppTier.Canvas(journalId, pageId)
         resetTransientCanvasToolState()
         lassoClipboardPasteStepOnPage = 0
@@ -1048,6 +1186,13 @@ class InkPaperViewModel internal constructor(
             currentPageTemplate = PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate }
                 ?: PaperTemplate.PURE_WHITE
             currentPageGrainEnabled = page?.paperGrainEnabled ?: true
+            _activePageMetadata.value = page?.toActivePageMetadata() ?: ActivePageMetadata(
+                id = pageId,
+                journalId = journalId,
+                title = "",
+                paperTemplate = currentPageTemplate.name,
+                paperGrainEnabled = currentPageGrainEnabled
+            )
             _livePageContent.value = parsed
             _loadedPageId.value = pageId
             _isPageLoading.value = false
@@ -1063,6 +1208,25 @@ class InkPaperViewModel internal constructor(
                 lastLocationSaver(journalId, pageId)
             }
         }
+
+        if (!hasCompletePageOrder) {
+            canvasPageOrderLoadJob = viewModelScope.launch {
+                val loadedIds = runCatching { canvasPageOrderLoader(journalId) }
+                    .getOrDefault(emptyList())
+                if (isActive && _activePageId.value == pageId && _activeJournalId.value == journalId) {
+                    val resolvedIds = when {
+                        loadedIds.isEmpty() -> listOf(pageId)
+                        pageId in loadedIds -> loadedIds
+                        else -> loadedIds + pageId
+                    }
+                    _canvasPageOrder.value = CanvasPageOrderSnapshot(
+                        journalId = journalId,
+                        pageIds = resolvedIds,
+                        currentPageId = pageId
+                    )
+                }
+            }
+        }
     }
 
     fun backToPages() {
@@ -1071,9 +1235,13 @@ class InkPaperViewModel internal constructor(
         if (current is AppTier.Canvas) {
             pageLoadJob?.cancel()
             pageLoadJob = null
+            canvasPageOrderLoadJob?.cancel()
+            canvasPageOrderLoadJob = null
             _loadedPageId.value = null
             _isPageLoading.value = false
             _activePageId.value = null
+            _activePageMetadata.value = null
+            _canvasPageOrder.value = CanvasPageOrderSnapshot()
             _livePageContent.value = PageContent()
             resetTransientCanvasToolState()
             _tier.value = AppTier.Pages(current.journalId)
@@ -1085,9 +1253,13 @@ class InkPaperViewModel internal constructor(
         flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
+        canvasPageOrderLoadJob?.cancel()
+        canvasPageOrderLoadJob = null
         _loadedPageId.value = null
         _isPageLoading.value = false
         _activePageId.value = null
+        _activePageMetadata.value = null
+        _canvasPageOrder.value = CanvasPageOrderSnapshot()
         _livePageContent.value = PageContent()
         resetTransientCanvasToolState()
         _tier.value = AppTier.Space
@@ -1096,16 +1268,35 @@ class InkPaperViewModel internal constructor(
 
     fun navigateToAdjacentPage(delta: Int) {
         val current = _tier.value as? AppTier.Canvas ?: return
-        val pages = activeJournalPages.value
-        val idx = pages.indexOfFirst { it.id == current.pageId }
+        val orderSnapshot = _canvasPageOrder.value
+        val pageIds = if (orderSnapshot.journalId == current.journalId && orderSnapshot.pageIds.isNotEmpty()) {
+            orderSnapshot.pageIds
+        } else {
+            activeJournalPages.value.map { it.id }
+        }
+        val idx = pageIds.indexOf(current.pageId)
         if (idx < 0) return
         val target = idx + delta
-        if (target in pages.indices) {
-            openPageCanvas(current.journalId, pages[target].id)
+        if (target in pageIds.indices) {
+            openPageCanvas(current.journalId, pageIds[target])
         } else if (delta > 0) {
             // Seamlessly add a new blank page when flipping past the last page
             viewModelScope.launch {
-                val created = repository.createPage(current.journalId)
+                val created = pageCreator(current.journalId)
+                _canvasPageOrder.update { order ->
+                    val baseIds = if (order.journalId == current.journalId && order.pageIds.isNotEmpty()) {
+                        order.pageIds
+                    } else {
+                        pageIds
+                    }
+                    val updatedIds = if (created.id in baseIds) baseIds else baseIds + created.id
+                    CanvasPageOrderSnapshot(
+                        journalId = current.journalId,
+                        pageIds = updatedIds,
+                        currentPageId = created.id
+                    )
+                }
+                _activePageMetadata.value = created.toActivePageMetadata()
                 openPageCanvas(current.journalId, created.id)
                 showSnackbar("已新建第 ${created.pageIndex + 1} 页")
             }
@@ -1262,6 +1453,18 @@ class InkPaperViewModel internal constructor(
                 journalId = journalId,
                 insertAfterIndex = insertAfterIndex
             )
+            if (_tier.value is AppTier.Canvas && _canvasPageOrder.value.journalId == journalId) {
+                _canvasPageOrder.update { order ->
+                    if (created.id in order.pageIds) {
+                        order
+                    } else {
+                        val updated = order.pageIds.toMutableList()
+                        val insertPos = insertAfterIndex?.let { (it + 1).coerceIn(0, updated.size) } ?: updated.size
+                        updated.add(insertPos, created.id)
+                        order.copy(pageIds = updated)
+                    }
+                }
+            }
             onCreated?.invoke(created)
             if (openImmediately) {
                 openPageCanvas(journalId, created.id)
@@ -1502,7 +1705,17 @@ class InkPaperViewModel internal constructor(
             if (!moved) return@launch
             if (_activePageId.value == pageId) {
                 _activeJournalId.value = targetJournalId
+                updateActivePageMetadataIfMatches(pageId) { it.copy(journalId = targetJournalId) }
                 if (_tier.value is AppTier.Canvas) {
+                    val destIds = runCatching { journalPagesLoader(targetJournalId) }
+                        .getOrDefault(emptyList())
+                        .map { it.id }
+                        .let { ids -> if (pageId in ids) ids else ids + pageId }
+                    _canvasPageOrder.value = CanvasPageOrderSnapshot(
+                        journalId = targetJournalId,
+                        pageIds = destIds,
+                        currentPageId = pageId
+                    )
                     _tier.value = AppTier.Canvas(targetJournalId, pageId)
                 }
             }
@@ -1525,7 +1738,17 @@ class InkPaperViewModel internal constructor(
             val activeId = _activePageId.value
             if (activeId != null && activeId in movedResult.movedPageIds) {
                 _activeJournalId.value = targetJournal.id
+                updateActivePageMetadataIfMatches(activeId) { it.copy(journalId = targetJournal.id) }
                 if (_tier.value is AppTier.Canvas) {
+                    val destIds = runCatching { journalPagesLoader(targetJournal.id) }
+                        .getOrDefault(emptyList())
+                        .map { it.id }
+                        .let { ids -> if (activeId in ids) ids else ids + activeId }
+                    _canvasPageOrder.value = CanvasPageOrderSnapshot(
+                        journalId = targetJournal.id,
+                        pageIds = destIds,
+                        currentPageId = activeId
+                    )
                     _tier.value = AppTier.Canvas(targetJournal.id, activeId)
                 }
             }
@@ -1551,6 +1774,7 @@ class InkPaperViewModel internal constructor(
                         )
                     )
                     currentPageTemplate = template
+                    updateActivePageMetadataIfMatches(pageId) { it.copy(paperTemplate = template.name) }
                 }
             }
             viewModelScope.launch {
@@ -1591,6 +1815,7 @@ class InkPaperViewModel internal constructor(
                         )
                     )
                     currentPageTemplate = template
+                    updateActivePageMetadataIfMatches(pageId) { it.copy(paperTemplate = template.name) }
                 }
             }
             pageTemplateSaver(pageId, template, journalId)
@@ -1610,6 +1835,7 @@ class InkPaperViewModel internal constructor(
                     )
                 )
                 currentPageGrainEnabled = enabled
+                updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = enabled) }
             }
         }
         viewModelScope.launch {
@@ -2268,6 +2494,7 @@ class InkPaperViewModel internal constructor(
         if (journalTemplateChange != null) {
             if (isUndo) {
                 currentPageTemplate = to.paperTemplate
+                updateActivePageMetadataIfMatches(pageId) { it.copy(paperTemplate = to.paperTemplate.name) }
                 viewModelScope.launch {
                     journalTemplateSnapshotRestorer(
                         JournalTemplateSnapshot(
@@ -2279,6 +2506,9 @@ class InkPaperViewModel internal constructor(
                 }
             } else {
                 currentPageTemplate = journalTemplateChange.appliedTemplate
+                updateActivePageMetadataIfMatches(pageId) {
+                    it.copy(paperTemplate = journalTemplateChange.appliedTemplate.name)
+                }
                 viewModelScope.launch {
                     pageTemplateSaver(
                         pageId,
@@ -2289,12 +2519,14 @@ class InkPaperViewModel internal constructor(
             }
         } else if (to.paperTemplate != from.paperTemplate) {
             currentPageTemplate = to.paperTemplate
+            updateActivePageMetadataIfMatches(pageId) { it.copy(paperTemplate = to.paperTemplate.name) }
             viewModelScope.launch {
                 pageTemplateSaver(pageId, to.paperTemplate, null)
             }
         }
         if (to.paperGrainEnabled != from.paperGrainEnabled) {
             currentPageGrainEnabled = to.paperGrainEnabled
+            updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = to.paperGrainEnabled) }
             viewModelScope.launch {
                 pageGrainSaver(pageId, to.paperGrainEnabled)
             }
@@ -2698,23 +2930,36 @@ class InkPaperViewModel internal constructor(
     // region Exports & Backups (PNG/JPG, PDF, .inkpaper ZIP, WebDAV)
 
     fun exportCurrentPage(asPng: Boolean, transparentBackground: Boolean) {
-        val page = activePageEntity.value
-        if (page == null) {
+        val metadata = _activePageMetadata.value ?: activePageEntity.value?.toActivePageMetadata()
+        if (metadata == null) {
             showSnackbar("当前没有可导出的画页")
             return
         }
         val content = _livePageContent.value
-        exportSpecificPage(page, content, asPng, transparentBackground)
+        exportPageMetadata(
+            metadata = metadata,
+            preloadedContent = content,
+            fallbackContentJson = null,
+            asPng = asPng,
+            transparentBackground = transparentBackground
+        )
     }
 
     fun exportPageEntity(page: PageEntity, asPng: Boolean = true, transparentBackground: Boolean = false) {
         val cachedContent = peekPendingOrLiveContent(page.id)
-        exportSpecificPage(page, cachedContent, asPng, transparentBackground)
+        exportPageMetadata(
+            metadata = page.toActivePageMetadata(),
+            preloadedContent = cachedContent,
+            fallbackContentJson = page.contentJson,
+            asPng = asPng,
+            transparentBackground = transparentBackground
+        )
     }
 
-    private fun exportSpecificPage(
-        page: PageEntity,
+    private fun exportPageMetadata(
+        metadata: ActivePageMetadata,
         preloadedContent: PageContent?,
+        fallbackContentJson: String?,
         asPng: Boolean,
         transparentBackground: Boolean
     ) {
@@ -2722,7 +2967,7 @@ class InkPaperViewModel internal constructor(
             showSnackbar("当前已有任务正在进行，请稍候")
             return
         }
-        val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
+        val template = PaperTemplate.entries.firstOrNull { it.name == metadata.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
         val label = if (asPng) "高清 PNG" else "高清 JPG"
         activeExportJob = viewModelScope.launch {
@@ -2732,12 +2977,14 @@ class InkPaperViewModel internal constructor(
                     cancellable = true
                 )
                 flushPendingPageSaveAndAwait()
-                val content = preloadedContent ?: repository.parsePageContentAsync(page.contentJson)
+                val content = preloadedContent
+                    ?: fallbackContentJson?.let { repository.parsePageContentAsync(it) }
+                    ?: PageContent()
                 val res = singlePageExporter(
-                    "InkPaper_${page.title}_${System.currentTimeMillis() % 10000}",
+                    "InkPaper_${metadata.title}_${System.currentTimeMillis() % 10000}",
                     content,
                     template,
-                    page.paperGrainEnabled,
+                    metadata.paperGrainEnabled,
                     asPng,
                     transparentBackground
                 )

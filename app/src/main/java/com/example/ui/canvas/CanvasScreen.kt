@@ -203,7 +203,10 @@ import com.example.data.model.StrokePoint
 import com.example.engine.CollagePhotoRenderer
 import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
+import com.example.ui.ActivePageMetadata
 import com.example.ui.CanvasToolState
+import com.example.ui.LocalHudRecompositionTracker
+import com.example.ui.toActivePageMetadata
 import com.example.ui.theme.CaveatFont
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkMuted
@@ -466,7 +469,6 @@ internal fun buildFloatingNotesLayerClipPath(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CanvasScreen(
     page: PageEntity?,
@@ -531,6 +533,137 @@ fun CanvasScreen(
     isPageLoading: Boolean = false,
     preferencesRepository: PreferencesRepository? = null
 ) {
+    CanvasScreen(
+        pageMetadata = page?.toActivePageMetadata(),
+        pageIndexLabel = pageIndexLabel,
+        content = content,
+        toolState = toolState,
+        settings = settings,
+        canUndo = canUndo,
+        canRedo = canRedo,
+        onBackToPages = onBackToPages,
+        onFlipPage = onFlipPage,
+        onStrokeCompleted = onStrokeCompleted,
+        onUndo = onUndo,
+        onRedo = onRedo,
+        onClearCanvas = onClearCanvas,
+        onSelectTool = onSelectTool,
+        onToggleEraserSoftness = onToggleEraserSoftness,
+        onSelectColor = onSelectColor,
+        onSelectPaletteIndex = onSelectPaletteIndex,
+        onSetTrayExpanded = onSetTrayExpanded,
+        onToggleSpreadMode = onToggleSpreadMode,
+        onSetDrawingActive = onSetDrawingActive,
+        onSetColorMixerVisible = onSetColorMixerVisible,
+        onSaveFavoriteColor = onSaveFavoriteColor,
+        onSmartShapeBanner = onSmartShapeBanner,
+        onRewindDelta = onRewindDelta,
+        onLassoSelectionChanged = onLassoSelectionChanged,
+        onLassoTransformCommitted = onLassoTransformCommitted,
+        onDuplicateLasso = onDuplicateLasso,
+        onDeleteLasso = onDeleteLasso,
+        onTogglePalmRejection = onTogglePalmRejection,
+        onApplyTemplate = onApplyTemplate,
+        onToggleGrain = onToggleGrain,
+        onSetPageBackgroundTint = onSetPageBackgroundTint,
+        onAddCollagePhoto = onAddCollagePhoto,
+        onUpdateCollagePhoto = onUpdateCollagePhoto,
+        onDeleteCollagePhoto = onDeleteCollagePhoto,
+        onSaveTextNote = onSaveTextNote,
+        onMoveTextNote = onMoveTextNote,
+        onDeleteTextNote = onDeleteTextNote,
+        onExportImage = onExportImage,
+        onAddColorToCustomPalettePage = onAddColorToCustomPalettePage,
+        onReplaceCustomPaletteColor = onReplaceCustomPaletteColor,
+        onRemoveCustomPaletteColor = onRemoveCustomPaletteColor,
+        onCreateCustomPalettePage = onCreateCustomPalettePage,
+        onDeleteCustomPalettePage = onDeleteCustomPalettePage,
+        onSaveTextNoteWithStyle = onSaveTextNoteWithStyle,
+        onToggleChecklistItem = onToggleChecklistItem,
+        onBringCollagePhotoToFront = onBringCollagePhotoToFront,
+        onSendCollagePhotoToBack = onSendCollagePhotoToBack,
+        onAddCameraPhoto = onAddCameraPhoto,
+        onShowUserMessage = onShowUserMessage,
+        lassoClipboardCount = lassoClipboardCount,
+        onCopyLassoToClipboard = onCopyLassoToClipboard,
+        onPasteLassoFromClipboard = onPasteLassoFromClipboard,
+        onLassoPolygonCommitted = onLassoPolygonCommitted,
+        onTapStampLassoAt = onTapStampLassoAt,
+        onPinchExitStart = onPinchExitStart,
+        onPinchExitUpdate = onPinchExitUpdate,
+        onPinchExitEnd = onPinchExitEnd,
+        onCanvasAspectRatioChanged = onCanvasAspectRatioChanged,
+        isPageLoading = isPageLoading,
+        preferencesRepository = preferencesRepository
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CanvasScreen(
+    pageMetadata: ActivePageMetadata?,
+    pageIndexLabel: String,
+    content: PageContent,
+    toolState: CanvasToolState,
+    settings: StudioSettings,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onBackToPages: () -> Unit,
+    onFlipPage: (Int) -> Unit,
+    onStrokeCompleted: (com.example.data.model.CanvasStroke) -> Unit,
+    onUndo: () -> Boolean,
+    onRedo: () -> Boolean,
+    onClearCanvas: () -> Unit,
+    onSelectTool: (com.example.data.model.BrushTool) -> Unit,
+    onToggleEraserSoftness: () -> Unit,
+    onSelectColor: (Long) -> Unit,
+    onSelectPaletteIndex: (Int) -> Unit,
+    onSetTrayExpanded: (Boolean) -> Unit,
+    onToggleSpreadMode: () -> Unit,
+    onSetDrawingActive: (Boolean) -> Unit,
+    onSetColorMixerVisible: (Boolean) -> Unit,
+    onSaveFavoriteColor: (Long) -> Unit,
+    onSmartShapeBanner: (String?) -> Unit,
+    onRewindDelta: (Int) -> Unit,
+    onLassoSelectionChanged: (Set<String>) -> Unit,
+    onLassoTransformCommitted: (Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit,
+    onDuplicateLasso: () -> Unit,
+    onDeleteLasso: () -> Unit,
+    onTogglePalmRejection: (Boolean) -> Unit,
+    onApplyTemplate: (PaperTemplate, Boolean) -> Unit,
+    onToggleGrain: (Boolean) -> Unit,
+    onSetPageBackgroundTint: (Long?) -> Unit,
+    onAddCollagePhoto: (android.net.Uri) -> Unit,
+    onUpdateCollagePhoto: (CollagePhotoItem) -> Unit,
+    onDeleteCollagePhoto: (String) -> Unit,
+    onSaveTextNote: (String?, String, NoteFontStyle, Long, Float, Long) -> Unit,
+    onMoveTextNote: (String, Float, Float) -> Unit,
+    onDeleteTextNote: (String) -> Unit,
+    onExportImage: (asPng: Boolean, transparentBg: Boolean) -> Unit,
+    onAddColorToCustomPalettePage: ((Int, Long) -> Unit)? = null,
+    onReplaceCustomPaletteColor: ((Int, Int, Long) -> Unit)? = null,
+    onRemoveCustomPaletteColor: ((Int, Int) -> Unit)? = null,
+    onCreateCustomPalettePage: (() -> Unit)? = null,
+    onDeleteCustomPalettePage: ((Int) -> Unit)? = null,
+    onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)? = null,
+    onToggleChecklistItem: ((String, Int) -> Unit)? = null,
+    onBringCollagePhotoToFront: ((String) -> Unit)? = null,
+    onSendCollagePhotoToBack: ((String) -> Unit)? = null,
+    onAddCameraPhoto: ((android.net.Uri, () -> Unit) -> Unit)? = null,
+    onShowUserMessage: ((String) -> Unit)? = null,
+    lassoClipboardCount: Int = 0,
+    onCopyLassoToClipboard: (() -> Unit)? = null,
+    onPasteLassoFromClipboard: (() -> Unit)? = null,
+    onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null,
+    onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
+    onPinchExitStart: (() -> Unit)? = null,
+    onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
+    onPinchExitEnd: ((committed: Boolean, finalScale: Float, releaseZoomVelocity: Float) -> Unit)? = null,
+    onCanvasAspectRatioChanged: ((Float) -> Unit)? = null,
+    isPageLoading: Boolean = false,
+    preferencesRepository: PreferencesRepository? = null
+) {
+    val pageId = pageMetadata?.id
     val context = LocalContext.current
     val canvasCoroutineScope = rememberCoroutineScope()
     val fallbackPrefsRepository = remember(context) { PreferencesRepository(context) }
@@ -543,10 +676,10 @@ fun CanvasScreen(
     val latestOnPinchExitUpdate by rememberUpdatedState(onPinchExitUpdate)
     val latestOnPinchExitEnd by rememberUpdatedState(onPinchExitEnd)
     val latestOnCanvasAspectRatioChanged by rememberUpdatedState(onCanvasAspectRatioChanged)
-    val template = remember(page?.paperTemplate) {
-        PaperTemplate.entries.firstOrNull { it.name == page?.paperTemplate } ?: PaperTemplate.PURE_WHITE
+    val template = remember(pageMetadata?.paperTemplate) {
+        PaperTemplate.entries.firstOrNull { it.name == pageMetadata?.paperTemplate } ?: PaperTemplate.PURE_WHITE
     }
-    val grainEnabled = page?.paperGrainEnabled ?: true
+    val grainEnabled = pageMetadata?.paperGrainEnabled ?: true
 
     var showExportSheet by remember { mutableStateOf(false) }
     var showPhotoSourceDialog by remember { mutableStateOf(false) }
@@ -555,9 +688,9 @@ fun CanvasScreen(
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var isPhotoEditMode by remember { mutableStateOf(false) }
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
-    var previewPhotoOverride by remember(page?.id) { mutableStateOf<CollagePhotoItem?>(null) }
-    var knownPhotoIds by remember(page?.id) { mutableStateOf<Set<String>>(emptySet()) }
-    var hasSyncedInitialPhotos by remember(page?.id) { mutableStateOf(false) }
+    var previewPhotoOverride by remember(pageId) { mutableStateOf<CollagePhotoItem?>(null) }
+    var knownPhotoIds by remember(pageId) { mutableStateOf<Set<String>>(emptySet()) }
+    var hasSyncedInitialPhotos by remember(pageId) { mutableStateOf(false) }
     var isEyedropperActive by remember { mutableStateOf(false) }
     var isQuickEyedropperActive by remember { mutableStateOf(false) }
     var isLoupeActive by remember { mutableStateOf(false) }
@@ -566,7 +699,7 @@ fun CanvasScreen(
     var isRewindActive by remember { mutableStateOf(false) }
     var isRewindingBack by remember { mutableStateOf(true) }
     var rewindBoundaryState by remember { mutableStateOf(RewindBoundaryState.NONE) }
-    var isLivePinchExiting by remember(page?.id) { mutableStateOf(false) }
+    var isLivePinchExiting by remember(pageId) { mutableStateOf(false) }
 
     fun enterPhotoEditMode(targetPhotoId: String? = null) {
         if (content.photos.isEmpty()) return
@@ -631,7 +764,7 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(page?.id) {
+    LaunchedEffect(pageId) {
         drawingSurfaceViewRef[0]?.resetViewport()
         viewportState.reset()
         loupeOverlayState.reset()
@@ -666,7 +799,7 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(page?.id, isPageLoading, content.photos) {
+    LaunchedEffect(pageId, isPageLoading, content.photos) {
         val currentIds = content.photos.map { it.id }.toSet()
         if (previewPhotoOverride != null && previewPhotoOverride?.id !in currentIds) {
             previewPhotoOverride = null
@@ -799,6 +932,7 @@ fun CanvasScreen(
             .fillMaxSize()
             .background(if (live3DPinchHandoffActive) Color.Transparent else Color(0xFFEBEAE6))
     ) {
+        LocalHudRecompositionTracker.current?.invoke("CanvasScreenTopContainer")
         val isWideDevice = maxWidth >= 820.dp
         val showSpreadGutter = toolState.spreadModeEnabled || isWideDevice
         val density = LocalDensity.current
@@ -989,135 +1123,38 @@ fun CanvasScreen(
 
         // Resolve base paper color once so floating notes, top bar chrome, and inline editor share adaptive contrast
         val basePaperInt = PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
-        val allowFloatingNoteInteraction = shouldAllowFloatingNoteInteraction(
-            isEyedropperActive = isEyedropperActive,
-            isQuickEyedropperActive = isQuickEyedropperActive,
-            isLoupeActive = isLoupeActive,
-            activeTool = toolState.activeTool,
-            hasLassoSelection = toolState.hasLassoSelection,
-            isPhotoEditMode = isPhotoEditMode,
-            isRewindActive = isRewindActive,
-            isViewportTransforming = viewportState.isTransforming,
-            isDrawingActive = toolState.isDrawingActive
-        )
 
         // Floating Editorial Note Text Layer (rendered below active Photo Edit Overlay so handles/capsules are never occluded)
         if (content.notes.isNotEmpty()) {
-            val noteLayerDensity = LocalDensity.current
-            val noteTopSafeOffsetsPx = computeCanvasNoteTopSafeOffsetsPx(
+            FloatingTextNotesLayer(
                 notes = content.notes,
+                editingNoteId = editingNote?.id,
+                containerWidthPx = containerWidthPx,
                 containerHeightPx = containerHeightPx,
-                viewScale = viewportState.scale,
-                viewOffsetY = viewportState.offsetY,
-                topBarSafeBottomPx = noteTopSafeBottomPx,
-                bottomSafeLimitPx = noteBottomSafeLimitPx
+                noteTopSafeBottomPx = noteTopSafeBottomPx,
+                noteBottomSafeLimitPx = noteBottomSafeLimitPx,
+                viewportState = viewportState,
+                loupeOverlayState = loupeOverlayState,
+                basePaperInt = basePaperInt,
+                live3DPinchHandoffActive = live3DPinchHandoffActive,
+                isEyedropperActive = isEyedropperActive,
+                isQuickEyedropperActive = isQuickEyedropperActive,
+                isLoupeActive = isLoupeActive,
+                activeTool = toolState.activeTool,
+                hasLassoSelection = toolState.hasLassoSelection,
+                isPhotoEditMode = isPhotoEditMode,
+                isRewindActive = isRewindActive,
+                isDrawingActive = toolState.isDrawingActive,
+                onEditNote = { note ->
+                    exitPhotoEditMode()
+                    showNewNoteDialog = false
+                    editingNote = note
+                },
+                onMoveNote = onMoveTextNote,
+                onToggleChecklistItem = onToggleChecklistItem,
+                onSaveTextNote = onSaveTextNote,
+                onSaveTextNoteWithStyle = onSaveTextNoteWithStyle
             )
-            val loupeCutoutActive = isLoupeActive &&
-                editingNote == null &&
-                !isEyedropperActive &&
-                !isQuickEyedropperActive
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = if (live3DPinchHandoffActive) {
-                            ((viewportState.scale - 0.96f) / 0.04f).coerceIn(0f, 1f)
-                        } else {
-                            1f
-                        }
-                        val clipPath = buildFloatingNotesLayerClipPath(
-                            size = size,
-                            viewScale = viewportState.scale,
-                            viewOffsetX = viewportState.offsetX,
-                            viewOffsetY = viewportState.offsetY,
-                            density = noteLayerDensity.density,
-                            loupeCutoutActive = loupeCutoutActive,
-                            loupeCenterXNorm = loupeOverlayState.centerXNorm,
-                            loupeCenterYNorm = loupeOverlayState.centerYNorm,
-                            loupeRadiusPx = loupeOverlayState.radiusPx
-                        )
-                        clip = true
-                        shape = if (clipPath != null) {
-                            GenericShape { _, _ -> addPath(clipPath) }
-                        } else {
-                            RectangleShape
-                        }
-                    }
-                    .testTag("floating_text_notes_layer")
-            ) {
-                content.notes.forEach { note ->
-                    if (editingNote?.id != note.id) {
-                        FloatingTextNoteItem(
-                            note = note,
-                            containerWidthPx = containerWidthPx,
-                            containerHeightPx = containerHeightPx,
-                            viewportState = viewportState,
-                            paperBaseColorInt = basePaperInt,
-                            topSafeOffsetPx = noteTopSafeOffsetsPx[note.id] ?: 0f,
-                            interactive = allowFloatingNoteInteraction,
-                            onEdit = {
-                                exitPhotoEditMode()
-                                showNewNoteDialog = false
-                                editingNote = note
-                            },
-                            onMove = { nx, ny -> onMoveTextNote(note.id, nx, ny) },
-                            onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
-                            onCycleBlockStyle = { forward ->
-                                val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(currentStyle, forward)
-                                val converted = PaperNoteFormatter.convertTextForBlockStyle(note.text, nextStyle)
-                                val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
-                                    ?: NoteFontStyle.HANDWRITING
-                                if (onSaveTextNoteWithStyle != null) {
-                                    onSaveTextNoteWithStyle(
-                                        note.id,
-                                        converted,
-                                        noteFontStyle,
-                                        note.colorArgb,
-                                        note.fontSizeSp,
-                                        note.backgroundTintArgb,
-                                        nextStyle
-                                    )
-                                } else {
-                                    onSaveTextNote(
-                                        note.id,
-                                        converted,
-                                        noteFontStyle,
-                                        note.colorArgb,
-                                        note.fontSizeSp,
-                                        note.backgroundTintArgb
-                                    )
-                                }
-                            },
-                            onReorderListText = { reorderedText ->
-                                val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                                val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
-                                    ?: NoteFontStyle.HANDWRITING
-                                if (onSaveTextNoteWithStyle != null) {
-                                    onSaveTextNoteWithStyle(
-                                        note.id,
-                                        reorderedText,
-                                        noteFontStyle,
-                                        note.colorArgb,
-                                        note.fontSizeSp,
-                                        note.backgroundTintArgb,
-                                        currentStyle
-                                    )
-                                } else {
-                                    onSaveTextNote(
-                                        note.id,
-                                        reorderedText,
-                                        noteFontStyle,
-                                        note.colorArgb,
-                                        note.fontSizeSp,
-                                        note.backgroundTintArgb
-                                    )
-                                }
-                            }
-                        )
-                    }
-                }
-            }
         }
 
         // Explicit Photo Edit Mode Overlay (rendered above floating notes so handles/capsules stay unobstructed)
@@ -3059,6 +3096,165 @@ internal fun computeDraggedNoteNormalizedPosition(
 
 internal fun computeFloatingNoteClampedScale(viewScale: Float): Float {
     return viewScale.coerceIn(CanvasZoomMath.MIN_PINCH_EXIT_SCALE, CanvasZoomMath.MAX_ZOOM_SCALE)
+}
+
+@Composable
+internal fun FloatingTextNotesLayer(
+    notes: List<CanvasTextNote>,
+    editingNoteId: String?,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    noteTopSafeBottomPx: Float,
+    noteBottomSafeLimitPx: Float,
+    viewportState: CanvasViewportState,
+    loupeOverlayState: CanvasLoupeOverlayState,
+    basePaperInt: Int,
+    live3DPinchHandoffActive: Boolean,
+    isEyedropperActive: Boolean,
+    isQuickEyedropperActive: Boolean,
+    isLoupeActive: Boolean,
+    activeTool: BrushTool,
+    hasLassoSelection: Boolean,
+    isPhotoEditMode: Boolean,
+    isRewindActive: Boolean,
+    isDrawingActive: Boolean,
+    onEditNote: (CanvasTextNote) -> Unit,
+    onMoveNote: (String, Float, Float) -> Unit,
+    onToggleChecklistItem: ((String, Int) -> Unit)?,
+    onSaveTextNote: (String?, String, NoteFontStyle, Long, Float, Long) -> Unit,
+    onSaveTextNoteWithStyle: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit)?
+) {
+    LocalHudRecompositionTracker.current?.invoke("FloatingTextNotesLayer")
+    val noteLayerDensity = LocalDensity.current
+    val latestNotes by rememberUpdatedState(notes)
+    val latestContainerHeightPx by rememberUpdatedState(containerHeightPx)
+    val latestTopSafeBottomPx by rememberUpdatedState(noteTopSafeBottomPx)
+    val latestBottomSafeLimitPx by rememberUpdatedState(noteBottomSafeLimitPx)
+    val noteTopSafeOffsetsPx by remember(viewportState) {
+        derivedStateOf {
+            computeCanvasNoteTopSafeOffsetsPx(
+                notes = latestNotes,
+                containerHeightPx = latestContainerHeightPx,
+                viewScale = viewportState.scale,
+                viewOffsetY = viewportState.offsetY,
+                topBarSafeBottomPx = latestTopSafeBottomPx,
+                bottomSafeLimitPx = latestBottomSafeLimitPx
+            )
+        }
+    }
+    val allowFloatingNoteInteraction = shouldAllowFloatingNoteInteraction(
+        isEyedropperActive = isEyedropperActive,
+        isQuickEyedropperActive = isQuickEyedropperActive,
+        isLoupeActive = isLoupeActive,
+        activeTool = activeTool,
+        hasLassoSelection = hasLassoSelection,
+        isPhotoEditMode = isPhotoEditMode,
+        isRewindActive = isRewindActive,
+        isViewportTransforming = viewportState.isTransforming,
+        isDrawingActive = isDrawingActive
+    )
+    val loupeCutoutActive = isLoupeActive &&
+        editingNoteId == null &&
+        !isEyedropperActive &&
+        !isQuickEyedropperActive
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                alpha = if (live3DPinchHandoffActive) {
+                    ((viewportState.scale - 0.96f) / 0.04f).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+                val clipPath = buildFloatingNotesLayerClipPath(
+                    size = size,
+                    viewScale = viewportState.scale,
+                    viewOffsetX = viewportState.offsetX,
+                    viewOffsetY = viewportState.offsetY,
+                    density = noteLayerDensity.density,
+                    loupeCutoutActive = loupeCutoutActive,
+                    loupeCenterXNorm = loupeOverlayState.centerXNorm,
+                    loupeCenterYNorm = loupeOverlayState.centerYNorm,
+                    loupeRadiusPx = loupeOverlayState.radiusPx
+                )
+                clip = true
+                shape = if (clipPath != null) {
+                    GenericShape { _, _ -> addPath(clipPath) }
+                } else {
+                    RectangleShape
+                }
+            }
+            .testTag("floating_text_notes_layer")
+    ) {
+        notes.forEach { note ->
+            if (editingNoteId != note.id) {
+                FloatingTextNoteItem(
+                    note = note,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    viewportState = viewportState,
+                    paperBaseColorInt = basePaperInt,
+                    topSafeOffsetPx = noteTopSafeOffsetsPx[note.id] ?: 0f,
+                    interactive = allowFloatingNoteInteraction,
+                    onEdit = { onEditNote(note) },
+                    onMove = { nx, ny -> onMoveNote(note.id, nx, ny) },
+                    onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
+                    onCycleBlockStyle = { forward ->
+                        val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+                        val nextStyle = PaperNoteFormatter.cycleBlockStyle(currentStyle, forward)
+                        val converted = PaperNoteFormatter.convertTextForBlockStyle(note.text, nextStyle)
+                        val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                            ?: NoteFontStyle.HANDWRITING
+                        if (onSaveTextNoteWithStyle != null) {
+                            onSaveTextNoteWithStyle(
+                                note.id,
+                                converted,
+                                noteFontStyle,
+                                note.colorArgb,
+                                note.fontSizeSp,
+                                note.backgroundTintArgb,
+                                nextStyle
+                            )
+                        } else {
+                            onSaveTextNote(
+                                note.id,
+                                converted,
+                                noteFontStyle,
+                                note.colorArgb,
+                                note.fontSizeSp,
+                                note.backgroundTintArgb
+                            )
+                        }
+                    },
+                    onReorderListText = { reorderedText ->
+                        val currentStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+                        val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                            ?: NoteFontStyle.HANDWRITING
+                        if (onSaveTextNoteWithStyle != null) {
+                            onSaveTextNoteWithStyle(
+                                note.id,
+                                reorderedText,
+                                noteFontStyle,
+                                note.colorArgb,
+                                note.fontSizeSp,
+                                note.backgroundTintArgb,
+                                currentStyle
+                            )
+                        } else {
+                            onSaveTextNote(
+                                note.id,
+                                reorderedText,
+                                noteFontStyle,
+                                note.colorArgb,
+                                note.fontSizeSp,
+                                note.backgroundTintArgb
+                            )
+                        }
+                    }
+                )
+            }
+        }
+    }
 }
 
 /**

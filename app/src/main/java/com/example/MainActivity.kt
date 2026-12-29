@@ -83,6 +83,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.BackupRestoreSummary
+import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.RestoreConflictStrategy
 import com.example.data.model.PaperTemplate
@@ -115,6 +116,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 internal fun formatSafStreamError(throwable: Throwable): String {
     return when (throwable) {
@@ -351,6 +354,7 @@ internal fun SceneHudVisibilityHost(
 private fun InkPaperAppRoot(
     viewModel: InkPaperViewModel = viewModel()
 ) {
+    LocalHudRecompositionTracker.current?.invoke("InkPaperAppRoot")
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -358,34 +362,14 @@ private fun InkPaperAppRoot(
 
     val tier by viewModel.tier.collectAsStateWithLifecycle()
     val journals by viewModel.activeJournals.collectAsStateWithLifecycle()
-    val trashedJournals by viewModel.trashedJournals.collectAsStateWithLifecycle()
     val journalPageCounts by viewModel.journalPageCounts.collectAsStateWithLifecycle()
     val targetJournalId by viewModel.targetJournalId.collectAsStateWithLifecycle()
     val targetJournalPages by viewModel.targetJournalPages.collectAsStateWithLifecycle()
-    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
-    val searchTotalCount by viewModel.searchTotalCount.collectAsStateWithLifecycle()
-    val activePage by viewModel.activePageEntity.collectAsStateWithLifecycle()
-    val liveContent by viewModel.livePageContent.collectAsStateWithLifecycle()
-    val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
-    val toolState by viewModel.toolState.collectAsStateWithLifecycle()
-    val lassoClipboardStrokes by viewModel.lassoClipboardStrokes.collectAsStateWithLifecycle()
-    val lassoClipboardPhotos by viewModel.lassoClipboardPhotos.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
-    val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
-    val syncOperationState by viewModel.syncOperationState.collectAsStateWithLifecycle()
-    val exportProgress by viewModel.exportProgress.collectAsStateWithLifecycle()
-    val shareFailureExport by viewModel.shareFailureExport.collectAsStateWithLifecycle()
-    val pendingRestore by viewModel.pendingRestore.collectAsStateWithLifecycle()
-    val pendingWebDavOverwrite by viewModel.pendingWebDavOverwrite.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val hudState = remember { SceneHudStateHolder() }
     var shelfCoverMenuToken by remember { mutableStateOf(0) }
     var renderErrorMessage by remember { mutableStateOf<String?>(null) }
-    var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
-    val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
-    var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
     var skipCanvasExitFade by remember { mutableStateOf(false) }
     var isLiveCanvasPinchExitActive by remember { mutableStateOf(false) }
 
@@ -505,8 +489,13 @@ private fun InkPaperAppRoot(
         }
     }
 
-    LaunchedEffect(settings.journalLastPageIndices) {
-        sceneController.seedRememberedPageIndices(settings.journalLastPageIndices)
+    LaunchedEffect(viewModel, sceneController) {
+        viewModel.settings
+            .map { it.journalLastPageIndices }
+            .distinctUntilChanged()
+            .collect { indices ->
+                sceneController.seedRememberedPageIndices(indices)
+            }
     }
 
     LaunchedEffect(
@@ -602,20 +591,6 @@ private fun InkPaperAppRoot(
         }
     }
 
-    val exportSaveAsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("*/*")
-    ) { uri ->
-        val target = pendingSaveAsExport
-        pendingSaveAsExport = null
-        if (uri != null && target != null) {
-            openExportSaveAsStreamOrNotify(
-                openStream = { context.contentResolver.openOutputStream(uri) },
-                onStreamReady = { out -> viewModel.saveExportFileToStream(target, out) },
-                onError = { message -> viewModel.showUserMessage(message) }
-            )
-        }
-    }
-
     LaunchedEffect(Unit) {
         viewModel.snackbarEvent.collect { event ->
             val result = snackbarHostState.showSnackbar(
@@ -671,7 +646,8 @@ private fun InkPaperAppRoot(
             hudState = hudState,
             hasTargetJournal = currentTargetJournalId != null,
             spaceHudContent = { hudProvider ->
-                SpaceHudOverlay(
+                SpaceHudHost(
+                    viewModel = viewModel,
                     hudProvider = hudProvider,
                     coverMenuRequestToken = shelfCoverMenuToken,
                     onCoverMenuRequestConsumed = { consumedToken ->
@@ -680,208 +656,34 @@ private fun InkPaperAppRoot(
                         }
                     },
                     journals = journals,
-                    trashedJournals = trashedJournals,
                     journalPageCounts = journalPageCounts,
-                    searchResults = searchResults,
-                    searchTotalCount = searchTotalCount,
-                    onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
-                    onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
-                    settings = settings,
-                    onSelectJournalFromSearch = { jId ->
-                        sceneController.openJournal(jId, preferGrid = false)
-                    },
-                    onOpenFocusedJournalGrid = { jId ->
-                        sceneController.openJournal(jId, preferGrid = true)
-                    },
-                    onOpenPageDirect = { jId, pId ->
-                        paper3DView.pauseRendering()
-                        viewModel.openPageCanvas(jId, pId)
-                    },
-                    onCreateJournal = { t, ct, cv, tmpl ->
-                        viewModel.createJournal(t, ct, cv, tmpl)
-                    },
-                    onCreatePageWithPhotoInJournal = { jId, uri ->
-                        viewModel.createPageWithPhoto(jId, uri, openImmediately = true)
-                    },
-                    onCreatePageWithNoteInJournal = { jId, text, style ->
-                        val targetTemplate = PaperTemplate.entries.firstOrNull {
-                            it.name == journals.firstOrNull { j -> j.id == jId }?.defaultTemplate
-                        } ?: PaperTemplate.PURE_WHITE
-                        val defaultNoteColor = resolveHighContrastNoteInkColor(
-                            PaperRenderer.getPaperBaseColor(targetTemplate)
-                        )
-                        viewModel.createPageWithNote(
-                            journalId = jId,
-                            text = text,
-                            fontStyle = style,
-                            colorArgb = defaultNoteColor,
-                            fontSizeSp = 24f,
-                            backgroundTintArgb = 0x00000000L,
-                            openImmediately = true
-                        )
-                    },
-                    onUpdateJournal = { j, t, ct, cv ->
-                        viewModel.updateJournal(j, t, ct, cv)
-                        paper3DView.lodTextures.invalidateCover(j.id)
-                        paper3DView.requestRender()
-                    },
-                    onUpdateJournalWithTemplate = { j, t, ct, cv, tmpl ->
-                        viewModel.updateJournal(j, t, ct, cv, tmpl)
-                        paper3DView.lodTextures.invalidateCover(j.id)
-                        paper3DView.requestRender()
-                    },
-                    editingJournalPages = editingJournalPages,
-                    onRequestJournalPages = { jId ->
-                        editingJournalPagesCoordinator.request(
-                            journalId = jId,
-                            clearPages = { editingJournalPages = emptyList() },
-                            loader = { targetId, onLoaded ->
-                                viewModel.loadPagesForJournalOnce(targetId, onLoaded)
-                            },
-                            applyPages = { loaded -> editingJournalPages = loaded }
-                        )
-                    },
-                    onRenderPageAsCover = { page, onSaved ->
-                        viewModel.renderPageAsCover(page, onSaved)
-                    },
-                    onDuplicateJournal = { j -> viewModel.duplicateJournal(j) },
-                    onExportJournalPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
-                    onMoveJournalOrder = { id, delta -> viewModel.moveJournalOrder(id, delta) },
-                    onTrashJournal = { j -> viewModel.moveJournalToTrash(j) },
-                    onRestoreJournal = { j -> viewModel.restoreJournalFromTrash(j) },
-                    onPermanentDeleteJournal = { j -> viewModel.permanentlyDeleteJournal(j) },
-                    onImportCustomCover = { uri, cb -> viewModel.importCustomCoverPhoto(uri, cb) },
-                    onReportSafeAreaRatios = { topR, botR ->
-                        sceneController.setShelfSafeAreaRatios(topR, botR)
-                    },
-                    onTogglePalmRejection = { viewModel.setPalmRejection(it) },
-                    onToggleRewind = { viewModel.setRewindGesture(it) },
-                    onToggleSmartShape = { viewModel.setSmartShape(it) },
-                    onToggleBarrelEraser = { viewModel.setStylusBarrelEraser(it) },
-                    onSelectStylusPreset = { viewModel.setStylusPreset(it) },
+                    sceneController = sceneController,
+                    paper3DView = paper3DView,
                     onTriggerBackupExport = {
                         backupExportLauncher.launch("InkPaper_Backup_${System.currentTimeMillis() / 1000}.inkpaper")
                     },
                     onTriggerBackupImport = {
                         backupImportLauncher.launch(arrayOf("*/*"))
-                    },
-                    onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
-                    onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
-                    onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
+                    }
                 )
             },
             pagesHudContent = { hudProvider ->
                 val resolvedTargetJournalId = currentTargetJournalId ?: return@SceneHudVisibilityHost
-                PagesHudOverlay(
+                PagesHudHost(
+                    viewModel = viewModel,
                     hudProvider = hudProvider,
+                    targetJournalId = resolvedTargetJournalId,
                     journal = activeJournal,
                     pages = currentTargetPages,
                     allJournals = journals,
-                    searchResults = searchResults,
-                    searchTotalCount = searchTotalCount,
-                    onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
-                    onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
-                    settings = settings,
-                    parsePageContent = viewModel.repository::parsePageContentAsync,
-                    onBackToShelf = { sceneController.backToShelf() },
-                    onToggleGridAndFan = { sceneController.toggleGridAndFanMode() },
-                    onSetMultiSelect = { sceneController.setMultiSelectEnabled(it) },
-                    onScrollToFanPage = { idx -> sceneController.scrollToFanPage(idx) },
-                    onOpenJournal = { jId -> sceneController.openJournal(jId, preferGrid = false) },
-                    onOpenPageDirect = { jId, pId ->
-                        paper3DView.pauseRendering()
-                        viewModel.openPageCanvas(jId, pId)
-                    },
-                    onCreatePageAfter = { insertIdx, onCreated ->
-                        viewModel.createNewPage(
-                            journalId = resolvedTargetJournalId,
-                            openImmediately = false,
-                            insertAfterIndex = insertIdx,
-                            onCreated = onCreated
-                        )
-                    },
-                    onCreatePageWithPhoto = { uri ->
-                        viewModel.createPageWithPhoto(resolvedTargetJournalId, uri, openImmediately = true)
-                    },
-                    onCreatePageWithNote = { text, style ->
-                        val targetTemplate = PaperTemplate.entries.firstOrNull {
-                            it.name == activeJournal?.defaultTemplate
-                        } ?: PaperTemplate.PURE_WHITE
-                        val defaultNoteColor = resolveHighContrastNoteInkColor(
-                            PaperRenderer.getPaperBaseColor(targetTemplate)
-                        )
-                        viewModel.createPageWithNote(
-                            journalId = resolvedTargetJournalId,
-                            text = text,
-                            fontStyle = style,
-                            colorArgb = defaultNoteColor,
-                            fontSizeSp = 24f,
-                            backgroundTintArgb = 0x00000000L,
-                            openImmediately = true
-                        )
-                    },
-                    onDuplicatePage = { pg -> viewModel.duplicatePage(pg) },
-                    onDuplicatePageWithCallback = { pg, onCreated ->
-                        viewModel.duplicatePage(pg, onCreated = onCreated)
-                    },
-                    onFocusPageWhenAvailable = { pageId ->
-                        sceneController.requestFocusPageWhenAvailable(pageId)
-                    },
-                    onSetPageAsJournalCover = { j, pg ->
-                        viewModel.setPageAsJournalCover(j, pg) {
-                            paper3DView.lodTextures.invalidateCover(j.id)
-                            paper3DView.requestRender()
-                        }
-                    },
-                    onDuplicatePages = { list -> viewModel.duplicatePages(list) },
-                    onDeletePage = { pg -> viewModel.deletePage(pg) },
-                    onDeletePages = { list -> viewModel.deletePages(list) },
-                    onReorderPage = { pid, delta -> viewModel.reorderPage(resolvedTargetJournalId, pid, delta) },
-                    onMovePageToJournal = { pg, dest ->
-                        viewModel.movePageToJournal(pg.id, dest.id)
-                        paper3DView.lodTextures.invalidateCover(pg.journalId)
-                        paper3DView.lodTextures.invalidateCover(dest.id)
-                        paper3DView.requestRender()
-                    },
-                    onMovePagesToJournal = { list, dest ->
-                        viewModel.movePagesToJournal(list, dest)
-                        list.map { it.journalId }.distinct().forEach { srcId ->
-                            paper3DView.lodTextures.invalidateCover(srcId)
-                        }
-                        paper3DView.lodTextures.invalidateCover(dest.id)
-                        paper3DView.requestRender()
-                    },
-                    onApplyTemplate = { pageId, tmpl, whole ->
-                        viewModel.applyPaperTemplate(pageId, tmpl, whole)
-                        paper3DView.lodTextures.invalidatePage(pageId)
-                    },
-                    onToggleGrain = { pageId, enabled ->
-                        viewModel.togglePageGrain(pageId, enabled)
-                        paper3DView.lodTextures.invalidatePage(pageId)
-                    },
-                    onSetPageTint = { pageId, tint ->
-                        viewModel.setPageBackgroundTint(pageId, tint)
-                        paper3DView.lodTextures.invalidatePage(pageId)
-                    },
-                    onExportPageImage = { pg, asPng, trans -> viewModel.exportPageEntity(pg, asPng, trans) },
-                    onExportPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
-                    onReportSafeAreaRatios = { topR, botR ->
-                        sceneController.setPagesSafeAreaRatios(topR, botR)
-                    },
-                    onTogglePalmRejection = { viewModel.setPalmRejection(it) },
-                    onToggleRewind = { viewModel.setRewindGesture(it) },
-                    onToggleSmartShape = { viewModel.setSmartShape(it) },
-                    onToggleBarrelEraser = { viewModel.setStylusBarrelEraser(it) },
-                    onSelectStylusPreset = { viewModel.setStylusPreset(it) },
+                    sceneController = sceneController,
+                    paper3DView = paper3DView,
                     onTriggerBackupExport = {
                         backupExportLauncher.launch("InkPaper_Backup_${System.currentTimeMillis() / 1000}.inkpaper")
                     },
                     onTriggerBackupImport = {
                         backupImportLauncher.launch(arrayOf("*/*"))
-                    },
-                    onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
-                    onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
-                    onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
+                    }
                 )
             }
         )
@@ -897,135 +699,14 @@ private fun InkPaperAppRoot(
         ) {
             val canvasTier = tier as? AppTier.Canvas
             if (canvasTier != null) {
-                val currentIdx = currentTargetPages.indexOfFirst { it.id == canvasTier.pageId }.coerceAtLeast(0)
-                val total = currentTargetPages.size.coerceAtLeast(1)
-                val customPaletteBindings = remember(viewModel) {
-                    createMainCanvasCustomPaletteBindings(viewModel)
-                }
-                val livePinchExitCoordinator = remember(paper3DView, sceneController, viewModel) {
-                    MainCanvasLivePinchExitCoordinator(
-                        invalidatePageTexture = { pageId -> paper3DView.lodTextures.invalidatePage(pageId) },
-                        resume3DRendering = { paper3DView.resumeRendering() },
-                        pause3DRendering = { paper3DView.pauseRendering() },
-                        sceneController = sceneController,
-                        onSkipExitFadeChanged = { skip -> skipCanvasExitFade = skip },
-                        onBackToPages = { viewModel.backToPages() },
-                        flushPendingPageSave = { viewModel.flushPendingPageSave() },
-                        onLivePinchExitActiveChanged = { active -> isLiveCanvasPinchExitActive = active }
-                    )
-                }
-                CanvasScreen(
-                    page = activePage,
-                    pageIndexLabel = "${currentIdx + 1} / $total",
-                    content = liveContent,
-                    toolState = toolState,
-                    settings = settings,
-                    canUndo = canUndo,
-                    canRedo = canRedo,
-                    isPageLoading = isPageLoading,
-                    onBackToPages = {
-                        // Explicit close button / system back: retain smooth 110ms fade-out + 1f -> 0f zoom-out
-                        skipCanvasExitFade = false
-                        isLiveCanvasPinchExitActive = false
-                        // Flush 350ms debounced save queue immediately before invalidating 3D LOD textures
-                        viewModel.flushPendingPageSave()
-                        // Writeback invalidation: re-bake updated strokes/notes/photos into 3D LOD GPU texture
-                        paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
-                        sceneController.returnFromCanvas(canvasTier.journalId, canvasTier.pageId)
-                        paper3DView.resumeRendering()
-                        viewModel.backToPages()
-                    },
-                    onPinchExitStart = {
-                        livePinchExitCoordinator.onStart(canvasTier.journalId, canvasTier.pageId)
-                    },
-                    onPinchExitUpdate = { sc, _, _ ->
-                        livePinchExitCoordinator.onUpdate(sc)
-                    },
-                    onPinchExitEnd = { committed, _, releaseZoomVelocity ->
-                        livePinchExitCoordinator.onEnd(committed, releaseZoomVelocity)
-                    },
-                    onCanvasAspectRatioChanged = { ratio ->
-                        viewModel.updateActiveCanvasAspectRatio(ratio)
-                    },
-                    onFlipPage = { delta ->
-                        paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
-                        val targetIdx = currentIdx + delta
-                        currentTargetPages.getOrNull(targetIdx)?.let { targetPage ->
-                            sceneController.syncFanPageToPageId(targetPage.id)
-                        }
-                        viewModel.navigateToAdjacentPage(delta)
-                    },
-                    onStrokeCompleted = { stroke -> viewModel.addStroke(stroke) },
-                    onUndo = { viewModel.undo() },
-                    onRedo = { viewModel.redo() },
-                    onClearCanvas = { viewModel.clearPageStrokes() },
-                    onSelectTool = { viewModel.selectTool(it) },
-                    onToggleEraserSoftness = { viewModel.toggleEraserSoftness() },
-                    onSelectColor = { viewModel.selectColor(it) },
-                    onSelectPaletteIndex = { viewModel.selectPaletteGroup(it) },
-                    onSetTrayExpanded = { viewModel.setTrayExpanded(it) },
-                    onToggleSpreadMode = { viewModel.toggleSpreadMode() },
-                    onSetDrawingActive = { viewModel.setDrawingActive(it) },
-                    onSetColorMixerVisible = { viewModel.setColorMixerVisible(it) },
-                    onSaveFavoriteColor = { viewModel.addFavoriteColor(it) },
-                    onAddColorToCustomPalettePage = customPaletteBindings.onAddColorToCustomPalettePage,
-                    onReplaceCustomPaletteColor = customPaletteBindings.onReplaceCustomPaletteColor,
-                    onRemoveCustomPaletteColor = customPaletteBindings.onRemoveCustomPaletteColor,
-                    onCreateCustomPalettePage = customPaletteBindings.onCreateCustomPalettePage,
-                    onDeleteCustomPalettePage = customPaletteBindings.onDeleteCustomPalettePage,
-                    onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
-                    onRewindDelta = { viewModel.updateRewindIndicator(it) },
-                    onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
-                    onLassoPolygonCommitted = { polygon, wF, hF ->
-                        viewModel.selectStrokesByLassoPolygon(polygon, wF, hF)
-                    },
-                    onTapStampLassoAt = { nx, ny ->
-                        viewModel.stampSelectedStrokesAt(nx, ny)
-                    },
-                    onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
-                        viewModel.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspectRatio)
-                    },
-                    onDuplicateLasso = { viewModel.stampSelectedStrokes() },
-                    onDeleteLasso = { viewModel.deleteSelectedStrokes() },
-                    lassoClipboardCount = lassoClipboardStrokes.size + lassoClipboardPhotos.size,
-                    onCopyLassoToClipboard = { viewModel.copySelectedStrokesToClipboard() },
-                    onPasteLassoFromClipboard = { viewModel.pasteLassoClipboardStrokes() },
-                    onTogglePalmRejection = { viewModel.setPalmRejection(it) },
-                    onApplyTemplate = { tmpl, wholeJournal ->
-                        viewModel.applyPaperTemplate(canvasTier.pageId, tmpl, wholeJournal)
-                        paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
-                    },
-                    onToggleGrain = { enabled ->
-                        viewModel.togglePageGrain(canvasTier.pageId, enabled)
-                        paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
-                    },
-                    onSetPageBackgroundTint = { tint ->
-                        viewModel.setPageBackgroundTint(canvasTier.pageId, tint)
-                        paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
-                    },
-                    onAddCollagePhoto = { uri -> viewModel.addCollagePhoto(uri) },
-                    onUpdateCollagePhoto = { item -> viewModel.updateCollagePhoto(item) },
-                    onDeleteCollagePhoto = { id -> viewModel.deleteCollagePhoto(id) },
-                    onBringCollagePhotoToFront = { id -> viewModel.bringPhotoToFront(id) },
-                    onSendCollagePhotoToBack = { id -> viewModel.sendPhotoToBack(id) },
-                    onAddCameraPhoto = { uri, onFinished ->
-                        viewModel.addCollagePhoto(uri, onImportFinished = onFinished)
-                    },
-                    onShowUserMessage = { message -> viewModel.showUserMessage(message) },
-                    onSaveTextNote = { id, text, style, color, sizeSp, bg ->
-                        viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg)
-                    },
-                    onSaveTextNoteWithStyle = { id, text, style, color, sizeSp, bg, blockStyle ->
-                        viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg, blockStyle)
-                    },
-                    onToggleChecklistItem = { noteId, lineIndex ->
-                        viewModel.toggleChecklistNoteItem(noteId, lineIndex)
-                    },
-                    onMoveTextNote = { id, nx, ny -> viewModel.moveTextNote(id, nx, ny) },
-                    onDeleteTextNote = { id -> viewModel.deleteTextNote(id) },
-                    onExportImage = { asPng, transparent ->
-                        viewModel.exportCurrentPage(asPng, transparent)
-                    }
+                CanvasLayerHost(
+                    viewModel = viewModel,
+                    canvasTier = canvasTier,
+                    fallbackTargetPages = currentTargetPages,
+                    paper3DView = paper3DView,
+                    sceneController = sceneController,
+                    onSkipExitFadeChanged = { skip -> skipCanvasExitFade = skip },
+                    onLivePinchExitActiveChanged = { active -> isLiveCanvasPinchExitActive = active }
                 )
             }
         }
@@ -1041,59 +722,7 @@ private fun InkPaperAppRoot(
             )
         }
 
-        // Touch-blocking staged export/sync progress overlay with cancel action
-        val activeExport = exportProgress
-        if (activeExport != null) {
-            ExportProgressOverlay(
-                state = activeExport,
-                onCancel = { viewModel.cancelActiveExport() },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        val activeSync = syncOperationState
-        if (activeSync != null && activeExport == null) {
-            SyncProgressOverlay(
-                state = activeSync,
-                onCancel = { viewModel.cancelActiveSyncOperation() },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        // System share failure recovery dialog: Save to local via SAF or retry sharing
-        val failedShare = shareFailureExport
-        if (failedShare != null) {
-            ExportShareFallbackDialog(
-                event = failedShare,
-                onSaveToLocal = {
-                    pendingSaveAsExport = failedShare
-                    exportSaveAsLauncher.launch(failedShare.file.name)
-                },
-                onRetryShare = { viewModel.retryShareFailedExport() },
-                onDismiss = { viewModel.dismissShareFailure() }
-            )
-        }
-
-        // Pre-restore confirmation dialog with conflict summary and merge strategy
-        val restorePending = pendingRestore
-        if (restorePending != null) {
-            RestoreConfirmationDialog(
-                sourceLabel = restorePending.staged.sourceLabel,
-                summary = restorePending.staged.summary,
-                onConfirm = { strategy -> viewModel.confirmPendingRestore(strategy) },
-                onDismiss = { viewModel.cancelPendingRestore() }
-            )
-        }
-
-        // WebDAV remote overwrite protection dialog
-        val overwritePending = pendingWebDavOverwrite
-        if (overwritePending != null) {
-            WebDavOverwriteDialog(
-                targetUrl = overwritePending.targetUrl,
-                onConfirm = { viewModel.confirmWebDavOverwrite() },
-                onDismiss = { viewModel.cancelWebDavOverwrite() }
-            )
-        }
+        GlobalOverlayHost(viewModel = viewModel)
 
         SnackbarHost(
             hostState = snackbarHostState,
@@ -1102,6 +731,495 @@ private fun InkPaperAppRoot(
                 .navigationBarsPadding()
                 .hudHorizontalSafePadding()
                 .padding(bottom = 12.dp)
+        )
+    }
+}
+
+@Composable
+internal fun SpaceHudHost(
+    viewModel: InkPaperViewModel,
+    hudProvider: () -> SceneHudSnapshot,
+    coverMenuRequestToken: Int,
+    onCoverMenuRequestConsumed: (Int) -> Unit,
+    journals: List<JournalEntity>,
+    journalPageCounts: Map<String, Int>,
+    sceneController: Unified3DSceneController,
+    paper3DView: Paper3DTextureView,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit
+) {
+    LocalHudRecompositionTracker.current?.invoke("SpaceHudHost")
+    val trashedJournals by viewModel.trashedJournals.collectAsStateWithLifecycle()
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val searchTotalCount by viewModel.searchTotalCount.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
+    val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
+
+    SpaceHudOverlay(
+        hudProvider = hudProvider,
+        coverMenuRequestToken = coverMenuRequestToken,
+        onCoverMenuRequestConsumed = onCoverMenuRequestConsumed,
+        journals = journals,
+        trashedJournals = trashedJournals,
+        journalPageCounts = journalPageCounts,
+        searchResults = searchResults,
+        searchTotalCount = searchTotalCount,
+        onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
+        onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
+        settings = settings,
+        onSelectJournalFromSearch = { jId ->
+            sceneController.openJournal(jId, preferGrid = false)
+        },
+        onOpenFocusedJournalGrid = { jId ->
+            sceneController.openJournal(jId, preferGrid = true)
+        },
+        onOpenPageDirect = { jId, pId ->
+            paper3DView.pauseRendering()
+            viewModel.openPageCanvas(jId, pId)
+        },
+        onCreateJournal = { t, ct, cv, tmpl ->
+            viewModel.createJournal(t, ct, cv, tmpl)
+        },
+        onCreatePageWithPhotoInJournal = { jId, uri ->
+            viewModel.createPageWithPhoto(jId, uri, openImmediately = true)
+        },
+        onCreatePageWithNoteInJournal = { jId, text, style ->
+            val targetTemplate = PaperTemplate.entries.firstOrNull {
+                it.name == journals.firstOrNull { j -> j.id == jId }?.defaultTemplate
+            } ?: PaperTemplate.PURE_WHITE
+            val defaultNoteColor = resolveHighContrastNoteInkColor(
+                PaperRenderer.getPaperBaseColor(targetTemplate)
+            )
+            viewModel.createPageWithNote(
+                journalId = jId,
+                text = text,
+                fontStyle = style,
+                colorArgb = defaultNoteColor,
+                fontSizeSp = 24f,
+                backgroundTintArgb = 0x00000000L,
+                openImmediately = true
+            )
+        },
+        onUpdateJournal = { j, t, ct, cv ->
+            viewModel.updateJournal(j, t, ct, cv)
+            paper3DView.lodTextures.invalidateCover(j.id)
+            paper3DView.requestRender()
+        },
+        onUpdateJournalWithTemplate = { j, t, ct, cv, tmpl ->
+            viewModel.updateJournal(j, t, ct, cv, tmpl)
+            paper3DView.lodTextures.invalidateCover(j.id)
+            paper3DView.requestRender()
+        },
+        editingJournalPages = editingJournalPages,
+        onRequestJournalPages = { jId ->
+            editingJournalPagesCoordinator.request(
+                journalId = jId,
+                clearPages = { editingJournalPages = emptyList() },
+                loader = { targetId, onLoaded ->
+                    viewModel.loadPagesForJournalOnce(targetId, onLoaded)
+                },
+                applyPages = { loaded -> editingJournalPages = loaded }
+            )
+        },
+        onRenderPageAsCover = { page, onSaved ->
+            viewModel.renderPageAsCover(page, onSaved)
+        },
+        onDuplicateJournal = { j -> viewModel.duplicateJournal(j) },
+        onExportJournalPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
+        onMoveJournalOrder = { id, delta -> viewModel.moveJournalOrder(id, delta) },
+        onTrashJournal = { j -> viewModel.moveJournalToTrash(j) },
+        onRestoreJournal = { j -> viewModel.restoreJournalFromTrash(j) },
+        onPermanentDeleteJournal = { j -> viewModel.permanentlyDeleteJournal(j) },
+        onImportCustomCover = { uri, cb -> viewModel.importCustomCoverPhoto(uri, cb) },
+        onReportSafeAreaRatios = { topR, botR ->
+            sceneController.setShelfSafeAreaRatios(topR, botR)
+        },
+        onTogglePalmRejection = { viewModel.setPalmRejection(it) },
+        onToggleRewind = { viewModel.setRewindGesture(it) },
+        onToggleSmartShape = { viewModel.setSmartShape(it) },
+        onToggleBarrelEraser = { viewModel.setStylusBarrelEraser(it) },
+        onSelectStylusPreset = { viewModel.setStylusPreset(it) },
+        onTriggerBackupExport = onTriggerBackupExport,
+        onTriggerBackupImport = onTriggerBackupImport,
+        onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
+        onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
+        onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
+    )
+}
+
+@Composable
+internal fun PagesHudHost(
+    viewModel: InkPaperViewModel,
+    hudProvider: () -> SceneHudSnapshot,
+    targetJournalId: String,
+    journal: JournalEntity?,
+    pages: List<PageEntity>,
+    allJournals: List<JournalEntity>,
+    sceneController: Unified3DSceneController,
+    paper3DView: Paper3DTextureView,
+    onTriggerBackupExport: () -> Unit,
+    onTriggerBackupImport: () -> Unit
+) {
+    LocalHudRecompositionTracker.current?.invoke("PagesHudHost")
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val searchTotalCount by viewModel.searchTotalCount.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    PagesHudOverlay(
+        hudProvider = hudProvider,
+        journal = journal,
+        pages = pages,
+        allJournals = allJournals,
+        searchResults = searchResults,
+        searchTotalCount = searchTotalCount,
+        onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
+        onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
+        settings = settings,
+        parsePageContent = viewModel.repository::parsePageContentAsync,
+        onBackToShelf = { sceneController.backToShelf() },
+        onToggleGridAndFan = { sceneController.toggleGridAndFanMode() },
+        onSetMultiSelect = { sceneController.setMultiSelectEnabled(it) },
+        onScrollToFanPage = { idx -> sceneController.scrollToFanPage(idx) },
+        onOpenJournal = { jId -> sceneController.openJournal(jId, preferGrid = false) },
+        onOpenPageDirect = { jId, pId ->
+            paper3DView.pauseRendering()
+            viewModel.openPageCanvas(jId, pId)
+        },
+        onCreatePageAfter = { insertIdx, onCreated ->
+            viewModel.createNewPage(
+                journalId = targetJournalId,
+                openImmediately = false,
+                insertAfterIndex = insertIdx,
+                onCreated = onCreated
+            )
+        },
+        onCreatePageWithPhoto = { uri ->
+            viewModel.createPageWithPhoto(targetJournalId, uri, openImmediately = true)
+        },
+        onCreatePageWithNote = { text, style ->
+            val targetTemplate = PaperTemplate.entries.firstOrNull {
+                it.name == journal?.defaultTemplate
+            } ?: PaperTemplate.PURE_WHITE
+            val defaultNoteColor = resolveHighContrastNoteInkColor(
+                PaperRenderer.getPaperBaseColor(targetTemplate)
+            )
+            viewModel.createPageWithNote(
+                journalId = targetJournalId,
+                text = text,
+                fontStyle = style,
+                colorArgb = defaultNoteColor,
+                fontSizeSp = 24f,
+                backgroundTintArgb = 0x00000000L,
+                openImmediately = true
+            )
+        },
+        onDuplicatePage = { pg -> viewModel.duplicatePage(pg) },
+        onDuplicatePageWithCallback = { pg, onCreated ->
+            viewModel.duplicatePage(pg, onCreated = onCreated)
+        },
+        onFocusPageWhenAvailable = { pageId ->
+            sceneController.requestFocusPageWhenAvailable(pageId)
+        },
+        onSetPageAsJournalCover = { j, pg ->
+            viewModel.setPageAsJournalCover(j, pg) {
+                paper3DView.lodTextures.invalidateCover(j.id)
+                paper3DView.requestRender()
+            }
+        },
+        onDuplicatePages = { list -> viewModel.duplicatePages(list) },
+        onDeletePage = { pg -> viewModel.deletePage(pg) },
+        onDeletePages = { list -> viewModel.deletePages(list) },
+        onReorderPage = { pid, delta -> viewModel.reorderPage(targetJournalId, pid, delta) },
+        onMovePageToJournal = { pg, dest ->
+            viewModel.movePageToJournal(pg.id, dest.id)
+            paper3DView.lodTextures.invalidateCover(pg.journalId)
+            paper3DView.lodTextures.invalidateCover(dest.id)
+            paper3DView.requestRender()
+        },
+        onMovePagesToJournal = { list, dest ->
+            viewModel.movePagesToJournal(list, dest)
+            list.map { it.journalId }.distinct().forEach { srcId ->
+                paper3DView.lodTextures.invalidateCover(srcId)
+            }
+            paper3DView.lodTextures.invalidateCover(dest.id)
+            paper3DView.requestRender()
+        },
+        onApplyTemplate = { pageId, tmpl, whole ->
+            viewModel.applyPaperTemplate(pageId, tmpl, whole)
+            paper3DView.lodTextures.invalidatePage(pageId)
+        },
+        onToggleGrain = { pageId, enabled ->
+            viewModel.togglePageGrain(pageId, enabled)
+            paper3DView.lodTextures.invalidatePage(pageId)
+        },
+        onSetPageTint = { pageId, tint ->
+            viewModel.setPageBackgroundTint(pageId, tint)
+            paper3DView.lodTextures.invalidatePage(pageId)
+        },
+        onExportPageImage = { pg, asPng, trans -> viewModel.exportPageEntity(pg, asPng, trans) },
+        onExportPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
+        onReportSafeAreaRatios = { topR, botR ->
+            sceneController.setPagesSafeAreaRatios(topR, botR)
+        },
+        onTogglePalmRejection = { viewModel.setPalmRejection(it) },
+        onToggleRewind = { viewModel.setRewindGesture(it) },
+        onToggleSmartShape = { viewModel.setSmartShape(it) },
+        onToggleBarrelEraser = { viewModel.setStylusBarrelEraser(it) },
+        onSelectStylusPreset = { viewModel.setStylusPreset(it) },
+        onTriggerBackupExport = onTriggerBackupExport,
+        onTriggerBackupImport = onTriggerBackupImport,
+        onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
+        onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
+        onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
+    )
+}
+
+@Composable
+internal fun CanvasLayerHost(
+    viewModel: InkPaperViewModel,
+    canvasTier: AppTier.Canvas,
+    fallbackTargetPages: List<PageEntity>,
+    paper3DView: Paper3DTextureView,
+    sceneController: Unified3DSceneController,
+    onSkipExitFadeChanged: (Boolean) -> Unit,
+    onLivePinchExitActiveChanged: (Boolean) -> Unit
+) {
+    LocalHudRecompositionTracker.current?.invoke("CanvasLayerHost")
+    val activePageMetadata by viewModel.activePageMetadata.collectAsStateWithLifecycle()
+    val canvasPageOrder by viewModel.canvasPageOrder.collectAsStateWithLifecycle()
+    val liveContent by viewModel.livePageContent.collectAsStateWithLifecycle()
+    val isPageLoading by viewModel.isPageLoading.collectAsStateWithLifecycle()
+    val toolState by viewModel.toolState.collectAsStateWithLifecycle()
+    val lassoClipboardStrokes by viewModel.lassoClipboardStrokes.collectAsStateWithLifecycle()
+    val lassoClipboardPhotos by viewModel.lassoClipboardPhotos.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
+    val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
+
+    val resolvedPageIds = remember(canvasPageOrder, fallbackTargetPages, canvasTier.journalId) {
+        if (canvasPageOrder.journalId == canvasTier.journalId && canvasPageOrder.pageIds.isNotEmpty()) {
+            canvasPageOrder.pageIds
+        } else {
+            fallbackTargetPages.map { it.id }
+        }
+    }
+    val currentIdx = remember(resolvedPageIds, canvasTier.pageId) {
+        resolvedPageIds.indexOf(canvasTier.pageId).coerceAtLeast(0)
+    }
+    val total = resolvedPageIds.size.coerceAtLeast(1)
+    val pageIndexLabel = remember(currentIdx, total) {
+        "${currentIdx + 1} / $total"
+    }
+    val customPaletteBindings = remember(viewModel) {
+        createMainCanvasCustomPaletteBindings(viewModel)
+    }
+    val livePinchExitCoordinator = remember(paper3DView, sceneController, viewModel) {
+        MainCanvasLivePinchExitCoordinator(
+            invalidatePageTexture = { pageId -> paper3DView.lodTextures.invalidatePage(pageId) },
+            resume3DRendering = { paper3DView.resumeRendering() },
+            pause3DRendering = { paper3DView.pauseRendering() },
+            sceneController = sceneController,
+            onSkipExitFadeChanged = onSkipExitFadeChanged,
+            onBackToPages = { viewModel.backToPages() },
+            flushPendingPageSave = { viewModel.flushPendingPageSave() },
+            onLivePinchExitActiveChanged = onLivePinchExitActiveChanged
+        )
+    }
+
+    CanvasScreen(
+        pageMetadata = activePageMetadata,
+        pageIndexLabel = pageIndexLabel,
+        content = liveContent,
+        toolState = toolState,
+        settings = settings,
+        canUndo = canUndo,
+        canRedo = canRedo,
+        isPageLoading = isPageLoading,
+        onBackToPages = {
+            // Explicit close button / system back: retain smooth 110ms fade-out + 1f -> 0f zoom-out
+            onSkipExitFadeChanged(false)
+            onLivePinchExitActiveChanged(false)
+            // Flush 350ms debounced save queue immediately before invalidating 3D LOD textures
+            viewModel.flushPendingPageSave()
+            // Writeback invalidation: re-bake updated strokes/notes/photos into 3D LOD GPU texture
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+            sceneController.returnFromCanvas(canvasTier.journalId, canvasTier.pageId)
+            paper3DView.resumeRendering()
+            viewModel.backToPages()
+        },
+        onPinchExitStart = {
+            livePinchExitCoordinator.onStart(canvasTier.journalId, canvasTier.pageId)
+        },
+        onPinchExitUpdate = { sc, _, _ ->
+            livePinchExitCoordinator.onUpdate(sc)
+        },
+        onPinchExitEnd = { committed, _, releaseZoomVelocity ->
+            livePinchExitCoordinator.onEnd(committed, releaseZoomVelocity)
+        },
+        onCanvasAspectRatioChanged = { ratio ->
+            viewModel.updateActiveCanvasAspectRatio(ratio)
+        },
+        onFlipPage = { delta ->
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+            val targetIdx = currentIdx + delta
+            resolvedPageIds.getOrNull(targetIdx)?.let { targetPageId ->
+                sceneController.syncFanPageToPageId(targetPageId)
+            }
+            viewModel.navigateToAdjacentPage(delta)
+        },
+        onStrokeCompleted = { stroke -> viewModel.addStroke(stroke) },
+        onUndo = { viewModel.undo() },
+        onRedo = { viewModel.redo() },
+        onClearCanvas = { viewModel.clearPageStrokes() },
+        onSelectTool = { viewModel.selectTool(it) },
+        onToggleEraserSoftness = { viewModel.toggleEraserSoftness() },
+        onSelectColor = { viewModel.selectColor(it) },
+        onSelectPaletteIndex = { viewModel.selectPaletteGroup(it) },
+        onSetTrayExpanded = { viewModel.setTrayExpanded(it) },
+        onToggleSpreadMode = { viewModel.toggleSpreadMode() },
+        onSetDrawingActive = { viewModel.setDrawingActive(it) },
+        onSetColorMixerVisible = { viewModel.setColorMixerVisible(it) },
+        onSaveFavoriteColor = { viewModel.addFavoriteColor(it) },
+        onAddColorToCustomPalettePage = customPaletteBindings.onAddColorToCustomPalettePage,
+        onReplaceCustomPaletteColor = customPaletteBindings.onReplaceCustomPaletteColor,
+        onRemoveCustomPaletteColor = customPaletteBindings.onRemoveCustomPaletteColor,
+        onCreateCustomPalettePage = customPaletteBindings.onCreateCustomPalettePage,
+        onDeleteCustomPalettePage = customPaletteBindings.onDeleteCustomPalettePage,
+        onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
+        onRewindDelta = { viewModel.updateRewindIndicator(it) },
+        onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
+        onLassoPolygonCommitted = { polygon, wF, hF ->
+            viewModel.selectStrokesByLassoPolygon(polygon, wF, hF)
+        },
+        onTapStampLassoAt = { nx, ny ->
+            viewModel.stampSelectedStrokesAt(nx, ny)
+        },
+        onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
+            viewModel.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspectRatio)
+        },
+        onDuplicateLasso = { viewModel.stampSelectedStrokes() },
+        onDeleteLasso = { viewModel.deleteSelectedStrokes() },
+        lassoClipboardCount = lassoClipboardStrokes.size + lassoClipboardPhotos.size,
+        onCopyLassoToClipboard = { viewModel.copySelectedStrokesToClipboard() },
+        onPasteLassoFromClipboard = { viewModel.pasteLassoClipboardStrokes() },
+        onTogglePalmRejection = { viewModel.setPalmRejection(it) },
+        onApplyTemplate = { tmpl, wholeJournal ->
+            viewModel.applyPaperTemplate(canvasTier.pageId, tmpl, wholeJournal)
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+        },
+        onToggleGrain = { enabled ->
+            viewModel.togglePageGrain(canvasTier.pageId, enabled)
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+        },
+        onSetPageBackgroundTint = { tint ->
+            viewModel.setPageBackgroundTint(canvasTier.pageId, tint)
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+        },
+        onAddCollagePhoto = { uri -> viewModel.addCollagePhoto(uri) },
+        onUpdateCollagePhoto = { item -> viewModel.updateCollagePhoto(item) },
+        onDeleteCollagePhoto = { id -> viewModel.deleteCollagePhoto(id) },
+        onBringCollagePhotoToFront = { id -> viewModel.bringPhotoToFront(id) },
+        onSendCollagePhotoToBack = { id -> viewModel.sendPhotoToBack(id) },
+        onAddCameraPhoto = { uri, onFinished ->
+            viewModel.addCollagePhoto(uri, onImportFinished = onFinished)
+        },
+        onShowUserMessage = { message -> viewModel.showUserMessage(message) },
+        onSaveTextNote = { id, text, style, color, sizeSp, bg ->
+            viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg)
+        },
+        onSaveTextNoteWithStyle = { id, text, style, color, sizeSp, bg, blockStyle ->
+            viewModel.addOrUpdateTextNote(id, text, style, color, sizeSp, bg, blockStyle)
+        },
+        onToggleChecklistItem = { noteId, lineIndex ->
+            viewModel.toggleChecklistNoteItem(noteId, lineIndex)
+        },
+        onMoveTextNote = { id, nx, ny -> viewModel.moveTextNote(id, nx, ny) },
+        onDeleteTextNote = { id -> viewModel.deleteTextNote(id) },
+        onExportImage = { asPng, transparent ->
+            viewModel.exportCurrentPage(asPng, transparent)
+        }
+    )
+}
+
+@Composable
+internal fun GlobalOverlayHost(
+    viewModel: InkPaperViewModel
+) {
+    LocalHudRecompositionTracker.current?.invoke("GlobalOverlayHost")
+    val context = LocalContext.current
+    val exportProgress by viewModel.exportProgress.collectAsStateWithLifecycle()
+    val syncOperationState by viewModel.syncOperationState.collectAsStateWithLifecycle()
+    val shareFailureExport by viewModel.shareFailureExport.collectAsStateWithLifecycle()
+    val pendingRestore by viewModel.pendingRestore.collectAsStateWithLifecycle()
+    val pendingWebDavOverwrite by viewModel.pendingWebDavOverwrite.collectAsStateWithLifecycle()
+    var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
+
+    val exportSaveAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val target = pendingSaveAsExport
+        pendingSaveAsExport = null
+        if (uri != null && target != null) {
+            openExportSaveAsStreamOrNotify(
+                openStream = { context.contentResolver.openOutputStream(uri) },
+                onStreamReady = { out -> viewModel.saveExportFileToStream(target, out) },
+                onError = { message -> viewModel.showUserMessage(message) }
+            )
+        }
+    }
+
+    // Touch-blocking staged export/sync progress overlay with cancel action
+    val activeExport = exportProgress
+    if (activeExport != null) {
+        ExportProgressOverlay(
+            state = activeExport,
+            onCancel = { viewModel.cancelActiveExport() },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    val activeSync = syncOperationState
+    if (activeSync != null && activeExport == null) {
+        SyncProgressOverlay(
+            state = activeSync,
+            onCancel = { viewModel.cancelActiveSyncOperation() },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    // System share failure recovery dialog: Save to local via SAF or retry sharing
+    val failedShare = shareFailureExport
+    if (failedShare != null) {
+        ExportShareFallbackDialog(
+            event = failedShare,
+            onSaveToLocal = {
+                pendingSaveAsExport = failedShare
+                exportSaveAsLauncher.launch(failedShare.file.name)
+            },
+            onRetryShare = { viewModel.retryShareFailedExport() },
+            onDismiss = { viewModel.dismissShareFailure() }
+        )
+    }
+
+    // Pre-restore confirmation dialog with conflict summary and merge strategy
+    val restorePending = pendingRestore
+    if (restorePending != null) {
+        RestoreConfirmationDialog(
+            sourceLabel = restorePending.staged.sourceLabel,
+            summary = restorePending.staged.summary,
+            onConfirm = { strategy -> viewModel.confirmPendingRestore(strategy) },
+            onDismiss = { viewModel.cancelPendingRestore() }
+        )
+    }
+
+    // WebDAV remote overwrite protection dialog
+    val overwritePending = pendingWebDavOverwrite
+    if (overwritePending != null) {
+        WebDavOverwriteDialog(
+            targetUrl = overwritePending.targetUrl,
+            onConfirm = { viewModel.confirmWebDavOverwrite() },
+            onDismiss = { viewModel.cancelWebDavOverwrite() }
         )
     }
 }
