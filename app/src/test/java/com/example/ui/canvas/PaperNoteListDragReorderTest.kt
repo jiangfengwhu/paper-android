@@ -677,4 +677,138 @@ class PaperNoteListDragReorderTest {
             readonlyConfig.contains(SemanticsActions.CustomActions)
         )
     }
+
+    @Test
+    fun floatingTextNoteItem_dragReorderAndA11y_preserveParagraphAndConsecutiveBlankLines() {
+        var note by mutableStateOf(
+            CanvasTextNote(
+                id = "nt_float_blank_reorder",
+                text = "- [ ] 第一段待办\n\n\n- [x] 第二段待办A\n- [ ] 第二段待办B",
+                x = 0.12f,
+                y = 0.20f,
+                fontStyle = NoteFontStyle.SANS.name,
+                blockStyle = NoteBlockStyle.CHECKLIST.name
+            )
+        )
+        var lastCommitted: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    FloatingTextNoteItem(
+                        note = note,
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        viewportState = CanvasViewportState(),
+                        interactive = true,
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {},
+                        onCycleBlockStyle = {},
+                        onReorderListText = { newText ->
+                            lastCommitted = newText
+                            note = note.copy(text = newText)
+                        }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Blank separator rows exist and are rendered with positive height
+        val blank1Bounds = composeRule.onNodeWithTag("blank_row_nt_float_blank_reorder_1", useUnmergedTree = true)
+            .getUnclippedBoundsInRoot()
+        val blank2Bounds = composeRule.onNodeWithTag("blank_row_nt_float_blank_reorder_2", useUnmergedTree = true)
+            .getUnclippedBoundsInRoot()
+        assertTrue("Blank row 1 must have positive height", blank1Bounds.bottom > blank1Bounds.top)
+        assertTrue("Blank row 2 must have positive height", blank2Bounds.bottom > blank2Bounds.top)
+
+        // Blank rows must not expose custom reorder actions
+        val blankConfig = composeRule.onNodeWithTag("blank_row_nt_float_blank_reorder_1", useUnmergedTree = true)
+            .fetchSemanticsNode().config
+        assertFalse(blankConfig.contains(SemanticsActions.CustomActions))
+
+        // Long-press drag checklist row 0 downward past the two consecutive blank lines and row 3
+        composeRule.onNodeWithTag("checklist_row_nt_float_blank_reorder_0", useUnmergedTree = true).performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 80L)
+            repeat(18) {
+                moveBy(Offset(0f, 24f))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "- [x] 第二段待办A\n\n\n- [ ] 第二段待办B\n- [ ] 第一段待办",
+            lastCommitted
+        )
+        assertEquals(lastCommitted, note.text)
+
+        // Accessibility move-up on the last checklist row keeps both consecutive blank lines intact
+        val lastRowActions = composeRule.onNodeWithTag("checklist_row_nt_float_blank_reorder_4", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        composeRule.runOnIdle {
+            assertTrue(lastRowActions.first { it.label == "上移一项" }.action())
+        }
+        composeRule.waitForIdle()
+        assertEquals(
+            "- [x] 第二段待办A\n\n\n- [ ] 第一段待办\n- [ ] 第二段待办B",
+            note.text
+        )
+    }
+
+    @Test
+    fun inlineEditor_dragReorder_preservesParagraphBlankLines() {
+        val initialNote = CanvasTextNote(
+            id = "nt_inline_blank_reorder",
+            text = "- [ ] 上段任务\n\n- [x] 下段任务",
+            x = 0.12f,
+            y = 0.20f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        var savedText: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = initialNote,
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, _ -> savedText = text },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Blank row (index 1) has no drag handle, while row 0 and row 2 do
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_1").assertDoesNotExist()
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_2").assertIsDisplayed()
+
+        // Reorder via a11y action on row 0 (move down across blank line) and commit
+        val handle0Actions = composeRule.onNodeWithTag("inline_note_row_drag_handle_0")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        composeRule.runOnIdle {
+            assertTrue(handle0Actions.first { it.label == "下移一项" }.action())
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("- [x] 下段任务\n\n- [ ] 上段任务", savedText)
+    }
 }

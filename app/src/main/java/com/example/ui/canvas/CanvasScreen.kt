@@ -3415,13 +3415,12 @@ internal fun FloatingTextNotesLayer(
                     onToggleChecklistItem = { lineIdx -> onToggleChecklistItem?.invoke(note.id, lineIdx) },
                     onCycleBlockStyle = { forward ->
                         val fallbackStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                        val updatedText = PaperNoteFormatter.cycleLineBlockStyle(
+                        val (updatedText, summaryStyle) = PaperNoteListEditorModel.cycleLineStyleLossless(
                             text = note.text,
                             lineIndex = 0,
                             forward = forward,
                             fallbackBlockStyle = fallbackStyle
                         )
-                        val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(updatedText, fallbackStyle)
                         val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                             ?: NoteFontStyle.HANDWRITING
                         if (onSaveTextNoteWithStyle != null) {
@@ -3447,13 +3446,12 @@ internal fun FloatingTextNotesLayer(
                     },
                     onCycleLineStyle = { lineIndex, forward ->
                         val fallbackStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                        val updatedText = PaperNoteFormatter.cycleLineBlockStyle(
+                        val (updatedText, summaryStyle) = PaperNoteListEditorModel.cycleLineStyleLossless(
                             text = note.text,
                             lineIndex = lineIndex,
                             forward = forward,
                             fallbackBlockStyle = fallbackStyle
                         )
-                        val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(updatedText, fallbackStyle)
                         val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                             ?: NoteFontStyle.HANDWRITING
                         if (onSaveTextNoteWithStyle != null) {
@@ -3694,17 +3692,19 @@ internal fun resolveFloatingNoteLineIndexAtY(
     rows: List<NoteEditableListRow>,
     rowHeightsPx: Map<Long, Int>,
     lineIndexById: Map<Long, Int>,
-    fallbackRowHeightPx: Float
+    fallbackRowHeightPx: Float,
+    spacingAfterProvider: ((Int, NoteEditableListRow) -> Float)? = null
 ): Int {
     if (rows.isEmpty()) return 0
     var cursorY = boxPadYPx
     rows.forEachIndexed { idx, row ->
         val h = rowHeightsPx[row.id]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx
-        val rowBottom = cursorY + h + rowSpacingPx * 0.5f
+        val spacing = (spacingAfterProvider?.invoke(idx, row) ?: rowSpacingPx).coerceAtLeast(0f)
+        val rowBottom = cursorY + h + spacing * 0.5f
         if (touchYPx <= rowBottom || idx == rows.lastIndex) {
             return lineIndexById[row.id] ?: idx
         }
-        cursorY += h + rowSpacingPx
+        cursorY += h + spacing
     }
     return lineIndexById[rows.last().id] ?: rows.lastIndex
 }
@@ -3759,7 +3759,7 @@ internal fun FloatingTextNoteItem(
     val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
     val fontFamily = resolveNoteFontFamily(fontStyle)
     val parsedLines = remember(note.text, blockStyle) {
-        PaperNoteFormatter.parseLines(note.text, blockStyle)
+        PaperNoteLayoutSpec.parseRenderedLines(note.text, blockStyle)
     }
     val baseRows = remember(parsedLines) {
         parsedLines.mapIndexed { idx, line ->
@@ -3805,7 +3805,11 @@ internal fun FloatingTextNoteItem(
     val boxPadY = with(density) { baseLayoutSpec.padYPx.toDp() }
     val maxBoxWidthDp = with(density) { baseLayoutSpec.effectiveMaxBoxWidthPx.toDp() }
     val rowSpacingPx = baseLayoutSpec.checklistRowSpacingPx.coerceAtLeast(baseLayoutSpec.bulletRowSpacingPx)
-    val rowSpacingDp = with(density) { rowSpacingPx.toDp() }
+    val blankLineHeightPx = PaperNoteLayoutSpec.computeBlankLineHeightPx(
+        baseFontSizeSp = note.fontSizeSp,
+        canvasWidthPx = scaledCanvasWidthPx
+    )
+    val blankLineHeightDp = with(density) { blankLineHeightPx.toDp() }
     val fallbackRowHeightPx = (baseLayoutSpec.effectiveFontSizePx * baseLayoutSpec.composeLineHeightMultiplier)
         .coerceAtLeast(24f)
     val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
@@ -3890,7 +3894,15 @@ internal fun FloatingTextNoteItem(
                                 rows = currentBaseRows,
                                 rowHeightsPx = rowHeightsPx,
                                 lineIndexById = currentLineIndexById,
-                                fallbackRowHeightPx = fallbackRowHeightPx
+                                fallbackRowHeightPx = fallbackRowHeightPx,
+                                spacingAfterProvider = { idx, r ->
+                                    PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                        style = r.style,
+                                        scale = baseLayoutSpec.scale,
+                                        isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
+                                        isLastLine = idx == currentBaseRows.lastIndex
+                                    )
+                                }
                             )
                             cycleLine(targetLineIdx, totalDx > 0f)
                         } else {
@@ -3918,7 +3930,8 @@ internal fun FloatingTextNoteItem(
     }
 
     val displayedRows = draggingRows ?: baseRows
-    val canReorder = interactive && baseRows.size > 1 && onReorderListText != null &&
+    val nonBlankRowCount = baseRows.count { !PaperNoteLayoutSpec.isBlankRow(it) }
+    val canReorder = interactive && nonBlankRowCount > 1 && onReorderListText != null &&
         baseRows.any { PaperNoteListEditorModel.isListStyle(it.style) }
     val liftShadowPx = with(density) { 8.dp.toPx() }
 
@@ -3936,10 +3949,26 @@ internal fun FloatingTextNoteItem(
             .padding(horizontal = boxPadX, vertical = boxPadY)
             .testTag("floating_text_note_${note.id}")
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
+        Column {
             displayedRows.forEachIndexed { rowIndex, row ->
                 key(row.id) {
                     val lineIndex = lineIndexById[row.id] ?: rowIndex
+                    val isBlankRow = PaperNoteLayoutSpec.isBlankRow(row)
+                    val rowSpacingAfterPx = PaperNoteLayoutSpec.rowSpacingAfterPx(
+                        style = row.style,
+                        scale = baseLayoutSpec.scale,
+                        isBlankLine = isBlankRow,
+                        isLastLine = rowIndex == displayedRows.lastIndex
+                    )
+                    val rowSpacingAfterDp = with(density) { rowSpacingAfterPx.toDp() }
+                    if (isBlankRow) {
+                        Box(
+                            modifier = Modifier
+                                .height(blankLineHeightDp)
+                                .onSizeChanged { rowHeightsPx[row.id] = it.height }
+                                .testTag("blank_row_${note.id}_$lineIndex")
+                        )
+                    } else {
                     val lineLayoutSpec = PaperNoteLayoutSpec.compute(
                         blockStyle = row.style,
                         baseFontSizeSp = note.fontSizeSp,
@@ -3991,7 +4020,7 @@ internal fun FloatingTextNoteItem(
                                 if (cancelledBeforeLongPress) return@awaitEachGesture
 
                                 val snapshotRows = currentBaseRows
-                                if (snapshotRows.size <= 1) return@awaitEachGesture
+                                if (snapshotRows.count { !PaperNoteLayoutSpec.isBlankRow(it) } <= 1) return@awaitEachGesture
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 draggingRowId = row.id
                                 rowDragOffsetY = initialDragDeltaY
@@ -4003,7 +4032,16 @@ internal fun FloatingTextNoteItem(
                                         dragOffsetY = initialDragDeltaY,
                                         rowHeightsPx = rowHeightsPx,
                                         rowSpacingPx = rowSpacingPx,
-                                        fallbackRowHeightPx = fallbackRowHeightPx
+                                        fallbackRowHeightPx = fallbackRowHeightPx,
+                                        spacingAfterProvider = { idx, r ->
+                                            PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                                style = r.style,
+                                                scale = baseLayoutSpec.scale,
+                                                isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
+                                                isLastLine = idx == snapshotRows.lastIndex
+                                            )
+                                        },
+                                        preserveBlankPositions = true
                                     )
                                     if (step.swapped) {
                                         draggingRows = step.rows
@@ -4030,7 +4068,16 @@ internal fun FloatingTextNoteItem(
                                                 dragOffsetY = rowDragOffsetY + dy,
                                                 rowHeightsPx = rowHeightsPx,
                                                 rowSpacingPx = rowSpacingPx,
-                                                fallbackRowHeightPx = fallbackRowHeightPx
+                                                fallbackRowHeightPx = fallbackRowHeightPx,
+                                                spacingAfterProvider = { idx, r ->
+                                                    PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                                        style = r.style,
+                                                        scale = baseLayoutSpec.scale,
+                                                        isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
+                                                        isLastLine = idx == activeRows.lastIndex
+                                                    )
+                                                },
+                                                preserveBlankPositions = true
                                             )
                                             if (step.swapped) {
                                                 draggingRows = step.rows
@@ -4057,17 +4104,19 @@ internal fun FloatingTextNoteItem(
                         Modifier
                     }
                     val rowA11yModifier = if (canReorder) {
+                        val hasNonBlankAbove = displayedRows.take(rowIndex).any { !PaperNoteLayoutSpec.isBlankRow(it) }
+                        val hasNonBlankBelow = displayedRows.drop(rowIndex + 1).any { !PaperNoteLayoutSpec.isBlankRow(it) }
                         val reorderActions = buildNoteRowReorderActions(
-                            canMoveUp = rowIndex > 0,
-                            canMoveDown = rowIndex < displayedRows.lastIndex,
+                            canMoveUp = hasNonBlankAbove,
+                            canMoveDown = hasNonBlankBelow,
                             onMoveUp = {
                                 val snapshotRows = currentBaseRows
                                 val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
                                 if (currentIdx > 0) {
-                                    val reorderedRows = PaperNoteListEditorModel.moveRow(
-                                        snapshotRows,
-                                        currentIdx,
-                                        currentIdx - 1
+                                    val reorderedRows = PaperNoteListEditorModel.moveRowPreservingBlankPositions(
+                                        rows = snapshotRows,
+                                        fromIndex = currentIdx,
+                                        nonBlankStepDelta = -1
                                     )
                                     val reorderedText = PaperNoteListEditorModel.serializeMixedRows(reorderedRows).first
                                     if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
@@ -4085,10 +4134,10 @@ internal fun FloatingTextNoteItem(
                                 val snapshotRows = currentBaseRows
                                 val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
                                 if (currentIdx in 0 until snapshotRows.lastIndex) {
-                                    val reorderedRows = PaperNoteListEditorModel.moveRow(
-                                        snapshotRows,
-                                        currentIdx,
-                                        currentIdx + 1
+                                    val reorderedRows = PaperNoteListEditorModel.moveRowPreservingBlankPositions(
+                                        rows = snapshotRows,
+                                        fromIndex = currentIdx,
+                                        nonBlankStepDelta = 1
                                     )
                                     val reorderedText = PaperNoteListEditorModel.serializeMixedRows(reorderedRows).first
                                     if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
@@ -4329,6 +4378,10 @@ internal fun FloatingTextNoteItem(
                                     .testTag("floating_note_drag_insertion_indicator")
                             )
                         }
+                    }
+                    }
+                    if (rowSpacingAfterPx > 0f) {
+                        Spacer(modifier = Modifier.height(rowSpacingAfterDp))
                     }
                 }
             }
@@ -4789,9 +4842,9 @@ internal fun InlineCanvasTextNoteEditor(
                     .padding(horizontal = boxPadX, vertical = boxPadY)
                     .testTag("inline_note_editor_block")
             ) {
-                val canReorder = editableRows.size > 1 && editableRows.any { PaperNoteListEditorModel.isListStyle(it.style) }
+                val nonBlankEditableCount = editableRows.count { !PaperNoteLayoutSpec.isBlankRow(it) }
+                val canReorder = nonBlankEditableCount > 1 && editableRows.any { PaperNoteListEditorModel.isListStyle(it.style) }
                 val rowSpacingPx = layoutSpec.checklistRowSpacingPx.coerceAtLeast(layoutSpec.bulletRowSpacingPx)
-                val rowSpacingDp = with(density) { rowSpacingPx.toDp() }
                 val dragHandleReserveDp = if (canReorder) 28.dp else 0.dp
                 val fallbackRowHeightPx = (layoutSpec.effectiveFontSizePx * layoutSpec.composeLineHeightMultiplier)
                     .coerceAtLeast(24f)
@@ -4802,9 +4855,17 @@ internal fun InlineCanvasTextNoteEditor(
                 )
                 val isSinglePlainRow = editableRows.size == 1 && !PaperNoteListEditorModel.isListStyle(editableRows.first().style)
 
-                Column(verticalArrangement = Arrangement.spacedBy(rowSpacingDp)) {
+                Column {
                     editableRows.forEachIndexed { rowIndex, row ->
                         key(row.id) {
+                            val isBlankRow = PaperNoteLayoutSpec.isBlankRow(row)
+                            val rowSpacingAfterPx = PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                style = row.style,
+                                scale = layoutSpec.scale,
+                                isBlankLine = isBlankRow,
+                                isLastLine = rowIndex == editableRows.lastIndex
+                            )
+                            val rowSpacingAfterDp = with(density) { rowSpacingAfterPx.toDp() }
                             val rowFocusRequester = remember(row.id) {
                                 rowFocusRequesters.getOrPut(row.id) { FocusRequester() }
                             }
@@ -4820,7 +4881,7 @@ internal fun InlineCanvasTextNoteEditor(
                             )
                             val rowEffectiveFontSize = with(density) { rowLayoutSpec.effectiveFontSizePx.toSp() }
                             val rowMaxTextWidthDp = with(density) { rowLayoutSpec.maxTextWidthPx.toDp() }
-                            val rowPitchPx = rowLayoutSpec.effectiveFontSizePx * rowLayoutSpec.composeLineHeightMultiplier + rowSpacingPx
+                            val rowPitchPx = rowLayoutSpec.effectiveFontSizePx * rowLayoutSpec.composeLineHeightMultiplier + rowSpacingAfterPx
                             val isChecklistRow = row.style == NoteBlockStyle.CHECKLIST
                             val isBulletRow = row.style == NoteBlockStyle.BULLET
                             val isHeadingRow = row.style == NoteBlockStyle.HEADING
@@ -5066,17 +5127,19 @@ internal fun InlineCanvasTextNoteEditor(
                                             .testTag(inputTestTag)
                                     )
 
-                                    if (canReorder) {
+                                    if (canReorder && !isBlankRow) {
+                                        val hasNonBlankAbove = editableRows.take(rowIndex).any { !PaperNoteLayoutSpec.isBlankRow(it) }
+                                        val hasNonBlankBelow = editableRows.drop(rowIndex + 1).any { !PaperNoteLayoutSpec.isBlankRow(it) }
                                         val handleReorderActions = buildNoteRowReorderActions(
-                                            canMoveUp = rowIndex > 0,
-                                            canMoveDown = rowIndex < editableRows.lastIndex,
+                                            canMoveUp = hasNonBlankAbove,
+                                            canMoveDown = hasNonBlankBelow,
                                             onMoveUp = {
                                                 val currentIdx = editableRows.indexOfFirst { it.id == row.id }
                                                 if (currentIdx > 0) {
-                                                    editableRows = PaperNoteListEditorModel.moveRow(
-                                                        editableRows,
-                                                        currentIdx,
-                                                        currentIdx - 1
+                                                    editableRows = PaperNoteListEditorModel.moveRowPreservingBlankPositions(
+                                                        rows = editableRows,
+                                                        fromIndex = currentIdx,
+                                                        nonBlankStepDelta = -1
                                                     )
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     true
@@ -5087,10 +5150,10 @@ internal fun InlineCanvasTextNoteEditor(
                                             onMoveDown = {
                                                 val currentIdx = editableRows.indexOfFirst { it.id == row.id }
                                                 if (currentIdx in 0 until editableRows.lastIndex) {
-                                                    editableRows = PaperNoteListEditorModel.moveRow(
-                                                        editableRows,
-                                                        currentIdx,
-                                                        currentIdx + 1
+                                                    editableRows = PaperNoteListEditorModel.moveRowPreservingBlankPositions(
+                                                        rows = editableRows,
+                                                        fromIndex = currentIdx,
+                                                        nonBlankStepDelta = 1
                                                     )
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     true
@@ -5105,10 +5168,16 @@ internal fun InlineCanvasTextNoteEditor(
                                                 .layout { measurable, _ ->
                                                     val visualPx = 24.dp.roundToPx().coerceAtLeast(1)
                                                     val maxNonOverlappingH = if (editableRows.size > 1) {
-                                                        val currentRowPitchPx = (rowHeightsPx[row.id]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx) + rowSpacingPx
+                                                        val currentRowPitchPx = (rowHeightsPx[row.id]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx) + rowSpacingAfterPx
                                                         val prevRowPitchPx = if (rowIndex > 0) {
-                                                            val prevRowId = editableRows[rowIndex - 1].id
-                                                            (rowHeightsPx[prevRowId]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx) + rowSpacingPx
+                                                            val prevRow = editableRows[rowIndex - 1]
+                                                            val prevSpacingPx = PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                                                style = prevRow.style,
+                                                                scale = layoutSpec.scale,
+                                                                isBlankLine = PaperNoteLayoutSpec.isBlankRow(prevRow),
+                                                                isLastLine = false
+                                                            )
+                                                            (rowHeightsPx[prevRow.id]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx) + prevSpacingPx
                                                         } else {
                                                             currentRowPitchPx
                                                         }
@@ -5131,7 +5200,7 @@ internal fun InlineCanvasTextNoteEditor(
                                                 .pointerInput(row.id) {
                                                     detectVerticalDragGestures(
                                                         onDragStart = {
-                                                            if (editableRows.size <= 1) return@detectVerticalDragGestures
+                                                            if (editableRows.count { !PaperNoteLayoutSpec.isBlankRow(it) } <= 1) return@detectVerticalDragGestures
                                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                             preDragRows = editableRows
                                                             draggingRowId = row.id
@@ -5157,7 +5226,16 @@ internal fun InlineCanvasTextNoteEditor(
                                                                 dragOffsetY = rowDragOffsetY + dragAmount,
                                                                 rowHeightsPx = rowHeightsPx,
                                                                 rowSpacingPx = rowSpacingPx,
-                                                                fallbackRowHeightPx = fallbackRowHeightPx
+                                                                fallbackRowHeightPx = fallbackRowHeightPx,
+                                                                spacingAfterProvider = { idx, r ->
+                                                                    PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                                                        style = r.style,
+                                                                        scale = layoutSpec.scale,
+                                                                        isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
+                                                                        isLastLine = idx == editableRows.lastIndex
+                                                                    )
+                                                                },
+                                                                preserveBlankPositions = true
                                                             )
                                                             if (step.swapped) {
                                                                 editableRows = step.rows
@@ -5196,6 +5274,9 @@ internal fun InlineCanvasTextNoteEditor(
                                             .testTag("inline_note_drag_insertion_indicator")
                                     )
                                 }
+                            }
+                            if (rowSpacingAfterPx > 0f) {
+                                Spacer(modifier = Modifier.height(rowSpacingAfterDp))
                             }
                         }
                     }
