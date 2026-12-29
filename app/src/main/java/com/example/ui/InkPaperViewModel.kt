@@ -237,6 +237,15 @@ class InkPaperViewModel internal constructor(
         val journalTemplateChange: JournalTemplateHistoryChange? = null
     )
 
+    private data class PendingQuickNoteDraft(
+        val page: PageEntity
+    ) {
+        val pageId: String get() = page.id
+        val initialTitle: String get() = page.title
+        val initialPaperTemplate: String get() = page.paperTemplate
+        val initialPaperGrainEnabled: Boolean get() = page.paperGrainEnabled
+    }
+
     private val database = InkPaperDatabase.getInstance(application)
     val repository = InkPaperRepository(
         application,
@@ -498,6 +507,10 @@ class InkPaperViewModel internal constructor(
 
     private var currentPageTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var currentPageGrainEnabled: Boolean = true
+    private var pendingQuickNoteDraft: PendingQuickNoteDraft? = null
+    internal val pendingQuickNotePageId: String?
+        get() = pendingQuickNoteDraft?.pageId
+    private val discardingQuickNotePageIds = LinkedHashSet<String>()
 
     companion object {
         private const val TAG = "InkPaperViewModel"
@@ -542,6 +555,9 @@ class InkPaperViewModel internal constructor(
     }
     internal var pageCreator: suspend (String) -> PageEntity = { journalId ->
         repository.createPage(journalId)
+    }
+    internal var silentPageDeleter: suspend (PageEntity) -> Unit = { page ->
+        repository.deletePage(page)
     }
     internal var pageContentSaver: suspend (String, PageContent) -> Unit = { pageId, content ->
         repository.savePageContent(pageId, content)
@@ -1129,6 +1145,75 @@ class InkPaperViewModel internal constructor(
         ack.await()
     }
 
+    private fun cancelPendingPageSave(pageId: String) {
+        synchronized(pendingSaveLock) {
+            pendingDebounceJobs.remove(pageId)?.cancel()
+            pendingPageSaves.remove(pageId)
+        }
+    }
+
+    private fun clearPendingQuickNoteIfMatches(pageId: String) {
+        if (pendingQuickNoteDraft?.pageId == pageId) {
+            pendingQuickNoteDraft = null
+        }
+    }
+
+    private fun isPendingQuickNotePageEmpty(draft: PendingQuickNoteDraft): Boolean {
+        val liveContent = _livePageContent.value
+        if (liveContent.hasVisualContent || liveContent.pageBackgroundArgb != null) {
+            return false
+        }
+        val pendingOrInFlight = synchronized(pendingSaveLock) {
+            pendingPageSaves[draft.pageId] ?: inFlightPageSaves[draft.pageId]?.content
+        }
+        if (pendingOrInFlight != null && (pendingOrInFlight.hasVisualContent || pendingOrInFlight.pageBackgroundArgb != null)) {
+            return false
+        }
+        val metadata = _activePageMetadata.value?.takeIf { it.id == draft.pageId }
+        if (metadata != null) {
+            if (metadata.title != draft.initialTitle) return false
+            if (metadata.paperTemplate != draft.initialPaperTemplate) return false
+            if (metadata.paperGrainEnabled != draft.initialPaperGrainEnabled) return false
+        }
+        return true
+    }
+
+    private fun consumeDiscardablePendingQuickNoteDraft(leavingPageId: String?): PendingQuickNoteDraft? {
+        if (leavingPageId == null) return null
+        val draft = pendingQuickNoteDraft ?: return null
+        if (draft.pageId != leavingPageId) return null
+        pendingQuickNoteDraft = null
+        if (!isPendingQuickNotePageEmpty(draft)) {
+            return null
+        }
+        cancelPendingPageSave(draft.pageId)
+        discardingQuickNotePageIds.add(draft.pageId)
+        _canvasPageOrder.update { order ->
+            if (draft.pageId !in order.pageIds) {
+                order
+            } else {
+                val filteredIds = order.pageIds.filterNot { it == draft.pageId }
+                order.copy(
+                    pageIds = filteredIds,
+                    currentPageId = if (order.currentPageId == draft.pageId) null else order.currentPageId
+                )
+            }
+        }
+        return draft
+    }
+
+    private fun discardPendingQuickNotePageIfEmpty(leavingPageId: String?): Boolean {
+        val draft = consumeDiscardablePendingQuickNoteDraft(leavingPageId) ?: return false
+        viewModelScope.launch {
+            try {
+                runCatching { silentPageDeleter(draft.page) }
+            } finally {
+                discardingQuickNotePageIds.remove(draft.pageId)
+            }
+        }
+        return true
+    }
+
     // region Navigation across the 3 minimalist tiers
 
     private fun resetTransientCanvasToolState() {
@@ -1147,15 +1232,19 @@ class InkPaperViewModel internal constructor(
 
     private fun seedCanvasPageOrder(journalId: String, pageId: String): Boolean {
         val existingOrder = _canvasPageOrder.value
-        if (existingOrder.journalId == journalId && pageId in existingOrder.pageIds) {
-            if (existingOrder.currentPageId != pageId) {
-                _canvasPageOrder.value = existingOrder.copy(currentPageId = pageId)
+        val existingFilteredIds = existingOrder.pageIds.filterNot { it in discardingQuickNotePageIds }
+        if (existingOrder.journalId == journalId && pageId in existingFilteredIds) {
+            if (existingOrder.currentPageId != pageId || existingFilteredIds.size != existingOrder.pageIds.size) {
+                _canvasPageOrder.value = existingOrder.copy(
+                    pageIds = existingFilteredIds,
+                    currentPageId = pageId
+                )
             }
             return true
         }
         val cachedPages = targetJournalPages.value
         if (cachedPages.isNotEmpty() && cachedPages.first().journalId == journalId) {
-            val cachedIds = cachedPages.map { it.id }
+            val cachedIds = cachedPages.map { it.id }.filterNot { it in discardingQuickNotePageIds }
             if (pageId in cachedIds) {
                 _canvasPageOrder.value = CanvasPageOrderSnapshot(
                     journalId = journalId,
@@ -1183,6 +1272,8 @@ class InkPaperViewModel internal constructor(
     }
 
     fun openJournalPages(journalId: String) {
+        val leavingPageId = (_tier.value as? AppTier.Canvas)?.pageId ?: _activePageId.value
+        discardPendingQuickNotePageIfEmpty(leavingPageId)
         flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
@@ -1205,6 +1296,10 @@ class InkPaperViewModel internal constructor(
         autoOpenNewNote: Boolean = false,
         autoEditPhotoId: String? = null
     ) {
+        val leavingPageId = (_tier.value as? AppTier.Canvas)?.pageId ?: _activePageId.value
+        if (leavingPageId != null && leavingPageId != pageId) {
+            discardPendingQuickNotePageIfEmpty(leavingPageId)
+        }
         flushPendingPageSave()
         lastLocationClearJob?.cancel()
         lastLocationClearJob = null
@@ -1277,6 +1372,7 @@ class InkPaperViewModel internal constructor(
             canvasPageOrderLoadJob = viewModelScope.launch {
                 val loadedIds = runCatching { canvasPageOrderLoader(journalId) }
                     .getOrDefault(emptyList())
+                    .filterNot { it in discardingQuickNotePageIds }
                 if (isActive && _activePageId.value == pageId && _activeJournalId.value == journalId) {
                     val resolvedIds = when {
                         loadedIds.isEmpty() -> listOf(pageId)
@@ -1294,8 +1390,11 @@ class InkPaperViewModel internal constructor(
     }
 
     fun backToPages() {
-        flushPendingPageSave()
         val current = _tier.value
+        if (current is AppTier.Canvas) {
+            discardPendingQuickNotePageIfEmpty(current.pageId)
+        }
+        flushPendingPageSave()
         if (current is AppTier.Canvas) {
             pageLoadJob?.cancel()
             pageLoadJob = null
@@ -1314,6 +1413,8 @@ class InkPaperViewModel internal constructor(
     }
 
     fun backToSpace() {
+        val leavingPageId = (_tier.value as? AppTier.Canvas)?.pageId ?: _activePageId.value
+        discardPendingQuickNotePageIfEmpty(leavingPageId)
         flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
@@ -1345,14 +1446,22 @@ class InkPaperViewModel internal constructor(
             openPageCanvas(current.journalId, pageIds[target])
         } else if (delta > 0) {
             // Seamlessly add a new blank page when flipping past the last page
+            val discardedDraft = consumeDiscardablePendingQuickNoteDraft(current.pageId)
             viewModelScope.launch {
+                if (discardedDraft != null) {
+                    try {
+                        runCatching { silentPageDeleter(discardedDraft.page) }
+                    } finally {
+                        discardingQuickNotePageIds.remove(discardedDraft.pageId)
+                    }
+                }
                 val created = pageCreator(current.journalId)
                 _canvasPageOrder.update { order ->
-                    val baseIds = if (order.journalId == current.journalId && order.pageIds.isNotEmpty()) {
+                    val baseIds = (if (order.journalId == current.journalId && order.pageIds.isNotEmpty()) {
                         order.pageIds
                     } else {
                         pageIds
-                    }
+                    }).filterNot { it == discardedDraft?.pageId || it in discardingQuickNotePageIds }
                     val updatedIds = if (created.id in baseIds) baseIds else baseIds + created.id
                     CanvasPageOrderSnapshot(
                         journalId = current.journalId,
@@ -1592,8 +1701,10 @@ class InkPaperViewModel internal constructor(
 
     fun createQuickNotePage(journalId: String) {
         viewModelScope.launch {
-            val created = repository.createPage(journalId = journalId)
+            val created = pageCreator(journalId)
+            _activePageMetadata.value = created.toActivePageMetadata()
             openPageCanvas(journalId, created.id, autoOpenNewNote = true)
+            pendingQuickNoteDraft = PendingQuickNoteDraft(created)
         }
     }
 
@@ -1897,6 +2008,7 @@ class InkPaperViewModel internal constructor(
     private suspend fun syncActivePageMovedToJournal(movedPageIds: Set<String>, targetJournalId: String) {
         val activeId = _activePageId.value ?: return
         if (activeId !in movedPageIds) return
+        clearPendingQuickNoteIfMatches(activeId)
         _activeJournalId.value = targetJournalId
         updateActivePageMetadataIfMatches(activeId) { it.copy(journalId = targetJournalId) }
         if (_tier.value is AppTier.Canvas) {
@@ -1928,7 +2040,10 @@ class InkPaperViewModel internal constructor(
                     )
                     currentPageTemplate = template
                     updateActivePageMetadataIfMatches(pageId) { it.copy(paperTemplate = template.name) }
+                    clearPendingQuickNoteIfMatches(pageId)
                 }
+            } else if (pendingQuickNoteDraft?.let { it.pageId == pageId && it.initialPaperTemplate != template.name } == true) {
+                clearPendingQuickNoteIfMatches(pageId)
             }
             viewModelScope.launch {
                 pageTemplateSaver(pageId, template, null)
@@ -1969,7 +2084,10 @@ class InkPaperViewModel internal constructor(
                     )
                     currentPageTemplate = template
                     updateActivePageMetadataIfMatches(pageId) { it.copy(paperTemplate = template.name) }
+                    clearPendingQuickNoteIfMatches(pageId)
                 }
+            } else if (pendingQuickNoteDraft?.let { it.pageId == pageId && it.initialPaperTemplate != template.name } == true) {
+                clearPendingQuickNoteIfMatches(pageId)
             }
             pageTemplateSaver(pageId, template, journalId)
             showSnackbar("已为整本应用「${template.label}」")
@@ -1989,7 +2107,10 @@ class InkPaperViewModel internal constructor(
                 )
                 currentPageGrainEnabled = enabled
                 updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = enabled) }
+                clearPendingQuickNoteIfMatches(pageId)
             }
+        } else if (pendingQuickNoteDraft?.let { it.pageId == pageId && it.initialPaperGrainEnabled != enabled } == true) {
+            clearPendingQuickNoteIfMatches(pageId)
         }
         viewModelScope.launch {
             pageGrainSaver(pageId, enabled)
@@ -2005,6 +2126,9 @@ class InkPaperViewModel internal constructor(
                 flushPendingPageSaveAndAwait()
                 val page = pageLoader(pageId) ?: return@launch
                 val content = repository.parsePageContentAsync(page.contentJson)
+                if (content.pageBackgroundArgb != tintArgb) {
+                    clearPendingQuickNoteIfMatches(pageId)
+                }
                 enqueuePageSave(pageId, content.copy(pageBackgroundArgb = tintArgb))
             }
         }
@@ -2060,6 +2184,9 @@ class InkPaperViewModel internal constructor(
         )
         pushPageHistorySnapshot(previous)
         _livePageContent.value = contentToCommit
+        if (contentToCommit.hasVisualContent || contentToCommit.pageBackgroundArgb != current.pageBackgroundArgb) {
+            clearPendingQuickNoteIfMatches(pageId)
+        }
 
         scheduleDebouncedPageSave(pageId, contentToCommit)
         return true
@@ -2774,6 +2901,7 @@ class InkPaperViewModel internal constructor(
                                     mutated = mutatedTarget
                                 )
                             )
+                            clearPendingQuickNoteIfMatches(targetPageId)
                             enqueuePageSave(targetPageId, updatedTarget)
                             showSnackbar("已添加拼贴照片，可双指缩放或拖动")
                         }
