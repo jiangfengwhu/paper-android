@@ -30,6 +30,7 @@ object SmartShapeRecognizer {
     private const val MIN_BOX_DIAGONAL = 0.035f
     private const val MIN_CONNECTOR_SPAN = 0.025f
     private const val AXIS_ALIGN_SNAP_RAD = 0.14f // ~8 degrees
+    private const val ASPECT_MISMATCH_TOLERANCE = 1e-4f
 
     enum class ShapeKind {
         LINE,
@@ -73,7 +74,7 @@ object SmartShapeRecognizer {
         val area: Float
     )
 
-    private data class ClosedShapeTarget(
+    internal data class ClosedShapeTarget(
         val anchors: List<Pair<Float, Float>>,
         val contourPoints: List<StrokePoint>,
         val minX: Float,
@@ -82,18 +83,59 @@ object SmartShapeRecognizer {
         val maxY: Float
     )
 
+    class ConnectorSnapTargets internal constructor(
+        internal val aspect: Float,
+        internal val targets: List<ClosedShapeTarget>
+    ) {
+        val isEmpty: Boolean
+            get() = targets.isEmpty()
+
+        val targetCount: Int
+            get() = targets.size
+    }
+
     private data class SnapMatch(
         val x: Float,
         val y: Float,
         val dist: Float
     )
 
+    /**
+     * Precomputes closed-shape connector snap targets for [existingStrokes] at [canvasAspectRatio]
+     * so live preview, recognition, and post-snap adjustment can reuse them without rescanning
+     * every stroke point on every touch event.
+     */
+    fun prepareClosedShapeTargets(
+        existingStrokes: List<CanvasStroke>,
+        canvasAspectRatio: Float = 0.75f
+    ): ConnectorSnapTargets {
+        val aspect = canvasAspectRatio.coerceAtLeast(0.1f)
+        return ConnectorSnapTargets(
+            aspect = aspect,
+            targets = extractClosedShapeTargets(existingStrokes, aspect)
+        )
+    }
+
+    private fun resolveClosedShapeTargets(
+        existingStrokes: List<CanvasStroke>,
+        aspect: Float,
+        precomputedTargets: ConnectorSnapTargets?
+    ): List<ClosedShapeTarget> {
+        if (precomputedTargets != null &&
+            abs(precomputedTargets.aspect - aspect) <= ASPECT_MISMATCH_TOLERANCE
+        ) {
+            return precomputedTargets.targets
+        }
+        return extractClosedShapeTargets(existingStrokes, aspect)
+    }
+
     fun recognize(
         raw: List<StrokePoint>,
         canvasAspectRatio: Float = 0.75f,
         existingStrokes: List<CanvasStroke> = emptyList(),
         snapRadius: Float = DEFAULT_CONNECTOR_SNAP_RADIUS,
-        closedShapesOnly: Boolean = false
+        closedShapesOnly: Boolean = false,
+        precomputedTargets: ConnectorSnapTargets? = null
     ): RecognitionResult? {
         if (raw.size < MIN_STROKE_POINTS) return null
         val aspect = canvasAspectRatio.coerceAtLeast(0.1f)
@@ -137,7 +179,8 @@ object SmartShapeRecognizer {
                 t0 = t0,
                 aspect = aspect,
                 existingStrokes = existingStrokes,
-                snapRadius = snapRadius
+                snapRadius = snapRadius,
+                precomputedTargets = precomputedTargets
             )
         }
 
@@ -271,7 +314,8 @@ object SmartShapeRecognizer {
                 t0 = t0,
                 aspect = aspect,
                 existingStrokes = existingStrokes,
-                snapRadius = snapRadius
+                snapRadius = snapRadius,
+                precomputedTargets = precomputedTargets
             )
         }
 
@@ -286,10 +330,18 @@ object SmartShapeRecognizer {
         raw: List<StrokePoint>,
         canvasAspectRatio: Float = 0.75f,
         existingStrokes: List<CanvasStroke> = emptyList(),
-        snapRadius: Float = DEFAULT_CONNECTOR_SNAP_RADIUS
+        snapRadius: Float = DEFAULT_CONNECTOR_SNAP_RADIUS,
+        precomputedTargets: ConnectorSnapTargets? = null
     ): List<StrokePoint> {
-        if (raw.size < 2 || existingStrokes.isEmpty() || snapRadius <= 0f) return emptyList()
+        if (raw.size < 2 || snapRadius <= 0f) return emptyList()
         val aspect = canvasAspectRatio.coerceAtLeast(0.1f)
+        val validPrecomputed = precomputedTargets != null &&
+            abs(precomputedTargets.aspect - aspect) <= ASPECT_MISMATCH_TOLERANCE
+        if (validPrecomputed) {
+            if (precomputedTargets!!.isEmpty) return emptyList()
+        } else if (existingStrokes.isEmpty()) {
+            return emptyList()
+        }
         val first = raw.first()
         val last = raw.last()
 
@@ -310,7 +362,11 @@ object SmartShapeRecognizer {
             return emptyList()
         }
 
-        val targets = extractClosedShapeTargets(existingStrokes, aspect)
+        val targets = if (validPrecomputed) {
+            precomputedTargets!!.targets
+        } else {
+            extractClosedShapeTargets(existingStrokes, aspect)
+        }
         if (targets.isEmpty()) return emptyList()
 
         val anchors = mutableListOf<StrokePoint>()
@@ -343,7 +399,8 @@ object SmartShapeRecognizer {
         canvasAspectRatio: Float = 0.75f,
         existingStrokes: List<CanvasStroke> = emptyList(),
         snapRadius: Float = DEFAULT_CONNECTOR_SNAP_RADIUS,
-        preserveStartSnap: Boolean = false
+        preserveStartSnap: Boolean = false,
+        precomputedTargets: ConnectorSnapTargets? = null
     ): RecognitionResult? {
         if (kind != ShapeKind.LINE && kind != ShapeKind.ARROW) return null
         val aspect = canvasAspectRatio.coerceAtLeast(0.1f)
@@ -357,7 +414,8 @@ object SmartShapeRecognizer {
                 aspect = aspect,
                 existingStrokes = existingStrokes,
                 snapRadius = snapRadius,
-                lockStartAsSnapped = preserveStartSnap
+                lockStartAsSnapped = preserveStartSnap,
+                precomputedTargets = precomputedTargets
             )
             ShapeKind.ARROW -> buildConnectorArrowResult(
                 start = start,
@@ -367,7 +425,8 @@ object SmartShapeRecognizer {
                 aspect = aspect,
                 existingStrokes = existingStrokes,
                 snapRadius = snapRadius,
-                lockStartAsSnapped = preserveStartSnap
+                lockStartAsSnapped = preserveStartSnap,
+                precomputedTargets = precomputedTargets
             )
             ShapeKind.CLOSED_SHAPE -> null
         }
@@ -686,9 +745,10 @@ object SmartShapeRecognizer {
         aspect: Float,
         existingStrokes: List<CanvasStroke>,
         snapRadius: Float,
-        lockStartAsSnapped: Boolean = false
+        lockStartAsSnapped: Boolean = false,
+        precomputedTargets: ConnectorSnapTargets? = null
     ): RecognitionResult {
-        val targets = extractClosedShapeTargets(existingStrokes, aspect)
+        val targets = resolveClosedShapeTargets(existingStrokes, aspect, precomputedTargets)
         val startSnap = if (lockStartAsSnapped) null else findSnapMatch(start.x, start.y, targets, aspect, snapRadius)
         val endSnap = findSnapMatch(end.x, end.y, targets, aspect, snapRadius)
 
@@ -746,9 +806,10 @@ object SmartShapeRecognizer {
         aspect: Float,
         existingStrokes: List<CanvasStroke>,
         snapRadius: Float,
-        lockStartAsSnapped: Boolean = false
+        lockStartAsSnapped: Boolean = false,
+        precomputedTargets: ConnectorSnapTargets? = null
     ): RecognitionResult {
-        val targets = extractClosedShapeTargets(existingStrokes, aspect)
+        val targets = resolveClosedShapeTargets(existingStrokes, aspect, precomputedTargets)
         val startSnap = if (lockStartAsSnapped) null else findSnapMatch(start.x, start.y, targets, aspect, snapRadius)
         val endSnap = findSnapMatch(tip.x, tip.y, targets, aspect, snapRadius)
 

@@ -646,6 +646,361 @@ class CanvasZoomSnapAndLoupeTest {
         renderBmp.recycle()
     }
 
+    @Test
+    fun drawingSurfaceView_loupeBoundsAndVisibleStrokeCache_avoidsPerFrameRescan() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val manyStrokes = (0 until 200).map { idx ->
+            val baseY = 0.15f + (idx % 100) * 0.007f
+            val pts = (0 until 100).map { p ->
+                StrokePoint(
+                    x = 0.20f + (p / 99f) * 0.60f,
+                    y = baseY + (p % 3) * 0.0005f,
+                    pressure = 0.6f,
+                    timestamp = p * 5L
+                )
+            }
+            CanvasStroke(
+                id = "bulk_$idx",
+                tool = BrushTool.FOUNTAIN_PEN.name,
+                colorArgb = 0xFF1F1C19L,
+                baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+                points = pts
+            )
+        }
+        fun pushStrokes(list: List<CanvasStroke>) {
+            surface.updateState(
+                strokes = list,
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = null,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.HARD,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                loupeActive = true,
+                loupeMagnification = 2.5f
+            )
+        }
+
+        pushStrokes(manyStrokes)
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+
+        val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
+        val renderCanvas = Canvas(renderBmp)
+
+        // Render 5 identical frames: bounds computed once for all 200 strokes, visible list cached
+        repeat(5) { surface.draw(renderCanvas) }
+        assertTrue(surface.lastLoupeRenderUsedHdVectorForTest)
+        assertEquals(200, surface.totalStrokeNormBoundsComputesForTest)
+        assertEquals(1, surface.totalLoupeVisibleFilterCallsForTest)
+
+        // Moving loupe viewport re-filters visible list using cached bounds without rescanning stroke.points
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.55f, centerYNorm = 0.45f, magnification = 2.5f)
+        )
+        surface.draw(renderCanvas)
+        assertEquals("Moving loupe must not recompute normalized stroke bounds", 200, surface.totalStrokeNormBoundsComputesForTest)
+        assertEquals(2, surface.totalLoupeVisibleFilterCallsForTest)
+
+        // Incremental stroke update (remove 1, add 1): only the single new stroke computes bounds
+        val updatedStrokes = manyStrokes.drop(1) + CanvasStroke(
+            id = "bulk_new",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+            points = listOf(StrokePoint(0.50f, 0.45f), StrokePoint(0.56f, 0.45f))
+        )
+        pushStrokes(updatedStrokes)
+        surface.draw(renderCanvas)
+        assertEquals("Only the newly added stroke should compute bounds", 201, surface.totalStrokeNormBoundsComputesForTest)
+        assertEquals(3, surface.totalLoupeVisibleFilterCallsForTest)
+
+        renderBmp.recycle()
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeHdDryInkCache_triggersOnHighPointCountExpensiveBrushAndLiveStroke() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
+        val renderCanvas = Canvas(renderBmp)
+
+        fun pushStrokes(list: List<CanvasStroke>) {
+            surface.updateState(
+                strokes = list,
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = null,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.HARD,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                loupeActive = true,
+                loupeMagnification = 2.5f
+            )
+        }
+
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+
+        // 1. Single stroke with > 160 points triggers HD dry-ink cache
+        val longStroke = CanvasStroke(
+            id = "long_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+            points = (0 until DrawingSurfaceView.LOUPE_HD_CACHE_POINT_THRESHOLD + 20).map { i ->
+                StrokePoint(0.45f + (i / 180f) * 0.10f, 0.40f, 0.6f, timestamp = i * 4L)
+            }
+        )
+        pushStrokes(listOf(longStroke))
+        surface.draw(renderCanvas)
+        assertTrue("Visible point count > 160 must enable HD dry-ink cache", surface.lastLoupeHdUsedCacheBitmapForTest)
+
+        // 2. Single short WATERCOLOR stroke triggers HD dry-ink cache
+        val wcStroke = CanvasStroke(
+            id = "wc_1",
+            tool = BrushTool.WATERCOLOR.name,
+            colorArgb = 0xFF2B6CB0L,
+            baseSize = BrushTool.WATERCOLOR.defaultSize,
+            points = listOf(StrokePoint(0.48f, 0.40f), StrokePoint(0.52f, 0.40f))
+        )
+        pushStrokes(listOf(wcStroke))
+        surface.draw(renderCanvas)
+        assertTrue("Expensive watercolor brush must enable HD dry-ink cache", surface.lastLoupeHdUsedCacheBitmapForTest)
+
+        // 3. Small FOUNTAIN_PEN stroke: direct draw when idle, cached dry ink while live stroke is active
+        val shortStroke = CanvasStroke(
+            id = "short_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = BrushTool.FOUNTAIN_PEN.defaultSize,
+            points = listOf(StrokePoint(0.48f, 0.40f), StrokePoint(0.52f, 0.40f))
+        )
+        pushStrokes(listOf(shortStroke))
+        surface.draw(renderCanvas)
+        assertFalse("Idle single short fountain pen stroke should render directly", surface.lastLoupeHdUsedCacheBitmapForTest)
+
+        val t0 = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 500f, 800f, 0)
+        surface.onTouchEvent(down)
+        down.recycle()
+        val move = MotionEvent.obtain(t0, t0 + 16L, MotionEvent.ACTION_MOVE, 508f, 804f, 0)
+        surface.onTouchEvent(move)
+        move.recycle()
+        surface.draw(renderCanvas)
+        assertTrue("Active live stroke must enable HD dry-ink cache", surface.lastLoupeHdUsedCacheBitmapForTest)
+
+        val up = MotionEvent.obtain(t0, t0 + 32L, MotionEvent.ACTION_UP, 508f, 804f, 0)
+        surface.onTouchEvent(up)
+        up.recycle()
+        renderBmp.recycle()
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeLiveStrokeSession_appendsIncrementallyAndRecyclesOnClose() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        surface.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 2.5f
+        )
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+
+        val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
+        val renderCanvas = Canvas(renderBmp)
+
+        // Draw 110 points inside the loupe center (small zig-zag so loupe does not auto-follow)
+        val t0 = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 490f, 800f, 0)
+        surface.onTouchEvent(down)
+        down.recycle()
+        surface.draw(renderCanvas)
+        assertEquals("Initial frame should build loupe live session once", 1, surface.totalLoupeLiveStrokeRebuildsForTest)
+        assertEquals(0, surface.totalLoupeLiveStrokeAppendsForTest)
+
+        for (i in 1..110) {
+            val sx = 490f + (i % 20) * 1.2f
+            val sy = 795f + ((i / 20) % 5) * 2.0f
+            val mv = MotionEvent.obtain(t0, t0 + i * 8L, MotionEvent.ACTION_MOVE, sx, sy, 0)
+            surface.onTouchEvent(mv)
+            mv.recycle()
+            if (i % 20 == 0) {
+                surface.draw(renderCanvas)
+            }
+        }
+        surface.draw(renderCanvas)
+
+        assertTrue(surface.getLoupeLiveStrokeSessionForTest().isActive)
+        assertEquals("Continuous drawing without viewport shift should not rebuild full stroke", 1, surface.totalLoupeLiveStrokeRebuildsForTest)
+        assertTrue("Subsequent frames should incrementally append points", surface.totalLoupeLiveStrokeAppendsForTest >= 5)
+        val wetBmp = surface.getLoupeHdWetInkBitmapForTest()
+        assertNotNull(wetBmp)
+        assertTrue(wetBmp!!.width <= DrawingSurfaceView.LOUPE_HD_CACHE_MAX_DIM)
+        assertTrue(wetBmp.height <= DrawingSurfaceView.LOUPE_HD_CACHE_MAX_DIM)
+
+        val up = MotionEvent.obtain(t0, t0 + 950L, MotionEvent.ACTION_UP, 502f, 800f, 0)
+        surface.onTouchEvent(up)
+        up.recycle()
+        assertFalse("Session should reset on stroke end", surface.getLoupeLiveStrokeSessionForTest().isActive)
+
+        // Closing loupe must recycle and clear the loupe wet-ink bitmap
+        surface.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = null,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.HARD,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = false,
+            loupeMagnification = 2.5f
+        )
+        assertNull("Closing loupe must release loupeHdWetInkBitmap", surface.getLoupeHdWetInkBitmapForTest())
+        renderBmp.recycle()
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeTextNotesLayer_cachesTypefaceAndStaticLayoutAcrossFramesAndInvalidatesOnChange() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        val initialNotes = listOf(
+            CanvasTextNote(
+                id = "n_body",
+                x = 0.44f,
+                y = 0.36f,
+                text = "Body note inside loupe",
+                fontStyle = NoteFontStyle.SANS.name,
+                blockStyle = NoteBlockStyle.BODY.name,
+                fontSizeSp = 18f,
+                colorArgb = 0xFF1F1C19L
+            ),
+            CanvasTextNote(
+                id = "n_heading",
+                x = 0.44f,
+                y = 0.39f,
+                text = "Bold Heading Title",
+                fontStyle = NoteFontStyle.SERIF.name,
+                blockStyle = NoteBlockStyle.HEADING.name,
+                fontSizeSp = 22f,
+                colorArgb = 0xFF1F1C19L
+            ),
+            CanvasTextNote(
+                id = "n_bullet",
+                x = 0.44f,
+                y = 0.42f,
+                text = "• First bullet\n• Second bullet",
+                fontStyle = NoteFontStyle.SANS.name,
+                blockStyle = NoteBlockStyle.BULLET.name,
+                fontSizeSp = 16f,
+                colorArgb = 0xFF1F1C19L
+            ),
+            CanvasTextNote(
+                id = "n_check",
+                x = 0.44f,
+                y = 0.45f,
+                text = "[x] Done task\n[ ] Open task",
+                fontStyle = NoteFontStyle.MONO.name,
+                blockStyle = NoteBlockStyle.CHECKLIST.name,
+                fontSizeSp = 16f,
+                colorArgb = 0xFF1F1C19L
+            )
+        )
+        fun pushNotes(list: List<CanvasTextNote>) {
+            surface.updateState(
+                strokes = emptyList(),
+                notes = list,
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = null,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.HARD,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                loupeActive = true,
+                loupeMagnification = 2.5f
+            )
+        }
+
+        pushNotes(initialNotes)
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.41f, magnification = 2.5f)
+        )
+
+        val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
+        val renderCanvas = Canvas(renderBmp)
+
+        surface.draw(renderCanvas)
+        assertEquals(4, surface.lastLoupeRenderedNoteCountForTest)
+        assertEquals("Each visible note layout should build once on first frame", 4, surface.totalLoupeNoteLayoutBuildsForTest)
+        val typefaceResolvesAfterFrame1 = surface.totalLoupeNoteTypefaceResolvesForTest
+        assertTrue(typefaceResolvesAfterFrame1 > 0)
+
+        // Render 4 more identical frames: zero additional layout builds or typeface resolves
+        repeat(4) { surface.draw(renderCanvas) }
+        assertEquals(4, surface.lastLoupeRenderedNoteCountForTest)
+        assertEquals(4, surface.totalLoupeNoteLayoutBuildsForTest)
+        assertEquals(typefaceResolvesAfterFrame1, surface.totalLoupeNoteTypefaceResolvesForTest)
+
+        // Updating note text invalidates cached layouts and rebuilds cleanly on next draw
+        val editedNotes = initialNotes.map { note ->
+            if (note.id == "n_body") note.copy(text = "Updated body note text") else note
+        }
+        pushNotes(editedNotes)
+        surface.draw(renderCanvas)
+        assertEquals(4, surface.lastLoupeRenderedNoteCountForTest)
+        assertEquals(8, surface.totalLoupeNoteLayoutBuildsForTest)
+        assertEquals("Cached typefaces must still be reused after note edit", typefaceResolvesAfterFrame1, surface.totalLoupeNoteTypefaceResolvesForTest)
+
+        renderBmp.recycle()
+    }
+
     // -------------------------------------------------------------------------
     // 4. CanvasScreen Compose UI Tests: Zoom Reset Pill & Circular Loupe Controls
     // -------------------------------------------------------------------------
