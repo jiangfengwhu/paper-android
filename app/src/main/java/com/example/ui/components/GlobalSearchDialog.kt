@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -90,6 +91,9 @@ internal fun GlobalSearchDialog(
     journals: List<JournalEntity>,
     searchResults: List<PageSearchResult>,
     searchTotalCount: Int = searchResults.size,
+    isSearching: Boolean = false,
+    resolvedSearchQuery: String? = null,
+    isSearchLoadingMore: Boolean = false,
     onSearchQueryChanged: (String) -> Unit,
     onLoadMoreSearchResults: () -> Unit = {},
     onDismiss: () -> Unit,
@@ -115,10 +119,17 @@ internal fun GlobalSearchDialog(
         if (trimmed.isEmpty()) journals
         else journals.filter { it.title.contains(trimmed, ignoreCase = true) }
     }
-    val matchingPages = remember(searchResults, trimmed) {
-        if (trimmed.isEmpty()) emptyList() else searchResults
+    val isPageSearchPending = trimmed.isNotEmpty() && (
+        isSearching || (resolvedSearchQuery != null && resolvedSearchQuery != trimmed)
+    )
+    val matchingPages = remember(searchResults, trimmed, isPageSearchPending) {
+        if (trimmed.isEmpty() || isPageSearchPending) emptyList() else searchResults
     }
-    val totalMatchingPages = if (trimmed.isEmpty()) 0 else maxOf(searchTotalCount, matchingPages.size)
+    val totalMatchingPages = if (trimmed.isEmpty() || isPageSearchPending) {
+        0
+    } else {
+        maxOf(searchTotalCount, matchingPages.size)
+    }
     val remainingPages = (totalMatchingPages - matchingPages.size).coerceAtLeast(0)
 
     AlertDialog(
@@ -203,6 +214,28 @@ internal fun GlobalSearchDialog(
                         }
                     }
 
+                    if (isPageSearchPending) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .testTag("global_search_loading_indicator"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = InkMuted
+                            )
+                            Text(
+                                text = stringResource(R.string.search_in_progress, trimmed),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = InkMuted
+                            )
+                        }
+                    }
+
                     if (matchingPages.isNotEmpty()) {
                         val defaultJournalTitle = stringResource(R.string.common_journal_default)
                         Text(
@@ -252,17 +285,24 @@ internal fun GlobalSearchDialog(
                         if (remainingPages > 0) {
                             OutlinedButton(
                                 onClick = onLoadMoreSearchResults,
+                                enabled = !isSearchLoadingMore,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("global_search_show_more_button")
                             ) {
-                                Text(stringResource(R.string.search_show_more_remaining, remainingPages))
+                                Text(
+                                    text = if (isSearchLoadingMore) {
+                                        stringResource(R.string.search_loading_more)
+                                    } else {
+                                        stringResource(R.string.search_show_more_remaining, remainingPages)
+                                    }
+                                )
                             }
                         }
                     }
 
-                    if (matchingJournals.isEmpty() && matchingPages.isEmpty()) {
+                    if (!isPageSearchPending && matchingJournals.isEmpty() && matchingPages.isEmpty()) {
                         Text(
                             text = if (trimmed.isEmpty()) {
                                 stringResource(R.string.search_empty_journals)

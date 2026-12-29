@@ -1,0 +1,4 @@
+<resources>
+    <string name="search_in_progress">正在搜索「%1$s」…</string>
+    <string name="search_loading_more">正在加载更多…</string>
+</resources>

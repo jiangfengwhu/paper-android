@@ -322,11 +322,19 @@ class InkPaperViewModel internal constructor(
     private val _searchTotalCount = MutableStateFlow(0)
     val searchTotalCount: StateFlow<Int> = _searchTotalCount.asStateFlow()
 
+    private val _isSearching = MutableStateFlow(false)
+    val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
+
+    private val _resolvedSearchQuery = MutableStateFlow("")
+    val resolvedSearchQuery: StateFlow<String> = _resolvedSearchQuery.asStateFlow()
+
+    private val _isSearchLoadingMore = MutableStateFlow(false)
+    val isSearchLoadingMore: StateFlow<Boolean> = _isSearchLoadingMore.asStateFlow()
+
     private var activeSearchTrimmedQuery: String = ""
     private var searchGeneration: Long = 0L
     private var searchDebounceJob: Job? = null
     private var searchLoadMoreJob: Job? = null
-    private var isSearchLoadingMore: Boolean = false
 
     internal var searchDebounceMillis: Long = 180L
     internal var pageSearcher: suspend (query: String, limit: Int, offset: Int) -> PageSearchPage =
@@ -349,22 +357,40 @@ class InkPaperViewModel internal constructor(
         val generation = searchGeneration
         searchDebounceJob?.cancel()
         searchLoadMoreJob?.cancel()
-        isSearchLoadingMore = false
+        _isSearchLoadingMore.value = false
 
         if (trimmed.isEmpty()) {
             _searchResults.value = emptyList()
             _searchTotalCount.value = 0
+            _resolvedSearchQuery.value = ""
+            _isSearching.value = false
             return
         }
 
+        _isSearching.value = true
         searchDebounceJob = viewModelScope.launch {
-            if (searchDebounceMillis > 0L) {
-                delay(searchDebounceMillis)
-            }
-            val firstPage = pageSearcher(trimmed, DEFAULT_SEARCH_PAGE_BATCH_SIZE, 0)
-            if (generation == searchGeneration && activeSearchTrimmedQuery == trimmed) {
-                _searchResults.value = firstPage.items
-                _searchTotalCount.value = maxOf(firstPage.totalCount, firstPage.items.size)
+            try {
+                if (searchDebounceMillis > 0L) {
+                    delay(searchDebounceMillis)
+                }
+                val firstPage = pageSearcher(trimmed, DEFAULT_SEARCH_PAGE_BATCH_SIZE, 0)
+                if (generation == searchGeneration && activeSearchTrimmedQuery == trimmed) {
+                    _searchResults.value = firstPage.items
+                    _searchTotalCount.value = maxOf(firstPage.totalCount, firstPage.items.size)
+                    _resolvedSearchQuery.value = trimmed
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                if (generation == searchGeneration && activeSearchTrimmedQuery == trimmed) {
+                    _searchResults.value = emptyList()
+                    _searchTotalCount.value = 0
+                    _resolvedSearchQuery.value = trimmed
+                }
+            } finally {
+                if (generation == searchGeneration) {
+                    _isSearching.value = false
+                }
             }
         }
     }
@@ -373,12 +399,18 @@ class InkPaperViewModel internal constructor(
         val trimmed = activeSearchTrimmedQuery
         val currentItems = _searchResults.value
         val currentTotal = _searchTotalCount.value
-        if (trimmed.isEmpty() || isSearchLoadingMore || currentItems.size >= currentTotal) {
+        if (
+            trimmed.isEmpty() ||
+            _isSearching.value ||
+            _resolvedSearchQuery.value != trimmed ||
+            _isSearchLoadingMore.value ||
+            currentItems.size >= currentTotal
+        ) {
             return
         }
         val generation = searchGeneration
         val offset = currentItems.size
-        isSearchLoadingMore = true
+        _isSearchLoadingMore.value = true
         searchLoadMoreJob?.cancel()
         searchLoadMoreJob = viewModelScope.launch {
             try {
@@ -400,9 +432,13 @@ class InkPaperViewModel internal constructor(
                         maxOf(nextPage.totalCount, merged.size)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep already loaded results; loading state is reset in finally.
             } finally {
                 if (generation == searchGeneration) {
-                    isSearchLoadingMore = false
+                    _isSearchLoadingMore.value = false
                 }
             }
         }

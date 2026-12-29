@@ -18,6 +18,8 @@ import com.example.data.local.PageSearchResult
 import com.example.data.model.PaperTemplate
 import com.example.ui.components.GlobalSearchDialog
 import com.example.ui.theme.InkPaperTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -309,5 +311,161 @@ class ScopedPagesAndSearchViewModelTest {
         showDialog = false
         composeRule.waitForIdle()
         assertEquals("", observedQueries.last())
+    }
+
+    @Test
+    fun searchStateFlows_trackDebounceRapidTypingAndClearWithoutPrematureReset() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 180L
+        val secondQueryGate = CompletableDeferred<PageSearchPage>()
+        val invokedQueries = mutableListOf<String>()
+
+        vm.pageSearcher = { query, _, _ ->
+            invokedQueries += query
+            if (query == "京都") {
+                secondQueryGate.await()
+            } else {
+                PageSearchPage(emptyList(), 0)
+            }
+        }
+
+        assertFalse(vm.isSearching.value)
+        assertEquals("", vm.resolvedSearchQuery.value)
+        assertFalse(vm.isSearchLoadingMore.value)
+
+        // First query enters searching immediately
+        vm.updateSearchQuery("京")
+        assertTrue(vm.isSearching.value)
+        assertEquals("", vm.resolvedSearchQuery.value)
+
+        // Rapid second query cancels first coroutine; cancellation must NOT reset isSearching for generation 2
+        advanceTimeBy(80)
+        runCurrent()
+        vm.updateSearchQuery("京都")
+        runCurrent()
+        assertTrue(vm.isSearching.value)
+        assertEquals("", vm.resolvedSearchQuery.value)
+
+        // Debounce finishes and enters suspended pageSearcher
+        advanceTimeBy(180)
+        runCurrent()
+        assertEquals(listOf("京都"), invokedQueries)
+        assertTrue(vm.isSearching.value)
+        assertEquals("", vm.resolvedSearchQuery.value)
+
+        // Complete query -> results, resolvedSearchQuery updated and isSearching reset
+        secondQueryGate.complete(
+            PageSearchPage(
+                items = listOf(
+                    PageSearchResult(
+                        id = "p_kyoto_1",
+                        journalId = "j_1",
+                        pageIndex = 0,
+                        title = "京都速写"
+                    )
+                ),
+                totalCount = 1
+            )
+        )
+        advanceUntilIdle()
+
+        assertFalse(vm.isSearching.value)
+        assertEquals("京都", vm.resolvedSearchQuery.value)
+        assertEquals(1, vm.searchResults.value.size)
+
+        // Clearing query immediately resets all search state
+        vm.clearSearchQuery()
+        assertFalse(vm.isSearching.value)
+        assertEquals("", vm.resolvedSearchQuery.value)
+        assertFalse(vm.isSearchLoadingMore.value)
+        assertTrue(vm.searchResults.value.isEmpty())
+        assertEquals(0, vm.searchTotalCount.value)
+    }
+
+    @Test
+    fun searchStateFlows_resetIsSearchingOnQueryFailureOrCancellation() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 50L
+        var shouldThrowCancellation = false
+
+        vm.pageSearcher = { _, _, _ ->
+            if (shouldThrowCancellation) {
+                throw CancellationException("simulated cancel")
+            } else {
+                throw IllegalStateException("database error")
+            }
+        }
+
+        // Non-cancellation error resets isSearching and aligns resolvedSearchQuery so UI exits loading
+        vm.updateSearchQuery("失败词")
+        assertTrue(vm.isSearching.value)
+        advanceTimeBy(50)
+        advanceUntilIdle()
+
+        assertFalse(vm.isSearching.value)
+        assertEquals("失败词", vm.resolvedSearchQuery.value)
+        assertTrue(vm.searchResults.value.isEmpty())
+        assertEquals(0, vm.searchTotalCount.value)
+
+        // CancellationException also resets isSearching safely
+        shouldThrowCancellation = true
+        vm.updateSearchQuery("取消词")
+        assertTrue(vm.isSearching.value)
+        advanceTimeBy(50)
+        advanceUntilIdle()
+
+        assertFalse(vm.isSearching.value)
+    }
+
+    @Test
+    fun loadMoreSearchResults_exposesIsSearchLoadingMorePreventsDuplicatesAndResetsOnError() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 50L
+        val firstBatch = (1..12).map { idx ->
+            PageSearchResult(id = "p_$idx", journalId = "j_1", pageIndex = idx - 1, title = "复盘 #$idx")
+        }
+        val secondBatch = (13..15).map { idx ->
+            PageSearchResult(id = "p_$idx", journalId = "j_1", pageIndex = idx - 1, title = "复盘 #$idx")
+        }
+        var loadMoreGate = CompletableDeferred<PageSearchPage>()
+        var loadMoreCalls = 0
+
+        vm.pageSearcher = { _, _, offset ->
+            if (offset == 0) {
+                PageSearchPage(items = firstBatch, totalCount = 15)
+            } else {
+                loadMoreCalls += 1
+                loadMoreGate.await()
+            }
+        }
+
+        vm.updateSearchQuery("复盘")
+        advanceTimeBy(50)
+        advanceUntilIdle()
+        assertFalse(vm.isSearching.value)
+        assertEquals("复盘", vm.resolvedSearchQuery.value)
+        assertFalse(vm.isSearchLoadingMore.value)
+
+        // Trigger loadMore -> isSearchLoadingMore becomes true and blocks duplicate triggers
+        vm.loadMoreSearchResults()
+        assertTrue(vm.isSearchLoadingMore.value)
+        vm.loadMoreSearchResults()
+        runCurrent()
+        assertEquals(1, loadMoreCalls)
+
+        // Failure resets isSearchLoadingMore and preserves existing results
+        loadMoreGate.completeExceptionally(IllegalStateException("load more failed"))
+        advanceUntilIdle()
+        assertFalse(vm.isSearchLoadingMore.value)
+        assertEquals(12, vm.searchResults.value.size)
+
+        // Retry succeeds and resets isSearchLoadingMore
+        loadMoreGate = CompletableDeferred()
+        vm.loadMoreSearchResults()
+        assertTrue(vm.isSearchLoadingMore.value)
+        loadMoreGate.complete(PageSearchPage(items = secondBatch, totalCount = 15))
+        advanceUntilIdle()
+        assertFalse(vm.isSearchLoadingMore.value)
+        assertEquals(15, vm.searchResults.value.size)
     }
 }
