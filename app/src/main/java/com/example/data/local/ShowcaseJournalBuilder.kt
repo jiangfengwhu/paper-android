@@ -80,6 +80,7 @@ object ShowcaseJournalBuilder {
                 paperTemplate = template.name,
                 paperGrainEnabled = false,
                 contentJson = adapter.toJson(content),
+                noteSearchText = PageNoteTextExtractor.buildSearchText(content.notes),
                 updatedAt = now + (idx + 1) * 100L
             )
         }

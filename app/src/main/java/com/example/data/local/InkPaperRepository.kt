@@ -307,66 +307,38 @@ class InkPaperRepository(
     fun observePage(pageId: String): Flow<PageEntity?> =
         dao.observePage(pageId)
 
-    private data class CachedPageNotes(
-        val updatedAt: Long,
-        val noteTexts: List<String>
-    )
-
-    private val noteTextCache = java.util.concurrent.ConcurrentHashMap<String, CachedPageNotes>()
-
-    internal fun clearNoteTextSearchCacheForTest() {
-        noteTextCache.clear()
-    }
-
-    internal fun cachedNoteTextsForTest(pageId: String): Pair<Long, List<String>>? {
-        return noteTextCache[pageId]?.let { it.updatedAt to it.noteTexts }
-    }
-
-    suspend fun searchPages(query: String, limit: Int = 12): List<PageSearchResult> {
+    suspend fun searchPagesPaged(
+        query: String,
+        limit: Int = 12,
+        offset: Int = 0
+    ): PageSearchPage {
         val trimmed = query.trim()
-        if (trimmed.isEmpty() || limit <= 0) return emptyList()
+        if (trimmed.isEmpty() || limit <= 0 || offset < 0) return PageSearchPage()
         return withContext(Dispatchers.IO) {
-            val candidates = dao.searchActivePageCandidates(trimmed)
-            if (candidates.isEmpty()) return@withContext emptyList()
-
-            val uncachedCandidates = candidates.filter { candidate ->
-                val cached = noteTextCache[candidate.id]
-                cached == null || cached.updatedAt != candidate.updatedAt
+            val totalCount = dao.countActivePageSearchMatches(trimmed)
+            if (totalCount == 0 || offset >= totalCount) {
+                return@withContext PageSearchPage(items = emptyList(), totalCount = totalCount)
             }
-            if (uncachedCandidates.isNotEmpty()) {
-                val updatedAtById = uncachedCandidates.associate { it.id to it.updatedAt }
-                uncachedCandidates
-                    .map { it.id }
-                    .chunked(SQLITE_DELETE_CHUNK_SIZE)
-                    .forEach { chunk ->
-                        dao.getPageContentsByIds(chunk).forEach { row ->
-                            val version = updatedAtById[row.id] ?: return@forEach
-                            val extracted = PageNoteTextExtractor.extractNoteTexts(row.contentJson)
-                            noteTextCache[row.id] = CachedPageNotes(version, extracted)
-                        }
-                    }
+            val rows = dao.searchActivePagesPage(trimmed, limit = limit, offset = offset)
+            val results = rows.map { row ->
+                PageSearchResult(
+                    id = row.id,
+                    journalId = row.journalId,
+                    pageIndex = row.pageIndex,
+                    title = row.title,
+                    matchedNoteSnippet = PageNoteTextExtractor.buildSnippet(row.noteSearchText, trimmed)
+                )
             }
-
-            val verified = ArrayList<PageSearchResult>(minOf(candidates.size, limit))
-            for (candidate in candidates) {
-                val noteTexts = noteTextCache[candidate.id]?.noteTexts.orEmpty()
-                val titleMatched = candidate.title.contains(trimmed, ignoreCase = true)
-                val noteSnippet = PageNoteTextExtractor.buildSnippet(noteTexts, trimmed)
-                if (titleMatched || noteSnippet != null) {
-                    verified.add(
-                        PageSearchResult(
-                            id = candidate.id,
-                            journalId = candidate.journalId,
-                            pageIndex = candidate.pageIndex,
-                            title = candidate.title,
-                            matchedNoteSnippet = noteSnippet
-                        )
-                    )
-                    if (verified.size >= limit) break
-                }
-            }
-            verified
+            PageSearchPage(items = results, totalCount = totalCount)
         }
+    }
+
+    suspend fun searchPages(
+        query: String,
+        limit: Int = 12,
+        offset: Int = 0
+    ): List<PageSearchResult> {
+        return searchPagesPaged(query = query, limit = limit, offset = offset).items
     }
 
     suspend fun ensureSeededAndPurgeTrash() = withContext(Dispatchers.IO) {
@@ -493,6 +465,7 @@ class InkPaperRepository(
             paperTemplate = defaultTemplate.name,
             paperGrainEnabled = true,
             contentJson = serializePageContent(PageContent()),
+            noteSearchText = "",
             updatedAt = now
         )
         dao.upsertPage(firstPage)
@@ -577,6 +550,7 @@ class InkPaperRepository(
             paperTemplate = targetTemplate,
             paperGrainEnabled = true,
             contentJson = serializePageContent(PageContent()),
+            noteSearchText = "",
             updatedAt = now
         )
         dao.insertPage(newPage)
@@ -891,11 +865,12 @@ class InkPaperRepository(
                     return@withLock
                 }
                 val json = serializePageContent(content)
+                val noteSearchText = PageNoteTextExtractor.buildSearchText(content.notes)
                 pageSavePostSerializeHookForTest?.invoke(pageId, sequence)
                 if (sequence < state.latestSequence.get()) {
                     return@withLock
                 }
-                dao.updatePageContent(pageId, json, System.currentTimeMillis())
+                dao.updatePageContent(pageId, json, noteSearchText, System.currentTimeMillis())
             }
         }
     }
@@ -1679,6 +1654,7 @@ class InkPaperRepository(
                         paperTemplate = dto.paperTemplate,
                         paperGrainEnabled = dto.paperGrainEnabled,
                         contentJson = serializePageContent(parsed.copy(photos = updatedPhotos)),
+                        noteSearchText = PageNoteTextExtractor.buildSearchText(parsed.notes),
                         updatedAt = dto.updatedAt
                     )
                 }
