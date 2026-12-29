@@ -162,8 +162,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
@@ -3128,6 +3130,20 @@ internal fun isCompactLandscapeNoteEditing(
     return maxHeightDp < 480.dp || (isLandscapeContainer && maxHeightDp < 540.dp) || (maxWidthDp > maxHeightDp && maxHeightDp < 540.dp)
 }
 
+internal data class NoteReorderSurfaceStyle(
+    val surfaceColor: Color,
+    val borderColor: Color,
+    val activeHandleTint: Color,
+    val isDarkSurface: Boolean
+)
+
+private fun computeArgbLuma(argb: Long): Float {
+    val r = ((argb ushr 16) and 0xFFL).toInt()
+    val g = ((argb ushr 8) and 0xFFL).toInt()
+    val b = (argb and 0xFFL).toInt()
+    return (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+}
+
 internal fun resolveInlineNoteFocusSurfaceColor(
     bgTintArgb: Long,
     inkColorArgb: Long,
@@ -3140,15 +3156,64 @@ internal fun resolveInlineNoteFocusSurfaceColor(
     if (bgAlpha >= 0xB0) {
         return Color(bgTintArgb).copy(alpha = 0.96f)
     }
-    val r = ((inkColorArgb ushr 16) and 0xFFL).toInt()
-    val g = ((inkColorArgb ushr 8) and 0xFFL).toInt()
-    val b = (inkColorArgb and 0xFFL).toInt()
-    val inkLuma = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+    val inkLuma = computeArgbLuma(inkColorArgb)
     return if (inkLuma >= 0.58f) {
         Color(0xF21E2026)
     } else {
         Color(0xF7FAF8F5)
     }
+}
+
+internal fun resolveNoteReorderSurfaceStyle(
+    bgTintArgb: Long,
+    inkColorArgb: Long
+): NoteReorderSurfaceStyle {
+    val bgAlpha = ((bgTintArgb ushr 24) and 0xFFL).toInt()
+    val inkLuma = computeArgbLuma(inkColorArgb)
+    val darkBorder = Color(0x80F09A7E)
+    val darkActiveHandle = Color(0xFFF09A7E)
+    val lightBorder = TerracottaPrimary.copy(alpha = 0.35f)
+    val lightActiveHandle = TerracottaPrimary
+    if (bgAlpha >= 0xB0) {
+        val isDarkSurface = computeArgbLuma(bgTintArgb) < 0.45f || inkLuma >= 0.58f
+        return NoteReorderSurfaceStyle(
+            surfaceColor = Color(bgTintArgb).copy(alpha = 0.96f),
+            borderColor = if (isDarkSurface) darkBorder else lightBorder,
+            activeHandleTint = if (isDarkSurface) darkActiveHandle else lightActiveHandle,
+            isDarkSurface = isDarkSurface
+        )
+    }
+    return if (inkLuma >= 0.58f) {
+        NoteReorderSurfaceStyle(
+            surfaceColor = Color(0xF21E2026),
+            borderColor = darkBorder,
+            activeHandleTint = darkActiveHandle,
+            isDarkSurface = true
+        )
+    } else {
+        NoteReorderSurfaceStyle(
+            surfaceColor = StudioCardSurface.copy(alpha = 0.94f),
+            borderColor = lightBorder,
+            activeHandleTint = lightActiveHandle,
+            isDarkSurface = false
+        )
+    }
+}
+
+private fun buildNoteRowReorderActions(
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Boolean,
+    onMoveDown: () -> Boolean
+): List<CustomAccessibilityAction> {
+    val actions = mutableListOf<CustomAccessibilityAction>()
+    if (canMoveUp) {
+        actions.add(CustomAccessibilityAction("上移一项", onMoveUp))
+    }
+    if (canMoveDown) {
+        actions.add(CustomAccessibilityAction("下移一项", onMoveDown))
+    }
+    return actions
 }
 
 internal fun shouldAllowFloatingNoteInteraction(
@@ -3255,6 +3320,10 @@ internal fun FloatingTextNoteItem(
     val yPx = (ny * containerHeightPx * viewScale + viewOffsetY + topSafeOffsetPx).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
     val inkColor = Color(note.colorArgb)
+    val reorderSurfaceStyle = resolveNoteReorderSurfaceStyle(
+        bgTintArgb = note.backgroundTintArgb,
+        inkColorArgb = note.colorArgb
+    )
     val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
         paperBaseColorArgb = paperBaseColorInt,
         noteBackgroundTintArgb = note.backgroundTintArgb
@@ -3490,11 +3559,73 @@ internal fun FloatingTextNoteItem(
                         } else {
                             Modifier
                         }
+                        val rowA11yModifier = if (canReorder) {
+                            val reorderActions = buildNoteRowReorderActions(
+                                canMoveUp = rowIndex > 0,
+                                canMoveDown = rowIndex < displayedRows.lastIndex,
+                                onMoveUp = {
+                                    val snapshotRows = currentBaseRows
+                                    val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
+                                    if (currentIdx > 0) {
+                                        val reorderedRows = PaperNoteListEditorModel.moveRow(
+                                            snapshotRows,
+                                            currentIdx,
+                                            currentIdx - 1
+                                        )
+                                        val reorderedText = PaperNoteListEditorModel.serializeEditableRows(
+                                            reorderedRows,
+                                            NoteBlockStyle.CHECKLIST
+                                        )
+                                        if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            currentOnReorderListText?.invoke(reorderedText)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                },
+                                onMoveDown = {
+                                    val snapshotRows = currentBaseRows
+                                    val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
+                                    if (currentIdx in 0 until snapshotRows.lastIndex) {
+                                        val reorderedRows = PaperNoteListEditorModel.moveRow(
+                                            snapshotRows,
+                                            currentIdx,
+                                            currentIdx + 1
+                                        )
+                                        val reorderedText = PaperNoteListEditorModel.serializeEditableRows(
+                                            reorderedRows,
+                                            NoteBlockStyle.CHECKLIST
+                                        )
+                                        if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            currentOnReorderListText?.invoke(reorderedText)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                            )
+                            if (reorderActions.isNotEmpty()) {
+                                Modifier.semantics { customActions = reorderActions }
+                            } else {
+                                Modifier
+                            }
+                        } else {
+                            Modifier
+                        }
                         Column(
                             modifier = Modifier
                                 .zIndex(if (isRowDragging) 1f else 0f)
                                 .onSizeChanged { rowHeightsPx[row.id] = it.height }
                                 .then(rowReorderModifier)
+                                .then(rowA11yModifier)
                                 .graphicsLayer {
                                     if (isRowDragging) {
                                         translationY = rowDragOffsetY
@@ -3508,8 +3639,8 @@ internal fun FloatingTextNoteItem(
                                 .then(
                                     if (isRowDragging) {
                                         Modifier
-                                            .background(StudioCardSurface.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
-                                            .border(1.dp, TerracottaPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                            .background(reorderSurfaceStyle.surfaceColor, RoundedCornerShape(8.dp))
+                                            .border(1.dp, reorderSurfaceStyle.borderColor, RoundedCornerShape(8.dp))
                                             .padding(horizontal = 4.dp, vertical = 2.dp)
                                     } else {
                                         Modifier
@@ -3772,11 +3903,73 @@ internal fun FloatingTextNoteItem(
                         } else {
                             Modifier
                         }
+                        val rowA11yModifier = if (canReorder) {
+                            val reorderActions = buildNoteRowReorderActions(
+                                canMoveUp = rowIndex > 0,
+                                canMoveDown = rowIndex < displayedRows.lastIndex,
+                                onMoveUp = {
+                                    val snapshotRows = currentBaseRows
+                                    val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
+                                    if (currentIdx > 0) {
+                                        val reorderedRows = PaperNoteListEditorModel.moveRow(
+                                            snapshotRows,
+                                            currentIdx,
+                                            currentIdx - 1
+                                        )
+                                        val reorderedText = PaperNoteListEditorModel.serializeEditableRows(
+                                            reorderedRows,
+                                            NoteBlockStyle.BULLET
+                                        )
+                                        if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            currentOnReorderListText?.invoke(reorderedText)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                },
+                                onMoveDown = {
+                                    val snapshotRows = currentBaseRows
+                                    val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
+                                    if (currentIdx in 0 until snapshotRows.lastIndex) {
+                                        val reorderedRows = PaperNoteListEditorModel.moveRow(
+                                            snapshotRows,
+                                            currentIdx,
+                                            currentIdx + 1
+                                        )
+                                        val reorderedText = PaperNoteListEditorModel.serializeEditableRows(
+                                            reorderedRows,
+                                            NoteBlockStyle.BULLET
+                                        )
+                                        if (reorderedText.isNotBlank() && reorderedText != currentNoteText) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            currentOnReorderListText?.invoke(reorderedText)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                            )
+                            if (reorderActions.isNotEmpty()) {
+                                Modifier.semantics { customActions = reorderActions }
+                            } else {
+                                Modifier
+                            }
+                        } else {
+                            Modifier
+                        }
                         Column(
                             modifier = Modifier
                                 .zIndex(if (isRowDragging) 1f else 0f)
                                 .onSizeChanged { rowHeightsPx[row.id] = it.height }
                                 .then(rowReorderModifier)
+                                .then(rowA11yModifier)
                                 .graphicsLayer {
                                     if (isRowDragging) {
                                         translationY = rowDragOffsetY
@@ -3790,8 +3983,8 @@ internal fun FloatingTextNoteItem(
                                 .then(
                                     if (isRowDragging) {
                                         Modifier
-                                            .background(StudioCardSurface.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
-                                            .border(1.dp, TerracottaPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                            .background(reorderSurfaceStyle.surfaceColor, RoundedCornerShape(8.dp))
+                                            .border(1.dp, reorderSurfaceStyle.borderColor, RoundedCornerShape(8.dp))
                                             .padding(horizontal = 4.dp, vertical = 2.dp)
                                     } else {
                                         Modifier
@@ -4330,6 +4523,11 @@ internal fun InlineCanvasTextNoteEditor(
                     val dragHandleReserveDp = if (canReorder) 28.dp else 0.dp
                     val fallbackRowHeightPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier).coerceAtLeast(24f)
                     val liftShadowPx = with(density) { 8.dp.toPx() }
+                    val reorderSurfaceStyle = resolveNoteReorderSurfaceStyle(
+                        bgTintArgb = bgTintArgb,
+                        inkColorArgb = colorArgb
+                    )
+                    val rowPitchPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier + layoutSpec.rowSpacingPx)
                     val rowFieldMaxWidthDp = maxOf(
                         60.dp,
                         minOf(
@@ -4369,8 +4567,8 @@ internal fun InlineCanvasTextNoteEditor(
                                         .then(
                                             if (isRowDragging) {
                                                 Modifier
-                                                    .background(StudioCardSurface.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
-                                                    .border(1.dp, TerracottaPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                                    .background(reorderSurfaceStyle.surfaceColor, RoundedCornerShape(8.dp))
+                                                    .border(1.dp, reorderSurfaceStyle.borderColor, RoundedCornerShape(8.dp))
                                                     .padding(horizontal = 4.dp, vertical = 2.dp)
                                             } else {
                                                 Modifier
@@ -4399,7 +4597,6 @@ internal fun InlineCanvasTextNoteEditor(
                                             } else {
                                                 if (row.text.isNotBlank()) "未完成：${row.text}" else "未完成"
                                             }
-                                            val rowPitchPx = (effectiveSizePx * layoutSpec.composeLineHeightMultiplier + layoutSpec.rowSpacingPx)
                                             Box(
                                                 modifier = Modifier
                                                     .padding(top = indicatorTopOffsetDp)
@@ -4541,9 +4738,66 @@ internal fun InlineCanvasTextNoteEditor(
                                         )
 
                                         if (canReorder) {
+                                            val handleReorderActions = buildNoteRowReorderActions(
+                                                canMoveUp = rowIndex > 0,
+                                                canMoveDown = rowIndex < editableRows.lastIndex,
+                                                onMoveUp = {
+                                                    val currentIdx = editableRows.indexOfFirst { it.id == row.id }
+                                                    if (currentIdx > 0) {
+                                                        editableRows = PaperNoteListEditorModel.moveRow(
+                                                            editableRows,
+                                                            currentIdx,
+                                                            currentIdx - 1
+                                                        )
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                },
+                                                onMoveDown = {
+                                                    val currentIdx = editableRows.indexOfFirst { it.id == row.id }
+                                                    if (currentIdx in 0 until editableRows.lastIndex) {
+                                                        editableRows = PaperNoteListEditorModel.moveRow(
+                                                            editableRows,
+                                                            currentIdx,
+                                                            currentIdx + 1
+                                                        )
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                            )
                                             Box(
                                                 modifier = Modifier
-                                                    .size(24.dp)
+                                                    .layout { measurable, _ ->
+                                                        val visualPx = 24.dp.roundToPx().coerceAtLeast(1)
+                                                        val maxNonOverlappingH = if (editableRows.size > 1) {
+                                                            val currentRowPitchPx = (rowHeightsPx[row.id]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx) + layoutSpec.rowSpacingPx
+                                                            val prevRowPitchPx = if (rowIndex > 0) {
+                                                                val prevRowId = editableRows[rowIndex - 1].id
+                                                                (rowHeightsPx[prevRowId]?.takeIf { it > 0 }?.toFloat() ?: fallbackRowHeightPx) + layoutSpec.rowSpacingPx
+                                                            } else {
+                                                                currentRowPitchPx
+                                                            }
+                                                            minOf(rowPitchPx, currentRowPitchPx, prevRowPitchPx)
+                                                                .roundToInt()
+                                                                .coerceAtLeast(visualPx)
+                                                        } else {
+                                                            48.dp.roundToPx()
+                                                        }
+                                                        val hitWPx = maxOf(visualPx, 48.dp.roundToPx())
+                                                        val hitHPx = minOf(48.dp.roundToPx(), maxNonOverlappingH).coerceAtLeast(visualPx)
+                                                        val placeable = measurable.measure(Constraints.fixed(hitWPx, hitHPx))
+                                                        layout(visualPx, visualPx) {
+                                                            placeable.place(
+                                                                x = (visualPx - hitWPx) / 2,
+                                                                y = (visualPx - hitHPx) / 2
+                                                            )
+                                                        }
+                                                    }
                                                     .pointerInput(row.id) {
                                                         detectVerticalDragGestures(
                                                             onDragStart = {
@@ -4585,6 +4839,9 @@ internal fun InlineCanvasTextNoteEditor(
                                                     }
                                                     .semantics {
                                                         contentDescription = "拖拽重排条目"
+                                                        if (handleReorderActions.isNotEmpty()) {
+                                                            customActions = handleReorderActions
+                                                        }
                                                     }
                                                     .testTag("inline_note_row_drag_handle_$rowIndex"),
                                                 contentAlignment = Alignment.Center
@@ -4592,7 +4849,7 @@ internal fun InlineCanvasTextNoteEditor(
                                                 Icon(
                                                     imageVector = Icons.Rounded.DragIndicator,
                                                     contentDescription = null,
-                                                    tint = if (isRowDragging) TerracottaPrimary else inkColor.copy(alpha = 0.38f),
+                                                    tint = if (isRowDragging) reorderSurfaceStyle.activeHandleTint else inkColor.copy(alpha = 0.38f),
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                             }
