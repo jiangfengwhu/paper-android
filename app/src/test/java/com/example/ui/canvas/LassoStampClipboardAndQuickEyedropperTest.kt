@@ -1297,4 +1297,310 @@ class LassoStampClipboardAndQuickEyedropperTest {
             sampledEditingNote
         )
     }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun eyedropperPreviewMapping_insideLoupeOffCenter_matchesSamplingCoordsAndIncludesLoupeMagnification() {
+        val greenStroke = makeStroke(
+            id = "green_off_center",
+            points = listOf(StrokePoint(0.52f, 0.45f), StrokePoint(0.52f, 0.55f)),
+            colorArgb = 0xFF16A34AL,
+            tool = BrushTool.MARKER
+        ).copy(baseSize = 18f)
+
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = listOf(greenStroke),
+            tool = BrushTool.FOUNTAIN_PEN,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            loupeActive = true
+        )
+        view.updateState(
+            strokes = listOf(greenStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 2.5f
+        )
+
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.5f,
+                magnification = 2.5f
+            )
+        )
+
+        // Screen point (550, 500) is off-center inside the 2.5x loupe centered at (500, 500),
+        // which maps to canvasX = 500 + (550 - 500) / 2.5 = 520 (the green stroke),
+        // while unmagnified viewport mapping would land at canvasX = 550 (white paper).
+        val mapping = view.resolveEyedropperPreviewMapping(550f, 500f)
+        assertTrue("Off-center point inside active loupe must use loupe mapping", mapping.useLoupeMapping)
+        assertEquals(520f, mapping.sampleCanvasX, 0.01f)
+        assertEquals(500f, mapping.sampleCanvasY, 0.01f)
+        assertEquals(2.5f, mapping.effectiveViewScale, 0.001f)
+        assertEquals(
+            DrawingSurfaceView.EYEDROPPER_PREVIEW_MAGNIFICATION * 2.5f,
+            mapping.previewScale,
+            0.001f
+        )
+
+        val down = singleTouchEvent(1000L, 1000L, MotionEvent.ACTION_DOWN, 550f, 500f)
+        view.onTouchEvent(down)
+        view.triggerQuickEyedropperHoldForTest()
+        assertTrue(view.isQuickEyedropperActiveForTest())
+
+        val sampledColor = view.sampleCompositedColorAt(550f, 500f)
+        assertEquals(sampledColor, view.getEyedropperSampledColorForTest())
+
+        val bmp = Bitmap.createBitmap(1000, 1000, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bmp))
+
+        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val metrics = DrawingSurfaceView.computeEyedropperLoupeMetrics(density)
+        val placement = DrawingSurfaceView.computeEyedropperLoupePlacement(
+            touchX = 550f,
+            touchY = 500f,
+            viewWidth = 1000f,
+            viewHeight = 1000f,
+            metrics = metrics
+        )
+        val previewCenterPixel = bmp.getPixel(placement.centerX.toInt(), placement.centerY.toInt())
+        assertTrue(
+            "Eyedropper preview center at (${placement.centerX.toInt()}, ${placement.centerY.toInt()}) must show green stroke, got #${Integer.toHexString(previewCenterPixel)}",
+            Color.green(previewCenterPixel) > Color.red(previewCenterPixel) + 40 &&
+                Color.green(previewCenterPixel) > Color.blue(previewCenterPixel) + 30
+        )
+        assertTrue(
+            "Preview center pixel #${Integer.toHexString(previewCenterPixel)} should closely match sampled color #${Integer.toHexString(sampledColor)}",
+            kotlin.math.abs(Color.red(previewCenterPixel) - Color.red(sampledColor)) <= 20 &&
+                kotlin.math.abs(Color.green(previewCenterPixel) - Color.green(sampledColor)) <= 20 &&
+                kotlin.math.abs(Color.blue(previewCenterPixel) - Color.blue(sampledColor)) <= 20
+        )
+
+        val up = singleTouchEvent(1000L, 1600L, MotionEvent.ACTION_UP, 550f, 500f)
+        view.onTouchEvent(up)
+        down.recycle()
+        up.recycle()
+        bmp.recycle()
+    }
+
+    @Test
+    fun eyedropperPreviewMapping_outsideLoupeOrWhenLoupeInactive_fallsBackToStandardViewport() {
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            tool = BrushTool.FOUNTAIN_PEN,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            loupeActive = true
+        )
+        view.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 2.5f
+        )
+
+        // 1. Point well outside the loupe circle falls back to standard viewport mapping
+        val outsideMapping = view.resolveEyedropperPreviewMapping(80f, 90f)
+        assertFalse("Point outside loupe must not use loupe mapping", outsideMapping.useLoupeMapping)
+        assertEquals(80f, outsideMapping.sampleCanvasX, 0.01f)
+        assertEquals(90f, outsideMapping.sampleCanvasY, 0.01f)
+        assertEquals(1.0f, outsideMapping.effectiveViewScale, 0.001f)
+        assertEquals(
+            DrawingSurfaceView.EYEDROPPER_PREVIEW_MAGNIFICATION,
+            outsideMapping.previewScale,
+            0.001f
+        )
+
+        // 2. When loupe is turned off, even the previous inside-loupe point falls back to standard viewport mapping
+        view.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = false,
+            loupeMagnification = 2.5f
+        )
+        val inactiveMapping = view.resolveEyedropperPreviewMapping(550f, 500f)
+        assertFalse("Inactive loupe must not use loupe mapping", inactiveMapping.useLoupeMapping)
+        assertEquals(550f, inactiveMapping.sampleCanvasX, 0.01f)
+        assertEquals(500f, inactiveMapping.sampleCanvasY, 0.01f)
+        assertEquals(1.0f, inactiveMapping.effectiveViewScale, 0.001f)
+        assertEquals(
+            DrawingSurfaceView.EYEDROPPER_PREVIEW_MAGNIFICATION,
+            inactiveMapping.previewScale,
+            0.001f
+        )
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun eyedropperPreview_rendersNonEditingNotesInsideLoupeMatchingSampledColorAndSkipsEditingNote() {
+        val yellowBgNote = CanvasTextNote(
+            id = "note_inside_loupe",
+            text = "镜内便签",
+            x = 0.51f,
+            y = 0.49f,
+            colorArgb = 0xFF1D4ED8L,
+            backgroundTintArgb = 0xFFFDE047L,
+            fontSizeSp = 18f
+        )
+        val editingNote = CanvasTextNote(
+            id = "note_editing_inside_loupe",
+            text = "编辑中",
+            x = 0.45f,
+            y = 0.49f,
+            colorArgb = 0xFFDC2626L,
+            backgroundTintArgb = 0xFFEF4444L,
+            fontSizeSp = 18f
+        )
+
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = emptyList(),
+            tool = BrushTool.FOUNTAIN_PEN,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            loupeActive = true
+        )
+        view.updateState(
+            strokes = emptyList(),
+            notes = listOf(yellowBgNote, editingNote),
+            editingNoteId = editingNote.id,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            loupeActive = true,
+            loupeMagnification = 2.5f
+        )
+
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.5f,
+                magnification = 2.5f
+            )
+        )
+
+        // Canvas point (530, 500) lies well inside the yellow background of yellowBgNote (x=510, y=490).
+        // Inside the 2.5x loupe centered at (500, 500), its screen position is (575, 500).
+        val noteScreenX = 575f
+        val noteScreenY = 500f
+        val sampledNoteColor = view.sampleCompositedColorAt(noteScreenX, noteScreenY)
+        assertTrue(
+            "Sampled color over non-editing yellow note inside loupe should be yellow, got #${Integer.toHexString(sampledNoteColor)}",
+            Color.red(sampledNoteColor) > 200 && Color.green(sampledNoteColor) > 180 && Color.blue(sampledNoteColor) < 120
+        )
+
+        val down = singleTouchEvent(1000L, 1000L, MotionEvent.ACTION_DOWN, noteScreenX, noteScreenY)
+        view.onTouchEvent(down)
+        view.triggerQuickEyedropperHoldForTest()
+        assertTrue(view.isQuickEyedropperActiveForTest())
+
+        val bmp = Bitmap.createBitmap(1000, 1000, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bmp))
+
+        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val metrics = DrawingSurfaceView.computeEyedropperLoupeMetrics(density)
+        val placement = DrawingSurfaceView.computeEyedropperLoupePlacement(
+            touchX = noteScreenX,
+            touchY = noteScreenY,
+            viewWidth = 1000f,
+            viewHeight = 1000f,
+            metrics = metrics
+        )
+        val previewNotePixel = bmp.getPixel(placement.centerX.toInt(), placement.centerY.toInt())
+        assertTrue(
+            "Eyedropper preview center over non-editing note must render yellow note background, got #${Integer.toHexString(previewNotePixel)}",
+            Color.red(previewNotePixel) > 200 && Color.green(previewNotePixel) > 180 && Color.blue(previewNotePixel) < 120
+        )
+        assertEquals(
+            "Eyedropper preview center pixel must match sampled color on non-editing note",
+            sampledNoteColor,
+            previewNotePixel
+        )
+
+        // Move eyedropper over editingNote at canvas (470, 500) -> screen (425, 500) inside loupe:
+        // both sampleCompositedColorAt and preview center must skip editingNote and show white paper.
+        val editingScreenX = 425f
+        val editingScreenY = 500f
+        val move = singleTouchEvent(1000L, 1100L, MotionEvent.ACTION_MOVE, editingScreenX, editingScreenY)
+        view.onTouchEvent(move)
+        val sampledEditingColor = view.sampleCompositedColorAt(editingScreenX, editingScreenY)
+        assertEquals(0xFFFFFFFF.toInt(), sampledEditingColor)
+
+        bmp.eraseColor(Color.TRANSPARENT)
+        view.draw(Canvas(bmp))
+        val editingPlacement = DrawingSurfaceView.computeEyedropperLoupePlacement(
+            touchX = editingScreenX,
+            touchY = editingScreenY,
+            viewWidth = 1000f,
+            viewHeight = 1000f,
+            metrics = metrics
+        )
+        val previewEditingPixel = bmp.getPixel(editingPlacement.centerX.toInt(), editingPlacement.centerY.toInt())
+        assertEquals(
+            "Eyedropper preview over editingNoteId must skip editing note and render paper color",
+            0xFFFFFFFF.toInt(),
+            previewEditingPixel
+        )
+
+        val up = singleTouchEvent(1000L, 1600L, MotionEvent.ACTION_UP, editingScreenX, editingScreenY)
+        view.onTouchEvent(up)
+        down.recycle()
+        move.recycle()
+        up.recycle()
+        bmp.recycle()
+    }
 }

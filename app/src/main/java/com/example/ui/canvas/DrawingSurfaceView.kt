@@ -1963,13 +1963,41 @@ class DrawingSurfaceView(context: Context) : View(context) {
         )
     }
 
+    internal data class EyedropperPreviewMapping(
+        val useLoupeMapping: Boolean,
+        val sampleCanvasX: Float,
+        val sampleCanvasY: Float,
+        val effectiveViewScale: Float,
+        val previewScale: Float
+    )
+
+    internal fun resolveEyedropperPreviewMapping(screenX: Float, screenY: Float): EyedropperPreviewMapping {
+        val useLoupeMapping = loupeState.active && isScreenPointInsideLoupe(screenX, screenY)
+        val (sampleCanvasX, sampleCanvasY) = screenToCanvasCoords(screenX, screenY, useLoupeMapping)
+        val safeScale = viewScale.coerceAtLeast(0.01f)
+        val effectiveViewScale = if (useLoupeMapping) {
+            safeScale * loupeState.magnification
+        } else {
+            safeScale
+        }
+        val previewScale = EYEDROPPER_PREVIEW_MAGNIFICATION * effectiveViewScale
+        return EyedropperPreviewMapping(
+            useLoupeMapping = useLoupeMapping,
+            sampleCanvasX = sampleCanvasX,
+            sampleCanvasY = sampleCanvasY,
+            effectiveViewScale = effectiveViewScale,
+            previewScale = previewScale
+        )
+    }
+
     internal fun sampleCompositedColorAt(screenX: Float, screenY: Float): Int {
         rebuildDryInkIfNeeded()
         val basePaper = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         if (width <= 0 || height <= 0) return basePaper
 
-        val useLoupeMapping = loupeState.active && isScreenPointInsideLoupe(screenX, screenY)
-        val (canvasX, canvasY) = screenToCanvasCoords(screenX, screenY, useLoupeMapping)
+        val mapping = resolveEyedropperPreviewMapping(screenX, screenY)
+        val canvasX = mapping.sampleCanvasX
+        val canvasY = mapping.sampleCanvasY
         val underInkColor = if (photos.isNotEmpty()) {
             samplePaperAndPhotosColorAt(canvasX, canvasY, basePaper)
         } else {
@@ -2011,12 +2039,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         val compositedBeforeSpotlight = if (notes.isNotEmpty() && notes.any { it.id != editingNoteId }) {
-            val effectiveScale = if (useLoupeMapping) {
-                viewScale * loupeState.magnification
-            } else {
-                viewScale
-            }
-            sampleNotesOverColorAt(canvasX, canvasY, compositedBeforeNotes, effectiveScale)
+            sampleNotesOverColorAt(canvasX, canvasY, compositedBeforeNotes, mapping.effectiveViewScale)
         } else {
             compositedBeforeNotes
         }
@@ -2259,10 +2282,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         eyedropperBackdropPaint.color = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         canvas.drawCircle(cx, cy, innerPreviewR, eyedropperBackdropPaint)
 
-        val safeScale = viewScale.coerceAtLeast(0.01f)
-        val sampleCanvasX = (ep.x - offsetX) / safeScale
-        val sampleCanvasY = (ep.y - offsetY) / safeScale
-        val previewScale = EYEDROPPER_PREVIEW_MAGNIFICATION * safeScale
+        val mapping = resolveEyedropperPreviewMapping(ep.x, ep.y)
+        val sampleCanvasX = mapping.sampleCanvasX
+        val sampleCanvasY = mapping.sampleCanvasY
+        val previewScale = mapping.previewScale
         canvas.save()
         canvas.translate(cx, cy)
         canvas.scale(previewScale, previewScale)
@@ -2285,6 +2308,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
             baseBitmapPaint = eyedropperBitmapPaint,
             applyLiveEraser = false
         )
+        if (notes.isNotEmpty() && notes.any { it.id != editingNoteId }) {
+            val previewViewportBounds = CanvasZoomMath.computeLoupeCanvasBounds(
+                focusCanvasX = sampleCanvasX,
+                focusCanvasY = sampleCanvasY,
+                loupeRadiusPx = innerPreviewR,
+                effectiveScale = previewScale,
+                extraMarginPx = 2f
+            )
+            drawLoupeTextNotesLayer(
+                canvas = canvas,
+                wF = wF,
+                hF = hF,
+                loupeViewportBounds = previewViewportBounds,
+                effectiveScale = mapping.effectiveViewScale,
+                recordRenderCount = false
+            )
+        }
         if (hasSpotlightStrokes) {
             drawSpotlightOverlayLayer(canvas, wF, hF)
         }
@@ -7190,7 +7230,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         private const val QUICK_EYEDROPPER_MOVE_SLOP_DP = 8f
         private const val BOTTOM_EDGE_TRAY_HOTZONE_DP = 28f
         private const val STYLUS_TILT_IMMEDIATE_INK_THRESHOLD = 0.05f
-        private const val EYEDROPPER_PREVIEW_MAGNIFICATION = 3.0f
+        internal const val EYEDROPPER_PREVIEW_MAGNIFICATION = 3.0f
         private val SMART_SHAPE_TOOLS = setOf(
             BrushTool.FOUNTAIN_PEN,
             BrushTool.PENCIL,
