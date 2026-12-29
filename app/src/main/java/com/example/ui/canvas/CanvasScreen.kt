@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
@@ -945,6 +946,9 @@ fun CanvasScreen(
         var measuredTopBarBottomPx by remember { mutableFloatStateOf(0f) }
         val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
         val navigationBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
+        val systemGestureBottomPx = WindowInsets.systemGestures.getBottom(density).toFloat()
+        val bottomEdgeInsetPx = maxOf(navigationBarBottomPx, systemGestureBottomPx)
+        val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
         val defaultTopBarBottomPx = statusBarTopPx + with(density) { 64.dp.toPx() }
         val noteTopSafeBottomPx = maxOf(defaultTopBarBottomPx, measuredTopBarBottomPx) + with(density) { 8.dp.toPx() }
         val defaultEyedropperTopSafePx = statusBarTopPx + with(density) { 96.dp.toPx() }
@@ -1071,6 +1075,9 @@ fun CanvasScreen(
                     this.onCanvasAspectRatioChanged = { ratio ->
                         latestOnCanvasAspectRatioChanged?.invoke(ratio)
                     }
+                    this.onRequestExpandTray = {
+                        latestOnSetTrayExpanded(true)
+                    }
                 }
             },
             update = { view ->
@@ -1102,6 +1109,8 @@ fun CanvasScreen(
                     photoEditMode = isPhotoEditMode,
                     eyedropperTopSafeInsetPx = eyedropperTopSafeInsetPx,
                     eyedropperBottomSafeInsetPx = eyedropperBottomSafeInsetPx,
+                    trayExpanded = toolState.trayExpanded,
+                    bottomEdgeInsetPx = bottomEdgeInsetPx,
                     canUndo = canUndo,
                     canRedo = canRedo
                 )
@@ -1674,7 +1683,6 @@ fun CanvasScreen(
             isEyedropperActive = isEyedropperActive,
             onToggleEyedropper = {
                 exitPhotoEditMode()
-                isLoupeActive = false
                 val nextEyedropper = !isEyedropperActive
                 if (nextEyedropper && toolState.hasLassoSelection) {
                     onLassoSelectionChanged(emptySet())
@@ -3186,10 +3194,7 @@ internal fun FloatingTextNotesLayer(
         isViewportTransforming = viewportState.isTransforming,
         isDrawingActive = isDrawingActive
     )
-    val loupeCutoutActive = isLoupeActive &&
-        editingNoteId == null &&
-        !isEyedropperActive &&
-        !isQuickEyedropperActive
+    val loupeCutoutActive = isLoupeActive && editingNoteId == null
     Box(
         modifier = Modifier
             .fillMaxSize()

@@ -118,9 +118,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -398,8 +400,6 @@ fun PhysicalToolTray(
             else -> defaultCustomPaletteSlotPages(defaultCustomPalettePages(favoriteColors))
         }
     }
-    val expandThresholdPx = with(density) { TRAY_EXPAND_DRAG_THRESHOLD_DP.toPx() }
-    val expandMaxOffsetPx = with(density) { TRAY_EXPAND_DRAG_MAX_OFFSET_DP.toPx() }
     val collapseThresholdPx = with(density) { TRAY_COLLAPSE_DRAG_THRESHOLD_DP.toPx() }
     val collapseMaxOffsetPx = with(density) { TRAY_COLLAPSE_DRAG_MAX_OFFSET_DP.toPx() }
     val swatchDeleteThresholdPx = with(density) { SWATCH_DRAG_DELETE_VERTICAL_THRESHOLD_DP.toPx() }
@@ -447,12 +447,6 @@ fun PhysicalToolTray(
             drawerDuplicateHighlight = null
         }
     }
-    var collapsedDragOffsetY by remember { mutableFloatStateOf(0f) }
-    val animatedCollapsedDragOffsetY by animateFloatAsState(
-        targetValue = collapsedDragOffsetY,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-        label = "collapsedTrayDragOffset"
-    )
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val animatedDragOffsetY by animateFloatAsState(
         targetValue = dragOffsetY,
@@ -471,9 +465,7 @@ fun PhysicalToolTray(
     }
 
     LaunchedEffect(toolState.trayExpanded) {
-        if (toolState.trayExpanded) {
-            collapsedDragOffsetY = 0f
-        } else {
+        if (!toolState.trayExpanded) {
             dragOffsetY = 0f
         }
     }
@@ -853,58 +845,21 @@ fun PhysicalToolTray(
             modifier = Modifier.navigationBarsPadding()
         ) {
             val showTrayDesc = stringResource(R.string.action_show_tray)
+            // Zero-visual-occlusion collapsed state: keep a transparent, non-touch-intercepting
+            // semantics node so TalkBack and Switch Access users can expand the tray in one step.
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(0, animatedCollapsedDragOffsetY.roundToInt()) }
-                    .padding(bottom = 8.dp)
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xE8242428))
-                    .border(0.7.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp))
-                    .clickable { latestOnSetTrayExpanded(true) }
-                    .pointerInput(expandThresholdPx, expandMaxOffsetPx) {
-                        detectVerticalDragGestures(
-                            onDragEnd = {
-                                if (shouldExpandTrayOnUpwardDrag(collapsedDragOffsetY, expandThresholdPx)) {
-                                    latestOnSetTrayExpanded(true)
-                                }
-                                collapsedDragOffsetY = 0f
-                            },
-                            onDragCancel = { collapsedDragOffsetY = 0f },
-                            onVerticalDrag = { change, dragAmount ->
-                                change.consume()
-                                collapsedDragOffsetY = clampCollapsedDragOffset(
-                                    collapsedDragOffsetY + dragAmount,
-                                    expandMaxOffsetPx
-                                )
-                            }
-                        )
+                    .size(48.dp)
+                    .semantics {
+                        contentDescription = showTrayDesc
+                        role = Role.Button
+                        onClick(label = showTrayDesc) {
+                            latestOnSetTrayExpanded(true)
+                            true
+                        }
                     }
-                    .semantics { contentDescription = showTrayDesc }
                     .testTag("show_tray_button")
-                    .padding(horizontal = 24.dp, vertical = 7.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(activeColor)
-                            .border(1.dp, Color.White.copy(alpha = 0.8f), CircleShape)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(34.dp)
-                            .height(3.5.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.45f))
-                    )
-                }
-            }
+            )
         }
 
         // Expanded 1:1 Matte Dark Charcoal Tool Tray + Mutually-Exclusive Slide-Up Drawers
@@ -961,6 +916,15 @@ fun PhysicalToolTray(
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
+                            .drawerBodyCollapseGesture(
+                                collapseThresholdPx = collapseThresholdPx,
+                                collapseMaxOffsetPx = collapseMaxOffsetPx,
+                                isSwatchDragActive = { activeTrayDrag != null },
+                                getDragOffsetY = { dragOffsetY },
+                                onDragOffsetChange = { dragOffsetY = it },
+                                onCollapseTray = collapseTray
+                            )
+                            .testTag("color_drawer_body")
                             .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1814,6 +1778,15 @@ fun PhysicalToolTray(
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
+                            .drawerBodyCollapseGesture(
+                                collapseThresholdPx = collapseThresholdPx,
+                                collapseMaxOffsetPx = collapseMaxOffsetPx,
+                                isSwatchDragActive = { activeTrayDrag != null },
+                                getDragOffsetY = { dragOffsetY },
+                                onDragOffsetChange = { dragOffsetY = it },
+                                onCollapseTray = collapseTray
+                            )
+                            .testTag("photo_drawer_body")
                             .padding(top = 2.dp, bottom = 10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
@@ -1939,6 +1912,15 @@ fun PhysicalToolTray(
                             .shadow(10.dp, RoundedCornerShape(0.dp), ambientColor = Color(0x55000000))
                             .background(DrawerDarkSurface)
                             .border(0.6.dp, DrawerHairline)
+                            .drawerBodyCollapseGesture(
+                                collapseThresholdPx = collapseThresholdPx,
+                                collapseMaxOffsetPx = collapseMaxOffsetPx,
+                                isSwatchDragActive = { activeTrayDrag != null },
+                                getDragOffsetY = { dragOffsetY },
+                                onDragOffsetChange = { dragOffsetY = it },
+                                onCollapseTray = collapseTray
+                            )
+                            .testTag("template_drawer_body")
                             .padding(top = 2.dp, bottom = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -2752,8 +2734,8 @@ fun PhysicalToolTray(
                                                 val dist = (change.position - down.position).getDistance()
 
                                                 if (!draggingFromWell && dist > touchSlop) {
-                                                    // Yield pure downward drag to tray collapse when drawer is closed; claim upward/sideways drag
-                                                    if (totalDy > touchSlop * 0.8f && abs(totalDy) > abs(totalDx) * 1.4f && openDrawer != TrayDrawer.COLOR) {
+                                                    // Yield pure downward drag to tray collapse regardless of drawer state; claim upward/sideways drag
+                                                    if (totalDy > touchSlop * 0.8f && abs(totalDy) > abs(totalDx) * 1.4f) {
                                                         return@awaitEachGesture
                                                     }
                                                     change.consume()
@@ -2994,6 +2976,83 @@ fun PhysicalToolTray(
                 ) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+private fun Modifier.drawerBodyCollapseGesture(
+    collapseThresholdPx: Float,
+    collapseMaxOffsetPx: Float,
+    isSwatchDragActive: () -> Boolean,
+    getDragOffsetY: () -> Float,
+    onDragOffsetChange: (Float) -> Unit,
+    onCollapseTray: () -> Unit
+): Modifier {
+    val latestIsSwatchDragActive by rememberUpdatedState(isSwatchDragActive)
+    val latestGetDragOffsetY by rememberUpdatedState(getDragOffsetY)
+    val latestOnDragOffsetChange by rememberUpdatedState(onDragOffsetChange)
+    val latestOnCollapseTray by rememberUpdatedState(onCollapseTray)
+    return this.pointerInput(collapseThresholdPx, collapseMaxOffsetPx) {
+        val touchSlop = viewConfiguration.touchSlop
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var totalDx = 0f
+            var totalDy = 0f
+            var draggingToCollapse = false
+
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id }
+                    ?: event.changes.firstOrNull()
+                    ?: break
+
+                if (!change.pressed) {
+                    if (draggingToCollapse) {
+                        change.consume()
+                        if (shouldCollapseTrayOnDownwardDrag(latestGetDragOffsetY(), collapseThresholdPx)) {
+                            latestOnCollapseTray()
+                        }
+                        latestOnDragOffsetChange(0f)
+                    }
+                    break
+                }
+
+                if (latestIsSwatchDragActive() || change.isConsumed) {
+                    if (draggingToCollapse) {
+                        latestOnDragOffsetChange(0f)
+                    }
+                    break
+                }
+
+                val delta = change.positionChange()
+                totalDx += delta.x
+                totalDy += delta.y
+
+                if (!draggingToCollapse) {
+                    if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy)) {
+                        break
+                    }
+                    if (totalDy > touchSlop && abs(totalDy) > abs(totalDx) * 1.4f) {
+                        draggingToCollapse = true
+                        change.consume()
+                        latestOnDragOffsetChange(
+                            clampExpandedDragOffset(
+                                latestGetDragOffsetY() + delta.y,
+                                collapseMaxOffsetPx
+                            )
+                        )
+                    }
+                } else {
+                    change.consume()
+                    latestOnDragOffsetChange(
+                        clampExpandedDragOffset(
+                            latestGetDragOffsetY() + delta.y,
+                            collapseMaxOffsetPx
+                        )
+                    )
+                }
+            }
+        }
     }
 }
 

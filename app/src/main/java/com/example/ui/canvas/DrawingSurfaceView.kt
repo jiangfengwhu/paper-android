@@ -25,6 +25,7 @@ import android.util.LruCache
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
@@ -109,6 +110,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onLoupeClosed: (() -> Unit)? = null
     var onLoupeGeometryChanged: ((active: Boolean, centerXNorm: Float, centerYNorm: Float, radiusPx: Float) -> Unit)? = null
     var onCanvasAspectRatioChanged: ((Float) -> Unit)? = null
+    var onRequestExpandTray: (() -> Unit)? = null
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
@@ -141,6 +143,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         get() = selectedLassoIds.isNotEmpty() || selectedLassoPhotoIds.isNotEmpty()
     private var isEyedropperActive: Boolean = false
     private var isPhotoEditMode: Boolean = false
+    private var trayExpanded: Boolean = true
+    private var bottomEdgeInsetPx: Float = 0f
+    private var pendingBottomEdgeSwipeDownEvent: MotionEvent? = null
+    private var pendingBottomEdgeDownPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var pendingBottomEdgeDownX: Float = 0f
+    private var pendingBottomEdgeDownY: Float = 0f
 
     // Offscreen Dry-Ink cache bitmap & bounded checkpoint snapshots
     private class DryInkBlendSegment(
@@ -633,7 +641,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val quickEyedropperRunnable = Runnable {
         if (!quickEyedropperPending || !isDrawingStroke || smartShapeApplied) return@Runnable
-        if (isEyedropperActive || isPhotoEditMode || CanvasRulerSelection.currentPhotoEditMode || loupeState.active) return@Runnable
+        if (isEyedropperActive || isPhotoEditMode || CanvasRulerSelection.currentPhotoEditMode) return@Runnable
+        if (loupeState.active && (
+                !strokeStartedInLoupe ||
+                    isPinchingLoupe ||
+                    (width > 0 && height > 0 &&
+                        hitTestCurrentLoupe(quickEyedropperLastX, quickEyedropperLastY) != CanvasZoomMath.LoupeHitZone.INSIDE_DRAW)
+                )
+        ) {
+            quickEyedropperPending = false
+            return@Runnable
+        }
         if (activeDrawingTool == BrushTool.CUT_LASSO ||
             activeDrawingTool == BrushTool.ERASER ||
             activeDrawingTool == BrushTool.SPOTLIGHT ||
@@ -641,7 +659,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             hasLassoSelection
         ) return@Runnable
         if (maxPointersInGesture != 1 || isMultiTouchTransforming || isSingleFingerRulerDragging ||
-            isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe
+            isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe || isPinchingLoupe
         ) {
             return@Runnable
         }
@@ -851,6 +869,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         photoEditMode: Boolean = false,
         eyedropperTopSafeInsetPx: Float = 0f,
         eyedropperBottomSafeInsetPx: Float = 0f,
+        trayExpanded: Boolean = true,
+        bottomEdgeInsetPx: Float = 0f,
         canUndo: Boolean = canUndoHistory,
         canRedo: Boolean = canRedoHistory
     ) {
@@ -937,6 +957,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 abs(this.eyedropperBottomSafeInsetPx - eyedropperBottomSafeInsetPx.coerceAtLeast(0f)) > 0.5f
         this.eyedropperTopSafeInsetPx = eyedropperTopSafeInsetPx.coerceAtLeast(0f)
         this.eyedropperBottomSafeInsetPx = eyedropperBottomSafeInsetPx.coerceAtLeast(0f)
+        this.trayExpanded = trayExpanded
+        this.bottomEdgeInsetPx = bottomEdgeInsetPx.coerceAtLeast(0f)
+        if (trayExpanded) {
+            clearPendingBottomEdgeSwipe()
+        }
         if (photoEditMode) {
             cancelQuickEyedropper(notify = true)
             if (isDrawingStroke) {
@@ -947,7 +972,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             isMultiTouchTransforming = false
             onViewportTransformingChanged?.invoke(false)
         }
-        if (eyedropperActive || tool == BrushTool.CUT_LASSO || loupeActive) {
+        if (eyedropperActive || tool == BrushTool.CUT_LASSO) {
             cancelQuickEyedropper(notify = true)
         }
         if (!eyedropperActive && !isQuickEyedropperActive) eyedropperPoint = null
@@ -1137,6 +1162,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         CanvasRulerSelection.removeListener(rulerSelectionListener)
         handler.removeCallbacks(smartShapeRunnable)
         handler.removeCallbacks(quickEyedropperRunnable)
+        clearPendingBottomEdgeSwipe()
         isQuickEyedropperActive = false
         quickEyedropperPending = false
         drawingActiveNotified = false
@@ -1883,8 +1909,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val basePaper = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         if (width <= 0 || height <= 0) return basePaper
 
-        val canvasX = (screenX - offsetX) / viewScale
-        val canvasY = (screenY - offsetY) / viewScale
+        val useLoupeMapping = loupeState.active && isScreenPointInsideLoupe(screenX, screenY)
+        val (canvasX, canvasY) = screenToCanvasCoords(screenX, screenY, useLoupeMapping)
         val underInkColor = if (photos.isNotEmpty()) {
             samplePaperAndPhotosColorAt(canvasX, canvasY, basePaper)
         } else {
@@ -1894,7 +1920,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val nx = canvasX / width.toFloat()
         val ny = canvasY / height.toFloat()
         val wcBlendMode = StrokeRenderer.resolveWatercolorBlendMode(basePaper)
-        val compositedBeforeSpotlight = if (dryInkBlendSegments.isNotEmpty()) {
+        val compositedBeforeNotes = if (dryInkBlendSegments.isNotEmpty()) {
             var color = underInkColor
             for (seg in dryInkBlendSegments) {
                 val segBmp = seg.bitmap
@@ -1925,8 +1951,64 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
         }
 
+        val compositedBeforeSpotlight = if (notes.isNotEmpty() && notes.any { it.id != editingNoteId }) {
+            val effectiveScale = if (useLoupeMapping) {
+                viewScale * loupeState.magnification
+            } else {
+                viewScale
+            }
+            sampleNotesOverColorAt(canvasX, canvasY, compositedBeforeNotes, effectiveScale)
+        } else {
+            compositedBeforeNotes
+        }
+
         if (!hasSpotlightStrokes) return compositedBeforeSpotlight
         return applySpotlightOverlayToSampleColor(canvasX, canvasY, compositedBeforeSpotlight)
+    }
+
+    private fun isScreenPointInsideLoupe(screenX: Float, screenY: Float): Boolean {
+        if (!loupeState.active || width <= 0 || height <= 0) return false
+        val wF = width.toFloat()
+        val hF = height.toFloat()
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val loupeRadius = CanvasZoomMath.computeLoupeRadiusPx(wF, hF, density)
+        val loupeCx = loupeState.centerXNorm * wF
+        val loupeCy = loupeState.centerYNorm * hF
+        return hypot(screenX - loupeCx, screenY - loupeCy) <= loupeRadius
+    }
+
+    private fun sampleNotesOverColorAt(
+        canvasX: Float,
+        canvasY: Float,
+        baseColor: Int,
+        effectiveScale: Float
+    ): Int {
+        val sampleBmp = eyedropperSampleBitmap?.takeIf { !it.isRecycled }
+            ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also {
+                eyedropperSampleBitmap = it
+                eyedropperSampleCanvas = Canvas(it)
+            }
+        val sampleCanvas = eyedropperSampleCanvas ?: Canvas(sampleBmp).also {
+            eyedropperSampleCanvas = it
+        }
+        sampleCanvas.drawColor(baseColor)
+        sampleCanvas.save()
+        sampleCanvas.translate(-canvasX + 0.5f, -canvasY + 0.5f)
+        drawLoupeTextNotesLayer(
+            canvas = sampleCanvas,
+            wF = width.toFloat(),
+            hF = height.toFloat(),
+            loupeViewportBounds = CanvasZoomMath.CanvasBounds(
+                left = canvasX - 1f,
+                top = canvasY - 1f,
+                right = canvasX + 1f,
+                bottom = canvasY + 1f
+            ),
+            effectiveScale = effectiveScale,
+            recordRenderCount = false
+        )
+        sampleCanvas.restore()
+        return sampleBmp.getPixel(0, 0)
     }
 
     private fun samplePaperAndPhotosColorAt(canvasX: Float, canvasY: Float, basePaper: Int): Int {
@@ -2077,7 +2159,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         // Layer 5.5: Circular Zoom Loupe precision window (screen-space, reuses wet/dry ink pipeline)
-        if (loupeState.active && !isPinchingOut && !isEyedropperActive && !isQuickEyedropperActive) {
+        if (loupeState.active && !isPinchingOut) {
             drawCircularZoomLoupe(canvas, wF, hF)
         }
 
@@ -4053,10 +4135,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         wF: Float,
         hF: Float,
         loupeViewportBounds: CanvasZoomMath.CanvasBounds,
-        effectiveScale: Float
+        effectiveScale: Float,
+        recordRenderCount: Boolean = true
     ) {
         if (notes.isEmpty() || wF <= 0f || hF <= 0f) {
-            lastLoupeRenderedNoteCountForTest = 0
+            if (recordRenderCount) {
+                lastLoupeRenderedNoteCountForTest = 0
+            }
             return
         }
         val paperBaseColorArgb = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
@@ -4222,7 +4307,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             renderedCount++
             canvas.restore()
         }
-        lastLoupeRenderedNoteCountForTest = renderedCount
+        if (recordRenderCount) {
+            lastLoupeRenderedNoteCountForTest = renderedCount
+        }
     }
 
     private fun drawCircularZoomLoupe(canvas: Canvas, wF: Float, hF: Float) {
@@ -4564,6 +4651,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                clearPendingBottomEdgeSwipe()
                 springBackAnimator?.cancel()
                 springBackAnimator = null
                 maxPointersInGesture = 1
@@ -4618,48 +4706,22 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
-                if (palmRejectionEnabled && !downIsStylus && activeTool != BrushTool.SMUDGE) {
-                    val downX = event.getX(downIndex)
-                    val downY = event.getY(downIndex)
-                    val loupeHitZone = if (loupeState.active && width > 0 && height > 0) {
-                        hitTestCurrentLoupe(downX, downY)
-                    } else {
-                        CanvasZoomMath.LoupeHitZone.OUTSIDE
-                    }
-                    val hitsLoupeBezel = loupeHitZone == CanvasZoomMath.LoupeHitZone.BEZEL_DRAG
-                    val hitsSelectedLasso = if (!hitsLoupeBezel &&
-                        activeTool == BrushTool.CUT_LASSO &&
-                        hasLassoSelection
-                    ) {
-                        val useLoupeForHit = loupeHitZone == CanvasZoomMath.LoupeHitZone.INSIDE_DRAW
-                        val downNorm = toNormalizedPoint(event, downIndex, false, useLoupeForHit)
-                        isNearSelectedLasso(downNorm.x, downNorm.y)
-                    } else {
-                        false
-                    }
-                    val hitsRulerBody = !hitsLoupeBezel &&
-                        !hitsSelectedLasso &&
-                        isRulerEffective() &&
-                        activeTool != BrushTool.CUT_LASSO &&
-                        CanvasRulerMath.isPointInsideRulerBody(downX, downY, currentScreenRulerState())
-                    if (!hitsLoupeBezel && !hitsSelectedLasso && !hitsRulerBody) {
-                        isMultiTouchTransforming = true
-                        prevFocusX = downX
-                        prevFocusY = downY
-                        return true
-                    }
+                val downX = event.getX(downIndex)
+                val downY = event.getY(downIndex)
+                if (!trayExpanded && !downIsStylus && isPointInBottomEdgeTrayHotzone(downY)) {
+                    pendingBottomEdgeSwipeDownEvent = MotionEvent.obtain(event)
+                    pendingBottomEdgeDownPointerId = event.getPointerId(downIndex)
+                    pendingBottomEdgeDownX = downX
+                    pendingBottomEdgeDownY = downY
+                    return true
                 }
 
-                startStrokeOrInteractionAtPointer(
-                    event = event,
-                    pointerIndex = downIndex,
-                    isStylus = downIsStylus,
-                    allowLoupeBezelDrag = true
-                )
+                dispatchSinglePointerDown(event, downIndex, downIsStylus)
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                clearPendingBottomEdgeSwipe()
                 lassoTapCandidate = false
                 cancelPendingQuickEyedropper()
                 if (isQuickEyedropperActive) {
@@ -4816,6 +4878,31 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
                 if (suppressRemainingPointersUntilUp) {
                     return true
+                }
+                if (pendingBottomEdgeSwipeDownEvent != null) {
+                    val pendingIdx = if (pendingBottomEdgeDownPointerId != MotionEvent.INVALID_POINTER_ID) {
+                        event.findPointerIndex(pendingBottomEdgeDownPointerId)
+                    } else {
+                        0
+                    }
+                    if (pendingIdx !in 0 until pointerCount) {
+                        clearPendingBottomEdgeSwipe()
+                        return true
+                    }
+                    val dx = event.getX(pendingIdx) - pendingBottomEdgeDownX
+                    val dy = event.getY(pendingIdx) - pendingBottomEdgeDownY
+                    val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(1f)
+                    if (hypot(dx, dy) <= touchSlop) {
+                        return true
+                    }
+                    if (dy < -touchSlop && abs(dy) > abs(dx) * 1.4f) {
+                        clearPendingBottomEdgeSwipe()
+                        suppressRemainingPointersUntilUp = true
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onRequestExpandTray?.invoke()
+                        return true
+                    }
+                    replayPendingBottomEdgeDown()
                 }
                 if (isDraggingLoupe && pointerCount == 1 && width > 0 && height > 0) {
                     val wF = width.toFloat()
@@ -5533,6 +5620,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (pendingBottomEdgeSwipeDownEvent != null) {
+                    if (action == MotionEvent.ACTION_UP) {
+                        replayPendingBottomEdgeDown()
+                    } else {
+                        clearPendingBottomEdgeSwipe()
+                    }
+                }
                 handler.removeCallbacks(smartShapeRunnable)
                 cancelPendingQuickEyedropper()
                 if (isQuickEyedropperActive) {
@@ -5828,6 +5922,78 @@ class DrawingSurfaceView(context: Context) : View(context) {
         gestureMoved = true
     }
 
+    private fun isPointInBottomEdgeTrayHotzone(screenY: Float): Boolean {
+        if (height <= 0) return false
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val hotzoneHeightPx = BOTTOM_EDGE_TRAY_HOTZONE_DP * density
+        val safeBottomY = (height.toFloat() - bottomEdgeInsetPx).coerceAtLeast(0f)
+        val hotzoneTopY = (safeBottomY - hotzoneHeightPx).coerceAtLeast(0f)
+        return screenY in hotzoneTopY..safeBottomY
+    }
+
+    private fun clearPendingBottomEdgeSwipe() {
+        pendingBottomEdgeSwipeDownEvent?.recycle()
+        pendingBottomEdgeSwipeDownEvent = null
+        pendingBottomEdgeDownPointerId = MotionEvent.INVALID_POINTER_ID
+        pendingBottomEdgeDownX = 0f
+        pendingBottomEdgeDownY = 0f
+    }
+
+    private fun replayPendingBottomEdgeDown() {
+        val savedDown = pendingBottomEdgeSwipeDownEvent ?: return
+        pendingBottomEdgeSwipeDownEvent = null
+        pendingBottomEdgeDownPointerId = MotionEvent.INVALID_POINTER_ID
+        pendingBottomEdgeDownX = 0f
+        pendingBottomEdgeDownY = 0f
+        try {
+            val savedIndex = savedDown.actionIndex.takeIf { it in 0 until savedDown.pointerCount } ?: 0
+            dispatchSinglePointerDown(savedDown, savedIndex, downIsStylus = false)
+        } finally {
+            savedDown.recycle()
+        }
+    }
+
+    private fun dispatchSinglePointerDown(event: MotionEvent, downIndex: Int, downIsStylus: Boolean) {
+        if (palmRejectionEnabled && !downIsStylus && activeTool != BrushTool.SMUDGE) {
+            val downX = event.getX(downIndex)
+            val downY = event.getY(downIndex)
+            val loupeHitZone = if (loupeState.active && width > 0 && height > 0) {
+                hitTestCurrentLoupe(downX, downY)
+            } else {
+                CanvasZoomMath.LoupeHitZone.OUTSIDE
+            }
+            val hitsLoupeBezel = loupeHitZone == CanvasZoomMath.LoupeHitZone.BEZEL_DRAG
+            val hitsSelectedLasso = if (!hitsLoupeBezel &&
+                activeTool == BrushTool.CUT_LASSO &&
+                hasLassoSelection
+            ) {
+                val useLoupeForHit = loupeHitZone == CanvasZoomMath.LoupeHitZone.INSIDE_DRAW
+                val downNorm = toNormalizedPoint(event, downIndex, false, useLoupeForHit)
+                isNearSelectedLasso(downNorm.x, downNorm.y)
+            } else {
+                false
+            }
+            val hitsRulerBody = !hitsLoupeBezel &&
+                !hitsSelectedLasso &&
+                isRulerEffective() &&
+                activeTool != BrushTool.CUT_LASSO &&
+                CanvasRulerMath.isPointInsideRulerBody(downX, downY, currentScreenRulerState())
+            if (!hitsLoupeBezel && !hitsSelectedLasso && !hitsRulerBody) {
+                isMultiTouchTransforming = true
+                prevFocusX = downX
+                prevFocusY = downY
+                return
+            }
+        }
+
+        startStrokeOrInteractionAtPointer(
+            event = event,
+            pointerIndex = downIndex,
+            isStylus = downIsStylus,
+            allowLoupeBezelDrag = true
+        )
+    }
+
     private fun startStrokeOrInteractionAtPointer(
         event: MotionEvent,
         pointerIndex: Int,
@@ -5977,7 +6143,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             !hasLassoSelection &&
             !isPhotoEditMode &&
             !CanvasRulerSelection.currentPhotoEditMode &&
-            !loupeState.active &&
+            (!loupeState.active || strokeStartedInLoupe) &&
             !barrelPressed &&
             !isTiltedStylus &&
             !hitsPhysicalRuler
@@ -6305,6 +6471,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hasTriggeredPinchExitHaptic = false
         hasTriggeredSnapToOneHaptic = false
         pinchCanExitBelowOne = true
+        clearPendingBottomEdgeSwipe()
     }
 
     private fun cancelPendingQuickEyedropper() {
@@ -6935,6 +7102,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         private const val QUICK_EYEDROPPER_LONG_PRESS_MS = 480L
         private const val QUICK_EYEDROPPER_MOVE_SLOP_DP = 8f
+        private const val BOTTOM_EDGE_TRAY_HOTZONE_DP = 28f
         private const val STYLUS_TILT_IMMEDIATE_INK_THRESHOLD = 0.05f
         private const val EYEDROPPER_PREVIEW_MAGNIFICATION = 3.0f
         private val SMART_SHAPE_TOOLS = setOf(
