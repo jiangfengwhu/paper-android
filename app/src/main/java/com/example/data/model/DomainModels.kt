@@ -392,7 +392,9 @@ data class CollagePhotoItem(
     val aspectRatio: Float = 1.0f,
     val rotationDeg: Float = 0f,
     val cropShape: String = "RECT",
-    val cropPolygon: List<NormalizedPoint>? = null
+    val cropPolygon: List<NormalizedPoint>? = null,
+    val borderStyle: String = "NONE",
+    val preservePolygonInactive: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)

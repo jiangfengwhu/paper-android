@@ -4,6 +4,7 @@ import androidx.compose.ui.res.stringResource
 import com.example.R
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -83,6 +84,8 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -236,7 +239,9 @@ fun SpaceHudOverlay(
     editingJournalPages: List<PageEntity> = emptyList(),
     onRequestJournalPages: (String) -> Unit = {},
     onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
-    onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null
+    onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null,
+    onCreatePageWithCameraPhotoInJournal: ((journalId: String, uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
+    onShowUserMessage: ((String) -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     SpaceHudOverlay(
@@ -280,7 +285,9 @@ fun SpaceHudOverlay(
         editingJournalPages = editingJournalPages,
         onRequestJournalPages = onRequestJournalPages,
         onRenderPageAsCover = onRenderPageAsCover,
-        onQuickCreateTextPageInJournal = onQuickCreateTextPageInJournal
+        onQuickCreateTextPageInJournal = onQuickCreateTextPageInJournal,
+        onCreatePageWithCameraPhotoInJournal = onCreatePageWithCameraPhotoInJournal,
+        onShowUserMessage = onShowUserMessage
     )
 }
 
@@ -327,10 +334,13 @@ fun SpaceHudOverlay(
     editingJournalPages: List<PageEntity> = emptyList(),
     onRequestJournalPages: (String) -> Unit = {},
     onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
-    onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null
+    onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null,
+    onCreatePageWithCameraPhotoInJournal: ((journalId: String, uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
+    onShowUserMessage: ((String) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
+    val context = androidx.compose.ui.platform.LocalContext.current
     var showCreateSheet by remember { mutableStateOf(false) }
     var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
@@ -378,14 +388,49 @@ fun SpaceHudOverlay(
             }
     }
 
-    val shelfPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        val target = focusedJournal
-        if (uri != null && target != null) {
-            onCreatePageWithPhotoInJournal(target.id, uri)
+    var showSpacePhotoMenu by remember { mutableStateOf(false) }
+    LaunchedEffect(hudProvider) {
+        snapshotFlow {
+            val snap = hudProvider()
+            snap.mode == SceneMode.SHELF && computeSpaceChromeAlpha(snap) > 0.08f
+        }
+            .distinctUntilChanged()
+            .collect { isInteractive ->
+                if (!isInteractive && showSpacePhotoMenu) {
+                    showSpacePhotoMenu = false
+                }
+            }
+    }
+
+    fun notifySpaceUser(message: String) {
+        if (onShowUserMessage != null) {
+            onShowUserMessage(message)
+        } else {
+            runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
         }
     }
+
+    val shelfPhotoCaptureController = com.example.ui.components.rememberSafePhotoCaptureController(
+        onGalleryPicked = { targetJournalId, uri ->
+            val resolvedJournalId = targetJournalId ?: focusedJournal?.id
+            if (resolvedJournalId != null) {
+                onCreatePageWithPhotoInJournal(resolvedJournalId, uri)
+            }
+        },
+        onCameraCaptured = { targetJournalId, captureUri, cleanupTempFile ->
+            val resolvedJournalId = targetJournalId ?: focusedJournal?.id
+            if (resolvedJournalId != null) {
+                if (onCreatePageWithCameraPhotoInJournal != null) {
+                    onCreatePageWithCameraPhotoInJournal(resolvedJournalId, captureUri, cleanupTempFile)
+                } else {
+                    onCreatePageWithPhotoInJournal(resolvedJournalId, captureUri)
+                }
+            } else {
+                cleanupTempFile()
+            }
+        },
+        onShowMessage = { message -> notifySpaceUser(message) }
+    )
 
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -662,19 +707,42 @@ fun SpaceHudOverlay(
                 }
             )
 
-            WhiteActionCircleButton(
-                icon = Icons.Outlined.Image,
-                contentDescription = "导入照片新建画页",
-                testTag = "space_import_photo_button",
-                enabled = hasFocusedJournal,
-                onClick = {
-                    if (focusedJournal != null) {
-                        shelfPhotoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
+            Box {
+                WhiteActionCircleButton(
+                    icon = Icons.Outlined.Image,
+                    contentDescription = "导入照片新建画页",
+                    testTag = "space_import_photo_button",
+                    enabled = hasFocusedJournal,
+                    onClick = {
+                        if (focusedJournal != null) {
+                            showJournalMenu = false
+                            showTopUtilityMenu = false
+                            showSpacePhotoMenu = true
+                        }
                     }
-                }
-            )
+                )
+                PhotoSourceQuickDropdownMenu(
+                    expanded = showSpacePhotoMenu && focusedJournal != null,
+                    menuTestTag = "space_photo_source_menu",
+                    cameraTestTag = "space_photo_source_camera",
+                    galleryTestTag = "space_photo_source_gallery",
+                    onDismiss = { showSpacePhotoMenu = false },
+                    onTakePhoto = {
+                        val targetId = focusedJournal?.id
+                        showSpacePhotoMenu = false
+                        if (targetId != null) {
+                            shelfPhotoCaptureController.launchCamera(targetJournalId = targetId)
+                        }
+                    },
+                    onPickFromGallery = {
+                        val targetId = focusedJournal?.id
+                        showSpacePhotoMenu = false
+                        if (targetId != null) {
+                            shelfPhotoCaptureController.launchGallery(targetJournalId = targetId)
+                        }
+                    }
+                )
+            }
 
             SerifTextCircleButton(
                 contentDescription = "新建文字便签页",
@@ -1221,7 +1289,9 @@ fun PagesHudOverlay(
     onDuplicatePageWithCallback: ((PageEntity, (PageEntity) -> Unit) -> Unit)? = null,
     onFocusPageWhenAvailable: (String) -> Unit = {},
     onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null,
-    onQuickCreateTextPage: (() -> Unit)? = null
+    onQuickCreateTextPage: (() -> Unit)? = null,
+    onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
+    onShowUserMessage: ((String) -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     PagesHudOverlay(
@@ -1270,7 +1340,9 @@ fun PagesHudOverlay(
         onDuplicatePageWithCallback = onDuplicatePageWithCallback,
         onFocusPageWhenAvailable = onFocusPageWhenAvailable,
         onSetPageAsJournalCover = onSetPageAsJournalCover,
-        onQuickCreateTextPage = onQuickCreateTextPage
+        onQuickCreateTextPage = onQuickCreateTextPage,
+        onCreatePageWithCameraPhoto = onCreatePageWithCameraPhoto,
+        onShowUserMessage = onShowUserMessage
     )
 }
 
@@ -1322,9 +1394,13 @@ fun PagesHudOverlay(
     onDuplicatePageWithCallback: ((PageEntity, (PageEntity) -> Unit) -> Unit)? = null,
     onFocusPageWhenAvailable: (String) -> Unit = {},
     onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null,
-    onQuickCreateTextPage: (() -> Unit)? = null
+    onQuickCreateTextPage: (() -> Unit)? = null,
+    onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
+    onShowUserMessage: ((String) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("PagesHudOverlay")
+
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     val isGridMode by remember(hudProvider) {
         derivedStateOf { hudProvider().gridFanBlend >= 0.5f }
@@ -1349,14 +1425,29 @@ fun PagesHudOverlay(
     var movingPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     var pendingBatchDeletePages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     var showPageMenu by remember { mutableStateOf(false) }
+    var showGridPhotoMenu by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
 
-    val gridPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onCreatePageWithPhoto(uri)
+    fun notifyGridUser(message: String) {
+        if (onShowUserMessage != null) {
+            onShowUserMessage(message)
+        } else {
+            runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
+        }
     }
+
+    val gridPhotoCaptureController = com.example.ui.components.rememberSafePhotoCaptureController(
+        onGalleryPicked = { _, uri -> onCreatePageWithPhoto(uri) },
+        onCameraCaptured = { _, captureUri, cleanupTempFile ->
+            if (onCreatePageWithCameraPhoto != null) {
+                onCreatePageWithCameraPhoto(captureUri, cleanupTempFile)
+            } else {
+                onCreatePageWithPhoto(captureUri)
+            }
+        },
+        onShowMessage = { message -> notifyGridUser(message) }
+    )
 
     BackHandler {
         if (isMultiSelectMode) {
@@ -1771,16 +1862,29 @@ fun PagesHudOverlay(
                             testTag = "grid_multiselect_button",
                             onClick = { onSetMultiSelect(!isMultiSelectMode) }
                         )
-                        WhiteActionCircleButton(
-                            icon = Icons.Outlined.Image,
-                            contentDescription = "导入照片新建画页",
-                            testTag = "grid_import_photo_button",
-                            onClick = {
-                                gridPhotoPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            }
-                        )
+                        Box {
+                            WhiteActionCircleButton(
+                                icon = Icons.Outlined.Image,
+                                contentDescription = "导入照片新建画页",
+                                testTag = "grid_import_photo_button",
+                                onClick = { showGridPhotoMenu = true }
+                            )
+                            PhotoSourceQuickDropdownMenu(
+                                expanded = showGridPhotoMenu,
+                                menuTestTag = "grid_photo_source_menu",
+                                cameraTestTag = "grid_photo_source_camera",
+                                galleryTestTag = "grid_photo_source_gallery",
+                                onDismiss = { showGridPhotoMenu = false },
+                                onTakePhoto = {
+                                    showGridPhotoMenu = false
+                                    gridPhotoCaptureController.launchCamera(targetJournalId = journal?.id)
+                                },
+                                onPickFromGallery = {
+                                    showGridPhotoMenu = false
+                                    gridPhotoCaptureController.launchGallery(targetJournalId = journal?.id)
+                                }
+                            )
+                        }
                         SerifTextCircleButton(
                             contentDescription = "新建文字便签页",
                             testTag = "grid_new_note_button",
@@ -2949,6 +3053,63 @@ private fun SerifTextCircleButton(
             fontWeight = FontWeight.Medium,
             fontSize = 21.sp,
             color = PaperDockIconCharcoal.copy(alpha = if (enabled) 1f else 0.55f)
+        )
+    }
+}
+
+@Composable
+private fun PhotoSourceQuickDropdownMenu(
+    expanded: Boolean,
+    menuTestTag: String,
+    cameraTestTag: String,
+    galleryTestTag: String,
+    onDismiss: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onPickFromGallery: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = StudioCardSurface,
+        modifier = Modifier.testTag(menuTestTag)
+    ) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "拍照新建画页",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkCharcoal
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoCamera,
+                    contentDescription = "拍照新建画页",
+                    tint = TerracottaPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            onClick = onTakePhoto,
+            modifier = Modifier.testTag(cameraTestTag)
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "从相册选择",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkCharcoal
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = "从相册选择",
+                    tint = InkCharcoal,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            onClick = onPickFromGallery,
+            modifier = Modifier.testTag(galleryTestTag)
         )
     }
 }

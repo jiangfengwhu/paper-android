@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Optional install-time haptic permission for Rewind dial & Smart Shape tactile feedback -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Optional runtime permission for instant camera photo capture -->
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-feature
         android:name="android.hardware.camera.any"

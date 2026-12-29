@@ -843,7 +843,8 @@ object LassoStrokeGeometry {
             } else {
                 val cropped = photo.copy(
                     cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
-                    cropPolygon = clipped
+                    cropPolygon = clipped,
+                    preservePolygonInactive = false
                 )
                 updatedPhotos.add(cropped)
                 selectedPhotoIds.add(cropped.id)
