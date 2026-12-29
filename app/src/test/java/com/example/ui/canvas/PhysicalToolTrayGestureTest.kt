@@ -613,4 +613,254 @@ class PhysicalToolTrayGestureTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("palette_horizontal_pager").assertDoesNotExist()
     }
+
+    @Test
+    fun emptyCustomPalettePage_alwaysRendersEightEmptySlotsWithoutBanner() {
+        val activeInk = 0xFF2A9D8FL
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = activeInk,
+                activePaletteIndex = PaletteCatalog.curatedGroups.size,
+                trayExpanded = true
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(List(8) { null })
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    customPalettePages = listOf(emptyList()),
+                    customPaletteSlotPages = slotPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = {},
+                    onAssignCustomPaletteSlot = { pageIdx, slotIdx, argb ->
+                        val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, slotIdx, argb)
+                        slotPages = updated
+                        result
+                    },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("custom_palette_empty_state").assertDoesNotExist()
+        for (slotIdx in 0 until 8) {
+            composeRule.onNodeWithTag("custom_palette_empty_slot_0_$slotIdx").assertIsDisplayed()
+        }
+
+        // Tapping empty slot 2 saves active color directly into slot 2
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0_2").performClick()
+        composeRule.waitForIdle()
+        assertEquals(activeInk, slotPages[0][2])
+        composeRule.onNodeWithTag("custom_palette_swatch_0_2").assertIsDisplayed()
+    }
+
+    @Test
+    fun edgePagingAndCrossPageMoveLogic_andPresetSwatchLongPressDragIntoMixerBowl() {
+        // 1. Edge-hover auto-paging direction strictly within inner 28dp strip edges
+        val strip = Rect(left = 100f, top = 500f, right = 400f, bottom = 560f)
+        assertEquals(-1, computeSwatchDragEdgePagingDirection(110f, strip, 28f))
+        assertEquals(1, computeSwatchDragEdgePagingDirection(390f, strip, 28f))
+        assertEquals(0, computeSwatchDragEdgePagingDirection(250f, strip, 28f))
+        assertEquals(0, computeSwatchDragEdgePagingDirection(50f, strip, 28f))
+        assertEquals(0, computeSwatchDragEdgePagingDirection(450f, strip, 28f))
+
+        // 2. Atomic cross-page move & swap
+        val c1 = 0xFFE63946L
+        val c2 = 0xFF1D3557L
+        val initialPages: List<List<Long?>> = listOf(
+            listOf(c1, null, null, null, null, null, null, null),
+            listOf(null, c2, null, null, null, null, null, null)
+        )
+        val (movedEmpty, okEmpty) = applyCustomPaletteSlotMoveAcrossPages(initialPages, 0, 0, 1, 0)
+        assertTrue(okEmpty)
+        assertEquals(null, movedEmpty[0][0])
+        assertEquals(c1, movedEmpty[1][0])
+
+        val (swapped, okSwap) = applyCustomPaletteSlotMoveAcrossPages(initialPages, 0, 0, 1, 1)
+        assertTrue(okSwap)
+        assertEquals(c2, swapped[0][0])
+        assertEquals(c1, swapped[1][1])
+
+        // 3. Preset swatch short tap selects color; long-press drag into mixer bowl injects pigment
+        val firstPresetColor = PaletteCatalog.curatedGroups[0].colors[1]
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = 0xFF000000L,
+                activePaletteIndex = 0,
+                trayExpanded = true
+            )
+        )
+        var droppedIntoMixer: Long? = null
+        val mixerBounds = Rect(left = 100f, top = 50f, right = 300f, bottom = 250f)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    customPalettePages = listOf(emptyList()),
+                    customPaletteSlotPages = listOf(List(8) { null }),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = {},
+                    mixerBowlBoundsInRoot = mixerBounds,
+                    onDropColorIntoMixer = { droppedIntoMixer = it },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+
+        // Short tap selects preset color
+        composeRule.onNodeWithTag("palette_swatch_0_1").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+        assertEquals(firstPresetColor, toolState.activeColorArgb)
+
+        // Long-press drag preset swatch into mixer bowl bounds -> injects pigment
+        val swatchBounds = composeRule.onNodeWithTag("palette_swatch_0_1").getUnclippedBoundsInRoot()
+        val swatchCenterX = with(composeRule.density) { (swatchBounds.left + swatchBounds.width / 2).toPx() }
+        val swatchCenterY = with(composeRule.density) { (swatchBounds.top + swatchBounds.height / 2).toPx() }
+        composeRule.onNodeWithTag("palette_swatch_0_1").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(mixerBounds.center.x - swatchCenterX, mixerBounds.center.y - swatchCenterY))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(firstPresetColor, droppedIntoMixer)
+    }
+
+    @Test
+    fun customSwatchAccessibility_supportsMoveToPreviousAndNextPageActions() {
+        val red = 0xFFE63946L
+        val blue = 0xFF1D3557L
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = red,
+                activePaletteIndex = PaletteCatalog.curatedGroups.size,
+                trayExpanded = true
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(
+                listOf(red, null, null, null, null, null, null, null),
+                listOf(blue, null, null, null, null, null, null, null)
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = slotPages.flatten().filterNotNull(),
+                    customPalettePages = slotPages.map { it.filterNotNull() },
+                    customPaletteSlotPages = slotPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = {},
+                    onMoveCustomPaletteSlotAcrossPages = { fromPage, fromSlot, toPage, toSlot ->
+                        val (updated, moved) = applyCustomPaletteSlotMoveAcrossPages(
+                            slotPages, fromPage, fromSlot, toPage, toSlot
+                        )
+                        if (moved) slotPages = updated
+                        moved
+                    },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").performClick()
+        composeRule.waitForIdle()
+
+        // Page 0 swatch 0 exposes "移至下一页" and swaps with page 1 slot 0
+        val page0Actions = composeRule.onNodeWithTag("custom_palette_swatch_0_0")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertTrue(page0Actions.none { it.label == "移至上一页" })
+        val moveNext = page0Actions.first { it.label == "移至下一页" }
+        composeRule.runOnUiThread { moveNext.action.invoke() }
+        composeRule.waitForIdle()
+        assertEquals(blue, slotPages[0][0])
+        assertEquals(red, slotPages[1][0])
+
+        // Switch to custom page 1 and invoke "移至上一页"
+        toolState = toolState.copy(activePaletteIndex = PaletteCatalog.curatedGroups.size + 1)
+        composeRule.waitForIdle()
+        val page1Actions = composeRule.onNodeWithTag("custom_palette_swatch_1_0")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertTrue(page1Actions.none { it.label == "移至下一页" })
+        val movePrev = page1Actions.first { it.label == "移至上一页" }
+        composeRule.runOnUiThread { movePrev.action.invoke() }
+        composeRule.waitForIdle()
+        assertEquals(red, slotPages[0][0])
+        assertEquals(blue, slotPages[1][0])
+    }
 }

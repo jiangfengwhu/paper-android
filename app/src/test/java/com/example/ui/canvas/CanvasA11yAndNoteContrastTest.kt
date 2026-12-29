@@ -433,4 +433,84 @@ class CanvasA11yAndNoteContrastTest {
         assertNotNull(savedColor)
         assertEquals("New note on deep navy page should save with pure white high-contrast ink", 0xFFFFFFFFL, savedColor)
     }
+
+    @Test
+    fun lassoDeleteButton_updatesContentDescriptionForStrokesPhotosAndMixedSelection() {
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                trayExpanded = false,
+                selectedLassoStrokeIds = setOf("stroke-1"),
+                selectedLassoPhotoIds = emptySet()
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1 / 3",
+                    content = PageContent(),
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { false },
+                    onRedo = { false },
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // Strokes only -> "删除所选笔迹"
+        composeRule.onNodeWithTag("lasso_delete_button")
+            .assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("删除所选笔迹")))
+
+        // Photos only -> "删除所选照片"
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = emptySet(),
+            selectedLassoPhotoIds = setOf("photo-1")
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("lasso_delete_button")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("删除所选照片")))
+
+        // Mixed strokes + photos -> "删除所选内容"
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = setOf("stroke-1"),
+            selectedLassoPhotoIds = setOf("photo-1")
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("lasso_delete_button")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("删除所选内容")))
+    }
 }

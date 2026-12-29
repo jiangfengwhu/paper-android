@@ -250,4 +250,52 @@ class CompactLandscapeHudScrollTest {
             .performScrollTo()
             .assertIsDisplayed()
     }
+
+    @Test
+    fun compactLandscape_restoreConfirmationDialogScrollsAndMergesRadioFocus() {
+        var confirmedStrategy: com.example.data.local.RestoreConflictStrategy? = null
+        composeRule.setContent {
+            InkPaperTheme {
+                com.example.RestoreConfirmationDialog(
+                    sourceLabel = "本地备份",
+                    summary = com.example.data.local.BackupRestoreSummary(
+                        journalCount = 5,
+                        pageCount = 24,
+                        conflictJournalCount = 2,
+                        conflictPageCount = 7,
+                        localNewerJournalCount = 1,
+                        localNewerPageCount = 3
+                    ),
+                    onConfirm = { confirmedStrategy = it },
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("restore_confirmation_dialog").assertIsDisplayed()
+        composeRule.onNodeWithText("全部覆盖恢复")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        // Ensure exactly 2 merged Role.RadioButton nodes (one per card, no duplicate focus on inner RadioButton)
+        val radioNodes = composeRule.onAllNodes(
+            androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.Role,
+                androidx.compose.ui.semantics.Role.RadioButton
+            )
+        ).fetchSemanticsNodes()
+        org.junit.Assert.assertEquals("Expected exactly 2 merged RadioButton option cards", 2, radioNodes.size)
+        radioNodes.forEach { node ->
+            val texts = node.config.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.Text) { emptyList() }
+            org.junit.Assert.assertTrue("Each RadioButton card should merge its label text", texts.isNotEmpty())
+        }
+
+        composeRule.onNodeWithText("全部覆盖恢复").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("确认恢复").performClick()
+        org.junit.Assert.assertEquals(
+            com.example.data.local.RestoreConflictStrategy.OVERWRITE_ALL,
+            confirmedStrategy
+        )
+    }
 }

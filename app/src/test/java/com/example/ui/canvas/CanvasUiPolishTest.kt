@@ -147,9 +147,12 @@ class CanvasUiPolishTest {
 
         composeRule.onNodeWithTag("inline_color_mixer_panel").assertIsDisplayed()
         composeRule.onNodeWithTag("color_mixer_bowl").assertIsDisplayed()
-        // Pure initial state: mixRatio = 0f, exact initialColor, no ginger-yellow contamination
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#2D6A4F · 0%")
-        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("拖入或点选辅色开始揉搓")
+        // Pure initial state: no visual hex readout pill, bowl semantics retain exact initialColor
+        composeRule.onNodeWithTag("mixer_readout_text").assertDoesNotExist()
+        val bowlState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue(bowlState.contains("#2D6A4F"))
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内揉搓调明暗", substring = true)
         assertEquals("Expected no spurious color change on initial open", null, liveColor)
 
         // Saving favorite must save the exact pure color and NOT force-close the mixer
@@ -225,7 +228,10 @@ class CanvasUiPolishTest {
         assertTrue(toolState.showColorMixer)
         composeRule.onNodeWithTag("inline_color_mixer_panel").assertIsDisplayed()
         composeRule.onNodeWithTag("color_mixer_bowl").assertIsDisplayed()
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("#355C7D · 0%")
+        composeRule.onNodeWithTag("mixer_readout_text").assertDoesNotExist()
+        val expandedBowlState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue(expandedBowlState.contains("#355C7D"))
 
         // Non-modal check: canvas surface and top-bar controls stay visible & interactive
         composeRule.onNodeWithTag("drawing_canvas_surface").assertIsDisplayed()
@@ -310,7 +316,9 @@ class CanvasUiPolishTest {
         val round1Mixed = liveColor
         assertNotEquals("Expected live mixed color to change after swirling", initialColor, round1Mixed)
         val round1Hex = String.format("#%06X", round1Mixed and 0xFFFFFFL)
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains(round1Hex, substring = true)
+        val round1State = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue(round1State.contains(round1Hex))
 
         // Drop a second color into the bowl -> previous mixed color solidifies as new base A and mixRatio resets to 0%
         composeRule.onNodeWithTag("mixer_swatch_$secondHex").performScrollTo().assertIsDisplayed()
@@ -328,7 +336,9 @@ class CanvasUiPolishTest {
             up()
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("mixer_readout_text").assertTextContains("$round1Hex · 0%")
+        val round2BaseState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertTrue(round2BaseState.contains("$round1Hex · 0%"))
 
         // Swirl again -> blends round1Mixed with secondMixColor
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
@@ -743,10 +753,11 @@ class CanvasUiPolishTest {
         composeRule.waitForIdle()
         assertEquals(PaletteCatalog.curatedGroups.size, toolState.activePaletteIndex)
         composeRule.onNodeWithTag("palette_active_name_badge").assertTextEquals("自定义色卡")
-        composeRule.onNodeWithTag("custom_palette_empty_state").assertIsDisplayed()
+        composeRule.onNodeWithTag("custom_palette_empty_state").assertDoesNotExist()
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0_0").assertIsDisplayed()
 
-        // Tap quick-add button on empty custom page -> saves active color
-        composeRule.onNodeWithTag("custom_palette_add_current_color_button").performClick()
+        // Tap empty slot 0 on empty custom page -> saves active color
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0_0").performClick()
         composeRule.waitForIdle()
         assertEquals(listOf(activeBrushColor), customPages[0])
         composeRule.onNodeWithTag("custom_palette_swatch_0_0").assertIsDisplayed()
