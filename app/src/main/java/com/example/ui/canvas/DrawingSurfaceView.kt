@@ -20,6 +20,7 @@ import android.os.Looper
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.LruCache
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -35,6 +36,7 @@ import com.example.data.model.EraserSoftness
 import com.example.data.model.NormalizedPoint
 import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
+import com.example.data.model.NoteLayoutMetrics
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.PaperTemplate
@@ -242,7 +244,33 @@ class DrawingSurfaceView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
 
+    // Connector snap targets cache keyed by strokesVersion & canvas aspect ratio
+    private var cachedConnectorSnapTargets: SmartShapeRecognizer.ConnectorSnapTargets? = null
+    private var cachedConnectorSnapTargetsVersion: Int = -1
+    private var cachedConnectorSnapTargetsAspect: Float = Float.NaN
+    internal var totalConnectorSnapTargetBuildsForTest: Int = 0
+        private set
+
     // Circular Zoom Loupe precision drawing state (reuses wet/dry ink pipeline with zero extra full-page bitmaps)
+    private data class StrokeNormBounds(
+        val strokeRef: CanvasStroke,
+        val minX: Float,
+        val minY: Float,
+        val maxX: Float,
+        val maxY: Float
+    )
+
+    private data class LoupeVisibleStrokesCacheKey(
+        val strokesVersion: Int,
+        val hiddenLassoIds: Set<String>,
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+        val canvasWidth: Float,
+        val canvasHeight: Float
+    )
+
     private data class LoupeHdCacheKey(
         val bitmapSize: Int,
         val focusCanvasX: Float,
@@ -257,6 +285,70 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val paperDarkMode: Boolean
     )
 
+    private data class LoupeHdWetInkKey(
+        val bitmapSize: Int,
+        val focusCanvasX: Float,
+        val focusCanvasY: Float,
+        val loupeRadius: Float,
+        val effectiveScale: Float,
+        val canvasWidth: Float,
+        val canvasHeight: Float,
+        val tool: BrushTool,
+        val colorArgb: Long,
+        val isSoftEraser: Boolean,
+        val isSmartShape: Boolean,
+        val patternId: String?,
+        val paperGrainEnabled: Boolean,
+        val paperDarkMode: Boolean
+    )
+
+    private data class LoupeNoteTextPaintKey(
+        val color: Int,
+        val textSizeBits: Int,
+        val fontStyle: NoteFontStyle,
+        val isBold: Boolean,
+        val isFakeBold: Boolean,
+        val isStrikeThru: Boolean,
+        val letterSpacingBits: Int
+    )
+
+    private data class LoupeNoteLayoutKey(
+        val noteId: String,
+        val text: String,
+        val blockStyle: NoteBlockStyle,
+        val fontStyle: NoteFontStyle,
+        val fontSizeSpBits: Int,
+        val anchorNormXBits: Int,
+        val colorArgb: Long,
+        val backgroundTintArgb: Long,
+        val paperBaseColorArgb: Int,
+        val canvasWidthQuantized: Int,
+        val renderScaleQuantized: Int
+    )
+
+    private sealed class CachedLoupeNoteLayout {
+        abstract val contentWidth: Float
+        abstract val totalHeight: Float
+
+        class Checklist(
+            val items: List<Pair<Boolean, StaticLayout>>,
+            override val contentWidth: Float,
+            override val totalHeight: Float
+        ) : CachedLoupeNoteLayout()
+
+        class Bullet(
+            val layouts: List<StaticLayout>,
+            override val contentWidth: Float,
+            override val totalHeight: Float
+        ) : CachedLoupeNoteLayout()
+
+        class Plain(
+            val layout: StaticLayout,
+            override val contentWidth: Float,
+            override val totalHeight: Float
+        ) : CachedLoupeNoteLayout()
+    }
+
     private var loupeState = CanvasZoomMath.LoupeState()
     private var isDraggingLoupe = false
     private var isPinchingLoupe = false
@@ -268,9 +360,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var loupeLastSampledScreenY = 0f
     private var hasLoupeLastSampledScreen = false
     private var loupeMovedSinceLastSample = false
+    private val strokeNormBoundsCache = HashMap<String, StrokeNormBounds>()
+    private var strokeNormBoundsSyncedVersion: Int = -1
+    private val activeStrokeIdsScratch = HashSet<String>()
+    private var cachedLoupeVisibleStrokesKey: LoupeVisibleStrokesCacheKey? = null
+    private var cachedLoupeVisibleStrokes: List<CanvasStroke> = emptyList()
     private var loupeHdDryInkBitmap: Bitmap? = null
     private var loupeHdDryInkCanvas: Canvas? = null
     private var loupeHdCacheKey: LoupeHdCacheKey? = null
+    private val loupeLiveStrokeSession = StrokeRenderer.LiveStrokeSession()
+    private var loupeHdWetInkBitmap: Bitmap? = null
+    private var loupeHdWetInkCanvas: Canvas? = null
+    private var loupeHdWetInkKey: LoupeHdWetInkKey? = null
+    private var loupeHdWetInkHasContent: Boolean = false
+    private var loupeHdWetInkLastPointCount: Int = 0
+    private var loupeHdWetInkLastPointsRef: List<StrokePoint>? = null
+    private val loupeHdWetCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val loupeHdWatercolorLayerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val loupeHdLayerRect = RectF()
     private val loupeHdDestRect = RectF()
     internal var lastLoupeRenderUsedHdVectorForTest: Boolean = false
@@ -281,9 +387,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
         private set
     internal var totalLoupeHdCacheRebuildsForTest: Int = 0
         private set
+    internal var totalStrokeNormBoundsComputesForTest: Int = 0
+        private set
+    internal var totalLoupeVisibleFilterCallsForTest: Int = 0
+        private set
+    internal var totalLoupeLiveStrokeRebuildsForTest: Int = 0
+        private set
+    internal var totalLoupeLiveStrokeAppendsForTest: Int = 0
+        private set
     internal var lastLoupeRenderedNoteCountForTest: Int = 0
         private set
-    private val noteTypefaceCache = EnumMap<NoteFontStyle, Typeface>(NoteFontStyle::class.java)
+    internal var totalLoupeNoteTypefaceResolvesForTest: Int = 0
+        private set
+    internal var totalLoupeNoteLayoutBuildsForTest: Int = 0
+        private set
+    private val noteTypefaceCache = HashMap<Pair<NoteFontStyle, Boolean>, Typeface>()
+    private val loupeNoteTextPaintCache = LruCache<LoupeNoteTextPaintKey, TextPaint>(LOUPE_NOTE_LAYOUT_CACHE_MAX_SIZE)
+    private val loupeNoteLayoutCache = LruCache<LoupeNoteLayoutKey, CachedLoupeNoteLayout>(LOUPE_NOTE_LAYOUT_CACHE_MAX_SIZE)
     private val loupeNoteBgRect = RectF()
     private val loupeNoteBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -527,11 +647,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (!isDrawingStroke || quickEyedropperPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
         if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
+        val precomputedTargets = if (activeDrawingTool == BrushTool.FILL) {
+            null
+        } else {
+            getOrBuildConnectorSnapTargets(aspect)
+        }
         val recognized = SmartShapeRecognizer.recognize(
             raw = activePoints.toList(),
             canvasAspectRatio = aspect,
             existingStrokes = strokes,
-            closedShapesOnly = activeDrawingTool == BrushTool.FILL
+            closedShapesOnly = activeDrawingTool == BrushTool.FILL,
+            precomputedTargets = precomputedTargets
         )
         if (recognized != null) {
             smartShapeApplied = true
@@ -708,6 +834,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (strokes !== this.strokes) {
             this.strokes = strokes
             this.strokesVersion++
+            clearConnectorSnapTargetsCache()
+            clearLoupeVisibleStrokesCache()
+            if (strokes.isEmpty() && liveSnapPreviewAnchors.isNotEmpty()) {
+                liveSnapPreviewAnchors = emptyList()
+            }
             val hasSpotlight = StrokeRenderer.hasSpotlightStrokes(strokes)
             this.hasSpotlightStrokes = hasSpotlight
             this.spotlightOverlayStrokes = if (hasSpotlight) {
@@ -730,6 +861,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             changed
         } else {
             false
+        }
+        if (notesChanged) {
+            loupeNoteLayoutCache.evictAll()
         }
         val editingNoteChanged = this.editingNoteId != editingNoteId
         this.editingNoteId = editingNoteId
@@ -923,7 +1057,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w <= 0 || h <= 0) return
+        clearConnectorSnapTargetsCache()
+        clearLoupeVisibleStrokesCache()
+        if (w <= 0 || h <= 0) {
+            liveSnapPreviewAnchors = emptyList()
+            return
+        }
         CanvasAspectRatioSpec.computeFromSize(w, h)?.let { aspectRatio ->
             onCanvasAspectRatioChanged?.invoke(aspectRatio)
         }
@@ -983,7 +1122,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         eyedropperSampleBitmap = null
         eyedropperSampleCanvas = null
         clearDryInkCheckpoints()
+        clearConnectorSnapTargetsCache()
         clearLoupeHdDryInkCache()
+        strokeNormBoundsCache.clear()
+        strokeNormBoundsSyncedVersion = -1
+        loupeNoteLayoutCache.evictAll()
+        loupeNoteTextPaintCache.evictAll()
         paperBitmap?.recycle()
         paperBitmap = null
         paperCanvas = null
@@ -1022,6 +1166,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getWetInkBitmapForTest(): Bitmap? = wetInkBitmap
 
     internal fun getLiveStrokeSessionForTest(): StrokeRenderer.LiveStrokeSession = liveStrokeSession
+
+    internal fun getLoupeLiveStrokeSessionForTest(): StrokeRenderer.LiveStrokeSession = loupeLiveStrokeSession
+
+    internal fun getLoupeHdWetInkBitmapForTest(): Bitmap? = loupeHdWetInkBitmap
 
     internal fun getCachedPhotoBitmapsForTest(): Map<String, Bitmap> =
         photoBitmapCache.mapValues { it.value.bitmap }
@@ -2273,6 +2421,175 @@ class DrawingSurfaceView(context: Context) : View(context) {
         drawAssistantHudsLayer(canvas, wF, hF)
     }
 
+    private fun clearConnectorSnapTargetsCache() {
+        cachedConnectorSnapTargets = null
+        cachedConnectorSnapTargetsVersion = -1
+        cachedConnectorSnapTargetsAspect = Float.NaN
+    }
+
+    private fun getOrBuildConnectorSnapTargets(aspect: Float): SmartShapeRecognizer.ConnectorSnapTargets {
+        val safeAspect = aspect.coerceAtLeast(0.1f)
+        if (strokes.isEmpty() || width <= 0 || height <= 0) {
+            val empty = SmartShapeRecognizer.prepareClosedShapeTargets(emptyList(), safeAspect)
+            cachedConnectorSnapTargets = empty
+            cachedConnectorSnapTargetsVersion = strokesVersion
+            cachedConnectorSnapTargetsAspect = safeAspect
+            return empty
+        }
+        val cached = cachedConnectorSnapTargets
+        if (cached != null &&
+            cachedConnectorSnapTargetsVersion == strokesVersion &&
+            cachedConnectorSnapTargetsAspect.isFinite() &&
+            abs(cachedConnectorSnapTargetsAspect - safeAspect) <= CONNECTOR_SNAP_ASPECT_EPSILON
+        ) {
+            return cached
+        }
+        val built = SmartShapeRecognizer.prepareClosedShapeTargets(strokes, safeAspect)
+        cachedConnectorSnapTargets = built
+        cachedConnectorSnapTargetsVersion = strokesVersion
+        cachedConnectorSnapTargetsAspect = safeAspect
+        totalConnectorSnapTargetBuildsForTest++
+        return built
+    }
+
+    private fun clearLoupeVisibleStrokesCache() {
+        cachedLoupeVisibleStrokesKey = null
+        cachedLoupeVisibleStrokes = emptyList()
+    }
+
+    private fun syncStrokeNormBoundsCacheIfNeeded() {
+        if (strokeNormBoundsSyncedVersion == strokesVersion) return
+        if (strokes.isEmpty()) {
+            strokeNormBoundsCache.clear()
+            strokeNormBoundsSyncedVersion = strokesVersion
+            return
+        }
+        activeStrokeIdsScratch.clear()
+        for (stroke in strokes) {
+            if (stroke.tool == BrushTool.SPOTLIGHT.name || stroke.tool == BrushTool.CUT_LASSO.name) continue
+            val pts = stroke.points
+            if (pts.isEmpty()) continue
+            activeStrokeIdsScratch.add(stroke.id)
+            val existing = strokeNormBoundsCache[stroke.id]
+            if (existing == null || existing.strokeRef !== stroke) {
+                var minX = Float.MAX_VALUE
+                var minY = Float.MAX_VALUE
+                var maxX = -Float.MAX_VALUE
+                var maxY = -Float.MAX_VALUE
+                for (p in pts) {
+                    if (p.x < minX) minX = p.x
+                    if (p.y < minY) minY = p.y
+                    if (p.x > maxX) maxX = p.x
+                    if (p.y > maxY) maxY = p.y
+                }
+                strokeNormBoundsCache[stroke.id] = StrokeNormBounds(
+                    strokeRef = stroke,
+                    minX = minX,
+                    minY = minY,
+                    maxX = maxX,
+                    maxY = maxY
+                )
+                totalStrokeNormBoundsComputesForTest++
+            }
+        }
+        if (strokeNormBoundsCache.size > activeStrokeIdsScratch.size) {
+            strokeNormBoundsCache.keys.retainAll(activeStrokeIdsScratch)
+        }
+        activeStrokeIdsScratch.clear()
+        strokeNormBoundsSyncedVersion = strokesVersion
+    }
+
+    private fun getOrFilterVisibleLoupeStrokes(
+        hiddenLassoIds: Set<String>,
+        loupeBounds: CanvasZoomMath.CanvasBounds,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): List<CanvasStroke> {
+        if (strokes.isEmpty() || canvasWidth <= 0f || canvasHeight <= 0f) {
+            clearLoupeVisibleStrokesCache()
+            return emptyList()
+        }
+        val normalizedHidden = if (hiddenLassoIds.isEmpty()) emptySet() else hiddenLassoIds
+        val key = LoupeVisibleStrokesCacheKey(
+            strokesVersion = strokesVersion,
+            hiddenLassoIds = normalizedHidden,
+            left = loupeBounds.left,
+            top = loupeBounds.top,
+            right = loupeBounds.right,
+            bottom = loupeBounds.bottom,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight
+        )
+        if (cachedLoupeVisibleStrokesKey == key) {
+            return cachedLoupeVisibleStrokes
+        }
+        syncStrokeNormBoundsCacheIfNeeded()
+        val hasHidden = normalizedHidden.isNotEmpty()
+        val result = ArrayList<CanvasStroke>()
+        for (stroke in strokes) {
+            if (hasHidden && stroke.id in normalizedHidden) continue
+            if (stroke.tool == BrushTool.SPOTLIGHT.name || stroke.tool == BrushTool.CUT_LASSO.name) continue
+            val normBounds = strokeNormBoundsCache[stroke.id] ?: continue
+            val pad = computeStrokeBoundsPaddingPx(stroke, canvasWidth)
+            val minX = normBounds.minX * canvasWidth - pad
+            val minY = normBounds.minY * canvasHeight - pad
+            val maxX = normBounds.maxX * canvasWidth + pad
+            val maxY = normBounds.maxY * canvasHeight + pad
+            if (loupeBounds.intersects(minX, minY, maxX, maxY)) {
+                result.add(stroke)
+            }
+        }
+        cachedLoupeVisibleStrokesKey = if (hasHidden) {
+            key.copy(hiddenLassoIds = normalizedHidden.toSet())
+        } else {
+            key
+        }
+        cachedLoupeVisibleStrokes = result
+        totalLoupeVisibleFilterCallsForTest++
+        return result
+    }
+
+    private fun shouldUseLoupeHdDryInkCache(
+        visibleStrokes: List<CanvasStroke>,
+        isLiveVectorStroke: Boolean
+    ): Boolean {
+        if (visibleStrokes.isEmpty()) return false
+        if (isLiveVectorStroke) return true
+        if (visibleStrokes.size > LOUPE_HD_CACHE_STROKE_THRESHOLD) return true
+        var totalPoints = 0
+        for (stroke in visibleStrokes) {
+            val toolName = stroke.tool
+            if (toolName == BrushTool.WATERCOLOR.name ||
+                toolName == BrushTool.PENCIL.name ||
+                toolName == BrushTool.SMUDGE.name
+            ) {
+                return true
+            }
+            totalPoints += stroke.points.size
+            if (totalPoints > LOUPE_HD_CACHE_POINT_THRESHOLD) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun clearLoupeHdWetInkCache(recycleBitmap: Boolean) {
+        loupeLiveStrokeSession.reset()
+        loupeHdWetInkKey = null
+        loupeHdWetInkHasContent = false
+        loupeHdWetInkLastPointCount = 0
+        loupeHdWetInkLastPointsRef = null
+        if (recycleBitmap) {
+            loupeHdWetInkBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            loupeHdWetInkBitmap = null
+            loupeHdWetInkCanvas = null
+        } else {
+            loupeHdWetInkCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        }
+    }
+
     private fun clearLoupeHdDryInkCache() {
         loupeHdDryInkBitmap?.let { bmp ->
             if (!bmp.isRecycled) bmp.recycle()
@@ -2280,6 +2597,193 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeHdDryInkBitmap = null
         loupeHdDryInkCanvas = null
         loupeHdCacheKey = null
+        clearLoupeVisibleStrokesCache()
+        clearLoupeHdWetInkCache(recycleBitmap = true)
+    }
+
+    private fun renderLoupeHdLiveStroke(
+        canvas: Canvas,
+        wF: Float,
+        hF: Float,
+        loupeRadius: Float,
+        focusCanvasX: Float,
+        focusCanvasY: Float,
+        effectiveScale: Float
+    ) {
+        val livePts = smartShapePoints ?: activePoints
+        if (livePts.isEmpty()) return
+        if (activeDrawingTool == BrushTool.SMUDGE) {
+            rebuildDryInkIfNeeded()
+        }
+        val rawDim = ceil(loupeRadius * 2f).toInt().coerceAtLeast(1)
+        val bmpDim = rawDim.coerceAtMost(LOUPE_HD_CACHE_MAX_DIM)
+        val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+        val currentPaperDarkMode = PaperRenderer.isDarkColor(currentPaperBaseColor)
+        val patternId = if (activeDrawingTool == BrushTool.ROLLER) {
+            activeRollerPatternId ?: RollerPatternSelection.current.id
+        } else {
+            null
+        }
+        val desiredKey = LoupeHdWetInkKey(
+            bitmapSize = bmpDim,
+            focusCanvasX = focusCanvasX,
+            focusCanvasY = focusCanvasY,
+            loupeRadius = loupeRadius,
+            effectiveScale = effectiveScale,
+            canvasWidth = wF,
+            canvasHeight = hF,
+            tool = activeDrawingTool,
+            colorArgb = activeColorArgb,
+            isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+            isSmartShape = smartShapeApplied,
+            patternId = patternId,
+            paperGrainEnabled = paperGrainEnabled,
+            paperDarkMode = currentPaperDarkMode
+        )
+
+        val existingBmp = loupeHdWetInkBitmap
+        val targetBmp = if (existingBmp != null &&
+            !existingBmp.isRecycled &&
+            existingBmp.width == bmpDim &&
+            existingBmp.height == bmpDim
+        ) {
+            existingBmp
+        } else {
+            existingBmp?.let { if (!it.isRecycled) it.recycle() }
+            val created = Bitmap.createBitmap(bmpDim, bmpDim, Bitmap.Config.ARGB_8888)
+            loupeHdWetInkBitmap = created
+            loupeHdWetInkCanvas = Canvas(created)
+            loupeHdWetInkKey = null
+            created
+        }
+        val wetCanvas = loupeHdWetInkCanvas ?: Canvas(targetBmp).also { loupeHdWetInkCanvas = it }
+
+        val needsFullRebuild = !loupeLiveStrokeSession.isActive ||
+            loupeHdWetInkKey != desiredKey ||
+            (smartShapeApplied && loupeHdWetInkLastPointsRef !== livePts) ||
+            livePts.size < loupeHdWetInkLastPointCount
+
+        val bmpToScreenRatio = bmpDim.toFloat() / (loupeRadius * 2f).coerceAtLeast(1f)
+        if (needsFullRebuild) {
+            wetCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            wetCanvas.save()
+            try {
+                wetCanvas.translate(bmpDim * 0.5f, bmpDim * 0.5f)
+                wetCanvas.scale(effectiveScale * bmpToScreenRatio, effectiveScale * bmpToScreenRatio)
+                wetCanvas.translate(-focusCanvasX, -focusCanvasY)
+                loupeLiveStrokeSession.rebuildFull(
+                    wetCanvas = wetCanvas,
+                    tool = activeDrawingTool,
+                    colorArgb = activeColorArgb,
+                    baseSize = activeDrawingTool.defaultSize,
+                    opacity = 1f,
+                    isSmartShape = smartShapeApplied,
+                    width = wF,
+                    height = hF,
+                    points = livePts,
+                    sourceInkBitmap = dryInkBitmap,
+                    isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                    patternId = patternId,
+                    paperGrainEnabled = paperGrainEnabled,
+                    paperBaseColorArgb = currentPaperBaseColor
+                )
+            } finally {
+                wetCanvas.restore()
+            }
+            loupeHdWetInkKey = desiredKey
+            loupeHdWetInkHasContent = true
+            loupeHdWetInkLastPointCount = livePts.size
+            loupeHdWetInkLastPointsRef = livePts
+            totalLoupeLiveStrokeRebuildsForTest++
+        } else if (livePts.size > loupeHdWetInkLastPointCount) {
+            wetCanvas.save()
+            try {
+                wetCanvas.translate(bmpDim * 0.5f, bmpDim * 0.5f)
+                wetCanvas.scale(effectiveScale * bmpToScreenRatio, effectiveScale * bmpToScreenRatio)
+                wetCanvas.translate(-focusCanvasX, -focusCanvasY)
+                loupeLiveStrokeSession.appendPoints(
+                    wetCanvas = wetCanvas,
+                    rawPoints = livePts,
+                    sourceInkBitmap = dryInkBitmap,
+                    includeTail = smartShapeApplied
+                )
+            } finally {
+                wetCanvas.restore()
+            }
+            loupeHdWetInkHasContent = true
+            loupeHdWetInkLastPointCount = livePts.size
+            loupeHdWetInkLastPointsRef = livePts
+            totalLoupeLiveStrokeAppendsForTest++
+        }
+
+        val halfSpan = loupeRadius / effectiveScale
+        loupeHdDestRect.set(
+            focusCanvasX - halfSpan,
+            focusCanvasY - halfSpan,
+            focusCanvasX + halfSpan,
+            focusCanvasY + halfSpan
+        )
+        val includeTail = !smartShapeApplied
+        if (activeDrawingTool == BrushTool.ERASER) {
+            if (loupeHdWetInkHasContent && !targetBmp.isRecycled) {
+                canvas.drawBitmap(targetBmp, null, loupeHdDestRect, eraserDstOutPaint)
+            }
+            if (includeTail) {
+                loupeLiveStrokeSession.drawLiveTailPreview(canvas, livePts, wF, hF, dryInkBitmap)
+            }
+        } else if (loupeLiveStrokeSession.usesUnifiedTranslucentComposite()) {
+            val layerSaveCount = if (activeDrawingTool == BrushTool.WATERCOLOR) {
+                StrokeRenderer.configureWatercolorCompositePaint(
+                    loupeHdWatercolorLayerPaint,
+                    loupeLiveStrokeSession.compositeAlpha,
+                    currentPaperBaseColor
+                )
+                canvas.saveLayer(loupeHdDestRect, loupeHdWatercolorLayerPaint)
+            } else {
+                canvas.saveLayerAlpha(loupeHdDestRect, loupeLiveStrokeSession.compositeAlpha)
+            }
+            try {
+                if (loupeHdWetInkHasContent && !targetBmp.isRecycled) {
+                    loupeHdWetCompositePaint.alpha = 255
+                    canvas.drawBitmap(targetBmp, null, loupeHdDestRect, loupeHdWetCompositePaint)
+                }
+                if (includeTail) {
+                    loupeLiveStrokeSession.drawLiveTailPreview(
+                        canvas = canvas,
+                        rawPoints = livePts,
+                        viewWidth = wF,
+                        viewHeight = hF,
+                        sourceInkBitmap = dryInkBitmap,
+                        applyCompositeAlpha = false
+                    )
+                }
+            } finally {
+                canvas.restoreToCount(layerSaveCount)
+            }
+        } else {
+            if (loupeHdWetInkHasContent && !targetBmp.isRecycled) {
+                loupeHdWetCompositePaint.alpha = loupeLiveStrokeSession.compositeAlpha
+                canvas.drawBitmap(targetBmp, null, loupeHdDestRect, loupeHdWetCompositePaint)
+            }
+            if (includeTail) {
+                loupeLiveStrokeSession.drawLiveTailPreview(
+                    canvas = canvas,
+                    rawPoints = livePts,
+                    viewWidth = wF,
+                    viewHeight = hF,
+                    sourceInkBitmap = dryInkBitmap,
+                    applyCompositeAlpha = true
+                )
+            }
+            if (activeDrawingTool == BrushTool.FOUNTAIN_PEN && livePts.size == 1 && includeTail) {
+                val p0 = livePts[0]
+                val vScale = (wF / 1000f).coerceAtLeast(0.001f)
+                val baseRadius = (BrushTool.FOUNTAIN_PEN.defaultSize * vScale * 0.55f).coerceAtLeast(1.1f)
+                val dotRadius = (baseRadius * (0.48f + p0.pressure.coerceIn(0.05f, 1.5f) * 0.42f)).coerceAtLeast(1.1f)
+                instantDotPreviewPaint.color = activeColorArgb.toInt()
+                canvas.drawCircle(p0.x * wF, p0.y * hF, dotRadius, instantDotPreviewPaint)
+            }
+        }
     }
 
     private fun getOrBuildLoupeHdDryInkBitmap(
@@ -2390,15 +2894,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             emptySet()
         }
-        val visibleStrokes = filterVisibleLoupeStrokes(
-            allStrokes = strokes,
+        val visibleStrokes = getOrFilterVisibleLoupeStrokes(
             hiddenLassoIds = hiddenLassoIds,
             loupeBounds = loupeViewportBounds,
             canvasWidth = wF,
             canvasHeight = hF
         )
         lastLoupeHdVisibleStrokeCountForTest = visibleStrokes.size
-        val useCacheBitmap = visibleStrokes.size > LOUPE_HD_CACHE_STROKE_THRESHOLD
+        val useCacheBitmap = shouldUseLoupeHdDryInkCache(visibleStrokes, isLiveVectorStroke)
         lastLoupeHdUsedCacheBitmapForTest = useCacheBitmap
 
         if (visibleStrokes.isNotEmpty() || isLiveVectorStroke) {
@@ -2448,31 +2951,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 }
             }
             if (isLiveVectorStroke) {
-                val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
-                val livePts = smartShapePoints ?: activePoints
-                val liveStroke = CanvasStroke(
-                    id = "live_loupe_vector",
-                    tool = activeDrawingTool.name,
-                    colorArgb = activeColorArgb,
-                    baseSize = activeDrawingTool.defaultSize,
-                    opacity = 1f,
-                    isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
-                    isSmartShape = smartShapeApplied,
-                    points = livePts,
-                    patternId = if (activeDrawingTool == BrushTool.ROLLER) {
-                        activeRollerPatternId ?: RollerPatternSelection.current.id
-                    } else {
-                        null
-                    }
-                )
-                StrokeRenderer.renderStroke(
+                renderLoupeHdLiveStroke(
                     canvas = canvas,
-                    stroke = liveStroke,
-                    width = wF,
-                    height = hF,
-                    sourceInkBitmap = dryInkBitmap,
-                    paperGrainEnabled = paperGrainEnabled,
-                    paperBaseColorArgb = currentPaperBaseColor
+                    wF = wF,
+                    hF = hF,
+                    loupeRadius = loupeRadius,
+                    focusCanvasX = focusCanvasX,
+                    focusCanvasY = focusCanvasY,
+                    effectiveScale = effectiveScale
                 )
             }
             canvas.restoreToCount(inkSaveCount)
@@ -2491,16 +2977,202 @@ class DrawingSurfaceView(context: Context) : View(context) {
         drawAssistantHudsLayer(canvas, wF, hF)
     }
 
-    private fun resolveLoupeNoteTypeface(style: NoteFontStyle): Typeface {
-        return noteTypefaceCache.getOrPut(style) {
-            val fontRes = when (style) {
-                NoteFontStyle.HANDWRITING -> R.font.caveat
-                NoteFontStyle.SERIF -> R.font.playfair_display
-                NoteFontStyle.SANS -> R.font.plus_jakarta_sans
-                NoteFontStyle.MONO -> R.font.jetbrains_mono
+    private fun resolveLoupeNoteTypeface(style: NoteFontStyle, bold: Boolean = false): Typeface {
+        return noteTypefaceCache.getOrPut(style to bold) {
+            totalLoupeNoteTypefaceResolvesForTest++
+            val base = if (bold) {
+                resolveLoupeNoteTypeface(style, bold = false)
+            } else {
+                val fontRes = when (style) {
+                    NoteFontStyle.HANDWRITING -> R.font.caveat
+                    NoteFontStyle.SERIF -> R.font.playfair_display
+                    NoteFontStyle.SANS -> R.font.plus_jakarta_sans
+                    NoteFontStyle.MONO -> R.font.jetbrains_mono
+                }
+                runCatching { ResourcesCompat.getFont(context, fontRes) }.getOrNull() ?: Typeface.DEFAULT
             }
-            runCatching { ResourcesCompat.getFont(context, fontRes) }.getOrNull() ?: Typeface.DEFAULT
+            if (bold) Typeface.create(base, Typeface.BOLD) else base
         }
+    }
+
+    private fun getOrCreateLoupeNoteTextPaint(
+        color: Int,
+        textSizePx: Float,
+        fontStyle: NoteFontStyle,
+        isBold: Boolean,
+        isFakeBold: Boolean,
+        isStrikeThru: Boolean,
+        letterSpacing: Float
+    ): TextPaint {
+        val key = LoupeNoteTextPaintKey(
+            color = color,
+            textSizeBits = textSizePx.toRawBits(),
+            fontStyle = fontStyle,
+            isBold = isBold,
+            isFakeBold = isFakeBold,
+            isStrikeThru = isStrikeThru,
+            letterSpacingBits = letterSpacing.toRawBits()
+        )
+        loupeNoteTextPaintCache.get(key)?.let { return it }
+        val resolvedTypeface = resolveLoupeNoteTypeface(fontStyle, isBold)
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            this.color = color
+            this.textSize = textSizePx
+            this.typeface = resolvedTypeface
+            this.isFakeBoldText = isFakeBold
+            if (isStrikeThru) {
+                this.flags = this.flags or Paint.STRIKE_THRU_TEXT_FLAG
+            }
+            if (letterSpacing != 0f) {
+                this.letterSpacing = letterSpacing
+            }
+        }
+        loupeNoteTextPaintCache.put(key, paint)
+        return paint
+    }
+
+    private fun getOrBuildLoupeNoteLayout(
+        note: CanvasTextNote,
+        blockStyle: NoteBlockStyle,
+        noteFontStyle: NoteFontStyle,
+        layoutSpec: NoteLayoutMetrics,
+        paperBaseColorArgb: Int,
+        canvasWidthQuantized: Int,
+        renderScaleQuantized: Int
+    ): CachedLoupeNoteLayout? {
+        val key = LoupeNoteLayoutKey(
+            noteId = note.id,
+            text = note.text,
+            blockStyle = blockStyle,
+            fontStyle = noteFontStyle,
+            fontSizeSpBits = note.fontSizeSp.toRawBits(),
+            anchorNormXBits = note.x.toRawBits(),
+            colorArgb = note.colorArgb,
+            backgroundTintArgb = note.backgroundTintArgb,
+            paperBaseColorArgb = paperBaseColorArgb,
+            canvasWidthQuantized = canvasWidthQuantized,
+            renderScaleQuantized = renderScaleQuantized
+        )
+        loupeNoteLayoutCache.get(key)?.let { return it }
+
+        val isBold = PaperNoteFormatter.isBold(blockStyle)
+        val effectiveSizePx = layoutSpec.effectiveFontSizePx
+        val built: CachedLoupeNoteLayout = when (blockStyle) {
+            NoteBlockStyle.CHECKLIST -> {
+                val items = PaperNoteFormatter.parseChecklistItems(note.text)
+                if (items.isEmpty()) return null
+                val maxItemTextW = layoutSpec.maxTextWidthPx
+                val rowSpacing = layoutSpec.checklistRowSpacingPx
+                val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+                    paperBaseColorArgb = paperBaseColorArgb,
+                    noteBackgroundTintArgb = note.backgroundTintArgb
+                )
+                val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+                    inkColorArgb = note.colorArgb,
+                    surfaceBgArgb = effectiveSurfaceBgArgb
+                )
+                var uncheckedPaint: TextPaint? = null
+                var checkedPaint: TextPaint? = null
+                val layouts = items.map { item ->
+                    val itemPaint = if (item.checked) {
+                        checkedPaint ?: getOrCreateLoupeNoteTextPaint(
+                            color = checkedTextColorArgb,
+                            textSizePx = effectiveSizePx,
+                            fontStyle = noteFontStyle,
+                            isBold = isBold,
+                            isFakeBold = false,
+                            isStrikeThru = true,
+                            letterSpacing = 0f
+                        ).also { checkedPaint = it }
+                    } else {
+                        uncheckedPaint ?: getOrCreateLoupeNoteTextPaint(
+                            color = note.colorArgb.toInt(),
+                            textSizePx = effectiveSizePx,
+                            fontStyle = noteFontStyle,
+                            isBold = isBold,
+                            isFakeBold = false,
+                            isStrikeThru = false,
+                            letterSpacing = 0f
+                        ).also { uncheckedPaint = it }
+                    }
+                    val layout = StaticLayout.Builder
+                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(
+                            layoutSpec.staticLayoutLineSpacingAddPx,
+                            layoutSpec.staticLayoutLineSpacingMult
+                        )
+                        .build()
+                    item.checked to layout
+                }
+                val maxLineW = layouts.maxOfOrNull { (_, layout) ->
+                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
+                } ?: 0f
+                val contentW = layoutSpec.checklistLeadingWidthPx + maxLineW
+                val totalH = layouts.sumOf { (_, layout) -> layout.height.toDouble() }.toFloat() +
+                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
+                CachedLoupeNoteLayout.Checklist(layouts, contentW, totalH)
+            }
+            NoteBlockStyle.BULLET -> {
+                val items = PaperNoteFormatter.parseBulletItems(note.text)
+                if (items.isEmpty()) return null
+                val maxItemTextW = layoutSpec.maxTextWidthPx
+                val rowSpacing = layoutSpec.bulletRowSpacingPx
+                val itemPaint = getOrCreateLoupeNoteTextPaint(
+                    color = note.colorArgb.toInt(),
+                    textSizePx = effectiveSizePx,
+                    fontStyle = noteFontStyle,
+                    isBold = isBold,
+                    isFakeBold = false,
+                    isStrikeThru = false,
+                    letterSpacing = 0f
+                )
+                val layouts = items.map { item ->
+                    StaticLayout.Builder
+                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(
+                            layoutSpec.staticLayoutLineSpacingAddPx,
+                            layoutSpec.staticLayoutLineSpacingMult
+                        )
+                        .build()
+                }
+                val maxLineW = layouts.maxOfOrNull { layout ->
+                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
+                } ?: 0f
+                val contentW = layoutSpec.bulletLeadingWidthPx + maxLineW
+                val totalH = layouts.sumOf { layout -> layout.height.toDouble() }.toFloat() +
+                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
+                CachedLoupeNoteLayout.Bullet(layouts, contentW, totalH)
+            }
+            else -> {
+                val textPaint = getOrCreateLoupeNoteTextPaint(
+                    color = note.colorArgb.toInt(),
+                    textSizePx = effectiveSizePx,
+                    fontStyle = noteFontStyle,
+                    isBold = isBold,
+                    isFakeBold = isBold,
+                    isStrikeThru = false,
+                    letterSpacing = if (blockStyle == NoteBlockStyle.HEADING) -0.015f else 0f
+                )
+                val maxTextW = layoutSpec.maxTextWidthPx
+                val layout = StaticLayout.Builder
+                    .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(
+                        layoutSpec.staticLayoutLineSpacingAddPx,
+                        layoutSpec.staticLayoutLineSpacingMult
+                    )
+                    .build()
+                val maxLineW = (0 until layout.lineCount)
+                    .maxOfOrNull { line -> layout.getLineWidth(line) }
+                    ?: layout.width.toFloat()
+                CachedLoupeNoteLayout.Plain(layout, maxLineW, layout.height.toFloat())
+            }
+        }
+        loupeNoteLayoutCache.put(key, built)
+        totalLoupeNoteLayoutBuildsForTest++
+        return built
     }
 
     private fun drawLoupeTextNotesLayer(
@@ -2528,8 +3200,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             emptyMap()
         }
-        val renderScale = effectiveScale.coerceIn(1f, 6f)
+        val rawRenderScale = effectiveScale.coerceIn(1f, 6f)
+        val renderScaleQuantized = (rawRenderScale * 100f).roundToInt().coerceIn(100, 600)
+        val renderScale = renderScaleQuantized / 100f
         val invRenderScale = 1f / renderScale
+        val canvasWidthQuantized = (wF * 2f).roundToInt()
         val scaledCanvasWidth = wF * renderScale
         var renderedCount = 0
 
@@ -2555,225 +3230,123 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
             val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
                 ?: NoteFontStyle.HANDWRITING
-            val baseTypeface = resolveLoupeNoteTypeface(noteFontStyle)
-            val isBold = PaperNoteFormatter.isBold(blockStyle)
-            val resolvedTypeface = if (isBold) {
-                Typeface.create(baseTypeface, Typeface.BOLD)
-            } else {
-                baseTypeface
-            }
+            val cachedLayout = getOrBuildLoupeNoteLayout(
+                note = note,
+                blockStyle = blockStyle,
+                noteFontStyle = noteFontStyle,
+                layoutSpec = layoutSpec,
+                paperBaseColorArgb = paperBaseColorArgb,
+                canvasWidthQuantized = canvasWidthQuantized,
+                renderScaleQuantized = renderScaleQuantized
+            ) ?: continue
+
             val scale = layoutSpec.scale
             val padX = layoutSpec.padXPx
             val padY = layoutSpec.padYPx
             val cornerRadius = layoutSpec.cornerRadiusPx
             val effectiveSizePx = layoutSpec.effectiveFontSizePx
 
+            val boxBottomCanvasPx = boxTop + (cachedLayout.totalHeight + padY * 2f) * invRenderScale
+            if (boxBottomCanvasPx < loupeViewportBounds.top) {
+                continue
+            }
+
             canvas.save()
             canvas.translate(boxLeft, boxTop)
             canvas.scale(invRenderScale, invRenderScale)
 
-            if (blockStyle == NoteBlockStyle.CHECKLIST) {
-                val items = PaperNoteFormatter.parseChecklistItems(note.text)
-                if (items.isEmpty()) {
-                    canvas.restore()
-                    continue
-                }
-                val circleRadius = layoutSpec.checklistCircleRadiusPx
-                val circleGap = layoutSpec.checklistLeadingWidthPx
-                val maxItemTextW = layoutSpec.maxTextWidthPx
-                val rowSpacing = layoutSpec.checklistRowSpacingPx
-                val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
-                    paperBaseColorArgb = paperBaseColorArgb,
-                    noteBackgroundTintArgb = note.backgroundTintArgb
+            if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
+                loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
+                loupeNoteBgRect.set(
+                    0f,
+                    0f,
+                    cachedLayout.contentWidth + padX * 2f,
+                    cachedLayout.totalHeight + padY * 2f
                 )
-                val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
-                    inkColorArgb = note.colorArgb,
-                    surfaceBgArgb = effectiveSurfaceBgArgb
-                )
-                val layouts = items.map { item ->
-                    val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-                        color = if (item.checked) checkedTextColorArgb else note.colorArgb.toInt()
-                        textSize = effectiveSizePx
-                        typeface = resolvedTypeface
-                        if (item.checked) {
-                            flags = flags or Paint.STRIKE_THRU_TEXT_FLAG
-                        }
-                    }
-                    val layout = StaticLayout.Builder
-                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(
-                            layoutSpec.staticLayoutLineSpacingAddPx,
-                            layoutSpec.staticLayoutLineSpacingMult
-                        )
-                        .build()
-                    item to layout
-                }
-                val maxLineW = layouts.maxOfOrNull { (_, layout) ->
-                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
-                } ?: 0f
-                val contentW = circleGap + maxLineW
-                val totalH = layouts.sumOf { (_, layout) -> layout.height.toDouble() }.toFloat() +
-                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
-                val boxBottomCanvasPx = boxTop + (totalH + padY * 2f) * invRenderScale
-                if (boxBottomCanvasPx < loupeViewportBounds.top) {
-                    canvas.restore()
-                    continue
-                }
-
-                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                    loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
-                    loupeNoteBgRect.set(0f, 0f, contentW + padX * 2f, totalH + padY * 2f)
-                    canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
-                }
-
-                canvas.translate(padX, padY)
-                loupeNoteUncheckedRingPaint.color = Color.argb(
-                    170,
-                    Color.red(note.colorArgb.toInt()),
-                    Color.green(note.colorArgb.toInt()),
-                    Color.blue(note.colorArgb.toInt())
-                )
-                loupeNoteUncheckedRingPaint.strokeWidth = layoutSpec.checklistCircleStrokeWidthPx
-                loupeNoteCheckMarkPaint.strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
-
-                var cursorY = 0f
-                for ((item, layout) in layouts) {
-                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
-                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
-                    } else {
-                        effectiveSizePx * 0.5f
-                    })
-                    val cx = circleRadius + 1f * scale
-                    if (item.checked) {
-                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteCheckedFillPaint)
-                        val r = circleRadius * 0.52f
-                        canvas.drawLine(
-                            cx - r * 0.85f,
-                            firstLineCenterY + r * 0.05f,
-                            cx - r * 0.15f,
-                            firstLineCenterY + r * 0.72f,
-                            loupeNoteCheckMarkPaint
-                        )
-                        canvas.drawLine(
-                            cx - r * 0.15f,
-                            firstLineCenterY + r * 0.72f,
-                            cx + r * 0.90f,
-                            firstLineCenterY - r * 0.58f,
-                            loupeNoteCheckMarkPaint
-                        )
-                    } else {
-                        canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteUncheckedRingPaint)
-                    }
-                    canvas.save()
-                    canvas.translate(circleGap, cursorY)
-                    layout.draw(canvas)
-                    canvas.restore()
-                    cursorY += layout.height + rowSpacing
-                }
-                renderedCount++
-            } else if (blockStyle == NoteBlockStyle.BULLET) {
-                val items = PaperNoteFormatter.parseBulletItems(note.text)
-                if (items.isEmpty()) {
-                    canvas.restore()
-                    continue
-                }
-                val dotRadius = layoutSpec.bulletDotRadiusPx
-                val dotGap = layoutSpec.bulletLeadingWidthPx
-                val maxItemTextW = layoutSpec.maxTextWidthPx
-                val rowSpacing = layoutSpec.bulletRowSpacingPx
-                val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-                    color = note.colorArgb.toInt()
-                    textSize = effectiveSizePx
-                    typeface = resolvedTypeface
-                }
-                val layouts = items.map { item ->
-                    StaticLayout.Builder
-                        .obtain(item.text, 0, item.text.length, itemPaint, maxItemTextW)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(
-                            layoutSpec.staticLayoutLineSpacingAddPx,
-                            layoutSpec.staticLayoutLineSpacingMult
-                        )
-                        .build()
-                }
-                val maxLineW = layouts.maxOfOrNull { layout ->
-                    (0 until layout.lineCount).maxOfOrNull { line -> layout.getLineWidth(line) } ?: 0f
-                } ?: 0f
-                val contentW = dotGap + maxLineW
-                val totalH = layouts.sumOf { layout -> layout.height.toDouble() }.toFloat() +
-                    rowSpacing * (layouts.size - 1).coerceAtLeast(0)
-                val boxBottomCanvasPx = boxTop + (totalH + padY * 2f) * invRenderScale
-                if (boxBottomCanvasPx < loupeViewportBounds.top) {
-                    canvas.restore()
-                    continue
-                }
-
-                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                    loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
-                    loupeNoteBgRect.set(0f, 0f, contentW + padX * 2f, totalH + padY * 2f)
-                    canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
-                }
-
-                canvas.translate(padX, padY)
-                loupeNoteBulletDotPaint.color = Color.argb(
-                    (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
-                    Color.red(note.colorArgb.toInt()),
-                    Color.green(note.colorArgb.toInt()),
-                    Color.blue(note.colorArgb.toInt())
-                )
-                var cursorY = 0f
-                for (layout in layouts) {
-                    val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
-                        (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
-                    } else {
-                        effectiveSizePx * 0.5f
-                    })
-                    val cx = dotRadius + 2f * scale
-                    canvas.drawCircle(cx, firstLineCenterY, dotRadius, loupeNoteBulletDotPaint)
-                    canvas.save()
-                    canvas.translate(dotGap, cursorY)
-                    layout.draw(canvas)
-                    canvas.restore()
-                    cursorY += layout.height + rowSpacing
-                }
-                renderedCount++
-            } else {
-                val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-                    color = note.colorArgb.toInt()
-                    textSize = effectiveSizePx
-                    typeface = resolvedTypeface
-                    isFakeBoldText = isBold
-                    if (blockStyle == NoteBlockStyle.HEADING) {
-                        letterSpacing = -0.015f
-                    }
-                }
-                val maxTextW = layoutSpec.maxTextWidthPx
-                val layout = StaticLayout.Builder
-                    .obtain(note.text, 0, note.text.length, textPaint, maxTextW)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(
-                        layoutSpec.staticLayoutLineSpacingAddPx,
-                        layoutSpec.staticLayoutLineSpacingMult
-                    )
-                    .build()
-                val boxBottomCanvasPx = boxTop + (layout.height + padY * 2f) * invRenderScale
-                if (boxBottomCanvasPx < loupeViewportBounds.top) {
-                    canvas.restore()
-                    continue
-                }
-                if (Color.alpha(note.backgroundTintArgb.toInt()) > 0) {
-                    loupeNoteBgPaint.color = note.backgroundTintArgb.toInt()
-                    val maxLineW = (0 until layout.lineCount)
-                        .maxOfOrNull { line -> layout.getLineWidth(line) }
-                        ?: layout.width.toFloat()
-                    loupeNoteBgRect.set(0f, 0f, maxLineW + padX * 2f, layout.height + padY * 2f)
-                    canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
-                }
-                canvas.translate(padX, padY)
-                layout.draw(canvas)
-                renderedCount++
+                canvas.drawRoundRect(loupeNoteBgRect, cornerRadius, cornerRadius, loupeNoteBgPaint)
             }
+
+            canvas.translate(padX, padY)
+            when (cachedLayout) {
+                is CachedLoupeNoteLayout.Checklist -> {
+                    val circleRadius = layoutSpec.checklistCircleRadiusPx
+                    val circleGap = layoutSpec.checklistLeadingWidthPx
+                    val rowSpacing = layoutSpec.checklistRowSpacingPx
+                    loupeNoteUncheckedRingPaint.color = Color.argb(
+                        170,
+                        Color.red(note.colorArgb.toInt()),
+                        Color.green(note.colorArgb.toInt()),
+                        Color.blue(note.colorArgb.toInt())
+                    )
+                    loupeNoteUncheckedRingPaint.strokeWidth = layoutSpec.checklistCircleStrokeWidthPx
+                    loupeNoteCheckMarkPaint.strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
+
+                    var cursorY = 0f
+                    for ((checked, layout) in cachedLayout.items) {
+                        val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                            (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                        } else {
+                            effectiveSizePx * 0.5f
+                        })
+                        val cx = circleRadius + 1f * scale
+                        if (checked) {
+                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteCheckedFillPaint)
+                            val r = circleRadius * 0.52f
+                            canvas.drawLine(
+                                cx - r * 0.85f,
+                                firstLineCenterY + r * 0.05f,
+                                cx - r * 0.15f,
+                                firstLineCenterY + r * 0.72f,
+                                loupeNoteCheckMarkPaint
+                            )
+                            canvas.drawLine(
+                                cx - r * 0.15f,
+                                firstLineCenterY + r * 0.72f,
+                                cx + r * 0.90f,
+                                firstLineCenterY - r * 0.58f,
+                                loupeNoteCheckMarkPaint
+                            )
+                        } else {
+                            canvas.drawCircle(cx, firstLineCenterY, circleRadius, loupeNoteUncheckedRingPaint)
+                        }
+                        canvas.save()
+                        canvas.translate(circleGap, cursorY)
+                        layout.draw(canvas)
+                        canvas.restore()
+                        cursorY += layout.height + rowSpacing
+                    }
+                }
+                is CachedLoupeNoteLayout.Bullet -> {
+                    val dotRadius = layoutSpec.bulletDotRadiusPx
+                    val dotGap = layoutSpec.bulletLeadingWidthPx
+                    val rowSpacing = layoutSpec.bulletRowSpacingPx
+                    loupeNoteBulletDotPaint.color = Color.argb(
+                        (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
+                        Color.red(note.colorArgb.toInt()),
+                        Color.green(note.colorArgb.toInt()),
+                        Color.blue(note.colorArgb.toInt())
+                    )
+                    var cursorY = 0f
+                    for (layout in cachedLayout.layouts) {
+                        val firstLineCenterY = cursorY + (if (layout.lineCount > 0) {
+                            (layout.getLineTop(0) + layout.getLineBottom(0)) * 0.5f
+                        } else {
+                            effectiveSizePx * 0.5f
+                        })
+                        val cx = dotRadius + 2f * scale
+                        canvas.drawCircle(cx, firstLineCenterY, dotRadius, loupeNoteBulletDotPaint)
+                        canvas.save()
+                        canvas.translate(dotGap, cursorY)
+                        layout.draw(canvas)
+                        canvas.restore()
+                        cursorY += layout.height + rowSpacing
+                    }
+                }
+                is CachedLoupeNoteLayout.Plain -> {
+                    cachedLayout.layout.draw(canvas)
+                }
+            }
+            renderedCount++
             canvas.restore()
         }
         lastLoupeRenderedNoteCountForTest = renderedCount
@@ -3933,12 +4506,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         loupeMovedSinceLastSample = autoFollowLoupeForTouch(curScreenX, curScreenY)
                     }
 
-                    if (lockedRulerEdge == null && smartShapeEnabled && activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS && strokes.isNotEmpty()) {
-                        val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
+                    if (lockedRulerEdge == null && smartShapeEnabled && activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS && strokes.isNotEmpty() && width > 0 && height > 0) {
+                        val aspect = width.toFloat() / height.toFloat()
                         liveSnapPreviewAnchors = SmartShapeRecognizer.findLiveConnectorSnapAnchors(
                             raw = activePoints,
                             canvasAspectRatio = aspect,
-                            existingStrokes = strokes
+                            existingStrokes = strokes,
+                            precomputedTargets = getOrBuildConnectorSnapTargets(aspect)
                         )
                     } else if (liveSnapPreviewAnchors.isNotEmpty()) {
                         liveSnapPreviewAnchors = emptyList()
@@ -4786,6 +5360,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 clearWetInkLayer()
                 liveStrokeSession.reset()
             }
+            if (loupeHdWetInkHasContent || loupeLiveStrokeSession.isActive) {
+                clearLoupeHdWetInkCache(recycleBitmap = false)
+            }
             if (wasDrawingActiveNotified) {
                 onDrawingActiveChanged?.invoke(false)
             }
@@ -4883,7 +5460,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     t0 = t0,
                     canvasAspectRatio = aspect,
                     existingStrokes = strokes,
-                    preserveStartSnap = base.snappedStart
+                    preserveStartSnap = base.snappedStart,
+                    precomputedTargets = getOrBuildConnectorSnapTargets(aspect)
                 ) ?: return
                 val hadEndSnap = smartShapeSnapAnchors.size > (if (base.snappedStart) 1 else 0)
                 smartShapePoints = adjusted.points
@@ -5229,7 +5807,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val LOUPE_AUTO_FOLLOW_TRIGGER_RATIO = 0.78f
         internal const val LOUPE_STATIONARY_SLOP_PX = 1.0f
         internal const val LOUPE_HD_CACHE_STROKE_THRESHOLD = 24
+        internal const val LOUPE_HD_CACHE_POINT_THRESHOLD = 160
         internal const val LOUPE_HD_CACHE_MAX_DIM = 1024
+        internal const val LOUPE_NOTE_LAYOUT_CACHE_MAX_SIZE = 32
+        private const val CONNECTOR_SNAP_ASPECT_EPSILON = 1e-4f
         private const val LOUPE_AUTO_FOLLOW_INNER_DAMPING = 0.35f
         private const val LOUPE_AUTO_FOLLOW_TARGET_EDGE_RATIO = 0.88f
         private const val REWIND_DIRECTION_EPSILON = 0.0005f

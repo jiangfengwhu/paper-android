@@ -335,4 +335,223 @@ class SmartShapeRecognizerSnapTest {
         assertEquals(0.50f, committed.points.first().y, 0.006f)
         assertTrue("Snap anchors should clear after stroke commit", view.getSmartShapeSnapAnchorsForTest().isEmpty())
     }
+
+    @Test
+    fun precomputedTargets_matchUncachedResultsForLivePreviewRecognizeAndAdjust() {
+        val aspect = 0.75f
+        val leftRect = makeRectStroke("rect_1", left = 0.10f, top = 0.40f, right = 0.30f, bottom = 0.60f)
+        val rightCircle = makeCircleStroke("circle_1", cx = 0.75f, cy = 0.50f, physicalRadius = 0.09f, aspect = aspect)
+        val existing = listOf(leftRect, rightCircle)
+        val precomputed = SmartShapeRecognizer.prepareClosedShapeTargets(existing, aspect)
+        assertFalse(precomputed.isEmpty)
+        assertEquals(2, precomputed.targetCount)
+
+        // 1. Live connector preview parity
+        val expectedCircleLeftX = 0.75f - 0.09f / aspect
+        val rawLine = makeLinePoints(0.325f, 0.515f, expectedCircleLeftX - 0.022f, 0.485f)
+        val uncachedPreview = SmartShapeRecognizer.findLiveConnectorSnapAnchors(rawLine, aspect, existing)
+        val cachedPreview = SmartShapeRecognizer.findLiveConnectorSnapAnchors(
+            raw = rawLine,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            precomputedTargets = precomputed
+        )
+        assertEquals(uncachedPreview, cachedPreview)
+
+        // 2. Recognize line parity
+        val uncachedLine = SmartShapeRecognizer.recognize(rawLine, aspect, existing)
+        val cachedLine = SmartShapeRecognizer.recognize(
+            raw = rawLine,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            precomputedTargets = precomputed
+        )
+        assertEquals(uncachedLine, cachedLine)
+
+        // 3. Recognize arrow parity
+        val shaft = makeLinePoints(0.20f, 0.50f, expectedCircleLeftX - 0.02f, 0.51f, steps = 16)
+        val hook = listOf(
+            StrokePoint(expectedCircleLeftX - 0.055f, 0.485f, 0.6f, timestamp = 220L),
+            StrokePoint(expectedCircleLeftX - 0.075f, 0.470f, 0.6f, timestamp = 240L),
+            StrokePoint(expectedCircleLeftX - 0.065f, 0.480f, 0.6f, timestamp = 260L),
+            StrokePoint(expectedCircleLeftX - 0.035f, 0.505f, 0.6f, timestamp = 280L),
+            StrokePoint(expectedCircleLeftX - 0.060f, 0.545f, 0.6f, timestamp = 300L)
+        )
+        val rawArrow = shaft + hook
+        val uncachedArrow = SmartShapeRecognizer.recognize(rawArrow, aspect, existing)
+        val cachedArrow = SmartShapeRecognizer.recognize(
+            raw = rawArrow,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            precomputedTargets = precomputed
+        )
+        assertEquals(uncachedArrow, cachedArrow)
+
+        // 4. adjustConnector parity (LINE and ARROW)
+        val startPt = StrokePoint(0.30f, 0.50f, 0.6f, timestamp = 0L)
+        val endPt = StrokePoint(expectedCircleLeftX - 0.015f, 0.505f, 0.6f, timestamp = 200L)
+        val uncachedAdjustLine = SmartShapeRecognizer.adjustConnector(
+            kind = SmartShapeRecognizer.ShapeKind.LINE,
+            start = startPt,
+            end = endPt,
+            avgPressure = 0.6f,
+            t0 = 0L,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            preserveStartSnap = true
+        )
+        val cachedAdjustLine = SmartShapeRecognizer.adjustConnector(
+            kind = SmartShapeRecognizer.ShapeKind.LINE,
+            start = startPt,
+            end = endPt,
+            avgPressure = 0.6f,
+            t0 = 0L,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            preserveStartSnap = true,
+            precomputedTargets = precomputed
+        )
+        assertEquals(uncachedAdjustLine, cachedAdjustLine)
+
+        val uncachedAdjustArrow = SmartShapeRecognizer.adjustConnector(
+            kind = SmartShapeRecognizer.ShapeKind.ARROW,
+            start = startPt,
+            end = endPt,
+            avgPressure = 0.6f,
+            t0 = 0L,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            preserveStartSnap = true
+        )
+        val cachedAdjustArrow = SmartShapeRecognizer.adjustConnector(
+            kind = SmartShapeRecognizer.ShapeKind.ARROW,
+            start = startPt,
+            end = endPt,
+            avgPressure = 0.6f,
+            t0 = 0L,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            preserveStartSnap = true,
+            precomputedTargets = precomputed
+        )
+        assertEquals(uncachedAdjustArrow, cachedAdjustArrow)
+
+        // 5. Aspect mismatch (> 1e-4f) automatically falls back to re-extraction
+        val mismatchedTargets = SmartShapeRecognizer.prepareClosedShapeTargets(existing, canvasAspectRatio = 1.5f)
+        val fallbackPreview = SmartShapeRecognizer.findLiveConnectorSnapAnchors(
+            raw = rawLine,
+            canvasAspectRatio = aspect,
+            existingStrokes = existing,
+            precomputedTargets = mismatchedTargets
+        )
+        assertEquals(uncachedPreview, fallbackPreview)
+
+        // 6. Empty precomputed targets fast-return emptyList()
+        val emptyTargets = SmartShapeRecognizer.prepareClosedShapeTargets(emptyList(), aspect)
+        assertTrue(emptyTargets.isEmpty)
+        assertTrue(
+            SmartShapeRecognizer.findLiveConnectorSnapAnchors(
+                raw = rawLine,
+                canvasAspectRatio = aspect,
+                existingStrokes = existing,
+                precomputedTargets = emptyTargets
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun drawingSurfaceView_cachesConnectorSnapTargetsAndInvalidatesOnUpdateAndResize() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val view = DrawingSurfaceView(context)
+        view.layout(0, 0, 750, 1000)
+
+        // Open handwriting strokes only (no closed shapes)
+        val openStroke = CanvasStroke(
+            id = "open_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 5.5f,
+            points = makeLinePoints(0.10f, 0.20f, 0.50f, 0.22f, steps = 12)
+        )
+        fun pushStrokes(list: List<CanvasStroke>) {
+            view.updateState(
+                strokes = list,
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = null,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.SOFT,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = true,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false
+            )
+        }
+
+        pushStrokes(listOf(openStroke))
+
+        val t0 = SystemClock.uptimeMillis()
+        val down1 = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 0.32f * 750f, 0.50f * 1000f, 0)
+        view.onTouchEvent(down1)
+        down1.recycle()
+        for (i in 1..6) {
+            val mv = MotionEvent.obtain(t0, t0 + i * 16L, MotionEvent.ACTION_MOVE, (0.32f + i * 0.05f) * 750f, 0.50f * 1000f, 0)
+            view.onTouchEvent(mv)
+            mv.recycle()
+        }
+        assertTrue("Open strokes should yield no live snap anchors", view.getLiveSnapPreviewAnchorsForTest().isEmpty())
+        assertEquals("Snap targets should build once across all ACTION_MOVE events", 1, view.totalConnectorSnapTargetBuildsForTest)
+        val up1 = MotionEvent.obtain(t0, t0 + 120L, MotionEvent.ACTION_UP, 0.62f * 750f, 0.50f * 1000f, 0)
+        view.onTouchEvent(up1)
+        up1.recycle()
+
+        // Update state with a closed rect -> cache invalidates and live preview snaps to new rect
+        val rect = makeRectStroke("rect_new", left = 0.10f, top = 0.40f, right = 0.30f, bottom = 0.60f)
+        pushStrokes(listOf(openStroke, rect))
+
+        val t1 = t0 + 500L
+        val down2 = MotionEvent.obtain(t1, t1, MotionEvent.ACTION_DOWN, 0.32f * 750f, 0.50f * 1000f, 0)
+        view.onTouchEvent(down2)
+        down2.recycle()
+        for (i in 1..6) {
+            val mv = MotionEvent.obtain(t1, t1 + i * 16L, MotionEvent.ACTION_MOVE, (0.32f + i * 0.05f) * 750f, 0.50f * 1000f, 0)
+            view.onTouchEvent(mv)
+            mv.recycle()
+        }
+        assertEquals(1, view.getLiveSnapPreviewAnchorsForTest().size)
+        assertEquals(0.30f, view.getLiveSnapPreviewAnchorsForTest().first().x, 0.006f)
+        assertEquals(0.50f, view.getLiveSnapPreviewAnchorsForTest().first().y, 0.006f)
+        assertEquals("Cache should rebuild once after updateState", 2, view.totalConnectorSnapTargetBuildsForTest)
+
+        // Updating to empty strokes clears liveSnapPreviewAnchors
+        pushStrokes(emptyList())
+        assertTrue("Empty strokes update must clear stale live snap anchors", view.getLiveSnapPreviewAnchorsForTest().isEmpty())
+        val up2 = MotionEvent.obtain(t1, t1 + 120L, MotionEvent.ACTION_UP, 0.62f * 750f, 0.50f * 1000f, 0)
+        view.onTouchEvent(up2)
+        up2.recycle()
+
+        // Restore rect and resize view to a new aspect ratio -> cache invalidates and rebuilds once
+        pushStrokes(listOf(rect))
+        view.layout(0, 0, 1200, 800)
+        val t2 = t1 + 500L
+        val down3 = MotionEvent.obtain(t2, t2, MotionEvent.ACTION_DOWN, 0.315f * 1200f, 0.50f * 800f, 0)
+        view.onTouchEvent(down3)
+        down3.recycle()
+        for (i in 1..4) {
+            val mv = MotionEvent.obtain(t2, t2 + i * 16L, MotionEvent.ACTION_MOVE, (0.315f + i * 0.06f) * 1200f, 0.50f * 800f, 0)
+            view.onTouchEvent(mv)
+            mv.recycle()
+        }
+        assertEquals(1, view.getLiveSnapPreviewAnchorsForTest().size)
+        assertEquals(0.30f, view.getLiveSnapPreviewAnchorsForTest().first().x, 0.006f)
+        assertEquals("Cache should rebuild once after aspect ratio resize", 3, view.totalConnectorSnapTargetBuildsForTest)
+        val up3 = MotionEvent.obtain(t2, t2 + 100L, MotionEvent.ACTION_UP, 0.555f * 1200f, 0.50f * 800f, 0)
+        view.onTouchEvent(up3)
+        up3.recycle()
+    }
 }
