@@ -65,10 +65,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.model.CoverCatalog
@@ -195,7 +197,7 @@ private fun CoverStudioPagePickerCard(
                 loadState == PageThumbnailLoadState.READY && readyBmp != null && !readyBmp.isRecycled -> {
                     Image(
                         bitmap = readyBmp.asImageBitmap(),
-                        contentDescription = page.title.ifBlank { "第 ${page.pageIndex + 1} 页" },
+                        contentDescription = page.title.ifBlank { stringResource(R.string.common_page_number, page.pageIndex + 1) },
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
@@ -228,7 +230,7 @@ private fun CoverStudioPagePickerCard(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = page.title.ifBlank { "画页 ${page.pageIndex + 1}" },
+                            text = page.title.ifBlank { stringResource(R.string.common_page_fallback_title, page.pageIndex + 1) },
                             style = MaterialTheme.typography.labelSmall,
                             color = InkCharcoal,
                             maxLines = 2,
@@ -248,7 +250,7 @@ private fun CoverStudioPagePickerCard(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "第 ${page.pageIndex + 1} 页",
+                    text = stringResource(R.string.common_page_number, page.pageIndex + 1),
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
                     fontWeight = FontWeight.Medium,
@@ -329,7 +331,7 @@ internal fun JournalCoverStudioSheet(
         }
         val previewJournal = JournalEntity(
             id = "cover_studio_preview",
-            title = title.ifBlank { "未命名手帐" },
+            title = title.ifBlank { context.getString(R.string.common_untitled_journal) },
             coverType = coverType,
             coverValue = coverValue,
             defaultTemplate = template.name,
@@ -376,7 +378,9 @@ internal fun JournalCoverStudioSheet(
                 .padding(bottom = 24.dp)
         ) {
             Text(
-                text = if (isEditing) "定制封面与名称" else "新建物理笔记本",
+                text = stringResource(
+                    if (isEditing) R.string.cover_studio_title_edit else R.string.common_new_physical_journal
+                ),
                 style = MaterialTheme.typography.headlineMedium,
                 color = InkCharcoal
             )
@@ -425,7 +429,11 @@ internal fun JournalCoverStudioSheet(
                         if (activePreviewBmp != null && !activePreviewBmp.isRecycled) {
                             Image(
                                 bitmap = activePreviewBmp.asImageBitmap(),
-                                contentDescription = if (isCustomCover) "自定义封面预览" else builtInCover.title,
+                                contentDescription = if (isCustomCover) {
+                                    stringResource(R.string.cd_cover_custom_preview)
+                                } else {
+                                    builtInCover.title
+                                },
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -467,7 +475,7 @@ internal fun JournalCoverStudioSheet(
                                         isCustomCover && customCoverFile != null -> {
                                             AsyncImage(
                                                 model = customCoverFile,
-                                                contentDescription = "自定义封面预览",
+                                                contentDescription = stringResource(R.string.cd_cover_custom_preview),
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier.fillMaxSize()
                                             )
@@ -492,7 +500,7 @@ internal fun JournalCoverStudioSheet(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = title.ifBlank { "未命名手帐" },
+                        text = title.ifBlank { stringResource(R.string.common_untitled_journal) },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = InkCharcoal,
@@ -518,7 +526,7 @@ internal fun JournalCoverStudioSheet(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = "已选自定义封面",
+                                    text = stringResource(R.string.cover_studio_custom_selected),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = TerracottaPrimary
@@ -527,7 +535,7 @@ internal fun JournalCoverStudioSheet(
                         }
                     } else {
                         Text(
-                            text = "内置封面：${builtInCover.title}",
+                            text = stringResource(R.string.cover_studio_builtin_label, builtInCover.title),
                             style = MaterialTheme.typography.bodySmall,
                             color = InkMuted
                         )
@@ -544,7 +552,7 @@ internal fun JournalCoverStudioSheet(
                                 .border(0.75.dp, StudioTrayBorder, CircleShape)
                         )
                         Text(
-                            text = "书脊自动配色 · ${template.label}",
+                            text = stringResource(R.string.cover_studio_spine_auto_color, template.label),
                             style = MaterialTheme.typography.labelSmall,
                             color = InkMuted
                         )
@@ -557,8 +565,8 @@ internal fun JournalCoverStudioSheet(
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
-                label = { Text("笔记本名称") },
-                placeholder = { Text("例如：2026 / 京都手帐 / 灵感随笔") },
+                label = { Text(stringResource(R.string.cover_studio_journal_name_label)) },
+                placeholder = { Text(stringResource(R.string.cover_studio_journal_name_placeholder)) },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -568,7 +576,11 @@ internal fun JournalCoverStudioSheet(
             Spacer(modifier = Modifier.height(14.dp))
 
             // Default Paper Template Selector (all 6 templates)
-            Text("默认纸张模板", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Text(
+                stringResource(R.string.cover_studio_default_template),
+                style = MaterialTheme.typography.titleSmall,
+                color = InkCharcoal
+            )
             Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier
@@ -615,7 +627,11 @@ internal fun JournalCoverStudioSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("精选内置封面", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Text(
+                    stringResource(R.string.cover_studio_curated_covers),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = InkCharcoal
+                )
                 TextButton(
                     onClick = {
                         coverPicker.launch(
@@ -626,7 +642,7 @@ internal fun JournalCoverStudioSheet(
                 ) {
                     Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("从相册自定义")
+                    Text(stringResource(R.string.cover_studio_custom_from_album))
                 }
             }
 
@@ -718,7 +734,11 @@ internal fun JournalCoverStudioSheet(
             // Pick any existing page of this journal as cover when editing
             if (isEditing && journalPages.isNotEmpty() && onSelectPageAsCover != null) {
                 Spacer(modifier = Modifier.height(14.dp))
-                Text("从画页选择", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Text(
+                    stringResource(R.string.cover_studio_pick_from_pages),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = InkCharcoal
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 LazyRow(
                     modifier = Modifier
@@ -759,7 +779,12 @@ internal fun JournalCoverStudioSheet(
 
             Button(
                 onClick = {
-                    onConfirm(title.ifBlank { "未命名手帐" }, coverType, coverValue, template)
+                    onConfirm(
+                        title.ifBlank { context.getString(R.string.common_untitled_journal) },
+                        coverType,
+                        coverValue,
+                        template
+                    )
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -768,7 +793,12 @@ internal fun JournalCoverStudioSheet(
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
             ) {
-                Text(if (isEditing) "保存修改" else "创建并翻开", fontWeight = FontWeight.SemiBold)
+                Text(
+                    stringResource(
+                        if (isEditing) R.string.cover_studio_confirm_edit else R.string.cover_studio_confirm_create
+                    ),
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

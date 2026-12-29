@@ -80,9 +80,11 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -98,6 +100,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.example.R
 import com.example.data.local.CustomPaletteWriteResult
 import com.example.data.local.applyCustomPaletteFavoriteAdd
 import com.example.data.local.applyCustomPaletteSlotAssignment
@@ -477,6 +480,7 @@ fun InlineColorMixerPanel(
     onBowlBoundsChanged: ((Rect) -> Unit)? = null,
     externalInjectedColor: Pair<Int, Long>? = null
 ) {
+    val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
 
@@ -492,7 +496,7 @@ fun InlineColorMixerPanel(
     var lastEmittedArgb by remember { mutableStateOf(initialColorArgb) }
     val pendingEmittedArgbs = remember { ArrayDeque<Long>() }
     var savedFeedbackPulse by remember { mutableIntStateOf(0) }
-    var savedFeedbackLabel by remember { mutableStateOf("已收藏") }
+    var savedFeedbackLabel by remember { mutableStateOf(context.getString(R.string.mixer_feedback_saved)) }
     var savedFeedbackTone by remember { mutableStateOf(MixerFeedbackTone.SUCCESS) }
     var showSavedBadge by remember { mutableStateOf(false) }
     var duplicateHighlightSlotIndex by remember { mutableStateOf<Int?>(null) }
@@ -734,7 +738,7 @@ fun InlineColorMixerPanel(
         activeSlot = 1
         duplicateHighlightSlotIndex = null
         savedFeedbackTone = MixerFeedbackTone.INFO
-        savedFeedbackLabel = "已重置，可撤销"
+        savedFeedbackLabel = context.getString(R.string.mixer_feedback_reset_undoable)
         savedFeedbackPulse += 1
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
@@ -796,9 +800,9 @@ fun InlineColorMixerPanel(
                 savedFeedbackTone = MixerFeedbackTone.SUCCESS
                 val switchedToOtherPage = result.pageIndex != currentSafeCustomPageIndex
                 savedFeedbackLabel = if (switchedToOtherPage) {
-                    "已存入第 ${result.pageIndex + 1} 页 · 槽位 ${result.slotIndex + 1}"
+                    context.getString(R.string.mixer_feedback_saved_page_slot, result.pageIndex + 1, result.slotIndex + 1)
                 } else {
-                    "已存入槽位 ${result.slotIndex + 1}"
+                    context.getString(R.string.mixer_feedback_saved_slot, result.slotIndex + 1)
                 }
                 if (result.pageIndex >= 0 && result.pageIndex != currentCustomPageIndex) {
                     currentCustomPageIndex = result.pageIndex
@@ -815,14 +819,14 @@ fun InlineColorMixerPanel(
             is CustomPaletteWriteResult.ReplacedSlot -> {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 savedFeedbackTone = MixerFeedbackTone.SUCCESS
-                savedFeedbackLabel = "已替换槽位 ${result.slotIndex + 1}"
+                savedFeedbackLabel = context.getString(R.string.mixer_feedback_replaced_slot, result.slotIndex + 1)
                 duplicateHighlightSlotIndex = null
                 savedFeedbackPulse += 1
             }
             is CustomPaletteWriteResult.DuplicateInPage -> {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 savedFeedbackTone = MixerFeedbackTone.DUPLICATE
-                savedFeedbackLabel = "当前页已有此色 · 槽位 ${result.existingSlotIndex + 1}"
+                savedFeedbackLabel = context.getString(R.string.mixer_feedback_duplicate_slot, result.existingSlotIndex + 1)
                 if (result.pageIndex in currentResolvedSlotPages.indices &&
                     result.pageIndex != currentCustomPageIndex
                 ) {
@@ -836,7 +840,7 @@ fun InlineColorMixerPanel(
             is CustomPaletteWriteResult.InvalidSlot -> {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 savedFeedbackTone = MixerFeedbackTone.ERROR
-                savedFeedbackLabel = result.reason.ifBlank { "槽位不可用" }
+                savedFeedbackLabel = result.reason.ifBlank { context.getString(R.string.mixer_feedback_slot_unavailable) }
                 duplicateHighlightSlotIndex = null
                 savedFeedbackPulse += 1
             }
@@ -944,9 +948,9 @@ fun InlineColorMixerPanel(
             label = "mixerHintColor"
         )
         val hintText = when {
-            hoveredPaletteSlotIndex != null -> "松手存入槽位 ${hoveredPaletteSlotIndex + 1}"
-            targetColorB == null -> "碗内揉搓调明暗 · 拖入辅色可双色融合"
-            else -> "碗内打圈揉搓 · 拖中心色球入槽收藏"
+            hoveredPaletteSlotIndex != null -> stringResource(R.string.mixer_hint_drop_to_slot, hoveredPaletteSlotIndex + 1)
+            targetColorB == null -> stringResource(R.string.mixer_hint_single_pigment)
+            else -> stringResource(R.string.mixer_hint_dual_pigment)
         }
 
         val bowlScale by animateFloatAsState(
@@ -1045,7 +1049,7 @@ fun InlineColorMixerPanel(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "物理调色碗",
+                            text = stringResource(R.string.action_color_mixer),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White,
@@ -1070,7 +1074,7 @@ fun InlineColorMixerPanel(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "物理调色碗",
+                                text = stringResource(R.string.action_color_mixer),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White
@@ -1100,7 +1104,7 @@ fun InlineColorMixerPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Undo,
-                            contentDescription = "撤销上一步混色",
+                            contentDescription = stringResource(R.string.cd_mixer_undo),
                             tint = if (canUndo) Color.White.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.28f),
                             modifier = Modifier.size(actionIconSize)
                         )
@@ -1121,7 +1125,7 @@ fun InlineColorMixerPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.RestartAlt,
-                            contentDescription = "重置调色碗",
+                            contentDescription = stringResource(R.string.cd_mixer_reset),
                             tint = if (canReset) Color.White.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.28f),
                             modifier = Modifier.size(actionIconSize)
                         )
@@ -1133,7 +1137,7 @@ fun InlineColorMixerPanel(
                     ) {
                         Icon(
                             imageVector = if (isSuccessFeedbackVisible) Icons.Rounded.Check else Icons.Rounded.BookmarkAdd,
-                            contentDescription = "收藏当前混色",
+                            contentDescription = stringResource(R.string.cd_mixer_save_favorite),
                             tint = if (isSuccessFeedbackVisible) MixerSaveGreen else Color.White.copy(alpha = 0.88f),
                             modifier = Modifier.size(if (singleLineCompact) 17.dp else 19.dp)
                         )
@@ -1148,7 +1152,7 @@ fun InlineColorMixerPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "收起调色碗",
+                            contentDescription = stringResource(R.string.cd_mixer_collapse),
                             tint = Color.White.copy(alpha = 0.82f),
                             modifier = Modifier.size(if (singleLineCompact) 20.dp else 22.dp)
                         )
@@ -1160,10 +1164,15 @@ fun InlineColorMixerPanel(
         @Composable
         fun MixingBowlContent() {
             val bowlStateDescription = if (targetColorB != null) {
-                "当前色值 $hexLabel · ${(mixRatio * 100).toInt()}%"
+                stringResource(R.string.mixer_bowl_state_mixed, hexLabel, (mixRatio * 100).toInt())
             } else {
-                "当前色值 $hexLabel · 单色明暗微调"
+                stringResource(R.string.mixer_bowl_state_single, hexLabel)
             }
+            val bowlContentDescription = stringResource(
+                R.string.cd_mixer_bowl_state,
+                stringResource(R.string.action_color_mixer),
+                bowlStateDescription
+            )
             Box(
                 modifier = Modifier
                     .size(bowlOuterSize)
@@ -1190,7 +1199,7 @@ fun InlineColorMixerPanel(
                     )
                     .testTag("color_mixer_bowl")
                     .semantics {
-                        contentDescription = "物理调色碗，$bowlStateDescription"
+                        contentDescription = bowlContentDescription
                         stateDescription = bowlStateDescription
                     }
                     .pointerInput(targetColorB) {
@@ -1408,6 +1417,7 @@ fun InlineColorMixerPanel(
                     }
 
                     // Center draggable mixed-color bead (isolated from outer ring swirl gesture)
+                    val centerBeadDesc = stringResource(R.string.cd_mixer_center_bead)
                     var centerBeadPosInRoot by remember { mutableStateOf(Offset.Zero) }
                     Box(
                         modifier = Modifier
@@ -1418,7 +1428,7 @@ fun InlineColorMixerPanel(
                             .background(logicalMixedColor)
                             .border(2.dp, Color.White.copy(alpha = 0.88f), CircleShape)
                             .testTag("mixer_center_bead")
-                            .semantics { contentDescription = "拖动中心色球到收藏槽位保存" }
+                            .semantics { contentDescription = centerBeadDesc }
                             .pointerInput(Unit) {
                                 detectDragGestures(
                                     onDragStart = { startOffset ->
@@ -1508,12 +1518,14 @@ fun InlineColorMixerPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.BookmarkAdd,
-                            contentDescription = "收藏色卡槽位",
+                            contentDescription = stringResource(R.string.cd_mixer_favorite_slot),
                             tint = if (isMixedDragOverFavorite) MixerSaveGreen else Color.White.copy(alpha = 0.82f),
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = if (isMixedDragOverFavorite) "松手收藏" else "拖入收藏",
+                            text = stringResource(
+                                if (isMixedDragOverFavorite) R.string.mixer_drop_release_save else R.string.mixer_drop_drag_to_save
+                            ),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (isMixedDragOverFavorite) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.78f),
@@ -1530,12 +1542,14 @@ fun InlineColorMixerPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.BookmarkAdd,
-                            contentDescription = "收藏色卡槽位",
+                            contentDescription = stringResource(R.string.cd_mixer_favorite_slot),
                             tint = if (isMixedDragOverFavorite) MixerSaveGreen else Color.White.copy(alpha = 0.82f),
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = if (isMixedDragOverFavorite) "松手收藏" else "拖入收藏",
+                            text = stringResource(
+                                if (isMixedDragOverFavorite) R.string.mixer_drop_release_save else R.string.mixer_drop_drag_to_save
+                            ),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (isMixedDragOverFavorite) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.78f),
@@ -1606,6 +1620,12 @@ fun InlineColorMixerPanel(
                     val isSlotColor = argb == activeSlotArgb
                     val isFavorite = argb in favoriteSet
                     val swatchHex = String.format("%06X", argb and 0xFFFFFFL)
+                    val swatchDesc = if (isFavorite) {
+                        stringResource(R.string.cd_mixer_favorite_swatch, swatchHex)
+                    } else {
+                        stringResource(R.string.cd_mixer_swatch, swatchHex)
+                    }
+                    val useThisColorLabel = stringResource(R.string.common_use_this_color)
                     var beadPosInRoot by remember { mutableStateOf(Offset.Zero) }
 
                     Box(
@@ -1616,8 +1636,8 @@ fun InlineColorMixerPanel(
                             .testTag("mixer_swatch_$swatchHex")
                             .semantics {
                                 role = Role.Button
-                                contentDescription = if (isFavorite) "收藏色球 #$swatchHex" else "色球 #$swatchHex"
-                                onClick(label = "选用此颜色") {
+                                contentDescription = swatchDesc
+                                onClick(label = useThisColorLabel) {
                                     currentTapSwatch(argb)
                                     true
                                 }
@@ -1763,6 +1783,8 @@ fun InlineColorMixerPanel(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 if (hasMultiplePages) {
+                    val prevPageDesc = stringResource(R.string.cd_mixer_prev_palette_page)
+                    val nextPageDesc = stringResource(R.string.cd_mixer_next_palette_page)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1786,7 +1808,7 @@ fun InlineColorMixerPanel(
                                 .clickable(enabled = canGoPrev, role = Role.Button) {
                                     selectCustomPage(safeCustomPageIndex - 1)
                                 }
-                                .semantics { contentDescription = "上一页自定义色板" }
+                                .semantics { contentDescription = prevPageDesc }
                                 .testTag("mixer_palette_prev_page_button"),
                             contentAlignment = Alignment.Center
                         ) {
@@ -1837,7 +1859,7 @@ fun InlineColorMixerPanel(
                                 .clickable(enabled = canGoNext, role = Role.Button) {
                                     selectCustomPage(safeCustomPageIndex + 1)
                                 }
-                                .semantics { contentDescription = "下一页自定义色板" }
+                                .semantics { contentDescription = nextPageDesc }
                                 .testTag("mixer_palette_next_page_button"),
                             contentAlignment = Alignment.Center
                         ) {
@@ -1861,7 +1883,9 @@ fun InlineColorMixerPanel(
                     }
                 } else {
                     Text(
-                        text = if (isDraggingMixedBead) "拖入槽位" else "色板槽位",
+                        text = stringResource(
+                            if (isDraggingMixedBead) R.string.mixer_palette_drag_to_slot else R.string.mixer_palette_slot_label
+                        ),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
                         color = if (isDraggingMixedBead) Color(0xFF9DE0AD) else Color.White.copy(alpha = 0.60f),
@@ -1901,6 +1925,11 @@ fun InlineColorMixerPanel(
                                 animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
                                 label = "paletteSlotDropScale_$slotIdx"
                             )
+                            val slotDescription = when {
+                                isDuplicateHighlighted -> stringResource(R.string.cd_mixer_palette_slot_duplicate, slotIdx + 1)
+                                slotColorArgb != null -> stringResource(R.string.cd_mixer_palette_slot, slotIdx + 1)
+                                else -> stringResource(R.string.cd_mixer_palette_slot_empty, slotIdx + 1)
+                            }
                             Box(
                                 modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.Center
@@ -1930,11 +1959,7 @@ fun InlineColorMixerPanel(
                                         }
                                         .testTag("mixer_palette_slot_$slotIdx")
                                         .semantics {
-                                            contentDescription = when {
-                                                isDuplicateHighlighted -> "色板槽位 ${slotIdx + 1}，当前页已有此色"
-                                                slotColorArgb != null -> "色板槽位 ${slotIdx + 1}"
-                                                else -> "空色板槽位 ${slotIdx + 1}"
-                                            }
+                                            contentDescription = slotDescription
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1998,6 +2023,10 @@ fun InlineColorMixerPanel(
             }
         }
 
+        val slotALabel = stringResource(R.string.mixer_slot_base_a)
+        val slotBLabel = stringResource(
+            if (targetColorB == null) R.string.mixer_slot_secondary_pending else R.string.mixer_slot_secondary_b
+        )
         if (layoutSpec.isDualColumn) {
             // Landscape compact dual-column layout: left bowl + A/B chips, right header + swatches + slots
             Row(
@@ -2020,7 +2049,7 @@ fun InlineColorMixerPanel(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CompactPigmentSlotChip(
-                            label = "底色 A",
+                            label = slotALabel,
                             color = targetColorA,
                             selected = activeSlot == 0,
                             testTag = "mixer_slot_a",
@@ -2031,7 +2060,7 @@ fun InlineColorMixerPanel(
                             }
                         )
                         CompactPigmentSlotChip(
-                            label = if (targetColorB == null) "辅色待选" else "混入 B",
+                            label = slotBLabel,
                             color = targetColorB,
                             selected = activeSlot == 1,
                             testTag = "mixer_slot_b",
@@ -2095,7 +2124,7 @@ fun InlineColorMixerPanel(
                             horizontalAlignment = Alignment.Start
                         ) {
                             CompactPigmentSlotChip(
-                                label = "底色 A",
+                                label = slotALabel,
                                 color = targetColorA,
                                 selected = activeSlot == 0,
                                 testTag = "mixer_slot_a",
@@ -2105,7 +2134,7 @@ fun InlineColorMixerPanel(
                                 }
                             )
                             CompactPigmentSlotChip(
-                                label = if (targetColorB == null) "辅色待选" else "混入 B",
+                                label = slotBLabel,
                                 color = targetColorB,
                                 selected = activeSlot == 1,
                                 testTag = "mixer_slot_b",
@@ -2146,7 +2175,7 @@ fun InlineColorMixerPanel(
                         horizontalAlignment = Alignment.Start
                     ) {
                         CompactPigmentSlotChip(
-                            label = "底色 A",
+                            label = slotALabel,
                             color = targetColorA,
                             selected = activeSlot == 0,
                             testTag = "mixer_slot_a",
@@ -2156,7 +2185,7 @@ fun InlineColorMixerPanel(
                             }
                         )
                         CompactPigmentSlotChip(
-                            label = if (targetColorB == null) "辅色待选" else "混入 B",
+                            label = slotBLabel,
                             color = targetColorB,
                             selected = activeSlot == 1,
                             testTag = "mixer_slot_b",

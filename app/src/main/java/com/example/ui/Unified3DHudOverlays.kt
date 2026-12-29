@@ -1,6 +1,7 @@
 package com.example.ui
 
 import androidx.compose.ui.res.stringResource
+import com.example.InkPaperApplication
 import com.example.R
 
 import android.net.Uri
@@ -507,7 +508,7 @@ fun SpaceHudOverlay(
                         )
                         Spacer(modifier = Modifier.size(4.dp))
                         Text(
-                            text = "$focusedPageCount 页",
+                            text = stringResource(R.string.common_page_count, focusedPageCount),
                             fontFamily = PlusJakartaSansFont,
                             fontWeight = FontWeight.Medium,
                             fontSize = 13.sp,
@@ -538,7 +539,7 @@ fun SpaceHudOverlay(
                                 }
                             }
                         ) {
-                            FrostedTopCircle(icon = Icons.Rounded.Menu, contentDescription = "书架菜单")
+                            FrostedTopCircle(icon = Icons.Rounded.Menu, contentDescription = stringResource(R.string.cd_shelf_menu))
                         }
                     }
 
@@ -548,7 +549,7 @@ fun SpaceHudOverlay(
                         modifier = Modifier.testTag("space_top_utility_menu")
                     ) {
                         DropdownMenuItem(
-                            text = { Text("搜索笔记本与画页") },
+                            text = { Text(stringResource(R.string.common_search_journals_and_pages)) },
                             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                             onClick = {
                                 showTopUtilityMenu = false
@@ -558,12 +559,11 @@ fun SpaceHudOverlay(
                         )
                         DropdownMenuItem(
                             text = {
-                                val trashTitle = stringResource(R.string.action_recycle_bin)
                                 Text(
                                     if (trashedJournals.isNotEmpty()) {
-                                        "$trashTitle（${trashedJournals.size}）"
+                                        stringResource(R.string.shelf_recycle_bin_count, trashedJournals.size)
                                     } else {
-                                        trashTitle
+                                        stringResource(R.string.action_recycle_bin)
                                     }
                                 )
                             },
@@ -575,7 +575,7 @@ fun SpaceHudOverlay(
                             modifier = Modifier.testTag("space_trash_button")
                         )
                         DropdownMenuItem(
-                            text = { Text("工作室设置") },
+                            text = { Text(stringResource(R.string.common_studio_settings)) },
                             leadingIcon = { Icon(Icons.Outlined.Settings, contentDescription = null) },
                             onClick = {
                                 showTopUtilityMenu = false
@@ -623,7 +623,7 @@ fun SpaceHudOverlay(
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "$targetPageCount 页",
+                                text = stringResource(R.string.common_page_count, targetPageCount),
                                 fontFamily = PlusJakartaSansFont,
                                 fontWeight = FontWeight.Medium,
                                 fontSize = 13.sp,
@@ -695,7 +695,7 @@ fun SpaceHudOverlay(
             verticalAlignment = Alignment.CenterVertically
         ) {
             FourDotGridCircleButton(
-                contentDescription = "打开当前笔记本网格概览",
+                contentDescription = stringResource(R.string.cd_shelf_open_grid),
                 testTag = "space_grid_open_button",
                 enabled = hasFocusedJournal,
                 onClick = {
@@ -710,7 +710,7 @@ fun SpaceHudOverlay(
             Box {
                 WhiteActionCircleButton(
                     icon = Icons.Outlined.Image,
-                    contentDescription = "导入照片新建画页",
+                    contentDescription = stringResource(R.string.cd_import_photo_new_page),
                     testTag = "space_import_photo_button",
                     enabled = hasFocusedJournal,
                     onClick = {
@@ -745,7 +745,7 @@ fun SpaceHudOverlay(
             }
 
             SerifTextCircleButton(
-                contentDescription = "新建文字便签页",
+                contentDescription = stringResource(R.string.cd_new_text_note_page),
                 testTag = "space_new_note_button",
                 enabled = hasFocusedJournal,
                 onClick = {
@@ -757,7 +757,7 @@ fun SpaceHudOverlay(
 
             WhiteActionCircleButton(
                 icon = Icons.Rounded.Add,
-                contentDescription = "新建物理笔记本",
+                contentDescription = stringResource(R.string.common_new_physical_journal),
                 testTag = "space_new_journal_fab",
                 enabled = true,
                 onClick = { showCreateSheet = true }
@@ -838,10 +838,10 @@ fun SpaceHudOverlay(
         ScrollableHudBottomSheet(
             onDismissRequest = { exportingJournal = null },
             header = {
-                Text("导出整本高清 PDF", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text(stringResource(R.string.shelf_export_pdf_title), style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
             }
         ) {
-            Text("笔记本：《${target.title}》", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+            Text(stringResource(R.string.shelf_export_pdf_journal, target.title), style = MaterialTheme.typography.bodyMedium, color = InkMuted)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -854,7 +854,7 @@ fun SpaceHudOverlay(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
-                ) { Text("单页排版 PDF") }
+                ) { Text(stringResource(R.string.export_pdf_single_page)) }
                 OutlinedButton(
                     onClick = {
                         exportingJournal = null
@@ -862,7 +862,7 @@ fun SpaceHudOverlay(
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp)
-                ) { Text("双页装订 PDF") }
+                ) { Text(stringResource(R.string.export_pdf_spread_binding)) }
             }
         }
     }
@@ -871,20 +871,20 @@ fun SpaceHudOverlay(
         ScrollableHudDialog(
             onDismissRequest = { confirmingTrashJournal = null },
             modifier = Modifier.testTag("confirm_trash_journal_dialog"),
-            title = { Text("移至回收站") },
+            title = { Text(stringResource(R.string.shelf_move_to_trash)) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         onTrashJournal(target)
                         confirmingTrashJournal = null
                     }
-                ) { Text("移至回收站", color = MaterialTheme.colorScheme.error) }
+                ) { Text(stringResource(R.string.shelf_move_to_trash), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmingTrashJournal = null }) { Text("取消") }
+                TextButton(onClick = { confirmingTrashJournal = null }) { Text(stringResource(R.string.common_cancel)) }
             }
         ) {
-            Text("确定将《${target.title}》移入回收站吗？笔记本将在回收站保留 30 天，到期后自动永久清理，期间随时可一键恢复。")
+            Text(stringResource(R.string.shelf_move_to_trash_message, target.title))
         }
     }
 
@@ -898,10 +898,10 @@ fun SpaceHudOverlay(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Rounded.RestoreFromTrash, contentDescription = null, tint = TerracottaPrimary)
-                        Text("笔记本回收站（保留 30 天）", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                        Text(stringResource(R.string.shelf_trash_sheet_title), style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
                     }
                     Text(
-                        text = "移入回收站的笔记本将保留 30 天，到期后自动永久清理",
+                        text = stringResource(R.string.shelf_trash_sheet_subtitle),
                         style = MaterialTheme.typography.bodySmall,
                         color = InkMuted
                     )
@@ -912,7 +912,7 @@ fun SpaceHudOverlay(
             if (trashedJournals.isEmpty()) {
                 item(key = "trash_empty") {
                     Text(
-                        text = "回收站空空如也。移入回收站的笔记本将保留 30 天，到期后自动永久清理，期间随时可一键恢复。",
+                        text = stringResource(R.string.shelf_trash_empty),
                         style = MaterialTheme.typography.bodyMedium,
                         color = InkMuted,
                         modifier = Modifier.padding(vertical = 16.dp)
@@ -960,13 +960,13 @@ fun SpaceHudOverlay(
                                     onClick = { onRestoreJournal(trashed) },
                                     modifier = Modifier.testTag("trash_restore_${trashed.id}")
                                 ) {
-                                    Icon(Icons.Outlined.Restore, contentDescription = "恢复笔记本", tint = TerracottaPrimary)
+                                    Icon(Icons.Outlined.Restore, contentDescription = stringResource(R.string.cd_shelf_restore_journal), tint = TerracottaPrimary)
                                 }
                                 IconButton(
                                     onClick = { confirmingPermanentDeleteJournal = trashed },
                                     modifier = Modifier.testTag("trash_permanent_delete_${trashed.id}")
                                 ) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "永久删除", tint = MaterialTheme.colorScheme.error)
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.shelf_permanent_delete), tint = MaterialTheme.colorScheme.error)
                                 }
                             }
                         }
@@ -980,7 +980,7 @@ fun SpaceHudOverlay(
         ScrollableHudDialog(
             onDismissRequest = { confirmingPermanentDeleteJournal = null },
             modifier = Modifier.testTag("confirm_permanent_delete_dialog"),
-            title = { Text("永久删除笔记本") },
+            title = { Text(stringResource(R.string.shelf_permanent_delete_title)) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -988,16 +988,16 @@ fun SpaceHudOverlay(
                         confirmingPermanentDeleteJournal = null
                     },
                     modifier = Modifier.testTag("confirm_permanent_delete_button")
-                ) { Text("永久删除", color = MaterialTheme.colorScheme.error) }
+                ) { Text(stringResource(R.string.shelf_permanent_delete), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(
                     onClick = { confirmingPermanentDeleteJournal = null },
                     modifier = Modifier.testTag("cancel_permanent_delete_button")
-                ) { Text("取消") }
+                ) { Text(stringResource(R.string.common_cancel)) }
             }
         ) {
-            Text("确定要永久删除《${target.title}》吗？此操作无法撤销，笔记本内的所有画页也将被彻底清除。")
+            Text(stringResource(R.string.shelf_permanent_delete_message, target.title))
         }
     }
 
@@ -1055,7 +1055,7 @@ private fun SpaceCoverBadgeMenuAnchor(
             modifier = Modifier.testTag("space_cover_badge_menu")
         ) {
             DropdownMenuItem(
-                text = { Text("自定义封面与名称") },
+                text = { Text(stringResource(R.string.shelf_menu_edit_cover)) },
                 leadingIcon = { Icon(Icons.Outlined.Edit, null) },
                 onClick = {
                     onDismiss()
@@ -1063,7 +1063,7 @@ private fun SpaceCoverBadgeMenuAnchor(
                 }
             )
             DropdownMenuItem(
-                text = { Text("导出整本高清 PDF") },
+                text = { Text(stringResource(R.string.shelf_export_pdf_title)) },
                 leadingIcon = { Icon(Icons.Outlined.IosShare, null) },
                 onClick = {
                     onDismiss()
@@ -1071,7 +1071,7 @@ private fun SpaceCoverBadgeMenuAnchor(
                 }
             )
             DropdownMenuItem(
-                text = { Text("复制当前笔记本") },
+                text = { Text(stringResource(R.string.shelf_menu_duplicate_journal)) },
                 leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
                 onClick = {
                     onDismiss()
@@ -1080,7 +1080,7 @@ private fun SpaceCoverBadgeMenuAnchor(
             )
             if (focusedIndex > 0) {
                 DropdownMenuItem(
-                    text = { Text("向左移动位置") },
+                    text = { Text(stringResource(R.string.shelf_menu_move_left)) },
                     leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, null) },
                     onClick = {
                         onDismiss()
@@ -1090,7 +1090,7 @@ private fun SpaceCoverBadgeMenuAnchor(
             }
             if (focusedIndex < journalsCount - 1) {
                 DropdownMenuItem(
-                    text = { Text("向右移动位置") },
+                    text = { Text(stringResource(R.string.shelf_menu_move_right)) },
                     leadingIcon = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
                     onClick = {
                         onDismiss()
@@ -1099,7 +1099,7 @@ private fun SpaceCoverBadgeMenuAnchor(
                 )
             }
             DropdownMenuItem(
-                text = { Text("移至回收站", color = MaterialTheme.colorScheme.error) },
+                text = { Text(stringResource(R.string.shelf_move_to_trash), color = MaterialTheme.colorScheme.error) },
                 leadingIcon = {
                     Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
                 },
@@ -1133,7 +1133,7 @@ private fun SpaceEmptyShelfHintPill(
             .testTag("space_empty_hint")
     ) {
         Text(
-            text = "书架暂无笔记本，点击右下角 + 新建一本开始创作",
+            text = stringResource(R.string.shelf_empty_hint),
             fontFamily = PlusJakartaSansFont,
             fontWeight = FontWeight.Medium,
             fontSize = 14.sp,
@@ -1174,14 +1174,14 @@ private fun PagesEmptyJournalHintCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "当前画册暂无画页",
+                text = stringResource(R.string.pages_empty_title),
                 fontFamily = PlusJakartaSansFont,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 15.sp,
                 color = Color.White.copy(alpha = 0.94f)
             )
             Text(
-                text = "新建第一页，立即开始自由涂鸦与记录灵感",
+                text = stringResource(R.string.pages_empty_subtitle),
                 fontFamily = PlusJakartaSansFont,
                 fontWeight = FontWeight.Normal,
                 fontSize = 13.sp,
@@ -1206,7 +1206,7 @@ private fun PagesEmptyJournalHintCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "新建第一页",
+                        text = stringResource(R.string.pages_empty_create_first),
                         fontFamily = PlusJakartaSansFont,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
@@ -1230,14 +1230,15 @@ internal fun formatPagesCounterLabel(
     currentPageIndex: Int,
     totalPages: Int
 ): String {
+    val context = InkPaperApplication.requireAppContext()
     val safeTotal = totalPages.coerceAtLeast(0)
     return when {
-        isMultiSelectMode -> "已选 ${selectedCount.coerceAtLeast(0)}/$safeTotal 页"
+        isMultiSelectMode -> context.getString(R.string.pages_counter_selected, selectedCount.coerceAtLeast(0), safeTotal)
         !isGridMode && safeTotal > 0 -> {
             val currentPage = (currentPageIndex + 1).coerceIn(1, safeTotal)
-            "第 $currentPage / $safeTotal 页"
+            context.getString(R.string.pages_counter_current, currentPage, safeTotal)
         }
-        else -> "$safeTotal 页"
+        else -> context.getString(R.string.common_page_count, safeTotal)
     }
 }
 
@@ -1544,7 +1545,7 @@ fun PagesHudOverlay(
                     ) {
                         FrostedTopCircle(
                             icon = if (isGridMode) Icons.Outlined.AutoStories else Icons.Outlined.GridView,
-                            contentDescription = if (isGridMode) "切换 3D 手风琴阅读视图" else "切换网格概览视图",
+                            contentDescription = stringResource(if (isGridMode) R.string.cd_pages_switch_to_fan else R.string.cd_pages_switch_to_grid),
                             active = !isGridMode
                         )
                     }
@@ -1563,7 +1564,7 @@ fun PagesHudOverlay(
                             verticalArrangement = Arrangement.Center
                         ) {
                             Text(
-                                text = journal?.title ?: "笔记本",
+                                text = journal?.title ?: stringResource(R.string.common_journal_default),
                                 fontFamily = PlusJakartaSansFont,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 15.sp,
@@ -1607,7 +1608,7 @@ fun PagesHudOverlay(
                             horizontalArrangement = Arrangement.Center
                         ) {
                             Text(
-                                text = journal?.title ?: "笔记本",
+                                text = journal?.title ?: stringResource(R.string.common_journal_default),
                                 fontFamily = PlusJakartaSansFont,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 16.sp,
@@ -1656,7 +1657,7 @@ fun PagesHudOverlay(
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("pages_search_button")
                     ) {
-                        FrostedTopCircle(icon = Icons.Rounded.Search, contentDescription = "搜索笔记本与画页")
+                        FrostedTopCircle(icon = Icons.Rounded.Search, contentDescription = stringResource(R.string.common_search_journals_and_pages))
                     }
                     IconButton(
                         onClick = { showSettingsSheet = true },
@@ -1665,7 +1666,7 @@ fun PagesHudOverlay(
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("pages_settings_button")
                     ) {
-                        FrostedTopCircle(icon = Icons.Outlined.Settings, contentDescription = "手写笔与备份设置")
+                        FrostedTopCircle(icon = Icons.Outlined.Settings, contentDescription = stringResource(R.string.cd_pages_settings))
                     }
                 }
             }
@@ -1676,7 +1677,7 @@ fun PagesHudOverlay(
                     modifier = Modifier.padding(top = 2.dp, bottom = 4.dp, start = 24.dp, end = 24.dp)
                 ) {
                     Text(
-                        text = journal?.title ?: "笔记本",
+                        text = journal?.title ?: stringResource(R.string.common_journal_default),
                         fontFamily = PlusJakartaSansFont,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 21.sp,
@@ -1787,7 +1788,7 @@ fun PagesHudOverlay(
                     ) {
                         if (selectedPagesList.size == 1) {
                             IconButton(onClick = { styleEditingPageId = selectedPagesList.first().id }) {
-                                Icon(Icons.Outlined.Palette, contentDescription = "纸张底色与底纹", tint = Color.White, modifier = Modifier.size(19.dp))
+                                Icon(Icons.Outlined.Palette, contentDescription = stringResource(R.string.cd_pages_paper_style), tint = Color.White, modifier = Modifier.size(19.dp))
                             }
                         }
                         IconButton(
@@ -1799,7 +1800,7 @@ fun PagesHudOverlay(
                         ) {
                             Icon(
                                 Icons.Outlined.ContentCopy,
-                                contentDescription = "复制所选画页",
+                                contentDescription = stringResource(R.string.cd_pages_duplicate_selected),
                                 tint = Color.White.copy(alpha = if (selectedPagesList.isNotEmpty()) 0.94f else 0.35f),
                                 modifier = Modifier.size(19.dp)
                             )
@@ -1811,7 +1812,7 @@ fun PagesHudOverlay(
                             ) {
                                 Icon(
                                     Icons.AutoMirrored.Rounded.DriveFileMove,
-                                    contentDescription = "移动到其他笔记本",
+                                    contentDescription = stringResource(R.string.common_move_to_other_journal),
                                     tint = Color.White.copy(alpha = if (selectedPagesList.isNotEmpty()) 0.94f else 0.35f),
                                     modifier = Modifier.size(19.dp)
                                 )
@@ -1831,13 +1832,13 @@ fun PagesHudOverlay(
                         ) {
                             Icon(
                                 Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除所选画页",
+                                contentDescription = stringResource(R.string.cd_pages_delete_selected),
                                 tint = if (selectedPagesList.isNotEmpty()) Color(0xFFFF8C82) else Color.White.copy(alpha = 0.35f),
                                 modifier = Modifier.size(19.dp)
                             )
                         }
                         IconButton(onClick = { onSetMultiSelect(false) }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "退出多选", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(19.dp))
+                            Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_pages_exit_multiselect), tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(19.dp))
                         }
                     }
                 }
@@ -1858,14 +1859,14 @@ fun PagesHudOverlay(
                     ) {
                         WhiteActionCircleButton(
                             icon = if (isMultiSelectMode) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-                            contentDescription = if (isMultiSelectMode) "完成多选整理" else "多选整理画页",
+                            contentDescription = stringResource(if (isMultiSelectMode) R.string.cd_pages_finish_multiselect else R.string.cd_pages_enter_multiselect),
                             testTag = "grid_multiselect_button",
                             onClick = { onSetMultiSelect(!isMultiSelectMode) }
                         )
                         Box {
                             WhiteActionCircleButton(
                                 icon = Icons.Outlined.Image,
-                                contentDescription = "导入照片新建画页",
+                                contentDescription = stringResource(R.string.cd_import_photo_new_page),
                                 testTag = "grid_import_photo_button",
                                 onClick = { showGridPhotoMenu = true }
                             )
@@ -1886,7 +1887,7 @@ fun PagesHudOverlay(
                             )
                         }
                         SerifTextCircleButton(
-                            contentDescription = "新建文字便签页",
+                            contentDescription = stringResource(R.string.cd_new_text_note_page),
                             testTag = "grid_new_note_button",
                             onClick = { onQuickCreateTextPage?.invoke() }
                         )
@@ -1950,7 +1951,7 @@ fun PagesHudOverlay(
 
                         WhiteActionCircleButton(
                             icon = Icons.Outlined.IosShare,
-                            contentDescription = "导出画页或整本 PDF",
+                            contentDescription = stringResource(R.string.cd_pages_export),
                             testTag = "pages_export_pdf_button",
                             onClick = { showExportSheet = true }
                         )
@@ -1958,7 +1959,7 @@ fun PagesHudOverlay(
                         if (allJournals.size > 1) {
                             WhiteActionCircleButton(
                                 icon = Icons.AutoMirrored.Rounded.DriveFileMove,
-                                contentDescription = "移至其他画册",
+                                contentDescription = stringResource(R.string.common_move_to_other_journal),
                                 testTag = "pages_move_to_journal_button",
                                 enabled = hasFocusedPage,
                                 onClick = {
@@ -1971,7 +1972,7 @@ fun PagesHudOverlay(
 
                         WhiteActionCircleButton(
                             icon = Icons.Outlined.ContentCopy,
-                            contentDescription = "复制当前画页",
+                            contentDescription = stringResource(R.string.cd_pages_duplicate_current),
                             testTag = "pages_duplicate_button",
                             enabled = hasFocusedPage,
                             onClick = {
@@ -1989,7 +1990,7 @@ fun PagesHudOverlay(
 
                         WhiteActionCircleButton(
                             icon = Icons.Rounded.Add,
-                            contentDescription = "新建空白画页",
+                            contentDescription = stringResource(R.string.cd_pages_new_blank),
                             testTag = "pages_new_page_fab",
                             onClick = {
                                 onCreatePageAfter(currentIdx) { created ->
@@ -2095,7 +2096,7 @@ fun PagesHudOverlay(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "彩页底色与纸张底纹",
+                        text = stringResource(R.string.common_paper_style_title),
                         style = MaterialTheme.typography.headlineMedium,
                         color = InkCharcoal,
                         modifier = Modifier.weight(1f)
@@ -2105,7 +2106,7 @@ fun PagesHudOverlay(
                         modifier = Modifier.testTag("paper_style_done_button")
                     ) {
                         Text(
-                            text = "完成",
+                            text = stringResource(R.string.common_done),
                             style = MaterialTheme.typography.labelLarge,
                             color = TerracottaPrimary
                         )
@@ -2125,7 +2126,7 @@ fun PagesHudOverlay(
                     val selected = parsedContent != null && parsedContent.pageBackgroundArgb == tintArgb
                     val previewColorInt = tintArgb?.toInt() ?: PaperRenderer.getPaperBaseColor(currentTemplate)
                     val previewColor = Color(previewColorInt)
-                    val swatchDescription = if (selected) label else "纸张底色：$label"
+                    val swatchDescription = if (selected) label else stringResource(R.string.cd_pages_tint_swatch, label)
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
@@ -2166,6 +2167,7 @@ fun PagesHudOverlay(
                 // Custom arbitrary ARGB paper color swatch entry
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     val customColorInt = (currentTintArgb ?: previewCustomArgb).toInt()
+                    val customBgLabel = stringResource(R.string.common_custom_bg_color)
                     Box(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -2184,7 +2186,7 @@ fun PagesHudOverlay(
                                 shape = CircleShape
                             )
                             .semantics {
-                                contentDescription = "自定义底色"
+                                contentDescription = customBgLabel
                                 this.selected = isCustomTintSelected
                                 role = Role.Button
                             }
@@ -2204,7 +2206,7 @@ fun PagesHudOverlay(
                         )
                     }
                     Spacer(modifier = Modifier.height(3.dp))
-                    Text("自定义底色", style = MaterialTheme.typography.labelSmall, color = InkMuted)
+                    Text(customBgLabel, style = MaterialTheme.typography.labelSmall, color = InkMuted)
                 }
             }
 
@@ -2236,7 +2238,10 @@ fun PagesHudOverlay(
                                         .border(1.dp, StudioTrayBorder, CircleShape)
                                 )
                                 Text(
-                                    text = "自定义纸色 #${(previewCustomArgb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')}",
+                                    text = stringResource(
+                                        R.string.pages_custom_paper_color_hex,
+                                        (previewCustomArgb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')
+                                    ),
                                     style = MaterialTheme.typography.titleSmall,
                                     color = InkCharcoal
                                 )
@@ -2249,7 +2254,7 @@ fun PagesHudOverlay(
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.testTag("paper_style_apply_custom_tint_button")
                             ) {
-                                Text("应用底色")
+                                Text(stringResource(R.string.common_apply_bg_color))
                             }
                         }
                         Row(
@@ -2257,7 +2262,7 @@ fun PagesHudOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("色相", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                            Text(stringResource(R.string.common_hue), style = MaterialTheme.typography.labelMedium, color = InkMuted)
                             Slider(
                                 value = customHue,
                                 onValueChange = { customHue = it },
@@ -2276,7 +2281,7 @@ fun PagesHudOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("饱和度", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                            Text(stringResource(R.string.common_saturation), style = MaterialTheme.typography.labelMedium, color = InkMuted)
                             Slider(
                                 value = customSat,
                                 onValueChange = { customSat = it },
@@ -2295,7 +2300,7 @@ fun PagesHudOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("亮度", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                            Text(stringResource(R.string.common_lightness), style = MaterialTheme.typography.labelMedium, color = InkMuted)
                             Slider(
                                 value = customLight,
                                 onValueChange = { customLight = it },
@@ -2318,7 +2323,7 @@ fun PagesHudOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("物理水彩纸纹颗粒", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Text(stringResource(R.string.pages_paper_grain_title), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                 Switch(
                     checked = editing.paperGrainEnabled,
                     onCheckedChange = { onToggleGrain(editing.id, it) },
@@ -2331,7 +2336,7 @@ fun PagesHudOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("将底纹应用到整本笔记本", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Text(stringResource(R.string.pages_apply_template_whole_journal), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                 Switch(
                     checked = applyWholeJournal,
                     onCheckedChange = { applyWholeJournal = it },
@@ -2376,15 +2381,21 @@ fun PagesHudOverlay(
         ScrollableHudListDialog(
             onDismissRequest = { movingPages = emptyList() },
             title = {
-                Text(if (movingPages.size == 1) "跨本移动画页" else "移动已选的 ${movingPages.size} 页")
+                Text(
+                    if (movingPages.size == 1) {
+                        stringResource(R.string.pages_move_single_title)
+                    } else {
+                        stringResource(R.string.pages_move_multi_title, movingPages.size)
+                    }
+                )
             },
             header = {
-                Text("选择目标笔记本：", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+                Text(stringResource(R.string.pages_move_select_destination), style = MaterialTheme.typography.bodyMedium, color = InkMuted)
             },
             listTestTag = "move_pages_destination_list",
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { movingPages = emptyList() }) { Text("取消") }
+                TextButton(onClick = { movingPages = emptyList() }) { Text(stringResource(R.string.common_cancel)) }
             }
         ) {
             items(destinations, key = { it.id }) { dest ->
@@ -2420,13 +2431,13 @@ fun PagesHudOverlay(
         ScrollableHudBottomSheet(
             onDismissRequest = { showExportSheet = false },
             header = {
-                Text("导出与分享", style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
+                Text(stringResource(R.string.export_sheet_title), style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
             }
         ) {
-            Text("《${journal.title}》 · 共 ${pages.size} 页", style = MaterialTheme.typography.bodyMedium, color = InkMuted)
+            Text(stringResource(R.string.export_sheet_journal_summary, journal.title, pages.size), style = MaterialTheme.typography.bodyMedium, color = InkMuted)
 
             if (focusedPage != null) {
-                Text("当前页高清图片（${focusedPage.title}）", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                Text(stringResource(R.string.export_sheet_current_page_image, focusedPage.title), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -2438,7 +2449,7 @@ fun PagesHudOverlay(
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
-                    ) { Text("导出 PNG") }
+                    ) { Text(stringResource(R.string.export_png_short)) }
                     OutlinedButton(
                         onClick = {
                             showExportSheet = false
@@ -2446,11 +2457,11 @@ fun PagesHudOverlay(
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
-                    ) { Text("导出 JPG") }
+                    ) { Text(stringResource(R.string.export_jpg_short)) }
                 }
             }
 
-            Text("整本高清 PDF", style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+            Text(stringResource(R.string.export_sheet_full_pdf), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -2463,7 +2474,7 @@ fun PagesHudOverlay(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
-                ) { Text("单页排版 PDF") }
+                ) { Text(stringResource(R.string.export_pdf_single_page)) }
                 OutlinedButton(
                     onClick = {
                         showExportSheet = false
@@ -2471,7 +2482,7 @@ fun PagesHudOverlay(
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp)
-                ) { Text("双页装订 PDF") }
+                ) { Text(stringResource(R.string.export_pdf_spread_binding)) }
             }
         }
     }
@@ -2523,9 +2534,9 @@ private fun PagesDragStackFeedbackOverlay(
                 derivedStateOf { hudProvider().draggingPageCount.coerceAtLeast(1) }
             }
             val label = when {
-                isHover && progress >= 0.7f -> "即将返回书架移入其他画册…"
-                isHover -> "继续停留返回书架（${dragCount} 页）"
-                else -> "拖至顶部热区可跨本移至其他画册"
+                isHover && progress >= 0.7f -> stringResource(R.string.pages_drag_hotzone_returning)
+                isHover -> stringResource(R.string.pages_drag_hotzone_hold, dragCount)
+                else -> stringResource(R.string.pages_drag_hotzone_hint)
             }
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -2620,9 +2631,9 @@ private fun SpaceCrossJournalDropOverlay(
             val isValidDestination = hoveredJournal != null && hoveredJournal.id != sourceId
             val isReturningToSource = hoveredJournal != null && hoveredJournal.id == sourceId
             val label = when {
-                isValidDestination -> "松手将 ${dragCount} 页移入《${hoveredJournal.title}》"
-                isReturningToSource -> "松手返回原画册《${hoveredJournal.title}》（不修改）"
-                else -> "拖至目标画册封面松手移入（共 ${dragCount} 页）"
+                isValidDestination -> stringResource(R.string.shelf_drop_into_journal, dragCount, hoveredJournal.title)
+                isReturningToSource -> stringResource(R.string.shelf_drop_return_source, hoveredJournal.title)
+                else -> stringResource(R.string.shelf_drop_hint, dragCount)
             }
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -2697,7 +2708,7 @@ private fun DragStackCountPill(
             .testTag(testTag)
     ) {
         Text(
-            text = "$count 页",
+            text = stringResource(R.string.common_page_count, count),
             fontFamily = PlusJakartaSansFont,
             fontWeight = FontWeight.Bold,
             fontSize = 12.sp,
@@ -2745,10 +2756,10 @@ private fun PagesFanBoundaryHintPill(
         }
         val isCloseAction = boundaryAction == FanBoundaryAction.CLOSE_TO_SHELF
         val label = when {
-            isCloseAction && reached -> "松手合书返回书架"
-            isCloseAction -> "继续右滑合书返回书架"
-            reached -> "松手新建空白画页"
-            else -> "继续左滑新建画页"
+            isCloseAction && reached -> stringResource(R.string.pages_boundary_release_close)
+            isCloseAction -> stringResource(R.string.pages_boundary_pull_close)
+            reached -> stringResource(R.string.pages_boundary_release_new_page)
+            else -> stringResource(R.string.pages_boundary_pull_new_page)
         }
         val accentColor = if (reached) TerracottaPrimary else Color.White.copy(alpha = 0.86f)
         Surface(
@@ -2840,7 +2851,8 @@ internal fun formatTrashRetentionRemaining(
     deletedAt: Long?,
     nowMillis: Long = System.currentTimeMillis()
 ): String {
-    if (deletedAt == null) return "将在 30 天后自动清理"
+    val context = InkPaperApplication.requireAppContext()
+    if (deletedAt == null) return context.getString(R.string.shelf_trash_retention_default)
     val elapsedMs = (nowMillis - deletedAt).coerceAtLeast(0L)
     val retentionWindowMs = TRASH_RETENTION_DAYS * MILLIS_PER_DAY
     val remainingMs = (retentionWindowMs - elapsedMs).coerceAtLeast(0L)
@@ -2849,7 +2861,7 @@ internal fun formatTrashRetentionRemaining(
     } else {
         ((remainingMs + MILLIS_PER_DAY - 1L) / MILLIS_PER_DAY).toInt().coerceIn(1, TRASH_RETENTION_DAYS)
     }
-    return "剩余 $remainingDays 天自动清理"
+    return context.getString(R.string.shelf_trash_retention_remaining, remainingDays)
 }
 
 @Composable
@@ -3076,7 +3088,7 @@ private fun PhotoSourceQuickDropdownMenu(
         DropdownMenuItem(
             text = {
                 Text(
-                    text = "拍照新建画页",
+                    text = stringResource(R.string.pages_photo_capture_new_page),
                     style = MaterialTheme.typography.bodyMedium,
                     color = InkCharcoal
                 )
@@ -3084,7 +3096,7 @@ private fun PhotoSourceQuickDropdownMenu(
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Rounded.PhotoCamera,
-                    contentDescription = "拍照新建画页",
+                    contentDescription = stringResource(R.string.pages_photo_capture_new_page),
                     tint = TerracottaPrimary,
                     modifier = Modifier.size(18.dp)
                 )
@@ -3095,7 +3107,7 @@ private fun PhotoSourceQuickDropdownMenu(
         DropdownMenuItem(
             text = {
                 Text(
-                    text = "从相册选择",
+                    text = stringResource(R.string.common_select_from_album),
                     style = MaterialTheme.typography.bodyMedium,
                     color = InkCharcoal
                 )
@@ -3103,7 +3115,7 @@ private fun PhotoSourceQuickDropdownMenu(
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Rounded.PhotoLibrary,
-                    contentDescription = "从相册选择",
+                    contentDescription = stringResource(R.string.common_select_from_album),
                     tint = InkCharcoal,
                     modifier = Modifier.size(18.dp)
                 )
@@ -3123,20 +3135,20 @@ fun BatchDeletePagesConfirmDialog(
     ScrollableHudDialog(
         onDismissRequest = onDismiss,
         modifier = Modifier.testTag("confirm_batch_delete_pages_dialog"),
-        title = { Text("删除 $count 张画页") },
+        title = { Text(stringResource(R.string.pages_batch_delete_title, count)) },
         confirmButton = {
             TextButton(
                 onClick = onConfirm,
                 modifier = Modifier.testTag("confirm_batch_delete_pages_button")
-            ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            ) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
         },
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
                 modifier = Modifier.testTag("cancel_batch_delete_pages_button")
-            ) { Text("取消") }
+            ) { Text(stringResource(R.string.common_cancel)) }
         }
     ) {
-        Text("确定要删除选中的 $count 张画页吗？删除后可在下方提示条中点击「撤销」恢复。")
+        Text(stringResource(R.string.pages_batch_delete_message, count))
     }
 }
