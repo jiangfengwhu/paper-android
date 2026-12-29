@@ -1879,7 +1879,7 @@ fun CanvasScreen(
                         PaperNoteFormatter.convertTextForBlockStyle(text, blockStyle)
                     }
                     val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(normalized, blockStyle)
-                    if (current != null || normalized.isNotBlank()) {
+                    if (current != null || (text.isNotBlank() && normalized.isNotBlank())) {
                         if (onSaveTextNoteWithStyle != null) {
                             onSaveTextNoteWithStyle(
                                 current?.id,
