@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
@@ -343,12 +344,15 @@ object ExportEngine {
             val photoReport = drawCollagePhotos(canvas, content.photos, wF, hF)
 
             // 2. Ink layer rendered onto dedicated transparent bitmap(s) so Eraser CLEAR preserves paper & photos,
-            //    while light-paper Watercolor segments composite back with optical MULTIPLY/DARKEN matching live wet-ink.
-            val useWatercolorMultiplySegments = !transparentBackground &&
-                !PaperRenderer.isDarkColor(paperBaseColorArgb) &&
-                content.strokes.any { it.tool == BrushTool.WATERCOLOR.name }
-            if (useWatercolorMultiplySegments) {
+            //    while light-paper optical multiply segments (Watercolor / Marker) composite back with MULTIPLY/DARKEN.
+            val useOpticalMultiplySegments = StrokeRenderer.shouldUseOpticalMultiplySegments(
+                strokes = content.strokes,
+                paperBaseColorArgb = paperBaseColorArgb,
+                transparentBackground = transparentBackground
+            )
+            if (useOpticalMultiplySegments) {
                 renderSegmentedInkToCanvas(
+                    targetBitmap = result,
                     targetCanvas = canvas,
                     strokes = content.strokes,
                     width = width,
@@ -401,13 +405,16 @@ object ExportEngine {
         }
     }
 
-    private class ExportInkSegment(
-        var isWatercolorMultiply: Boolean,
-        val bitmap: Bitmap,
-        val canvas: Canvas
-    )
+    @Volatile
+    internal var lastSegmentedInkPeakBitmapCountForTest: Int = 0
+        private set
+
+    @Volatile
+    internal var lastSegmentedInkAllocatedBitmapCountForTest: Int = 0
+        private set
 
     private fun renderSegmentedInkToCanvas(
+        targetBitmap: Bitmap,
         targetCanvas: Canvas,
         strokes: List<CanvasStroke>,
         width: Int,
@@ -420,39 +427,82 @@ object ExportEngine {
         val lastEraserIndex = strokes.indexOfLast { it.tool == BrushTool.ERASER.name }
         val hasSmudge = strokes.any { it.tool == BrushTool.SMUDGE.name }
 
-        val openSegments = ArrayList<ExportInkSegment>()
+        var segmentBitmap: Bitmap? = null
+        var segmentCanvas: Canvas? = null
+        var cleanBackdropBitmap: Bitmap? = null
         var smudgeSourceBitmap: Bitmap? = null
         var smudgeSourceCanvas: Canvas? = null
-        val wcCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var currentSegmentIsOpticalMultiply = false
+        var segmentHasContent = false
+        var hasCompositedAnyInk = false
 
-        fun compositeSegment(segment: ExportInkSegment) {
-            if (segment.bitmap.isRecycled) return
-            val paint = if (segment.isWatercolorMultiply) {
-                StrokeRenderer.configureWatercolorCompositePaint(
-                    paint = wcCompositePaint,
+        var activeBitmaps = 0
+        var peakActiveBitmaps = 0
+        var totalAllocatedBitmaps = 0
+
+        fun trackAllocatedBitmap(bmp: Bitmap): Bitmap {
+            activeBitmaps++
+            totalAllocatedBitmaps++
+            if (activeBitmaps > peakActiveBitmaps) {
+                peakActiveBitmaps = activeBitmaps
+            }
+            return bmp
+        }
+
+        fun recycleTrackedBitmap(bmp: Bitmap?) {
+            if (bmp != null && !bmp.isRecycled) {
+                bmp.recycle()
+                activeBitmaps = (activeBitmaps - 1).coerceAtLeast(0)
+            }
+        }
+
+        val opticalMultiplyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val eraserRestoreSrcOutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_OUT)
+        }
+
+        fun ensureSegmentBuffer(): Pair<Bitmap, Canvas> {
+            val existingBmp = segmentBitmap
+            val existingCvs = segmentCanvas
+            if (existingBmp != null && existingCvs != null && !existingBmp.isRecycled) {
+                return existingBmp to existingCvs
+            }
+            val created = trackAllocatedBitmap(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888))
+            val createdCanvas = Canvas(created)
+            segmentBitmap = created
+            segmentCanvas = createdCanvas
+            return created to createdCanvas
+        }
+
+        fun flushReusableSegment() {
+            val bmp = segmentBitmap ?: return
+            val cvs = segmentCanvas ?: return
+            if (!segmentHasContent || bmp.isRecycled) return
+            val paint = if (currentSegmentIsOpticalMultiply) {
+                StrokeRenderer.configureOpticalMultiplyCompositePaint(
+                    paint = opticalMultiplyPaint,
                     alpha = 255,
                     paperBaseColorArgb = paperBaseColorArgb
                 )
             } else {
                 null
             }
-            targetCanvas.drawBitmap(segment.bitmap, 0f, 0f, paint)
-        }
-
-        fun flushAndRecycleAllOpenSegments() {
-            for (seg in openSegments) {
-                compositeSegment(seg)
-                if (!seg.bitmap.isRecycled) {
-                    seg.bitmap.recycle()
-                }
-            }
-            openSegments.clear()
+            targetCanvas.drawBitmap(bmp, 0f, 0f, paint)
+            cvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            segmentHasContent = false
+            hasCompositedAnyInk = true
         }
 
         try {
+            if (lastEraserIndex >= 0) {
+                val backdrop = trackAllocatedBitmap(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888))
+                Canvas(backdrop).drawBitmap(targetBitmap, 0f, 0f, null)
+                cleanBackdropBitmap = backdrop
+            }
             if (hasSmudge) {
-                smudgeSourceBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                smudgeSourceCanvas = Canvas(smudgeSourceBitmap)
+                val smudgeBmp = trackAllocatedBitmap(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888))
+                smudgeSourceBitmap = smudgeBmp
+                smudgeSourceCanvas = Canvas(smudgeBmp)
             }
 
             for (i in strokes.indices) {
@@ -461,16 +511,26 @@ object ExportEngine {
                 if (tool == BrushTool.SPOTLIGHT || tool == BrushTool.CUT_LASSO) continue
 
                 if (tool == BrushTool.ERASER) {
-                    for (seg in openSegments) {
+                    flushReusableSegment()
+                    val backdrop = cleanBackdropBitmap
+                    if (backdrop != null && !backdrop.isRecycled && hasCompositedAnyInk) {
+                        val (segBmp, segCvs) = ensureSegmentBuffer()
+                        // Reuse the single segment buffer as an exact hard/soft eraser restore mask:
+                        // 1. Fill opaque (Da = 1), 2. CLEAR with eraser stroke (Da = 1 - e),
+                        // 3. SRC_OUT clean backdrop -> (C_bg * e, e), 4. SRC_OVER onto targetCanvas.
+                        segCvs.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
                         StrokeRenderer.renderStroke(
-                            canvas = seg.canvas,
+                            canvas = segCvs,
                             stroke = stroke,
                             width = wF,
                             height = hF,
-                            sourceInkBitmap = seg.bitmap,
+                            sourceInkBitmap = segBmp,
                             paperGrainEnabled = grainEnabled,
                             paperBaseColorArgb = paperBaseColorArgb
                         )
+                        segCvs.drawBitmap(backdrop, 0f, 0f, eraserRestoreSrcOutPaint)
+                        targetCanvas.drawBitmap(segBmp, 0f, 0f, null)
+                        segCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                     }
                     val smudgeCvs = smudgeSourceCanvas
                     val smudgeBmp = smudgeSourceBitmap
@@ -486,39 +546,22 @@ object ExportEngine {
                         )
                     }
                     if (i == lastEraserIndex) {
-                        flushAndRecycleAllOpenSegments()
+                        recycleTrackedBitmap(cleanBackdropBitmap)
+                        cleanBackdropBitmap = null
                     }
                     continue
                 }
 
-                val isWatercolor = tool == BrushTool.WATERCOLOR
-                val targetSeg = if (i > lastEraserIndex) {
-                    // No erasers follow: stream using a single reusable transparent bitmap
-                    if (openSegments.isEmpty()) {
-                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                        ExportInkSegment(isWatercolor, bmp, Canvas(bmp)).also { openSegments.add(it) }
-                    } else {
-                        val current = openSegments.last()
-                        if (current.isWatercolorMultiply != isWatercolor) {
-                            compositeSegment(current)
-                            current.canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                            current.isWatercolorMultiply = isWatercolor
-                        }
-                        current
-                    }
-                } else {
-                    // Erasers still follow: keep ordered open segments so later CLEAR erases all layers
-                    if (openSegments.isEmpty() || openSegments.last().isWatercolorMultiply != isWatercolor) {
-                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                        ExportInkSegment(isWatercolor, bmp, Canvas(bmp)).also { openSegments.add(it) }
-                    } else {
-                        openSegments.last()
-                    }
+                val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(tool)
+                if (segmentHasContent && currentSegmentIsOpticalMultiply != isOpticalMultiply) {
+                    flushReusableSegment()
                 }
+                currentSegmentIsOpticalMultiply = isOpticalMultiply
 
-                val sourceForStroke = smudgeSourceBitmap ?: targetSeg.bitmap
+                val (segBmp, segCvs) = ensureSegmentBuffer()
+                val sourceForStroke = smudgeSourceBitmap ?: segBmp
                 StrokeRenderer.renderStroke(
-                    canvas = targetSeg.canvas,
+                    canvas = segCvs,
                     stroke = stroke,
                     width = wF,
                     height = hF,
@@ -526,6 +569,8 @@ object ExportEngine {
                     paperGrainEnabled = grainEnabled,
                     paperBaseColorArgb = paperBaseColorArgb
                 )
+                segmentHasContent = true
+
                 val smudgeCvs = smudgeSourceCanvas
                 val smudgeBmp = smudgeSourceBitmap
                 if (smudgeCvs != null && smudgeBmp != null) {
@@ -541,17 +586,18 @@ object ExportEngine {
                 }
             }
 
-            flushAndRecycleAllOpenSegments()
+            flushReusableSegment()
         } finally {
-            for (seg in openSegments) {
-                if (!seg.bitmap.isRecycled) {
-                    seg.bitmap.recycle()
-                }
-            }
-            openSegments.clear()
-            smudgeSourceBitmap?.let { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
+            lastSegmentedInkPeakBitmapCountForTest = peakActiveBitmaps
+            lastSegmentedInkAllocatedBitmapCountForTest = totalAllocatedBitmaps
+            recycleTrackedBitmap(segmentBitmap)
+            segmentBitmap = null
+            segmentCanvas = null
+            recycleTrackedBitmap(cleanBackdropBitmap)
+            cleanBackdropBitmap = null
+            recycleTrackedBitmap(smudgeSourceBitmap)
+            smudgeSourceBitmap = null
+            smudgeSourceCanvas = null
         }
     }
 
@@ -1269,14 +1315,6 @@ object ExportEngine {
 
                 currentCoroutineContext().ensureActive()
                 FileOutputStream(tempFile).use { pdf.writeTo(it) }
-                currentCoroutineContext().ensureActive()
-                if (outFile.exists()) {
-                    outFile.delete()
-                }
-                if (!tempFile.renameTo(outFile)) {
-                    tempFile.copyTo(outFile, overwrite = true)
-                    tempFile.delete()
-                }
             } catch (t: Throwable) {
                 primaryFailure = t
                 throw t
@@ -1288,6 +1326,9 @@ object ExportEngine {
                 }
             }
 
+            currentCoroutineContext().ensureActive()
+            replaceFileAtomically(tempFile = tempFile, targetFile = outFile)
+
             Result.success(
                 ExportFileResult(
                     file = outFile,
@@ -1297,16 +1338,34 @@ object ExportEngine {
             )
         } catch (ce: CancellationException) {
             tempFile.delete()
-            outFile.delete()
             throw ce
         } catch (t: Throwable) {
             tempFile.delete()
-            outFile.delete()
             Result.failure(t)
         } finally {
             if (tempFile.exists()) {
                 tempFile.delete()
             }
         }
+    }
+
+    private fun replaceFileAtomically(tempFile: File, targetFile: File) {
+        if (tempFile.renameTo(targetFile)) {
+            return
+        }
+        val backupFile = if (targetFile.exists()) {
+            File(targetFile.parentFile, ".bak_${System.nanoTime()}_${targetFile.name}")
+        } else {
+            null
+        }
+        if (backupFile != null && targetFile.renameTo(backupFile)) {
+            if (tempFile.renameTo(targetFile)) {
+                backupFile.delete()
+                return
+            }
+            backupFile.renameTo(targetFile)
+        }
+        tempFile.copyTo(targetFile, overwrite = true)
+        tempFile.delete()
     }
 }

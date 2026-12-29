@@ -494,9 +494,16 @@ class LassoStampClipboardAndQuickEyedropperTest {
         val dragToBlue = singleTouchEvent(1000L, 1600L, MotionEvent.ACTION_MOVE, 500f, 500f)
         view.onTouchEvent(dragToBlue)
         val sampledAtBlue = view.getEyedropperSampledColorForTest()
+        val renderedAtBlue = canvasBitmap.getPixel(500, 500)
         assertTrue(
             "Expected sampled color at blue stroke to have strong blue channel, got #${Integer.toHexString(sampledAtBlue)}",
-            Color.blue(sampledAtBlue) > Color.red(sampledAtBlue) + 40
+            Color.blue(sampledAtBlue) >= Color.red(sampledAtBlue) + 35
+        )
+        assertTrue(
+            "Sampled color #${Integer.toHexString(sampledAtBlue)} should match optically multiplied canvas pixel #${Integer.toHexString(renderedAtBlue)}",
+            kotlin.math.abs(Color.red(sampledAtBlue) - Color.red(renderedAtBlue)) <= 2 &&
+                kotlin.math.abs(Color.green(sampledAtBlue) - Color.green(renderedAtBlue)) <= 2 &&
+                kotlin.math.abs(Color.blue(sampledAtBlue) - Color.blue(renderedAtBlue)) <= 2
         )
 
         // Lift finger -> applies color and exits quick eyedropper without committing any stroke
