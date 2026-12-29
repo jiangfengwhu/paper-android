@@ -7,9 +7,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -20,7 +25,11 @@ import com.example.data.model.CanvasTextNote
 import com.example.data.model.NoteBlockStyle
 import com.example.data.model.NoteFontStyle
 import com.example.ui.theme.InkPaperTheme
+import com.example.ui.theme.StudioCardSurface
+import com.example.ui.theme.TerracottaPrimary
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -365,5 +374,307 @@ class PaperNoteListDragReorderTest {
         assertEquals(true, cycledDirection)
         assertEquals("Quick gestures must not trigger reorder", 0, reorderCount)
         assertTrue(moveCount == 1)
+    }
+
+    private fun contrastRatio(foreground: Color, background: Color): Double {
+        val fgL = foreground.luminance().toDouble()
+        val bgL = background.luminance().toDouble()
+        val lighter = maxOf(fgL, bgL)
+        val darker = minOf(fgL, bgL)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    @Test
+    fun resolveNoteReorderSurfaceStyle_adaptsDarkLightAndOpaqueNotesWithWcagAaContrast() {
+        // 1. Transparent note with white ink on dark colored paper -> dark floating card
+        val whiteInkStyle = resolveNoteReorderSurfaceStyle(
+            bgTintArgb = 0x00000000L,
+            inkColorArgb = 0xFFFFFFFFL
+        )
+        assertTrue("Expected dark surface for transparent note with white ink", whiteInkStyle.isDarkSurface)
+        assertEquals(Color(0xF21E2026), whiteInkStyle.surfaceColor)
+        val whiteContrast = contrastRatio(Color(0xFFFFFFFFL), whiteInkStyle.surfaceColor)
+        assertTrue("Expected WCAG AA (>= 4.5) contrast for white ink on dark drag card, got $whiteContrast", whiteContrast >= 4.5)
+
+        // 2. Transparent note with light warm-gray ink -> dark floating card with >= 4.5 contrast
+        val lightGrayInk = 0xFFB5ABA0L
+        val lightGrayStyle = resolveNoteReorderSurfaceStyle(
+            bgTintArgb = 0x00000000L,
+            inkColorArgb = lightGrayInk
+        )
+        assertTrue("Expected dark surface for light gray ink", lightGrayStyle.isDarkSurface)
+        assertEquals(Color(0xF21E2026), lightGrayStyle.surfaceColor)
+        val lightGrayContrast = contrastRatio(Color(lightGrayInk), lightGrayStyle.surfaceColor)
+        assertTrue("Expected WCAG AA (>= 4.5) contrast for light gray ink, got $lightGrayContrast", lightGrayContrast >= 4.5)
+
+        // 3. Transparent note with dark charcoal ink on light paper -> warm-white StudioCardSurface
+        val darkInk = 0xFF1F1C19L
+        val lightPaperStyle = resolveNoteReorderSurfaceStyle(
+            bgTintArgb = 0x00000000L,
+            inkColorArgb = darkInk
+        )
+        assertFalse("Expected light surface for dark charcoal ink", lightPaperStyle.isDarkSurface)
+        assertEquals(StudioCardSurface.copy(alpha = 0.94f), lightPaperStyle.surfaceColor)
+        assertEquals(TerracottaPrimary.copy(alpha = 0.35f), lightPaperStyle.borderColor)
+        assertEquals(TerracottaPrimary, lightPaperStyle.activeHandleTint)
+        val darkInkContrast = contrastRatio(Color(darkInk), lightPaperStyle.surfaceColor)
+        assertTrue("Expected WCAG AA (>= 4.5) contrast for dark ink on light drag card, got $darkInkContrast", darkInkContrast >= 4.5)
+
+        // 4. Opaque note background (alpha >= 0xB0) preserves high-opacity version of own background
+        val lightOpaqueBg = 0xE6FFF8DCL
+        val lightOpaqueStyle = resolveNoteReorderSurfaceStyle(
+            bgTintArgb = lightOpaqueBg,
+            inkColorArgb = darkInk
+        )
+        assertFalse(lightOpaqueStyle.isDarkSurface)
+        assertEquals(Color(lightOpaqueBg).copy(alpha = 0.96f), lightOpaqueStyle.surfaceColor)
+
+        val darkOpaqueBg = 0xE622262EL
+        val darkOpaqueStyle = resolveNoteReorderSurfaceStyle(
+            bgTintArgb = darkOpaqueBg,
+            inkColorArgb = 0xFFFFFFFFL
+        )
+        assertTrue(darkOpaqueStyle.isDarkSurface)
+        assertEquals(Color(darkOpaqueBg).copy(alpha = 0.96f), darkOpaqueStyle.surfaceColor)
+    }
+
+    @Test
+    fun inlineEditor_dragHandle_meets48dpTouchWidthDoesNotOverlapAndDoesNotFocusAdjacentInput() {
+        val initialNote = CanvasTextNote(
+            id = "nt_handle_bounds",
+            text = "- [ ] 第一项任务\n- [ ] 第二项任务\n- [ ] 第三项任务",
+            x = 0.12f,
+            y = 0.22f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = initialNote,
+                    defaultColorArgb = 0xFFFFFFFFL,
+                    colorOptions = listOf(0xFFFFFFFFL, 0xFF1F1C19L),
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { _, _, _, _, _, _ -> },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val bounds0 = composeRule.onNodeWithTag("inline_note_row_drag_handle_0").getUnclippedBoundsInRoot()
+        val bounds1 = composeRule.onNodeWithTag("inline_note_row_drag_handle_1").getUnclippedBoundsInRoot()
+        val bounds2 = composeRule.onNodeWithTag("inline_note_row_drag_handle_2").getUnclippedBoundsInRoot()
+
+        for ((idx, b) in listOf(bounds0, bounds1, bounds2).withIndex()) {
+            val w = b.right - b.left
+            assertTrue("Expected drag handle $idx width >= 48.dp, got $w", w >= 47.5.dp)
+        }
+        assertTrue(
+            "Expected row 0 handle bottom (${bounds0.bottom}) <= row 1 handle top (${bounds1.top}) without overlap",
+            bounds0.bottom <= bounds1.top + 0.5.dp
+        )
+        assertTrue(
+            "Expected row 1 handle bottom (${bounds1.bottom}) <= row 2 handle top (${bounds2.top}) without overlap",
+            bounds1.bottom <= bounds2.top + 0.5.dp
+        )
+
+        // Tap near the left side of row 1's 48dp handle (adjacent to row 1 text input) -> must not focus row 1 input
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_1").performTouchInput {
+            down(Offset(width * 0.25f, height * 0.5f))
+            up()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_row_input_1").assertIsNotFocused()
+    }
+
+    @Test
+    fun inlineEditor_dragHandle_exposesCustomAccessibilityReorderActionsAndUpdatesOrder() {
+        val initialNote = CanvasTextNote(
+            id = "nt_inline_a11y",
+            text = "- [ ] 第一项\n- [x] 第二项\n- [ ] 第三项",
+            x = 0.12f,
+            y = 0.22f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        var savedText: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = initialNote,
+                    defaultColorArgb = 0xFFFFFFFFL,
+                    colorOptions = listOf(0xFFFFFFFFL),
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, _ -> savedText = text },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val actions0 = composeRule.onNodeWithTag("inline_note_row_drag_handle_0")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val actions1 = composeRule.onNodeWithTag("inline_note_row_drag_handle_1")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val actions2 = composeRule.onNodeWithTag("inline_note_row_drag_handle_2")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+
+        assertEquals(listOf("下移一项"), actions0.map { it.label })
+        assertEquals(listOf("上移一项", "下移一项"), actions1.map { it.label })
+        assertEquals(listOf("上移一项"), actions2.map { it.label })
+
+        // Move row 0 down -> [第二项, 第一项, 第三项]
+        val moveDown0 = actions0.first { it.label == "下移一项" }
+        composeRule.runOnIdle { assertTrue(moveDown0.action()) }
+        composeRule.waitForIdle()
+
+        // Move row 2 up -> [第二项, 第三项, 第一项]
+        val updatedActions2 = composeRule.onNodeWithTag("inline_note_row_drag_handle_2")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val moveUp2 = updatedActions2.first { it.label == "上移一项" }
+        composeRule.runOnIdle { assertTrue(moveUp2.action()) }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("- [x] 第二项\n- [ ] 第三项\n- [ ] 第一项", savedText)
+    }
+
+    @Test
+    fun floatingChecklistAndBulletRows_exposeCustomAccessibilityReorderActionsAndCommitReorder() {
+        var checklistNote by mutableStateOf(
+            CanvasTextNote(
+                id = "nt_float_a11y_check",
+                text = "- [ ] 甲\n- [x] 乙\n- [ ] 丙",
+                x = 0.12f,
+                y = 0.18f,
+                colorArgb = 0xFFFFFFFFL,
+                backgroundTintArgb = 0x00000000L,
+                fontStyle = NoteFontStyle.SANS.name,
+                blockStyle = NoteBlockStyle.CHECKLIST.name
+            )
+        )
+        var bulletNote by mutableStateOf(
+            CanvasTextNote(
+                id = "nt_float_a11y_bullet",
+                text = "• 一\n• 二\n• 三",
+                x = 0.12f,
+                y = 0.48f,
+                colorArgb = 0xFFFFFFFFL,
+                backgroundTintArgb = 0x00000000L,
+                fontStyle = NoteFontStyle.SANS.name,
+                blockStyle = NoteBlockStyle.BULLET.name
+            )
+        )
+        val readonlyNote = CanvasTextNote(
+            id = "nt_float_a11y_readonly",
+            text = "- [ ] 只读一\n- [ ] 只读二",
+            x = 0.12f,
+            y = 0.72f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    FloatingTextNoteItem(
+                        note = checklistNote,
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        viewportState = CanvasViewportState(),
+                        interactive = true,
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {},
+                        onCycleBlockStyle = {},
+                        onReorderListText = { checklistNote = checklistNote.copy(text = it) }
+                    )
+                    FloatingTextNoteItem(
+                        note = bulletNote,
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        viewportState = CanvasViewportState(),
+                        interactive = true,
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {},
+                        onCycleBlockStyle = {},
+                        onReorderListText = { bulletNote = bulletNote.copy(text = it) }
+                    )
+                    FloatingTextNoteItem(
+                        note = readonlyNote,
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        viewportState = CanvasViewportState(),
+                        interactive = false,
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {},
+                        onCycleBlockStyle = {},
+                        onReorderListText = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Verify checklist actions: first has 下移一项, middle has both, last has 上移一项
+        val c0 = composeRule.onNodeWithTag("checklist_row_nt_float_a11y_check_0", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val c1 = composeRule.onNodeWithTag("checklist_row_nt_float_a11y_check_1", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val c2 = composeRule.onNodeWithTag("checklist_row_nt_float_a11y_check_2", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertEquals(listOf("下移一项"), c0.map { it.label })
+        assertEquals(listOf("上移一项", "下移一项"), c1.map { it.label })
+        assertEquals(listOf("上移一项"), c2.map { it.label })
+
+        // Invoke 下移一项 on checklist row 0
+        composeRule.runOnIdle { assertTrue(c0.first { it.label == "下移一项" }.action()) }
+        composeRule.waitForIdle()
+        assertEquals("- [x] 乙\n- [ ] 甲\n- [ ] 丙", checklistNote.text)
+
+        // Verify bullet actions and invoke 上移一项 on bullet row 2
+        val b0 = composeRule.onNodeWithTag("bullet_row_nt_float_a11y_bullet_0", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val b1 = composeRule.onNodeWithTag("bullet_row_nt_float_a11y_bullet_1", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val b2 = composeRule.onNodeWithTag("bullet_row_nt_float_a11y_bullet_2", useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertEquals(listOf("下移一项"), b0.map { it.label })
+        assertEquals(listOf("上移一项", "下移一项"), b1.map { it.label })
+        assertEquals(listOf("上移一项"), b2.map { it.label })
+
+        composeRule.runOnIdle { assertTrue(b2.first { it.label == "上移一项" }.action()) }
+        composeRule.waitForIdle()
+        assertEquals("• 一\n• 三\n• 二", bulletNote.text)
+
+        // Readonly floating checklist must not expose CustomActions
+        val readonlyConfig = composeRule.onNodeWithTag("checklist_row_nt_float_a11y_readonly_0", useUnmergedTree = true)
+            .fetchSemanticsNode().config
+        assertFalse(
+            "Non-interactive floating checklist row must not expose custom reorder actions",
+            readonlyConfig.contains(SemanticsActions.CustomActions)
+        )
     }
 }
