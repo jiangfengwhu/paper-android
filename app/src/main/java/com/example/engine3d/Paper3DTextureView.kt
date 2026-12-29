@@ -1352,8 +1352,9 @@ class Paper3DTextureView(
         val bookOriginH = bookH * 0.96f
 
         val dealMaster = ((openP - 0.44f) / 0.56f).coerceIn(0f, 1f)
-        val fanLayout = controller.computeSteppedFanLayout(snap.fanPage, pageCount = pages.size)
-        val fanCenterX = fanLayout.fanCenterX
+        val isSettledGrid = isSettledGridRenderMode(openP, gridFan)
+        val fanLayout = resolveMorphFanLayout(controller, snap, isSettledGrid)
+        val fanCenterX = fanLayout?.fanCenterX ?: 0f
 
         class MorphCardItem(
             val index: Int,
@@ -1383,24 +1384,38 @@ class Paper3DTextureView(
             val sortKey: Float
         )
 
-        val items = ArrayList<MorphCardItem>(pages.size)
+        val initialCapacity = if (isSettledGrid) {
+            min(pages.size, 32 + dragStackIds.size)
+        } else {
+            pages.size
+        }
+        val items = ArrayList<MorphCardItem>(initialCapacity)
 
-        for (i in pages.indices) {
+        forEachMorphCandidateIndex(
+            controller = controller,
+            snap = snap,
+            isSettledGrid = isSettledGrid,
+            dragStackRankById = dragStackRankById,
+            zoomId = zoomId
+        ) { i ->
             val page = pages[i]
             val gridSlot = controller.computeGridCardSlot(i)
             val dragStackRank = dragStackRankById[page.id] ?: -1
             val isDragCard = dragStackRank >= 0
 
             // Frustum cull far offscreen grid cards only when settled in pure Grid
-            if (!isDragCard && gridFan > 0.98f && openP > 0.98f && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) continue
+            if (!isDragCard && isSettledGrid && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) return@forEachMorphCandidateIndex
 
-            // --- A. Compute exact 3D Moving-Spine Accordion Fan target pose for spread `i` (1:1 aligned with drawSteppedFanBook!) ---
+            // Apply smooth spring glide offsets captured atomically in RenderSnapshot (zero per-card lock contention!)
+            val reorderOx = if (!isDragCard) (snap.gridReorderOffsetX[page.id] ?: 0f) else 0f
+            val reorderOy = if (!isDragCard) (snap.gridReorderOffsetY[page.id] ?: 0f) else 0f
+            val slotCx = gridSlot.cx + reorderOx
+            val slotCy = gridSlot.cy + reorderOy
+
+            // --- A. Compute exact 3D Moving-Spine Accordion Fan target pose for spread `i` (skipped in settled Grid!) ---
             val deltaFromFocus = i - focusIdx
-            val spreadPose = fanLayout.spreads.getOrNull(i)
-            val leftPanel = spreadPose?.leftPanel
-            val rightPanel = spreadPose?.rightPanel
             val fanTargetX: Float
-            val fanTargetY: Float = fm.centerY
+            val fanTargetY: Float
             val fanTargetZ: Float
             val fanTargetW: Float
             val fanTargetH: Float
@@ -1409,53 +1424,64 @@ class Paper3DTextureView(
             val fanUvRect: FloatArray
             val fanLeftRound: Float
 
-            when {
-                deltaFromFocus == 0 && leftPanel != null && rightPanel != null -> {
-                    fanTargetX = (leftPanel.tipX + rightPanel.tipX) * 0.5f
-                    fanTargetZ = (leftPanel.centerZ + rightPanel.centerZ) * 0.5f
-                    fanTargetW = (rightPanel.tipX - leftPanel.tipX).coerceAtLeast(fm.leafW)
-                    fanTargetH = fm.spreadH
-                    fanTargetRotY = 0f
-                    fanTargetAlpha = 1f
-                    fanUvRect = FULL_UV
-                    fanLeftRound = 1.0f
-                }
-                deltaFromFocus in -6..-1 && leftPanel != null -> {
-                    fanTargetX = leftPanel.centerX
-                    fanTargetZ = leftPanel.centerZ
-                    fanTargetW = fm.leafW * leftPanel.scale
-                    fanTargetH = fm.spreadH * leftPanel.scale
-                    fanTargetRotY = leftPanel.rotYDeg
-                    fanTargetAlpha = 1f
-                    fanUvRect = LEFT_HALF_UV
-                    fanLeftRound = 2.0f
-                }
-                deltaFromFocus in 1..6 && rightPanel != null -> {
-                    fanTargetX = rightPanel.centerX
-                    fanTargetZ = rightPanel.centerZ
-                    fanTargetW = fm.leafW * rightPanel.scale
-                    fanTargetH = fm.spreadH * rightPanel.scale
-                    fanTargetRotY = rightPanel.rotYDeg
-                    fanTargetAlpha = 1f
-                    fanUvRect = RIGHT_HALF_UV
-                    fanLeftRound = 0.0f
-                }
-                else -> {
-                    fanTargetX = fanCenterX
-                    fanTargetZ = fanLayout.deskZ - 0.16f - (abs(deltaFromFocus).coerceAtMost(8) * 0.025f)
-                    fanTargetW = fm.spreadW * 0.62f
-                    fanTargetH = fm.spreadH * 0.62f
-                    fanTargetRotY = 0f
-                    fanTargetAlpha = 0f
-                    fanUvRect = FULL_UV
-                    fanLeftRound = 1.0f
+            if (fanLayout == null) {
+                fanTargetX = slotCx
+                fanTargetY = slotCy
+                fanTargetZ = gridSlot.cz
+                fanTargetW = gridSlot.w
+                fanTargetH = gridSlot.h
+                fanTargetRotY = 0f
+                fanTargetAlpha = 1f
+                fanUvRect = FULL_UV
+                fanLeftRound = 1.0f
+            } else {
+                val spreadPose = fanLayout.spreadAt(i)
+                val leftPanel = spreadPose?.leftPanel
+                val rightPanel = spreadPose?.rightPanel
+                fanTargetY = fm.centerY
+                when {
+                    deltaFromFocus == 0 && leftPanel != null && rightPanel != null -> {
+                        fanTargetX = (leftPanel.tipX + rightPanel.tipX) * 0.5f
+                        fanTargetZ = (leftPanel.centerZ + rightPanel.centerZ) * 0.5f
+                        fanTargetW = (rightPanel.tipX - leftPanel.tipX).coerceAtLeast(fm.leafW)
+                        fanTargetH = fm.spreadH
+                        fanTargetRotY = 0f
+                        fanTargetAlpha = 1f
+                        fanUvRect = FULL_UV
+                        fanLeftRound = 1.0f
+                    }
+                    deltaFromFocus in -6..-1 && leftPanel != null -> {
+                        fanTargetX = leftPanel.centerX
+                        fanTargetZ = leftPanel.centerZ
+                        fanTargetW = fm.leafW * leftPanel.scale
+                        fanTargetH = fm.spreadH * leftPanel.scale
+                        fanTargetRotY = leftPanel.rotYDeg
+                        fanTargetAlpha = 1f
+                        fanUvRect = LEFT_HALF_UV
+                        fanLeftRound = 2.0f
+                    }
+                    deltaFromFocus in 1..6 && rightPanel != null -> {
+                        fanTargetX = rightPanel.centerX
+                        fanTargetZ = rightPanel.centerZ
+                        fanTargetW = fm.leafW * rightPanel.scale
+                        fanTargetH = fm.spreadH * rightPanel.scale
+                        fanTargetRotY = rightPanel.rotYDeg
+                        fanTargetAlpha = 1f
+                        fanUvRect = RIGHT_HALF_UV
+                        fanLeftRound = 0.0f
+                    }
+                    else -> {
+                        fanTargetX = fanCenterX
+                        fanTargetZ = fanLayout.deskZ - 0.16f - (abs(deltaFromFocus).coerceAtMost(8) * 0.025f)
+                        fanTargetW = fm.spreadW * 0.62f
+                        fanTargetH = fm.spreadH * 0.62f
+                        fanTargetRotY = 0f
+                        fanTargetAlpha = 0f
+                        fanUvRect = FULL_UV
+                        fanLeftRound = 1.0f
+                    }
                 }
             }
-
-            // Apply smooth spring glide offsets for cards shifting out of the way during Grid drag-and-drop reorder!
-            val (reorderOx, reorderOy) = if (!isDragCard) controller.getGridReorderOffset(page.id) else (0f to 0f)
-            val slotCx = gridSlot.cx + reorderOx
-            val slotCy = gridSlot.cy + reorderOy
 
             // --- B. Curved 3D Quadratic Bezier Morph: Grid <-> Accordion Spread (strict unique Z layers, zero diagonal clipping!) ---
             // Power-curve stagger guarantees ALL cards converge smoothly together at gridFan = 0f and gridFan = 1f
@@ -1580,7 +1606,7 @@ class Paper3DTextureView(
                 finalAlpha *= (1f - Math3D.smoothStep(0f, 0.55f, zoomP))
             }
 
-            if (finalAlpha <= 0.01f) continue
+            if (finalAlpha <= 0.01f) return@forEachMorphCandidateIndex
 
             val withinHighResBand = abs(gridSlot.cy) < visH * 0.45f
             val uvRect = zoomUvRect ?: if (gfEase < 0.35f && fanUvRect !== FULL_UV) {
@@ -1925,7 +1951,7 @@ class Paper3DTextureView(
             -Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL,
             maxPage + Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL
         )
-        val layout = controller.computeSteppedFanLayout(
+        val layout = controller.computeVisibleSteppedFanLayout(
             fanPos = fanPos,
             unfoldProgress = unfoldProgress,
             pageCount = pages.size
@@ -2006,7 +2032,7 @@ class Paper3DTextureView(
             val stackShade = (1f - s * 0.022f).coerceIn(0.83f, 1f)
             // Compute normalized horizontal spacing to the overlapping front neighbor in the concertina stack
             val frontNeighborIdx = if (panel.wingSide < 0) panel.spreadIndex + 1 else panel.spreadIndex - 1
-            val frontNeighborSpread = layout.spreads.getOrNull(frontNeighborIdx)
+            val frontNeighborSpread = layout.spreadAt(frontNeighborIdx)
             val frontNeighborPanel = frontNeighborSpread?.let {
                 if (panel.isRightPanel) it.rightPanel else it.leftPanel
             }
@@ -2085,31 +2111,36 @@ class Paper3DTextureView(
 
         // Draw outer stepped wing spreads back-to-front first (kept visible with bgFade during Canvas exit zoom
         // so wings glide in smoothly behind the shrinking page — ZERO end-of-zoom pop!).
-        val spreadCount = layout.spreads.size
         val activeIdx = if (frac >= 0.5f) nextIdx else baseIdx
-        val minVis = (baseIdx - 7).coerceAtLeast(0)
-        val maxVis = (nextIdx + 7).coerceAtMost(spreadCount - 1)
+        val minVis = (baseIdx - 7).coerceAtLeast(layout.windowStartIdx)
+        val maxVis = (nextIdx + 7).coerceAtMost(layout.windowEndIdx)
 
         val effectiveWingFade = bgFade * wingAlphaScale
         if (effectiveWingFade > 0.01f) {
             for (i in minVis until baseIdx) {
-                drawAccordionPanel(layout.spreads[i].leftPanel, panelAlphaScale = effectiveWingFade)
+                layout.spreadAt(i)?.let { drawAccordionPanel(it.leftPanel, panelAlphaScale = effectiveWingFade) }
             }
             for (i in maxVis downTo (nextIdx + 1)) {
-                drawAccordionPanel(layout.spreads[i].rightPanel, panelAlphaScale = effectiveWingFade)
+                layout.spreadAt(i)?.let { drawAccordionPanel(it.rightPanel, panelAlphaScale = effectiveWingFade) }
             }
         }
 
         // 2. Seamless Edge-to-Edge Canvas Entry/Exit Zoom (per-frame aspect-preserving UV + 4:3 <-> viewport blend, ZERO stretch/pop!)
         if (zoomP > 0.001f) {
-            val activeSpread = layout.spreads.getOrNull(activeIdx) ?: return
-            val activePage = pages.getOrNull(activeIdx) ?: return
+            val activeSpread = layout.spreadAt(activeIdx) ?: run {
+                GLES30.glDisable(GLES30.GL_CULL_FACE)
+                return
+            }
+            val activePage = pages.getOrNull(activeIdx) ?: run {
+                GLES30.glDisable(GLES30.GL_CULL_FACE)
+                return
+            }
             // Draw adjacent half-wing if activeIdx != baseIdx/nextIdx during zoom
             if (effectiveWingFade > 0.01f && nextIdx != baseIdx) {
                 if (activeIdx == baseIdx) {
-                    drawAccordionPanel(layout.spreads[nextIdx].rightPanel, panelAlphaScale = effectiveWingFade)
+                    layout.spreadAt(nextIdx)?.let { drawAccordionPanel(it.rightPanel, panelAlphaScale = effectiveWingFade) }
                 } else {
-                    drawAccordionPanel(layout.spreads[baseIdx].leftPanel, panelAlphaScale = effectiveWingFade)
+                    layout.spreadAt(baseIdx)?.let { drawAccordionPanel(it.leftPanel, panelAlphaScale = effectiveWingFade) }
                 }
             }
             val targetHalfW = fullVisW * 0.5f
@@ -2233,15 +2264,22 @@ class Paper3DTextureView(
         }
 
         // Active pair outer panels (L[baseIdx] and R[nextIdx])
-        val baseSpread = layout.spreads[baseIdx]
+        val baseSpread = layout.spreadAt(baseIdx) ?: run {
+            GLES30.glDisable(GLES30.GL_CULL_FACE)
+            return
+        }
         drawAccordionPanel(baseSpread.leftPanel)
         if (nextIdx != baseIdx) {
-            val nextSpread = layout.spreads[nextIdx]
-            drawAccordionPanel(nextSpread.rightPanel, panelAlphaScale = if (unfoldProgress < 0.999f) wingAlphaScale else 1f)
-            // Turning 2-bar ridge panels (R[baseIdx] and L[nextIdx]) meeting watertight at M
-            if (unfoldProgress >= 0.999f) {
-                drawAccordionPanel(baseSpread.rightPanel)
-                drawAccordionPanel(nextSpread.leftPanel)
+            val nextSpread = layout.spreadAt(nextIdx)
+            if (nextSpread != null) {
+                drawAccordionPanel(nextSpread.rightPanel, panelAlphaScale = if (unfoldProgress < 0.999f) wingAlphaScale else 1f)
+                // Turning 2-bar ridge panels (R[baseIdx] and L[nextIdx]) meeting watertight at M
+                if (unfoldProgress >= 0.999f) {
+                    drawAccordionPanel(baseSpread.rightPanel)
+                    drawAccordionPanel(nextSpread.leftPanel)
+                } else {
+                    drawAccordionPanel(baseSpread.rightPanel)
+                }
             } else {
                 drawAccordionPanel(baseSpread.rightPanel)
             }
@@ -2758,6 +2796,52 @@ class Paper3DTextureView(
                 SceneMode.SHELF, SceneMode.GRID -> rememberedPageIndex ?: fanPage.roundToInt()
             }
             return pages[rawIdx.coerceIn(0, pages.lastIndex)]
+        }
+
+        internal fun isSettledGridRenderMode(openP: Float, gridFan: Float): Boolean =
+            gridFan > 0.98f && openP > 0.98f
+
+        internal fun resolveMorphFanLayout(
+            controller: Unified3DSceneController,
+            snap: Unified3DSceneController.RenderSnapshot,
+            isSettledGrid: Boolean = isSettledGridRenderMode(snap.openP, snap.gridFan)
+        ): Unified3DSceneController.SteppedFanLayout? {
+            if (isSettledGrid || snap.pages.isEmpty()) return null
+            return controller.computeVisibleSteppedFanLayout(snap.fanPage, pageCount = snap.pages.size)
+        }
+
+        internal inline fun forEachMorphCandidateIndex(
+            controller: Unified3DSceneController,
+            snap: Unified3DSceneController.RenderSnapshot,
+            isSettledGrid: Boolean,
+            dragStackRankById: Map<String, Int>,
+            zoomId: String?,
+            action: (Int) -> Unit
+        ) {
+            val pages = snap.pages
+            if (pages.isEmpty()) return
+            if (!isSettledGrid) {
+                for (i in pages.indices) {
+                    action(i)
+                }
+                return
+            }
+            val visibleRange = controller.computeVisibleGridIndexRange(
+                pageCount = pages.size,
+                gridScroll = snap.gridScroll
+            )
+            for (i in visibleRange) {
+                action(i)
+            }
+            if (dragStackRankById.isNotEmpty() || zoomId != null) {
+                for (i in pages.indices) {
+                    if (i in visibleRange) continue
+                    val id = pages[i].id
+                    if (id == zoomId || id in dragStackRankById) {
+                        action(i)
+                    }
+                }
+            }
         }
     }
 }
