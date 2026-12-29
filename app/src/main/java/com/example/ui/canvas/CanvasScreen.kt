@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -166,6 +167,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -936,6 +938,8 @@ fun CanvasScreen(
         val containerHeightPx = with(density) { maxHeight.toPx() }
         var measuredEyedropperBannerBottomPx by remember { mutableFloatStateOf(0f) }
         var measuredTopBarBottomPx by remember { mutableFloatStateOf(0f) }
+        var measuredPhotoEditBannerBottomPx by remember { mutableFloatStateOf(0f) }
+        var measuredToolTrayHeightPx by remember { mutableFloatStateOf(0f) }
         val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
         val navigationBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
         val systemGestureBottomPx = WindowInsets.systemGestures.getBottom(density).toFloat()
@@ -1204,11 +1208,35 @@ fun CanvasScreen(
                     val showLayerOrderControls = displayPhotos.size >= 2
                     val canBringToFront = showLayerOrderControls && selectedIndex in 0 until displayPhotos.lastIndex
                     val canSendToBack = showLayerOrderControls && selectedIndex > 0
+                    val photoEditBannerVisible = !(isEyedropperActive || isQuickEyedropperActive) &&
+                        isPhotoEditMode && content.photos.isNotEmpty()
+                    val fallbackTopOccupiedPx = statusBarTopPx + with(density) {
+                        (if (photoEditBannerVisible) 140.dp else 64.dp).toPx()
+                    }
+                    val measuredTopOccupiedPx = maxOf(
+                        measuredTopBarBottomPx,
+                        if (photoEditBannerVisible) measuredPhotoEditBannerBottomPx else 0f
+                    )
+                    val effectiveTopOccupiedPx = if (measuredTopOccupiedPx > 0f) {
+                        measuredTopOccupiedPx
+                    } else {
+                        fallbackTopOccupiedPx
+                    }
+                    val fallbackBottomOccupiedPx = bottomEdgeInsetPx + with(density) {
+                        (if (toolState.trayExpanded) 108.dp else 44.dp).toPx()
+                    }
+                    val effectiveBottomOccupiedPx = if (measuredToolTrayHeightPx > 0f) {
+                        maxOf(bottomEdgeInsetPx, measuredToolTrayHeightPx)
+                    } else {
+                        fallbackBottomOccupiedPx
+                    }
                     PhotoEditFloatingCapsule(
                         item = selectedDisplayPhoto,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
                         viewportState = viewportState,
+                        topOccupiedPx = effectiveTopOccupiedPx,
+                        bottomOccupiedPx = effectiveBottomOccupiedPx,
                         showLayerOrderControls = showLayerOrderControls,
                         canBringToFront = canBringToFront,
                         canSendToBack = canSendToBack,
@@ -1530,6 +1558,12 @@ fun CanvasScreen(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 56.dp, start = 12.dp, end = 12.dp)
+                .onGloballyPositioned { coords ->
+                    val bottomPx = coords.positionInParent().y + coords.size.height
+                    if (bottomPx > 0f && abs(measuredPhotoEditBannerBottomPx - bottomPx) > 0.5f) {
+                        measuredPhotoEditBannerBottomPx = bottomPx
+                    }
+                }
         ) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1538,9 +1572,9 @@ fun CanvasScreen(
                 modifier = Modifier.testTag("photo_edit_banner")
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1786,6 +1820,12 @@ fun CanvasScreen(
             onSetPageTint = onSetPageBackgroundTint,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .onGloballyPositioned { coords ->
+                    val heightPx = coords.size.height.toFloat()
+                    if (heightPx > 0f && abs(measuredToolTrayHeightPx - heightPx) > 0.5f) {
+                        measuredToolTrayHeightPx = heightPx
+                    }
+                }
                 .graphicsLayer {
                     val pinchOutProgress = ((1f - viewportState.scale) / 0.28f).coerceIn(0f, 1f)
                     alpha = (1f - pinchOutProgress * 1.15f).coerceIn(0f, 1f)
@@ -2138,35 +2178,48 @@ private fun CanvasTopBar(
                     enter = fadeIn(tween(150)),
                     exit = fadeOut(tween(150))
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = adaptiveBadgeBg,
-                        border = BorderStroke(1.dp, adaptiveBadgeBorder),
-                        shadowElevation = 2.dp,
+                    val editPhotosLabel = stringResource(R.string.canvas_edit_photos)
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable(enabled = !shouldHideChrome) {
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = editPhotosLabel
+                            }
+                            .clickable(
+                                enabled = !shouldHideChrome,
+                                role = Role.Button,
+                                onClickLabel = editPhotosLabel
+                            ) {
                                 onEnterPhotoEditMode()
                             }
-                            .testTag("canvas_edit_photos_button")
+                            .testTag("canvas_edit_photos_button"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = adaptiveBadgeBg,
+                            border = BorderStroke(1.dp, adaptiveBadgeBorder),
+                            shadowElevation = 2.dp
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PhotoLibrary,
-                                contentDescription = stringResource(R.string.cd_collage_photo),
-                                tint = chromeTint.copy(alpha = 0.86f),
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.canvas_edit_photos),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = chromeTint.copy(alpha = 0.90f)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = chromeTint.copy(alpha = 0.86f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = editPhotosLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = chromeTint.copy(alpha = 0.90f)
+                                )
+                            }
                         }
                     }
                 }
@@ -2238,27 +2291,47 @@ private fun CanvasTopBar(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 0.dp, bottom = 0.dp)
+                            modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 0.dp, bottom = 0.dp)
                         ) {
-                            Text(
-                                text = CanvasZoomMath.formatLoupeMagnification(loupeMagnification),
-                                fontFamily = JetBrainsMonoFont,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 12.sp,
-                                color = TerracottaPrimary,
+                            val magText = CanvasZoomMath.formatLoupeMagnification(loupeMagnification)
+                            val magContentDesc = stringResource(R.string.cd_canvas_loupe_magnification, magText)
+                            val magActionLabel = stringResource(R.string.cd_canvas_loupe_magnification_action)
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable(enabled = !shouldHideChrome) {
+                                    .minimumInteractiveComponentSize()
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = magContentDesc
+                                    }
+                                    .clickable(
+                                        enabled = !shouldHideChrome,
+                                        role = Role.Button,
+                                        onClickLabel = magActionLabel
+                                    ) {
                                         onCycleLoupeMagnification()
                                     }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    .testTag("loupe_magnification_button")
-                            )
+                                    .testTag("loupe_magnification_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = magText,
+                                    fontFamily = JetBrainsMonoFont,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                    color = TerracottaPrimary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
+                            }
                             val closeLoupeLabel = stringResource(R.string.cd_canvas_loupe_close)
                             Box(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = closeLoupeLabel
+                                    }
                                     .clickable(
                                         enabled = !shouldHideChrome,
                                         role = Role.Button,
@@ -2277,7 +2350,7 @@ private fun CanvasTopBar(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
-                                        contentDescription = closeLoupeLabel,
+                                        contentDescription = null,
                                         tint = chromeTint.copy(alpha = 0.78f),
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -2526,27 +2599,41 @@ private fun PhotoEditActionChip(
         Color.White.copy(alpha = 0.12f)
     }
     val contentColor = if (highlighted) Color.White else accent
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(bgColor)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp)
-            .testTag(testTag)
+            .minimumInteractiveComponentSize()
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = label
+            }
+            .clickable(
+                role = Role.Button,
+                onClickLabel = label,
+                onClick = onClick
+            )
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = contentColor,
-            modifier = Modifier.size(15.dp)
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = contentColor
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(bgColor)
+                .padding(horizontal = 9.dp, vertical = 5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = contentColor
+            )
+        }
     }
 }
 
@@ -2627,9 +2714,13 @@ private fun PhotoEditSelectionOverlay(
         else -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
     }
 
+    val collagePhotoLabel = stringResource(R.string.cd_collage_photo)
     Box(
         modifier = Modifier
             .wrapContentSize(align = Alignment.TopStart, unbounded = true)
+            .semantics {
+                contentDescription = collagePhotoLabel
+            }
             .graphicsLayer {
                 translationX = transform.leftPx
                 translationY = transform.topPx
@@ -2903,10 +2994,43 @@ private fun PhotoSourcePickerDialog(
     )
 }
 
+internal fun computePhotoEditFloatingCapsulePosition(
+    photoCenterXPx: Float,
+    photoTopPx: Float,
+    photoBottomPx: Float,
+    capsuleWidthPx: Float,
+    capsuleHeightPx: Float,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    leftSafePx: Float,
+    rightSafePx: Float,
+    topSafePx: Float,
+    bottomSafePx: Float,
+    gapPx: Float
+): IntOffset {
+    val maxX = (containerWidthPx - rightSafePx - capsuleWidthPx).coerceAtLeast(leftSafePx)
+    val minX = leftSafePx.coerceAtMost(maxX)
+    val clampedX = (photoCenterXPx - capsuleWidthPx * 0.5f).coerceIn(minX, maxX)
+
+    val availableBottomLimit = (containerHeightPx - bottomSafePx - capsuleHeightPx)
+    val safeMinY = topSafePx.coerceIn(0f, (containerHeightPx - capsuleHeightPx).coerceAtLeast(0f))
+    val safeMaxY = availableBottomLimit.coerceAtLeast(safeMinY)
+
+    val aboveY = photoTopPx - capsuleHeightPx - gapPx
+    val belowY = photoBottomPx + gapPx
+    val preferredY = when {
+        aboveY >= safeMinY -> aboveY
+        belowY <= safeMaxY -> belowY
+        else -> if (abs(aboveY - safeMinY) <= abs(belowY - safeMaxY)) safeMinY else safeMaxY
+    }
+    val clampedY = preferredY.coerceIn(safeMinY, safeMaxY)
+    return IntOffset(clampedX.roundToInt(), clampedY.roundToInt())
+}
+
 /**
  * Decoupled, non-clipped, zero-rotation floating action capsule anchored to the selected photo's
  * rotated screen-space AABB. Flips below the photo when top safe space is insufficient and clamps
- * strictly within the viewport safe bounds.
+ * strictly within the dynamic viewport safe bounds (system bars, cutouts, top bar/banner, and tool tray).
  */
 @Composable
 private fun PhotoEditFloatingCapsule(
@@ -2914,6 +3038,8 @@ private fun PhotoEditFloatingCapsule(
     containerWidthPx: Float,
     containerHeightPx: Float,
     viewportState: CanvasViewportState,
+    topOccupiedPx: Float = 0f,
+    bottomOccupiedPx: Float = 0f,
     showLayerOrderControls: Boolean,
     canBringToFront: Boolean,
     canSendToBack: Boolean,
@@ -2927,6 +3053,7 @@ private fun PhotoEditFloatingCapsule(
     val viewOffsetX = viewportState.offsetX
     val viewOffsetY = viewportState.offsetY
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 240.dp else 144.dp).toPx() }
     val fallbackCapsuleH = with(density) { 48.dp.toPx() }
     var capsuleSize by remember { mutableStateOf(IntSize.Zero) }
@@ -2945,25 +3072,54 @@ private fun PhotoEditFloatingCapsule(
 
     val horizontalMarginPx = with(density) { 12.dp.toPx() }
     val gapPx = with(density) { 10.dp.toPx() }
-    val topSafePx = with(density) { 148.dp.toPx() }
-    val bottomSafeMarginPx = with(density) { 88.dp.toPx() }
+    val topBreathingPx = with(density) { 8.dp.toPx() }
+    val bottomBreathingPx = with(density) { 10.dp.toPx() }
 
-    val maxX = (containerWidthPx - horizontalMarginPx - capsuleW).coerceAtLeast(horizontalMarginPx)
-    val clampedX = (bounds.centerX - capsuleW * 0.5f).coerceIn(horizontalMarginPx, maxX)
+    val systemLeftInsetPx = maxOf(
+        WindowInsets.displayCutout.getLeft(density, layoutDirection),
+        WindowInsets.navigationBars.getLeft(density, layoutDirection),
+        WindowInsets.statusBars.getLeft(density, layoutDirection)
+    ).toFloat()
+    val systemRightInsetPx = maxOf(
+        WindowInsets.displayCutout.getRight(density, layoutDirection),
+        WindowInsets.navigationBars.getRight(density, layoutDirection),
+        WindowInsets.statusBars.getRight(density, layoutDirection)
+    ).toFloat()
+    val systemTopInsetPx = maxOf(
+        WindowInsets.statusBars.getTop(density),
+        WindowInsets.displayCutout.getTop(density)
+    ).toFloat()
+    val systemBottomInsetPx = maxOf(
+        WindowInsets.navigationBars.getBottom(density),
+        WindowInsets.displayCutout.getBottom(density)
+    ).toFloat()
 
-    val maxY = (containerHeightPx - bottomSafeMarginPx - capsuleH).coerceAtLeast(topSafePx)
-    val minY = topSafePx.coerceAtMost(maxY)
-    val aboveY = bounds.topPx - capsuleH - gapPx
-    val belowY = bounds.bottomPx + gapPx
-    val preferredY = if (aboveY >= minY) aboveY else belowY
-    val clampedY = preferredY.coerceIn(minY, maxY)
+    val leftSafePx = systemLeftInsetPx + horizontalMarginPx
+    val rightSafePx = systemRightInsetPx + horizontalMarginPx
+    val topSafePx = maxOf(systemTopInsetPx, topOccupiedPx) + topBreathingPx
+    val bottomSafePx = maxOf(systemBottomInsetPx, bottomOccupiedPx) + bottomBreathingPx
+
+    val capsuleOffset = computePhotoEditFloatingCapsulePosition(
+        photoCenterXPx = bounds.centerX,
+        photoTopPx = bounds.topPx,
+        photoBottomPx = bounds.bottomPx,
+        capsuleWidthPx = capsuleW,
+        capsuleHeightPx = capsuleH,
+        containerWidthPx = containerWidthPx,
+        containerHeightPx = containerHeightPx,
+        leftSafePx = leftSafePx,
+        rightSafePx = rightSafePx,
+        topSafePx = topSafePx,
+        bottomSafePx = bottomSafePx,
+        gapPx = gapPx
+    )
 
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = InkCharcoal.copy(alpha = 0.88f),
         shadowElevation = 6.dp,
         modifier = Modifier
-            .offset { IntOffset(clampedX.roundToInt(), clampedY.roundToInt()) }
+            .offset { capsuleOffset }
             .onSizeChanged { capsuleSize = it }
             .testTag("photo_edit_capsule_${item.id}")
     ) {
@@ -4521,14 +4677,14 @@ internal fun InlineCanvasTextNoteEditor(
                 .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Dedicated top style handle: horizontal swipe cycles active line style without conflicting with text cursor/selection or IME composition
+            // Dedicated top style handle: tap or horizontal swipe cycles active line style without conflicting with text cursor/selection or IME composition
             val styleSwipeDesc = stringResource(R.string.cd_canvas_note_style_swipe, activeRowStyle.label)
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = StudioCardSurface.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, inkColor.copy(alpha = 0.16f)),
+            val prevStyleActionLabel = stringResource(R.string.cd_canvas_note_style_prev)
+            val nextStyleActionLabel = stringResource(R.string.cd_canvas_note_style_next)
+            Box(
                 modifier = Modifier
-                    .widthIn(min = 120.dp)
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 120.dp, minHeight = 48.dp)
                     .pointerInput(initial?.id) {
                         var horizontalAccumulator = 0f
                         detectHorizontalDragGestures(
@@ -4550,28 +4706,64 @@ internal fun InlineCanvasTextNoteEditor(
                             }
                         )
                     }
-                    .semantics {
+                    .semantics(mergeDescendants = true) {
                         contentDescription = styleSwipeDesc
+                        customActions = listOf(
+                            CustomAccessibilityAction(label = prevStyleActionLabel) {
+                                val prevStyle = PaperNoteFormatter.cycleBlockStyle(
+                                    current = currentActiveRowStyle,
+                                    forward = false
+                                )
+                                applyActiveRowStyle(prevStyle, withHaptic = true)
+                                true
+                            },
+                            CustomAccessibilityAction(label = nextStyleActionLabel) {
+                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(
+                                    current = currentActiveRowStyle,
+                                    forward = true
+                                )
+                                applyActiveRowStyle(nextStyle, withHaptic = true)
+                                true
+                            }
+                        )
                     }
-                    .testTag("inline_note_style_swipe_handle")
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = nextStyleActionLabel
+                    ) {
+                        val nextStyle = PaperNoteFormatter.cycleBlockStyle(
+                            current = currentActiveRowStyle,
+                            forward = true
+                        )
+                        applyActiveRowStyle(nextStyle, withHaptic = true)
+                    }
+                    .testTag("inline_note_style_swipe_handle"),
+                contentAlignment = Alignment.CenterStart
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = StudioCardSurface.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, inkColor.copy(alpha = 0.16f)),
+                    modifier = Modifier.widthIn(min = 120.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .width(18.dp)
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(inkColor.copy(alpha = 0.28f))
-                    )
-                    Text(
-                        text = "‹ ${activeRowStyle.label} ›",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = InkMuted
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(18.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(inkColor.copy(alpha = 0.28f))
+                        )
+                        Text(
+                            text = "‹ ${activeRowStyle.label} ›",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InkMuted
+                        )
+                    }
                 }
             }
 
