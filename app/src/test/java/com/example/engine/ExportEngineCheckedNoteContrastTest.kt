@@ -301,13 +301,13 @@ class ExportEngineCheckedNoteContrastTest {
     }
 
     @Test
-    fun renderPageToBitmapWithReport_transparentBackgroundUsesLightBaselineAndRespectsDarkCardTint() {
+    fun renderPageToBitmapWithReport_transparentBackgroundPreservesActualPaperContrastAndRespectsDarkCardTint() {
         val context = ApplicationProvider.getApplicationContext<Context>()
 
-        // 1. Transparent background + no card tint -> light reference baseline (#8E8A84)
-        val transparentNote = CanvasTextNote(
-            id = "nt_transparent_plain",
-            text = "- [x] MMMMWWWW透明导出清单",
+        // 1. Light paper + transparent background + no card tint -> classic warm gray (#8E8A84)
+        val lightPaperNote = CanvasTextNote(
+            id = "nt_transparent_light_paper",
+            text = "- [x] MMMMWWWW浅色纸透明导出清单",
             x = 0.12f,
             y = 0.20f,
             colorArgb = 0xFF1F1C19L,
@@ -316,9 +316,9 @@ class ExportEngineCheckedNoteContrastTest {
             backgroundTintArgb = 0x00000000L,
             blockStyle = NoteBlockStyle.CHECKLIST.name
         )
-        val transparentBmp = ExportEngine.renderPageToBitmapWithReport(
+        val lightTransparentBmp = ExportEngine.renderPageToBitmapWithReport(
             context = context,
-            content = PageContent(notes = listOf(transparentNote), pageBackgroundArgb = 0xFF18181BL),
+            content = PageContent(notes = listOf(lightPaperNote)),
             template = PaperTemplate.PURE_WHITE,
             grainEnabled = false,
             transparentBackground = true,
@@ -326,17 +326,17 @@ class ExportEngineCheckedNoteContrastTest {
             height = 1040
         ).bitmap
         try {
-            val metrics = ExportEngine.computeNoteBoxMetrics(transparentNote, 780f, 1040f)
+            val metrics = ExportEngine.computeNoteBoxMetrics(lightPaperNote, 780f, 1040f)
             val layoutSpec = PaperNoteLayoutSpec.compute(
                 blockStyle = NoteBlockStyle.CHECKLIST,
-                baseFontSizeSp = transparentNote.fontSizeSp,
+                baseFontSizeSp = lightPaperNote.fontSizeSp,
                 canvasWidthPx = 780f,
-                anchorNormX = transparentNote.x
+                anchorNormX = lightPaperNote.x
             )
             val textLeft = (metrics.contentLeft + layoutSpec.checklistLeadingWidthPx).toInt()
             val textTop = metrics.contentTop.toInt()
             val warmGrayMatches = countMatchingTextPixels(
-                bitmap = transparentBmp,
+                bitmap = lightTransparentBmp,
                 targetArgb = PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB,
                 left = textLeft,
                 top = textTop,
@@ -344,14 +344,103 @@ class ExportEngineCheckedNoteContrastTest {
                 bottom = textTop + 160
             )
             assertTrue(
-                "Transparent export without dark card should use light baseline #8E8A84, found $warmGrayMatches pixels",
+                "Light paper transparent export without dark card should keep warm gray #8E8A84, found $warmGrayMatches pixels",
                 warmGrayMatches > 20
             )
         } finally {
-            transparentBmp.recycle()
+            lightTransparentBmp.recycle()
         }
 
-        // 2. Transparent background + dark opaque card tint -> high-contrast adaptive checked color
+        // 2. Dark paper + transparent background + light ink note -> matches non-transparent high-contrast adaptive checked color
+        val darkPaperArgb = 0xFF18181BL
+        val darkPaperNote = CanvasTextNote(
+            id = "nt_transparent_dark_paper",
+            text = "- [x] MMMMWWWW深色纸透明导出清单",
+            x = 0.12f,
+            y = 0.20f,
+            colorArgb = 0xFFFFFFFFL,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 28f,
+            backgroundTintArgb = 0x00000000L,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        val darkPaperContent = PageContent(notes = listOf(darkPaperNote), pageBackgroundArgb = darkPaperArgb)
+        val darkTransparentBmp = ExportEngine.renderPageToBitmapWithReport(
+            context = context,
+            content = darkPaperContent,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = true,
+            width = 780,
+            height = 1040
+        ).bitmap
+        val darkOpaqueBmp = ExportEngine.renderPageToBitmapWithReport(
+            context = context,
+            content = darkPaperContent,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = 780,
+            height = 1040
+        ).bitmap
+        try {
+            val paperBase = PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE, darkPaperArgb)
+            val expectedCheckedColor = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+                inkColorArgb = darkPaperNote.colorArgb,
+                surfaceBgArgb = paperBase
+            )
+            assertNotEquals(PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB, expectedCheckedColor)
+            val contrast = PaperNoteLayoutSpec.computeContrastRatio(expectedCheckedColor, paperBase)
+            assertTrue("Expected checked contrast >= 4.5 on dark paper, got $contrast", contrast >= 4.5)
+
+            val metrics = ExportEngine.computeNoteBoxMetrics(darkPaperNote, 780f, 1040f)
+            val layoutSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = NoteBlockStyle.CHECKLIST,
+                baseFontSizeSp = darkPaperNote.fontSizeSp,
+                canvasWidthPx = 780f,
+                anchorNormX = darkPaperNote.x
+            )
+            val textLeft = (metrics.contentLeft + layoutSpec.checklistLeadingWidthPx).toInt()
+            val textTop = metrics.contentTop.toInt()
+            val transparentAdaptiveMatches = countMatchingTextPixels(
+                bitmap = darkTransparentBmp,
+                targetArgb = expectedCheckedColor,
+                left = textLeft,
+                top = textTop,
+                right = 740,
+                bottom = textTop + 160
+            )
+            val opaqueAdaptiveMatches = countMatchingTextPixels(
+                bitmap = darkOpaqueBmp,
+                targetArgb = expectedCheckedColor,
+                left = textLeft,
+                top = textTop,
+                right = 740,
+                bottom = textTop + 160
+            )
+            val transparentWarmGrayMatches = countMatchingTextPixels(
+                bitmap = darkTransparentBmp,
+                targetArgb = PaperNoteLayoutSpec.CHECKED_TEXT_COLOR_ARGB,
+                left = textLeft,
+                top = textTop,
+                right = 740,
+                bottom = textTop + 160
+            )
+            assertTrue(
+                "Dark paper transparent export must match non-transparent adaptive checked color (found $transparentAdaptiveMatches vs opaque $opaqueAdaptiveMatches)",
+                transparentAdaptiveMatches > 20 && opaqueAdaptiveMatches > 20
+            )
+            assertTrue(
+                "Dark paper transparent export must not fall back to light-paper warm gray (adaptive=$transparentAdaptiveMatches, gray=$transparentWarmGrayMatches)",
+                transparentAdaptiveMatches > transparentWarmGrayMatches * 3
+            )
+            assertEquals("Uncovered background pixel on dark paper transparent export must remain alpha == 0", 0, Color.alpha(darkTransparentBmp.getPixel(10, 10)))
+        } finally {
+            darkTransparentBmp.recycle()
+            darkOpaqueBmp.recycle()
+        }
+
+        // 3. Transparent background + dark opaque card tint -> high-contrast adaptive checked color
         val darkCardTint = 0xFF18181BL
         val darkCardNote = CanvasTextNote(
             id = "nt_transparent_dark_card",

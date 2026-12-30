@@ -145,11 +145,18 @@ data class CanvasToolState(
         get() = selectedLassoStrokeIds.isNotEmpty() || selectedLassoPhotoIds.isNotEmpty()
 }
 
+enum class ExportAction {
+    SHARE,
+    SAVE_TO_GALLERY,
+    COPY_TO_CLIPBOARD
+}
+
 data class ExportResultEvent(
     val file: File,
     val mimeType: String,
     val label: String,
-    val failedPhotos: Int = 0
+    val failedPhotos: Int = 0,
+    val action: ExportAction = ExportAction.SHARE
 )
 
 data class ExportProgressState(
@@ -3384,7 +3391,11 @@ class InkPaperViewModel internal constructor(
 
     // region Exports & Backups (PNG/JPG, PDF, .inkpaper ZIP, WebDAV)
 
-    fun exportCurrentPage(asPng: Boolean, transparentBackground: Boolean) {
+    fun exportCurrentPage(
+        asPng: Boolean,
+        transparentBackground: Boolean,
+        action: ExportAction = ExportAction.SHARE
+    ) {
         val metadata = _activePageMetadata.value ?: activePageEntity.value?.toActivePageMetadata()
         if (metadata == null) {
             showSnackbar("当前没有可导出的画页")
@@ -3396,18 +3407,25 @@ class InkPaperViewModel internal constructor(
             preloadedContent = content,
             fallbackContentJson = null,
             asPng = asPng,
-            transparentBackground = transparentBackground
+            transparentBackground = transparentBackground,
+            action = action
         )
     }
 
-    fun exportPageEntity(page: PageEntity, asPng: Boolean = true, transparentBackground: Boolean = false) {
+    fun exportPageEntity(
+        page: PageEntity,
+        asPng: Boolean = true,
+        transparentBackground: Boolean = false,
+        action: ExportAction = ExportAction.SHARE
+    ) {
         val cachedContent = peekPendingOrLiveContent(page.id)
         exportPageMetadata(
             metadata = page.toActivePageMetadata(),
             preloadedContent = cachedContent,
             fallbackContentJson = page.contentJson,
             asPng = asPng,
-            transparentBackground = transparentBackground
+            transparentBackground = transparentBackground,
+            action = action
         )
     }
 
@@ -3416,7 +3434,8 @@ class InkPaperViewModel internal constructor(
         preloadedContent: PageContent?,
         fallbackContentJson: String?,
         asPng: Boolean,
-        transparentBackground: Boolean
+        transparentBackground: Boolean,
+        action: ExportAction = ExportAction.SHARE
     ) {
         if (activeExportJob?.isActive == true || activeSyncJob?.isActive == true) {
             showSnackbar("当前已有任务正在进行，请稍候")
@@ -3452,7 +3471,8 @@ class InkPaperViewModel internal constructor(
                             file = exportResult.file,
                             mimeType = if (asPng) "image/png" else "image/jpeg",
                             label = label,
-                            failedPhotos = exportResult.failedPhotos
+                            failedPhotos = exportResult.failedPhotos,
+                            action = action
                         )
                     )
                 }.onFailure {
@@ -3538,7 +3558,7 @@ class InkPaperViewModel internal constructor(
     fun retryShareFailedExport() {
         val pending = _shareFailureExport.value ?: return
         _shareFailureExport.value = null
-        _exportEvent.tryEmit(pending)
+        _exportEvent.tryEmit(pending.copy(action = ExportAction.SHARE))
     }
 
     fun saveExportFileToStream(event: ExportResultEvent, outputStream: OutputStream) {

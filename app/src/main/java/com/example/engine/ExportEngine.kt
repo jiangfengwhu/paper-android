@@ -334,10 +334,11 @@ object ExportEngine {
                 )
             }
 
+            val actualPaperBaseColorArgb = PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
             val paperBaseColorArgb = if (transparentBackground) {
                 PaperRenderer.getPaperBaseColor(PaperTemplate.PURE_WHITE)
             } else {
-                PaperRenderer.getPaperBaseColor(template, content.pageBackgroundArgb)
+                actualPaperBaseColorArgb
             }
 
             // 1. Collage photos underneath ink (with realistic paper shadow & explicit load reporting)
@@ -384,7 +385,8 @@ object ExportEngine {
             }
 
             // 2.5. Spotlight dimming & cutout overlay above paper, photos, and ink (zero overhead when absent)
-            if (StrokeRenderer.hasSpotlightStrokes(content.strokes)) {
+            // Skip full-screen 55% black dimming mask on transparent PNG export so uncovered pixels stay alpha == 0.
+            if (!transparentBackground && StrokeRenderer.hasSpotlightStrokes(content.strokes)) {
                 StrokeRenderer.renderSpotlightOverlay(
                     canvas = canvas,
                     spotlightStrokes = content.strokes,
@@ -393,8 +395,9 @@ object ExportEngine {
                 )
             }
 
-            // 3. Text note boxes on top
-            drawTextNotes(context, canvas, content.notes, wF, hF, paperBaseColorArgb)
+            // 3. Text note boxes on top (preserve actual paper base color so light notes on dark paper
+            //    keep consistent checked-item contrast even when exported with transparent background)
+            drawTextNotes(context, canvas, content.notes, wF, hF, actualPaperBaseColorArgb)
 
             return RenderedPageBitmap(bitmap = result, report = photoReport)
         } catch (t: Throwable) {
@@ -898,9 +901,20 @@ object ExportEngine {
         return runCatching { ResourcesCompat.getFont(context, fontRes) }.getOrNull() ?: Typeface.DEFAULT
     }
 
+    @Volatile
+    private var protectedClipboardExportPath: String? = null
+
+    /**
+     * Marks the latest exported image copied to the system clipboard so subsequent export cache
+     * cleanups do not immediately evict it while paste targets may still read via FileProvider.
+     */
+    internal fun protectClipboardExportFile(file: File?) {
+        protectedClipboardExportPath = file?.let { runCatching { it.canonicalPath }.getOrNull() }
+    }
+
     /**
      * Cleans up expired and excess cached export files in [exportDir] while never deleting
-     * [excludeFile] (the current/in-flight export file).
+     * [excludeFile] (the current/in-flight export file) or the active clipboard export file.
      */
     internal fun cleanupExportCache(
         exportDir: File,
@@ -911,8 +925,13 @@ object ExportEngine {
     ): Int {
         if (!exportDir.exists() || !exportDir.isDirectory) return 0
         val excludePath = excludeFile?.canonicalPath
+        val clipboardPath = protectedClipboardExportPath
         val candidates = exportDir.listFiles()
-            ?.filter { it.isFile && it.canonicalPath != excludePath }
+            ?.filter { file ->
+                if (!file.isFile) return@filter false
+                val canonical = runCatching { file.canonicalPath }.getOrNull()
+                canonical != excludePath && canonical != clipboardPath
+            }
             ?: return 0
 
         var deletedCount = 0
