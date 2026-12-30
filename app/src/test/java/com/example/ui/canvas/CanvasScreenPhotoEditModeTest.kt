@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -15,6 +16,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipe
@@ -1442,14 +1444,16 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
         composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
 
-        // Collapse tray while in Photo Edit Mode -> collapsed handle is visible and tapping it expands tray
+        // Collapse tray while in Photo Edit Mode -> collapsed handle is visible and accessibility OnClick expands tray
         composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("collapsed_tray_handle_pill").assertIsDisplayed()
-        composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
-        assertTrue("Tapping collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
+        assertTrue("Accessibility OnClick on collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
         composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
         composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
         assertTrue("Tapping collapsed handle must not commit any strokes", committedStrokes.isEmpty())

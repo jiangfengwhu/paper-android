@@ -79,6 +79,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -181,6 +182,16 @@ internal val COLLAPSED_TRAY_HANDLE_BOTTOM_PADDING_DP = 8.dp
 internal val COLLAPSED_TRAY_HANDLE_DRAG_EXPAND_THRESHOLD_DP = 12.dp
 internal const val COLLAPSED_TRAY_HANDLE_IDLE_ALPHA = 0.88f
 internal const val COLLAPSED_TRAY_HANDLE_DRAWING_ALPHA = 0.14f
+internal const val TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS = 380L
+
+internal fun shouldAutoHideMainTray(
+    isDrawingActive: Boolean,
+    showColorMixer: Boolean,
+    shouldAutoHideForChrome: Boolean = false
+): Boolean {
+    if (showColorMixer) return false
+    return isDrawingActive || shouldAutoHideForChrome
+}
 
 internal fun resolveCollapsedTrayHandleTargetAlpha(isDrawingActive: Boolean): Float {
     return if (isDrawingActive) {
@@ -394,6 +405,8 @@ fun PhysicalToolTray(
     hasPhotos: Boolean = false,
     isPhotoEditMode: Boolean = false,
     isDrawingActive: Boolean = toolState.isDrawingActive,
+    shouldAutoHideForChrome: Boolean = false,
+    shouldAutoHideForChromeProvider: (() -> Boolean)? = null,
     onTogglePhotoEditMode: () -> Unit = {},
     onAddTextNote: () -> Unit,
     onOpenExport: () -> Unit,
@@ -522,9 +535,35 @@ fun PhysicalToolTray(
         }
     }
 
-    // Auto-close drawers when user starts drawing on canvas (keep inline color mixer open for live swatch testing)
-    LaunchedEffect(toolState.isDrawingActive) {
-        if (toolState.isDrawingActive && openDrawer != TrayDrawer.NONE && !toolState.showColorMixer) {
+    val effectiveDrawingActive = isDrawingActive || toolState.isDrawingActive
+    val latestShouldAutoHideForChrome by rememberUpdatedState(shouldAutoHideForChrome)
+    val latestShouldAutoHideForChromeProvider by rememberUpdatedState(shouldAutoHideForChromeProvider)
+    val resolvedChromeAutoHide by remember {
+        derivedStateOf {
+            latestShouldAutoHideForChrome || (latestShouldAutoHideForChromeProvider?.invoke() == true)
+        }
+    }
+    var isDrawingAutoHideHoldActive by remember { mutableStateOf(false) }
+    LaunchedEffect(effectiveDrawingActive, toolState.trayExpanded, toolState.showColorMixer) {
+        if (!toolState.trayExpanded || toolState.showColorMixer) {
+            isDrawingAutoHideHoldActive = false
+        } else if (effectiveDrawingActive) {
+            isDrawingAutoHideHoldActive = true
+        } else if (isDrawingAutoHideHoldActive) {
+            delay(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS)
+            isDrawingAutoHideHoldActive = false
+        }
+    }
+    val rawShouldAutoHideTray = shouldAutoHideMainTray(
+        isDrawingActive = effectiveDrawingActive || isDrawingAutoHideHoldActive,
+        showColorMixer = toolState.showColorMixer,
+        shouldAutoHideForChrome = resolvedChromeAutoHide
+    )
+    val effectiveTrayAutoHidden = toolState.trayExpanded && rawShouldAutoHideTray
+
+    // Auto-close drawers when tray auto-hides for drawing or chrome-hide (keep inline color mixer open for live swatch testing)
+    LaunchedEffect(rawShouldAutoHideTray) {
+        if (rawShouldAutoHideTray && openDrawer != TrayDrawer.NONE) {
             openDrawer = TrayDrawer.NONE
         }
     }
@@ -902,8 +941,8 @@ fun PhysicalToolTray(
         ) {
             val showTrayDesc = stringResource(R.string.action_show_tray)
             val handleAlpha by animateFloatAsState(
-                targetValue = resolveCollapsedTrayHandleTargetAlpha(isDrawingActive),
-                animationSpec = tween(durationMillis = if (isDrawingActive) 120 else 240),
+                targetValue = resolveCollapsedTrayHandleTargetAlpha(effectiveDrawingActive),
+                animationSpec = tween(durationMillis = if (effectiveDrawingActive) 120 else 240),
                 label = "collapsedTrayHandleAlpha"
             )
             val paperBaseInt = pageBackgroundArgb?.toInt() ?: PaperRenderer.getPaperBaseColor(currentTemplate)
@@ -924,47 +963,11 @@ fun PhysicalToolTray(
                 modifier = Modifier
                     .width(COLLAPSED_TRAY_HANDLE_TOUCH_WIDTH_DP)
                     .height(COLLAPSED_TRAY_HANDLE_TOUCH_HEIGHT_DP)
-                    .pointerInput(Unit) {
-                        val minDragPx = with(density) { COLLAPSED_TRAY_HANDLE_DRAG_EXPAND_THRESHOLD_DP.toPx() }
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            down.consume()
-                            val downPos = down.position
-                            val touchSlop = viewConfiguration.touchSlop
-                            val expandDragThresholdPx = maxOf(touchSlop, minDragPx)
-                            var expandedByDrag = false
-                            var movedBeyondSlop = false
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id }
-                                if (change == null || !change.pressed) {
-                                    change?.consume()
-                                    if (!expandedByDrag && !movedBeyondSlop) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        latestOnSetTrayExpanded(true)
-                                    }
-                                    break
-                                }
-                                change.consume()
-                                val delta = change.position - downPos
-                                if (delta.getDistance() > touchSlop) {
-                                    movedBeyondSlop = true
-                                }
-                                if (!expandedByDrag &&
-                                    delta.y <= -expandDragThresholdPx &&
-                                    abs(delta.y) >= abs(delta.x)
-                                ) {
-                                    expandedByDrag = true
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    latestOnSetTrayExpanded(true)
-                                }
-                            }
-                        }
-                    }
                     .semantics {
                         contentDescription = showTrayDesc
                         role = Role.Button
                         onClick(label = showTrayDesc) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             latestOnSetTrayExpanded(true)
                             true
                         }
@@ -991,13 +994,14 @@ fun PhysicalToolTray(
         }
 
         // Expanded 1:1 Matte Dark Charcoal Tool Tray + Mutually-Exclusive Slide-Up Drawers
+        val isMainTrayVisible = toolState.trayExpanded && !effectiveTrayAutoHidden
         AnimatedVisibility(
-            visible = toolState.trayExpanded,
+            visible = isMainTrayVisible,
             enter = fadeIn(tween(160)) + slideInVertically(
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
             ) { it },
             exit = fadeOut(tween(140)) + slideOutVertically(
-                animationSpec = spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMedium)
+                animationSpec = tween(160)
             ) { it }
         ) {
             Column(
@@ -1008,9 +1012,9 @@ fun PhysicalToolTray(
             ) {
                 // Brief dark whisper pill when switching tools (only when drawers are closed)
                 AnimatedVisibility(
-                    visible = whisperLabel != null && !toolState.isDrawingActive && openDrawer == TrayDrawer.NONE,
-                    enter = fadeIn(),
-                    exit = fadeOut()
+                    visible = whisperLabel != null && !effectiveDrawingActive && openDrawer == TrayDrawer.NONE,
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(120))
                 ) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
