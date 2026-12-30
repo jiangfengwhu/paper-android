@@ -546,6 +546,11 @@ private fun InkPaperAppRoot(
                     viewModel.openPageCanvas(journalId, pageId)
                 }
             },
+            onCanvasZoomOutSettled = {
+                mainHandler.post {
+                    viewModel.flushDeferredQuickNoteDraftCleanup()
+                }
+            },
             onFocusedCoverBadgeTapped = { _ ->
                 mainHandler.post {
                     if (viewModel.tier.value is AppTier.Space && hudState.snapshot.openProgress < 0.15f) {
@@ -698,7 +703,12 @@ private fun InkPaperAppRoot(
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     viewModel.flushPendingPageSave()
+                    viewModel.flushDeferredQuickNoteDraftCleanup()
                     paper3DView.pauseRendering()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.flushPendingPageSave()
+                    viewModel.flushDeferredQuickNoteDraftCleanup()
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     if (viewModel.tier.value !is AppTier.Canvas) {
@@ -1266,6 +1276,9 @@ internal fun CanvasLayerHost(
     val customPaletteBindings = remember(viewModel) {
         createMainCanvasCustomPaletteBindings(viewModel)
     }
+    val exitCanvasToPagesWithDeferredCleanup: () -> Unit = remember(viewModel) {
+        { viewModel.backToPages(deferEmptyQuickNoteCleanup = true) }
+    }
     val livePinchExitCoordinator = remember(paper3DView, sceneController, viewModel) {
         MainCanvasLivePinchExitCoordinator(
             invalidatePageTexture = { pageId -> paper3DView.lodTextures.invalidatePage(pageId) },
@@ -1273,7 +1286,7 @@ internal fun CanvasLayerHost(
             pause3DRendering = { paper3DView.pauseRendering() },
             sceneController = sceneController,
             onSkipExitFadeChanged = onSkipExitFadeChanged,
-            onBackToPages = { viewModel.backToPages() },
+            onBackToPages = exitCanvasToPagesWithDeferredCleanup,
             flushPendingPageSave = { viewModel.flushPendingPageSave() },
             onLivePinchExitActiveChanged = onLivePinchExitActiveChanged
         )
@@ -1302,7 +1315,7 @@ internal fun CanvasLayerHost(
             paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
             sceneController.returnFromCanvas(canvasTier.journalId, canvasTier.pageId)
             paper3DView.resumeRendering()
-            viewModel.backToPages()
+            exitCanvasToPagesWithDeferredCleanup()
         },
         onPinchExitStart = {
             livePinchExitCoordinator.onStart(canvasTier.journalId, canvasTier.pageId)

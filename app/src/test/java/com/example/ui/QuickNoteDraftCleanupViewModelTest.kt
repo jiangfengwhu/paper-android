@@ -451,4 +451,179 @@ class QuickNoteDraftCleanupViewModelTest {
         assertEquals(1, pagesAfterEmptyExit.size)
         assertEquals(initialPages.first().id, pagesAfterEmptyExit.first().id)
     }
+
+    @Test
+    fun quickNoteEmptyExit_deferredBackToPages_waitsForFlushBeforeDeleting() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val draftPage = samplePage(vm, "p_draft_deferred", pageIndex = 1)
+        val deletedPages = mutableListOf<PageEntity>()
+
+        vm.pageCreator = { draftPage }
+        vm.pageLoader = { id -> if (id == draftPage.id) draftPage else null }
+        vm.canvasPageOrderLoader = { listOf("p_existing", draftPage.id) }
+        vm.silentPageDeleter = { deletedPages += it }
+
+        vm.createQuickNotePage(draftPage.journalId)
+        advanceUntilIdle()
+
+        vm.backToPages(deferEmptyQuickNoteCleanup = true)
+        advanceUntilIdle()
+
+        assertEquals(AppTier.Pages(draftPage.journalId), vm.tier.value)
+        assertNull(vm.pendingQuickNotePageId)
+        assertTrue(draftPage.id in vm.deferredEmptyQuickNotePageIds)
+        assertTrue("Deferred draft must NOT be deleted before 3D zoom-out settles", deletedPages.isEmpty())
+
+        vm.flushDeferredQuickNoteDraftCleanup()
+        advanceUntilIdle()
+
+        assertTrue(vm.deferredEmptyQuickNotePageIds.isEmpty())
+        assertEquals(listOf(draftPage.id), deletedPages.map { it.id })
+    }
+
+    @Test
+    fun quickNoteEmptyExit_deferredInterruptByOpenAnotherPage_forcesImmediateFlush() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val existingPage = samplePage(vm, "p_existing_other", pageIndex = 0)
+        val draftPage = samplePage(vm, "p_draft_interrupt_open", pageIndex = 1)
+        val deletedPages = mutableListOf<PageEntity>()
+
+        vm.pageCreator = { draftPage }
+        vm.pageLoader = { id ->
+            when (id) {
+                existingPage.id -> existingPage
+                draftPage.id -> draftPage
+                else -> null
+            }
+        }
+        vm.canvasPageOrderLoader = { listOf(existingPage.id, draftPage.id) }
+        vm.silentPageDeleter = { deletedPages += it }
+
+        vm.createQuickNotePage(draftPage.journalId)
+        advanceUntilIdle()
+
+        vm.backToPages(deferEmptyQuickNoteCleanup = true)
+        advanceUntilIdle()
+        assertTrue(deletedPages.isEmpty())
+
+        // User taps another page before 3D zoom-out settles -> must immediately flush deferred draft
+        vm.openPageCanvas(draftPage.journalId, existingPage.id)
+        advanceUntilIdle()
+
+        assertTrue(vm.deferredEmptyQuickNotePageIds.isEmpty())
+        assertEquals(listOf(draftPage.id), deletedPages.map { it.id })
+    }
+
+    @Test
+    fun quickNoteEmptyExit_deferredInterruptByBackToSpaceOrSwitchJournal_forcesImmediateFlush() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val draft1 = samplePage(vm, "p_draft_to_space", journalId = "j_a", pageIndex = 1)
+        val draft2 = samplePage(vm, "p_draft_switch_journal", journalId = "j_a", pageIndex = 1)
+        val deletedPages = mutableListOf<PageEntity>()
+        var createIdx = 0
+
+        vm.pageCreator = {
+            if (createIdx++ == 0) draft1 else draft2
+        }
+        vm.pageLoader = { id ->
+            when (id) {
+                draft1.id -> draft1
+                draft2.id -> draft2
+                else -> null
+            }
+        }
+        vm.canvasPageOrderLoader = { listOf("p_keep", draft1.id) }
+        vm.silentPageDeleter = { deletedPages += it }
+
+        // 1. Interrupt with backToSpace()
+        vm.createQuickNotePage("j_a")
+        advanceUntilIdle()
+        vm.backToPages(deferEmptyQuickNoteCleanup = true)
+        advanceUntilIdle()
+        assertTrue(deletedPages.isEmpty())
+
+        vm.backToSpace()
+        advanceUntilIdle()
+        assertEquals(listOf(draft1.id), deletedPages.map { it.id })
+
+        // 2. Interrupt with openJournalPages() (switching notebook)
+        vm.createQuickNotePage("j_a")
+        advanceUntilIdle()
+        vm.backToPages(deferEmptyQuickNoteCleanup = true)
+        advanceUntilIdle()
+        assertEquals(listOf(draft1.id), deletedPages.map { it.id })
+
+        vm.openJournalPages("j_b")
+        advanceUntilIdle()
+        assertEquals(listOf(draft1.id, draft2.id), deletedPages.map { it.id })
+    }
+
+    @Test
+    fun quickNoteEmptyExit_deferredInterruptBySecondQuickNote_flushesOldDraftBeforeCreatingNew() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val draft1 = samplePage(vm, "p_draft_q1", pageIndex = 1)
+        val draft2 = samplePage(vm, "p_draft_q2", pageIndex = 1)
+        val events = mutableListOf<String>()
+        var createCount = 0
+
+        vm.pageCreator = {
+            if (createCount++ == 0) {
+                events += "create:${draft1.id}"
+                draft1
+            } else {
+                events += "create:${draft2.id}"
+                draft2
+            }
+        }
+        vm.pageLoader = { id ->
+            when (id) {
+                draft1.id -> draft1
+                draft2.id -> draft2
+                else -> null
+            }
+        }
+        vm.canvasPageOrderLoader = { listOf("p_existing", draft1.id) }
+        vm.silentPageDeleter = { page -> events += "delete:${page.id}" }
+
+        vm.createQuickNotePage(draft1.journalId)
+        advanceUntilIdle()
+        vm.backToPages(deferEmptyQuickNoteCleanup = true)
+        advanceUntilIdle()
+        assertEquals(listOf("create:${draft1.id}"), events)
+
+        // User immediately taps quick note again before 3D zoom-out settles
+        vm.createQuickNotePage(draft1.journalId)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf("create:${draft1.id}", "delete:${draft1.id}", "create:${draft2.id}"),
+            events
+        )
+        assertEquals(draft2.id, vm.pendingQuickNotePageId)
+        assertTrue(vm.deferredEmptyQuickNotePageIds.isEmpty())
+    }
+
+    @Test
+    fun quickNoteEditedWithStroke_deferredBackToPagesAndFlush_stillPreservesPage() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val draftPage = samplePage(vm, "p_draft_edited_deferred", pageIndex = 1)
+        val deletedPages = mutableListOf<PageEntity>()
+
+        vm.pageCreator = { draftPage }
+        vm.pageLoader = { id -> if (id == draftPage.id) draftPage else null }
+        vm.canvasPageOrderLoader = { listOf(draftPage.id) }
+        vm.silentPageDeleter = { deletedPages += it }
+
+        vm.createQuickNotePage(draftPage.journalId)
+        advanceUntilIdle()
+
+        vm.addStroke(sampleStroke())
+        vm.backToPages(deferEmptyQuickNoteCleanup = true)
+        advanceUntilIdle()
+        vm.flushDeferredQuickNoteDraftCleanup()
+        advanceUntilIdle()
+
+        assertTrue("Edited quick note page must never be staged or deleted", deletedPages.isEmpty())
+        assertTrue(vm.deferredEmptyQuickNotePageIds.isEmpty())
+    }
 }

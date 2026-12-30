@@ -20,6 +20,7 @@ import android.view.ScaleGestureDetector
 import android.view.TextureView
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
+import com.example.data.local.PageEntity
 import com.example.data.model.PageContent
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -1383,7 +1384,9 @@ class Paper3DTextureView(
         }
         val dragLift = snap.dragLift
         val zoomP = snap.canvasZoom
-        val zoomEase = Math3D.easeOutCubic(zoomP)
+        val hasValidZoomTarget = hasActiveZoomTargetInPages(pages, zoomId, zoomP)
+        val effectiveZoomP = if (hasValidZoomTarget) zoomP else 0f
+        val zoomEase = Math3D.easeOutCubic(effectiveZoomP)
         val focusIdx = snap.fanPage.roundToInt().coerceIn(0, pages.lastIndex)
 
         val isLandscape = controller.isLandscapeViewport()
@@ -1584,7 +1587,7 @@ class Paper3DTextureView(
                 rotZDeg += stackRollDeg
             }
 
-            val isZoomTarget = zoomId == page.id && zoomP > 0.001f
+            val isZoomTarget = hasValidZoomTarget && zoomId == page.id
             // Smoothly fade Card 0 in over the opening page block before the book shell fades out -> ZERO flash!
             val dealAlpha = if (i == 0) {
                 Math3D.smoothStep(0.0f, 0.18f, dealMaster)
@@ -1627,9 +1630,9 @@ class Paper3DTextureView(
                         zoomOverlayAlpha = vpBlend
                     }
                 }
-            } else if (zoomP > 0.001f) {
+            } else if (hasValidZoomTarget) {
                 cz -= 0.18f * zoomEase
-                finalAlpha *= (1f - Math3D.smoothStep(0f, 0.55f, zoomP))
+                finalAlpha *= computeMorphNonTargetZoomAlphaScale(hasValidZoomTarget = true, canvasZoom = effectiveZoomP)
             }
 
             if (finalAlpha <= 0.01f) return@forEachMorphCandidateIndex
@@ -2000,7 +2003,17 @@ class Paper3DTextureView(
         val baseIdx = layout.baseIdx
         val nextIdx = layout.nextIdx
         val frac = layout.frac
-        val zoomP = snap.canvasZoom
+        val activeIdx = if (frac >= 0.5f) nextIdx else baseIdx
+        val zoomTargetIdx = resolveSteppedFanZoomTargetIndex(
+            pages = pages,
+            activeIdx = activeIdx,
+            zoomingPageId = snap.zoomingPageId,
+            canvasZoom = snap.canvasZoom
+        )
+        val zoomTargetSpread = if (zoomTargetIdx >= 0) layout.spreadAt(zoomTargetIdx) else null
+        val zoomTargetPage = if (zoomTargetIdx >= 0) pages.getOrNull(zoomTargetIdx) else null
+        val hasValidZoomTarget = zoomTargetSpread != null && zoomTargetPage != null
+        val zoomP = if (hasValidZoomTarget) snap.canvasZoom else 0f
         val zoomEase = Math3D.easeOutCubic(zoomP)
         val bgFade = (1f - Math3D.smoothStep(0f, 0.58f, zoomP)).coerceIn(0f, 1f)
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)
@@ -2150,7 +2163,6 @@ class Paper3DTextureView(
 
         // Draw outer stepped wing spreads back-to-front first (kept visible with bgFade during Canvas exit zoom
         // so wings glide in smoothly behind the shrinking page — ZERO end-of-zoom pop!).
-        val activeIdx = if (frac >= 0.5f) nextIdx else baseIdx
         val minVis = (baseIdx - 7).coerceAtLeast(layout.windowStartIdx)
         val maxVis = (nextIdx + 7).coerceAtMost(layout.windowEndIdx)
 
@@ -2165,15 +2177,9 @@ class Paper3DTextureView(
         }
 
         // 2. Seamless Edge-to-Edge Canvas Entry/Exit Zoom (per-frame aspect-preserving UV + 4:3 <-> viewport blend, ZERO stretch/pop!)
-        if (zoomP > 0.001f) {
-            val activeSpread = layout.spreadAt(activeIdx) ?: run {
-                GLES30.glDisable(GLES30.GL_CULL_FACE)
-                return
-            }
-            val activePage = pages.getOrNull(activeIdx) ?: run {
-                GLES30.glDisable(GLES30.GL_CULL_FACE)
-                return
-            }
+        if (hasValidZoomTarget) {
+            val activeSpread = zoomTargetSpread!!
+            val activePage = zoomTargetPage!!
             // Draw adjacent half-wing if activeIdx != baseIdx/nextIdx during zoom
             if (effectiveWingFade > 0.01f && nextIdx != baseIdx) {
                 if (activeIdx == baseIdx) {
@@ -2932,6 +2938,36 @@ class Paper3DTextureView(
                     }
                 }
             }
+        }
+        internal fun hasActiveZoomTargetInPages(
+            pages: List<PageEntity>,
+            zoomingPageId: String?,
+            canvasZoom: Float
+        ): Boolean {
+            if (canvasZoom <= 0.001f || zoomingPageId.isNullOrBlank()) return false
+            return pages.any { it.id == zoomingPageId }
+        }
+
+        internal fun computeMorphNonTargetZoomAlphaScale(
+            hasValidZoomTarget: Boolean,
+            canvasZoom: Float
+        ): Float {
+            if (!hasValidZoomTarget || canvasZoom <= 0.001f) return 1f
+            return (1f - Math3D.smoothStep(0f, 0.55f, canvasZoom)).coerceIn(0f, 1f)
+        }
+
+        internal fun resolveSteppedFanZoomTargetIndex(
+            pages: List<PageEntity>,
+            activeIdx: Int,
+            zoomingPageId: String?,
+            canvasZoom: Float
+        ): Int {
+            if (canvasZoom <= 0.001f || zoomingPageId.isNullOrBlank()) return -1
+            val activePage = pages.getOrNull(activeIdx)
+            if (activePage != null && activePage.id == zoomingPageId) {
+                return activeIdx
+            }
+            return pages.indexOfFirst { it.id == zoomingPageId }
         }
     }
 }
