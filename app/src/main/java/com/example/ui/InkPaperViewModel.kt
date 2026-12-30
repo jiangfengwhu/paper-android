@@ -519,6 +519,7 @@ class InkPaperViewModel internal constructor(
         internal const val DEFAULT_PAGE_SAVE_RETRY_DELAY_MILLIS = 250L
         internal const val DEFAULT_PAGE_SAVE_ERROR_COOLDOWN_MILLIS = 10_000L
         internal const val DEFAULT_DEFERRED_MEDIA_CLEANUP_DELAY_MILLIS = 3_000L
+        internal const val DEFAULT_COLOR_PERSIST_DEBOUNCE_MILLIS = 250L
         internal const val PAGE_SAVE_FAILURE_MESSAGE = "画页自动保存失败，请检查设备存储空间并及时备份"
         internal const val BUSY_SYNC_OR_EXPORT_MESSAGE = "已有导出或同步任务正在进行，请稍候"
         internal const val LASSO_STAMP_OFFSET_X = 0.04f
@@ -533,6 +534,9 @@ class InkPaperViewModel internal constructor(
     private var lastLocationClearJob: Job? = null
     private var canvasPageOrderLoadJob: Job? = null
     private var deferredMediaCleanupJob: Job? = null
+    private val colorPersistLock = Any()
+    private var colorPersistJob: Job? = null
+    private var pendingPersistedColorArgb: Long? = null
     private val pageWriteChannel = Channel<PageWriteCommand>(Channel.UNLIMITED)
     private val pendingSaveLock = Any()
     private val pendingPageSaves = LinkedHashMap<String, PageContent>()
@@ -801,6 +805,20 @@ class InkPaperViewModel internal constructor(
         lastLocationClearJob = null
         deferredMediaCleanupJob?.cancel()
         deferredMediaCleanupJob = null
+        val argbToFlush = synchronized(colorPersistLock) {
+            colorPersistJob?.cancel()
+            colorPersistJob = null
+            val pending = pendingPersistedColorArgb
+            pendingPersistedColorArgb = null
+            pending
+        }
+        if (argbToFlush != null) {
+            CoroutineScope(SupervisorJob() + flushFallbackDispatcher).launch {
+                withContext(NonCancellable) {
+                    runCatching { preferencesRepository.setActiveColorArgb(argbToFlush) }
+                }
+            }
+        }
         activeHttpCall.getAndSet(null)?.cancel()
         activeSyncJob?.cancel()
         activeExportJob?.cancel()
@@ -3091,10 +3109,26 @@ class InkPaperViewModel internal constructor(
     }
 
     fun selectColor(argb: Long) {
+        if (_toolState.value.activeColorArgb == argb) return
         hasUserModifiedColor = true
         _toolState.update { it.copy(activeColorArgb = argb) }
-        viewModelScope.launch {
-            runCatching { preferencesRepository.setActiveColorArgb(argb) }
+        synchronized(colorPersistLock) {
+            pendingPersistedColorArgb = argb
+            colorPersistJob?.cancel()
+            colorPersistJob = viewModelScope.launch(flushFallbackDispatcher) {
+                delay(DEFAULT_COLOR_PERSIST_DEBOUNCE_MILLIS)
+                val argbToPersist = synchronized(colorPersistLock) {
+                    pendingPersistedColorArgb
+                } ?: return@launch
+                runCatching { preferencesRepository.setActiveColorArgb(argbToPersist) }
+                    .onSuccess {
+                        synchronized(colorPersistLock) {
+                            if (pendingPersistedColorArgb == argbToPersist) {
+                                pendingPersistedColorArgb = null
+                            }
+                        }
+                    }
+            }
         }
     }
 
