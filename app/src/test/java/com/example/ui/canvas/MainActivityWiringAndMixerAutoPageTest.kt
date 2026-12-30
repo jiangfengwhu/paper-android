@@ -12,14 +12,24 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onChild
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
+import com.example.CanvasLayerHost
 import com.example.createMainCanvasCustomPaletteBindings
 import com.example.data.local.PageEntity
 import com.example.data.local.StudioSettings
 import com.example.data.local.applyCustomPaletteFavoriteAdd
+import com.example.data.model.BrushTool
+import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.PageContent
 import com.example.data.model.PaletteCatalog
+import com.example.data.model.PaperTemplate
+import com.example.data.model.StrokePoint
+import com.example.engine3d.Paper3DTextureView
+import com.example.engine3d.Unified3DSceneController
+import com.example.ui.AppTier
 import com.example.ui.CanvasToolState
 import com.example.ui.InkPaperViewModel
 import com.example.ui.theme.InkPaperTheme
@@ -393,5 +403,192 @@ class MainActivityWiringAndMixerAutoPageTest {
         assertEquals(listOf("visible_j1"), invalidatedCovers)
         assertEquals(listOf("visible_p1"), invalidatedPages)
         assertEquals(2, renderRequests)
+    }
+
+    @Test
+    fun canvasLayerHost_lassoClipboardCountIncludesNotesForNoteOnlyCopyCutAndMixedSelection() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val stroke = CanvasStroke(
+            id = "lasso_clip_stroke_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 8f,
+            points = listOf(
+                StrokePoint(0.15f, 0.20f, 0.7f, timestamp = 0L),
+                StrokePoint(0.25f, 0.25f, 0.7f, timestamp = 20L)
+            )
+        )
+        val photo = CollagePhotoItem(
+            id = "lasso_clip_photo_1",
+            filePath = "mem://lasso_clip_photo_1",
+            centerX = 0.22f,
+            centerY = 0.42f,
+            widthNorm = 0.14f,
+            aspectRatio = 1f
+        )
+        val note = CanvasTextNote(
+            id = "lasso_clip_note_1",
+            text = "仅便签剪贴板测试",
+            x = 0.68f,
+            y = 0.62f,
+            fontSizeSp = 22f
+        )
+
+        lateinit var page: PageEntity
+        val viewModel = InkPaperViewModel(
+            application = app,
+            autoSeed = false,
+            parseDispatcher = Dispatchers.Unconfined
+        ).apply {
+            pageSaveDebounceMillis = 60_000L
+            lastLocationSaver = { _, _ -> }
+            pageContentSaver = { _, _ -> }
+        }
+        page = PageEntity(
+            id = "page_lasso_notes_clipboard",
+            journalId = "journal_lasso_notes",
+            pageIndex = 0,
+            title = "第 1 页",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = viewModel.repository.serializePageContent(
+                PageContent(
+                    strokes = listOf(stroke),
+                    photos = listOf(photo),
+                    notes = listOf(note)
+                )
+            ),
+            updatedAt = 1_700_000_000_000L
+        )
+        viewModel.pageLoader = { id -> if (id == page.id) page else null }
+        viewModel.journalPagesLoader = { listOf(page) }
+
+        val sceneController = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        val paper3DView = Paper3DTextureView(
+            context = app,
+            controller = sceneController,
+            parsePageContent = { PageContent() }
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                val tier by viewModel.tier.collectAsStateWithLifecycle()
+                val canvasTier = tier as? AppTier.Canvas
+                if (canvasTier != null) {
+                    CanvasLayerHost(
+                        viewModel = viewModel,
+                        canvasTier = canvasTier,
+                        fallbackTargetPages = listOf(page),
+                        paper3DView = paper3DView,
+                        sceneController = sceneController,
+                        onSkipExitFadeChanged = {},
+                        onLivePinchExitActiveChanged = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.runOnIdle {
+            viewModel.openPageCanvas(page.journalId, page.id)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            viewModel.loadedPageId.value == page.id && !viewModel.isPageLoading.value
+        }
+        composeRule.waitForIdle()
+
+        // Initially clipboard is empty -> top-bar paste button must not be shown
+        composeRule.onNodeWithTag("canvas_paste_lasso_button").assertDoesNotExist()
+
+        fun rectPolygon(left: Float, top: Float, right: Float, bottom: Float): List<StrokePoint> = listOf(
+            StrokePoint(left, top, 0.7f, timestamp = 0L),
+            StrokePoint(right, top, 0.7f, timestamp = 10L),
+            StrokePoint(right, bottom, 0.7f, timestamp = 20L),
+            StrokePoint(left, bottom, 0.7f, timestamp = 30L)
+        )
+
+        // 1. Select ONLY the note and copy to clipboard -> count = 1, paste button visible & functional
+        composeRule.runOnIdle {
+            viewModel.selectTool(BrushTool.CUT_LASSO)
+            viewModel.selectStrokesByLassoPolygon(
+                polygon = rectPolygon(0.58f, 0.52f, 0.92f, 0.80f),
+                canvasWidth = 1000f,
+                canvasHeight = 1000f
+            )
+            assertTrue(viewModel.toolState.value.selectedLassoStrokeIds.isEmpty())
+            assertTrue(viewModel.toolState.value.selectedLassoPhotoIds.isEmpty())
+            assertEquals(setOf(note.id), viewModel.toolState.value.selectedLassoNoteIds)
+            assertTrue(viewModel.copySelectedStrokesToClipboard())
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(0, viewModel.lassoClipboardStrokes.value.size)
+        assertEquals(0, viewModel.lassoClipboardPhotos.value.size)
+        assertEquals(1, viewModel.lassoClipboardNotes.value.size)
+        composeRule.onNodeWithTag("canvas_paste_lasso_button")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("粘贴剪贴板中的 1 笔迹")
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, viewModel.livePageContent.value.notes.size)
+
+        // Clear clipboard -> paste button hides again
+        composeRule.runOnIdle {
+            viewModel.clearLassoClipboard()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_paste_lasso_button").assertDoesNotExist()
+
+        // 2. Select ONLY the currently pasted note and CUT to clipboard -> count = 1, paste button visible & pastes back
+        val countBeforeCut = viewModel.livePageContent.value.notes.size
+        composeRule.runOnIdle {
+            assertEquals(1, viewModel.toolState.value.selectedLassoNoteIds.size)
+            assertTrue(viewModel.toolState.value.selectedLassoStrokeIds.isEmpty())
+            assertTrue(viewModel.toolState.value.selectedLassoPhotoIds.isEmpty())
+            assertTrue(viewModel.cutSelectedStrokesToClipboard())
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(countBeforeCut - 1, viewModel.livePageContent.value.notes.size)
+        assertEquals(1, viewModel.lassoClipboardNotes.value.size)
+        composeRule.onNodeWithTag("canvas_paste_lasso_button")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("粘贴剪贴板中的 1 笔迹")
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(countBeforeCut, viewModel.livePageContent.value.notes.size)
+
+        // 3. Select mixed items (1 stroke + 1 photo + 2 notes) -> total count = 4, paste button reflects exact sum
+        composeRule.runOnIdle {
+            viewModel.selectStrokesByLassoPolygon(
+                polygon = rectPolygon(0.05f, 0.05f, 0.98f, 0.98f),
+                canvasWidth = 1000f,
+                canvasHeight = 1000f
+            )
+            assertTrue(viewModel.copySelectedStrokesToClipboard())
+        }
+        composeRule.waitForIdle()
+
+        val expectedMixedTotal = viewModel.lassoClipboardStrokes.value.size +
+            viewModel.lassoClipboardPhotos.value.size +
+            viewModel.lassoClipboardNotes.value.size
+        assertEquals(1, viewModel.lassoClipboardStrokes.value.size)
+        assertEquals(1, viewModel.lassoClipboardPhotos.value.size)
+        assertEquals(2, viewModel.lassoClipboardNotes.value.size)
+        assertEquals(4, expectedMixedTotal)
+        composeRule.onNodeWithTag("canvas_paste_lasso_button")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("粘贴剪贴板中的 $expectedMixedTotal 笔迹")
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(2, viewModel.livePageContent.value.strokes.size)
+        assertEquals(2, viewModel.livePageContent.value.photos.size)
+        assertEquals(4, viewModel.livePageContent.value.notes.size)
     }
 }
