@@ -1,14 +1,23 @@
 package com.example.engine
 
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Region
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.StrokePoint
+import java.io.File
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -383,5 +392,364 @@ class StrokeRendererWatercolorLiveTailTest {
 
         liveBmp.recycle()
         dryBmp.recycle()
+    }
+
+    @Test
+    fun watercolorRendererSource_hasZeroPathOpDifferenceCalls() {
+        val candidates = listOf(
+            File("src/main/java/com/example/engine/StrokeRenderer.kt"),
+            File("app/src/main/java/com/example/engine/StrokeRenderer.kt")
+        )
+        val sourceFile = candidates.firstOrNull { it.exists() }
+            ?: error("Could not locate StrokeRenderer.kt from ${File(".").absolutePath}")
+        val content = sourceFile.readText()
+        assertFalse(
+            "StrokeRenderer.kt must not call Path.Op.DIFFERENCE in watercolor rendering paths",
+            content.contains("Path.Op.DIFFERENCE")
+        )
+    }
+
+    @Test
+    fun clipOutPathCompat_dispatchesApi26AndApi24AndMasksInterior() {
+        val backing = Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)
+        var clipOutCalls = 0
+        var clipDiffCalls = 0
+        val spyCanvas = object : Canvas(backing) {
+            override fun clipOutPath(path: Path): Boolean {
+                clipOutCalls++
+                return true
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun clipPath(path: Path, op: Region.Op): Boolean {
+                if (op == Region.Op.DIFFERENCE) {
+                    clipDiffCalls++
+                }
+                return true
+            }
+        }
+
+        val innerCircle = Path().apply { addCircle(60f, 60f, 20f, Path.Direction.CW) }
+        val emptyPath = Path()
+
+        // Empty path is a fast no-op
+        assertTrue(StrokeRenderer.clipOutPathCompat(spyCanvas, emptyPath, sdkInt = 26))
+        assertEquals(0, clipOutCalls)
+        assertEquals(0, clipDiffCalls)
+
+        // API 26+ dispatches Canvas.clipOutPath
+        val save26 = spyCanvas.save()
+        StrokeRenderer.clipOutPathCompat(spyCanvas, innerCircle, sdkInt = 26)
+        spyCanvas.restoreToCount(save26)
+        assertEquals("Expected API 26+ to invoke Canvas.clipOutPath", 1, clipOutCalls)
+        assertEquals("Expected API 26+ not to invoke deprecated clipPath(DIFFERENCE)", 0, clipDiffCalls)
+
+        // API 24-25 dispatches deprecated Canvas.clipPath(..., Region.Op.DIFFERENCE)
+        val save24 = spyCanvas.save()
+        StrokeRenderer.clipOutPathCompat(spyCanvas, innerCircle, sdkInt = 24)
+        spyCanvas.restoreToCount(save24)
+        assertEquals("Expected API 24-25 to invoke clipPath(DIFFERENCE)", 1, clipDiffCalls)
+
+        // Verify actual pixel masking on real Skia canvas for both API 26+ and API 24-25 branches
+        val outerCircle = Path().apply { addCircle(60f, 60f, 44f, Path.Direction.CW) }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(255, 31, 94, 138)
+            style = Paint.Style.FILL
+        }
+        for (sdk in listOf(26, 24)) {
+            val bmp = Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val save = canvas.save()
+            StrokeRenderer.clipOutPathCompat(canvas, innerCircle, sdkInt = sdk)
+            canvas.drawPath(outerCircle, paint)
+            canvas.restoreToCount(save)
+
+            assertEquals(
+                "Center inside clipped-out circle must remain transparent (sdk=$sdk)",
+                0,
+                Color.alpha(bmp.getPixel(60, 60))
+            )
+            assertTrue(
+                "Outer ring outside clipped-out circle must be filled (sdk=$sdk)",
+                Color.alpha(bmp.getPixel(60 + 32, 60)) > 200
+            )
+            bmp.recycle()
+        }
+        backing.recycle()
+    }
+
+    @Test
+    fun watercolorLayeredPaths_hollowEdgeRing_preservesCoreAndRingForAllowBlurTrueAndFalse() {
+        val w = 160
+        val h = 160
+        val cx = 80f
+        val cy = 80f
+        val haloPath = Path()
+        val edgePath = Path().apply { addCircle(cx, cy, 48f, Path.Direction.CW) }
+        val corePath = Path().apply { addCircle(cx, cy, 28f, Path.Direction.CW) }
+        val grainPath = Path()
+
+        val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.TRANSPARENT }
+        val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(220, 200, 30, 30)
+            style = Paint.Style.FILL
+        }
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(200, 30, 90, 210)
+            style = Paint.Style.FILL
+        }
+        val grainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.TRANSPARENT }
+        val edgeBlur = BlurMaskFilter(2.5f, BlurMaskFilter.Blur.NORMAL)
+        val coreBlur = BlurMaskFilter(3.0f, BlurMaskFilter.Blur.NORMAL)
+
+        for (allowBlur in listOf(true, false)) {
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            StrokeRenderer.drawWatercolorLayeredPaths(
+                canvas = canvas,
+                haloPath = haloPath,
+                edgePath = edgePath,
+                corePath = corePath,
+                grainPath = grainPath,
+                bounds = null,
+                washAlpha = null,
+                blurBaseWidthPx = 40f,
+                haloPaint = haloPaint,
+                edgePaint = edgePaint,
+                corePaint = corePaint,
+                grainPaint = grainPaint,
+                haloBlur = null,
+                edgeBlur = if (allowBlur) edgeBlur else null,
+                coreBlur = if (allowBlur) coreBlur else null,
+                includeGrainPass = false,
+                allowBlurOverride = allowBlur
+            )
+
+            // Center pixel (inside corePath) must be dominated by blue core, not red edge
+            val centerPx = bmp.getPixel(cx.toInt(), cy.toInt())
+            assertTrue(
+                "Center pixel should be visible blue core (allowBlur=$allowBlur, argb=${Integer.toHexString(centerPx)})",
+                Color.alpha(centerPx) > 120 && Color.blue(centerPx) > Color.red(centerPx) + 80
+            )
+            // Outer ring pixel (between r=28 and r=48) must be dominated by red edge pigment
+            val ringPx = bmp.getPixel((cx + 38f).toInt(), cy.toInt())
+            assertTrue(
+                "Outer ring pixel should be visible red edge (allowBlur=$allowBlur, argb=${Integer.toHexString(ringPx)})",
+                Color.alpha(ringPx) > 120 && Color.red(ringPx) > Color.blue(ringPx) + 80
+            )
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun watercolorLiveTail_softwareBlurFallback_straightShortAndCorner_hasNoDarkKnotOrGap() {
+        fun renderLiveFallback(points: List<StrokePoint>, width: Int, height: Int): Bitmap {
+            val wetBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val wetCanvas = object : Canvas(wetBmp) {
+                override fun isHardwareAccelerated(): Boolean = true
+            }
+            val session = StrokeRenderer.LiveStrokeSession()
+            session.begin(
+                tool = BrushTool.WATERCOLOR,
+                colorArgb = 0xFF1F5E8AL,
+                baseSize = 36f,
+                opacity = 1f,
+                isSmartShape = false,
+                width = width.toFloat(),
+                height = height.toFloat()
+            )
+            val active = ArrayList<StrokePoint>(points.size)
+            for (pt in points) {
+                active.add(pt)
+                session.appendPoints(wetCanvas, active, includeTail = false)
+            }
+            val screenBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val screenCanvas = object : Canvas(screenBmp) {
+                override fun isHardwareAccelerated(): Boolean = true
+            }
+            assertFalse(
+                "Expected API 26 hardware canvas to exercise allowBlur = false fallback",
+                StrokeRenderer.isBlurMaskFilterSupported(screenCanvas)
+            )
+            session.compositeWetInkAndTail(
+                canvas = screenCanvas,
+                wetBitmap = wetBmp,
+                wetHasContent = true,
+                rawPoints = active,
+                viewWidth = width.toFloat(),
+                viewHeight = height.toFloat(),
+                bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+                destRect = RectF(),
+                includeTailPreview = true
+            )
+            wetBmp.recycle()
+            return screenBmp
+        }
+
+        fun renderDryFallback(points: List<StrokePoint>, width: Int, height: Int): Bitmap {
+            val dryBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val dryCanvas = object : Canvas(dryBmp) {
+                override fun isHardwareAccelerated(): Boolean = true
+            }
+            StrokeRenderer.renderStroke(
+                dryCanvas,
+                CanvasStroke(
+                    id = "wc_dry_fallback",
+                    tool = BrushTool.WATERCOLOR.name,
+                    colorArgb = 0xFF1F5E8AL,
+                    baseSize = 36f,
+                    opacity = 1f,
+                    points = points
+                ),
+                width.toFloat(),
+                height.toFloat()
+            )
+            return dryBmp
+        }
+
+        // 1. Straight continuation (allowBlur = false)
+        val straightPts = List(10) { i ->
+            StrokePoint(0.14f + i * 0.075f, 0.5f, pressure = 0.65f, timestamp = 1000L + i * 16L)
+        }
+        val straightLive = renderLiveFallback(straightPts, 320, 180)
+        val straightDry = renderDryFallback(straightPts, 320, 180)
+        val cy = 90
+        val refAlpha = Color.alpha(straightLive.getPixel((straightPts[4].x * 320).toInt(), cy))
+        val p0X = (straightPts[8].x * 320).toInt()
+        val p1X = (straightPts[9].x * 320).toInt()
+        var maxLive = 0
+        var minLive = 255
+        var maxDry = 0
+        for (x in (p0X - 16)..p1X) {
+            val la = Color.alpha(straightLive.getPixel(x, cy))
+            val da = Color.alpha(straightDry.getPixel(x, cy))
+            if (la > maxLive) maxLive = la
+            if (la < minLive) minLive = la
+            if (da > maxDry) maxDry = da
+        }
+        assertTrue("Expected visible fallback ink ($refAlpha)", refAlpha > 30)
+        assertTrue(
+            "Expected no dark-knot spike on allowBlur=false straight tail (maxLive=$maxLive, maxDry=$maxDry, ref=$refAlpha)",
+            maxLive <= maxOf(refAlpha, maxDry) + 12
+        )
+        assertTrue(
+            "Expected no white gap on allowBlur=false straight tail (minLive=$minLive, ref=$refAlpha)",
+            minLive >= (refAlpha * 0.70f).toInt()
+        )
+        straightLive.recycle()
+        straightDry.recycle()
+
+        // 2. Short tail step (< radius) and 90-degree corner (allowBlur = false)
+        val cornerPts = listOf(
+            StrokePoint(0.20f, 0.45f, pressure = 0.65f, timestamp = 1000L),
+            StrokePoint(0.32f, 0.45f, pressure = 0.65f, timestamp = 1016L),
+            StrokePoint(0.44f, 0.45f, pressure = 0.65f, timestamp = 1032L),
+            StrokePoint(0.56f, 0.45f, pressure = 0.65f, timestamp = 1048L),
+            StrokePoint(0.56f, 0.50f, pressure = 0.65f, timestamp = 1064L)
+        )
+        val cornerLive = renderLiveFallback(cornerPts, 300, 300)
+        val cornerDry = renderDryFallback(cornerPts, 300, 300)
+        val smoothedCorner = StrokeRenderer.smoothPoints(cornerPts)
+        val cornerP0 = smoothedCorner[cornerPts.size - 2]
+        val cornerRef = Color.alpha(cornerLive.getPixel((0.32f * 300).toInt(), (0.45f * 300).toInt()))
+        val cornerPx = Color.alpha(cornerLive.getPixel((cornerP0.x * 300).toInt(), (cornerP0.y * 300).toInt()))
+        val cornerDryPx = Color.alpha(cornerDry.getPixel((cornerP0.x * 300).toInt(), (cornerP0.y * 300).toInt()))
+        assertTrue("Expected visible fallback corner ink ($cornerPx)", cornerPx > 30)
+        assertTrue(
+            "Expected no dark knot at allowBlur=false short corner (live=$cornerPx, dry=$cornerDryPx, ref=$cornerRef)",
+            cornerPx <= maxOf(cornerRef, cornerDryPx) + 12
+        )
+        cornerLive.recycle()
+        cornerDry.recycle()
+    }
+
+    @Test
+    fun watercolorLongSelfIntersectingStroke_320Segments_rendersConsistentlyAndFast() {
+        val w = 512
+        val h = 512
+        // 321 points = 320 segments tracing overlapping figure-8 loops (high self-intersection density)
+        val pointCount = 321
+        val pts = List(pointCount) { i ->
+            val t = i.toFloat() / (pointCount - 1).toFloat()
+            val angle = t * (8.0 * PI)
+            val x = (0.5 + 0.34 * sin(angle)).toFloat()
+            val y = (0.5 + 0.28 * sin(2.0 * angle) * cos(angle * 0.25)).toFloat()
+            val pressure = 0.55f + 0.25f * sin(angle * 0.5).toFloat()
+            StrokePoint(x = x, y = y, pressure = pressure.coerceIn(0.3f, 0.9f), timestamp = 1000L + i * 8L)
+        }
+
+        // Warm up JIT & procedural grain caches before timing
+        val warmupBmp = renderDry(pts.take(24), w, h, baseSize = 28f)
+        warmupBmp.recycle()
+
+        // 1. Measure static full-stroke render (320 self-intersecting segments) with Canvas clip-out
+        val dryStartNs = System.nanoTime()
+        val dryBmp = renderDry(pts, w, h, baseSize = 28f, bgColor = Color.TRANSPARENT)
+        val dryElapsedMs = (System.nanoTime() - dryStartNs) / 1_000_000.0
+
+        // 2. Measure live incremental wet-ink flush + live tail preview across all 321 points
+        val liveStartNs = System.nanoTime()
+        val liveBmp = renderLiveWithTail(pts, w, h, baseSize = 28f, bgColor = Color.TRANSPARENT)
+        val liveElapsedMs = (System.nanoTime() - liveStartNs) / 1_000_000.0
+
+        // 3. Measure legacy CPU Path.Op.DIFFERENCE cost on equivalent 320-segment self-intersecting paths
+        val legacyEdge = Path()
+        val legacyCore = Path()
+        for (i in 0 until pts.size - 1) {
+            val x0 = pts[i].x * w
+            val y0 = pts[i].y * h
+            val x1 = pts[i + 1].x * w
+            val y1 = pts[i + 1].y * h
+            legacyEdge.addCircle(x0, y0, 14f * StrokeRenderer.WC_EDGE_RADIUS_RATIO, Path.Direction.CW)
+            legacyCore.addCircle(x0, y0, 14f * StrokeRenderer.WC_CORE_RADIUS_RATIO, Path.Direction.CW)
+            legacyEdge.addCircle(x1, y1, 14f * StrokeRenderer.WC_EDGE_RADIUS_RATIO, Path.Direction.CW)
+            legacyCore.addCircle(x1, y1, 14f * StrokeRenderer.WC_CORE_RADIUS_RATIO, Path.Direction.CW)
+        }
+        val opStartNs = System.nanoTime()
+        val legacyDiff = Path(legacyEdge)
+        legacyDiff.op(legacyCore, Path.Op.DIFFERENCE)
+        val legacyOpElapsedMs = (System.nanoTime() - opStartNs) / 1_000_000.0
+
+        println(
+            "Watercolor 320-seg self-intersecting perf: dryRender=%.2fms, liveIncremental=%.2fms, legacyPathOpDiff=%.2fms"
+                .format(dryElapsedMs, liveElapsedMs, legacyOpElapsedMs)
+        )
+
+        // Verify visual coverage consistency between dry and live renders on the self-intersecting loops
+        var dryPainted = 0
+        var livePainted = 0
+        var overlapPainted = 0
+        for (y in 0 until h step 4) {
+            for (x in 0 until w step 4) {
+                val da = Color.alpha(dryBmp.getPixel(x, y)) > 20
+                val la = Color.alpha(liveBmp.getPixel(x, y)) > 20
+                if (da) dryPainted++
+                if (la) livePainted++
+                if (da && la) overlapPainted++
+            }
+        }
+        assertTrue("Expected substantial dry painted coverage ($dryPainted)", dryPainted > 500)
+        assertTrue("Expected substantial live painted coverage ($livePainted)", livePainted > 500)
+        val iou = overlapPainted.toFloat() / (dryPainted + livePainted - overlapPainted).coerceAtLeast(1).toFloat()
+        assertTrue(
+            "Expected high spatial consistency between live and dry 320-segment watercolor stroke (IoU=$iou)",
+            iou > 0.85f
+        )
+
+        // Verify optimized static dry render (full 4-pass rasterization) is strictly faster than a single
+        // legacy Path.Op.DIFFERENCE call on the same 320-segment self-intersecting geometry, and bounded
+        assertTrue(
+            "Expected clip-out dry render (%.2fms) to be faster than legacy Path.Op.DIFFERENCE (%.2fms)"
+                .format(dryElapsedMs, legacyOpElapsedMs),
+            dryElapsedMs < legacyOpElapsedMs
+        )
+        assertTrue(
+            "Expected 320-segment dry watercolor render to stay fast (was %.2fms)".format(dryElapsedMs),
+            dryElapsedMs < 500.0
+        )
+
+        dryBmp.recycle()
+        liveBmp.recycle()
     }
 }
