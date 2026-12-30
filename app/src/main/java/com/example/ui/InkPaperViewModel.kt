@@ -524,6 +524,10 @@ class InkPaperViewModel internal constructor(
     private var pendingQuickNoteDraft: PendingQuickNoteDraft? = null
     internal val pendingQuickNotePageId: String?
         get() = pendingQuickNoteDraft?.pageId
+    private val deferredQuickNoteDraftLock = Any()
+    private val deferredEmptyQuickNoteDrafts = LinkedHashMap<String, PendingQuickNoteDraft>()
+    internal val deferredEmptyQuickNotePageIds: Set<String>
+        get() = synchronized(deferredQuickNoteDraftLock) { deferredEmptyQuickNoteDrafts.keys.toSet() }
     private val discardingQuickNotePageIds = LinkedHashSet<String>()
 
     companion object {
@@ -838,6 +842,7 @@ class InkPaperViewModel internal constructor(
 
     override fun onCleared() {
         flushPendingPageSaveOnCleared()
+        flushDeferredQuickNoteDraftCleanupOnCleared()
         RollerPatternSelection.clearOnPatternSelectedListener(rollerPatternPersistListener)
         synchronized(deletedPagesSnapshotLock) {
             lastDeletedPagesSnapshot = null
@@ -1292,6 +1297,95 @@ class InkPaperViewModel internal constructor(
         return draft
     }
 
+    private fun stageDeferredEmptyQuickNoteDraft(leavingPageId: String?): Boolean {
+        if (leavingPageId == null) return false
+        val draft = pendingQuickNoteDraft ?: return false
+        if (draft.pageId != leavingPageId) return false
+        pendingQuickNoteDraft = null
+        if (!isPendingQuickNotePageEmpty(draft)) {
+            return false
+        }
+        cancelPendingPageSave(draft.pageId)
+        val staleDrafts = synchronized(deferredQuickNoteDraftLock) {
+            val stale = deferredEmptyQuickNoteDrafts.values
+                .filter { it.pageId != draft.pageId }
+                .toList()
+            stale.forEach { deferredEmptyQuickNoteDrafts.remove(it.pageId) }
+            deferredEmptyQuickNoteDrafts[draft.pageId] = draft
+            stale
+        }
+        if (staleDrafts.isNotEmpty()) {
+            launchSilentDraftDeletions(staleDrafts)
+        }
+        return true
+    }
+
+    private fun drainDeferredEmptyQuickNoteDrafts(excludePageId: String? = null): List<PendingQuickNoteDraft> {
+        return synchronized(deferredQuickNoteDraftLock) {
+            if (deferredEmptyQuickNoteDrafts.isEmpty()) {
+                emptyList()
+            } else {
+                val drained = deferredEmptyQuickNoteDrafts.values
+                    .filter { it.pageId != excludePageId }
+                    .toList()
+                drained.forEach { deferredEmptyQuickNoteDrafts.remove(it.pageId) }
+                drained
+            }
+        }
+    }
+
+    private fun launchSilentDraftDeletions(drafts: List<PendingQuickNoteDraft>) {
+        if (drafts.isEmpty()) return
+        drafts.forEach { draft ->
+            cancelPendingPageSave(draft.pageId)
+            discardingQuickNotePageIds.add(draft.pageId)
+            _canvasPageOrder.update { order ->
+                if (draft.pageId !in order.pageIds) {
+                    order
+                } else {
+                    val filteredIds = order.pageIds.filterNot { it == draft.pageId }
+                    order.copy(
+                        pageIds = filteredIds,
+                        currentPageId = if (order.currentPageId == draft.pageId) null else order.currentPageId
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            drafts.forEach { draft ->
+                try {
+                    runCatching { silentPageDeleter(draft.page) }
+                } finally {
+                    discardingQuickNotePageIds.remove(draft.pageId)
+                }
+            }
+        }
+    }
+
+    /**
+     * Immediately commits any empty quick-note draft deletions that were deferred while waiting
+     * for the 3D canvas zoom-out spring to settle. Safe to call repeatedly from animation settle
+     * callbacks, navigation interruptions, or Activity lifecycle backgrounding.
+     */
+    fun flushDeferredQuickNoteDraftCleanup() {
+        val drained = drainDeferredEmptyQuickNoteDrafts()
+        if (drained.isNotEmpty()) {
+            launchSilentDraftDeletions(drained)
+        }
+    }
+
+    private fun flushDeferredQuickNoteDraftCleanupOnCleared() {
+        val drained = drainDeferredEmptyQuickNoteDrafts()
+        if (drained.isEmpty()) return
+        CoroutineScope(SupervisorJob() + flushFallbackDispatcher).launch {
+            withContext(NonCancellable) {
+                drained.forEach { draft ->
+                    runCatching { silentPageDeleter(draft.page) }
+                }
+            }
+        }
+    }
+
     private fun discardPendingQuickNotePageIfEmpty(leavingPageId: String?): Boolean {
         val draft = consumeDiscardablePendingQuickNoteDraft(leavingPageId) ?: return false
         viewModelScope.launch {
@@ -1365,6 +1459,7 @@ class InkPaperViewModel internal constructor(
     fun openJournalPages(journalId: String) {
         val leavingPageId = (_tier.value as? AppTier.Canvas)?.pageId ?: _activePageId.value
         discardPendingQuickNotePageIfEmpty(leavingPageId)
+        flushDeferredQuickNoteDraftCleanup()
         flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
@@ -1390,6 +1485,18 @@ class InkPaperViewModel internal constructor(
         val leavingPageId = (_tier.value as? AppTier.Canvas)?.pageId ?: _activePageId.value
         if (leavingPageId != null && leavingPageId != pageId) {
             discardPendingQuickNotePageIfEmpty(leavingPageId)
+        }
+        // If user re-enters the still-deferred blank draft before zoom-out settles, restore its
+        // pending draft status instead of deleting it; flush all other deferred drafts immediately.
+        val restoredDraft = synchronized(deferredQuickNoteDraftLock) {
+            deferredEmptyQuickNoteDrafts.remove(pageId)
+        }
+        if (restoredDraft != null) {
+            pendingQuickNoteDraft = restoredDraft
+        }
+        val otherDeferred = drainDeferredEmptyQuickNoteDrafts(excludePageId = pageId)
+        if (otherDeferred.isNotEmpty()) {
+            launchSilentDraftDeletions(otherDeferred)
         }
         flushPendingPageSave()
         lastLocationClearJob?.cancel()
@@ -1480,10 +1587,17 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun backToPages() {
+    fun backToPages(deferEmptyQuickNoteCleanup: Boolean = false) {
         val current = _tier.value
         if (current is AppTier.Canvas) {
-            discardPendingQuickNotePageIfEmpty(current.pageId)
+            if (deferEmptyQuickNoteCleanup) {
+                stageDeferredEmptyQuickNoteDraft(current.pageId)
+            } else {
+                discardPendingQuickNotePageIfEmpty(current.pageId)
+                flushDeferredQuickNoteDraftCleanup()
+            }
+        } else if (!deferEmptyQuickNoteCleanup) {
+            flushDeferredQuickNoteDraftCleanup()
         }
         flushPendingPageSave()
         if (current is AppTier.Canvas) {
@@ -1506,6 +1620,7 @@ class InkPaperViewModel internal constructor(
     fun backToSpace() {
         val leavingPageId = (_tier.value as? AppTier.Canvas)?.pageId ?: _activePageId.value
         discardPendingQuickNotePageIfEmpty(leavingPageId)
+        flushDeferredQuickNoteDraftCleanup()
         flushPendingPageSave()
         pageLoadJob?.cancel()
         pageLoadJob = null
@@ -1712,6 +1827,7 @@ class InkPaperViewModel internal constructor(
         insertAfterIndex: Int? = null,
         onCreated: ((PageEntity) -> Unit)? = null
     ) {
+        flushDeferredQuickNoteDraftCleanup()
         viewModelScope.launch {
             val created = repository.createPage(
                 journalId = journalId,
@@ -1791,7 +1907,19 @@ class InkPaperViewModel internal constructor(
     }
 
     fun createQuickNotePage(journalId: String) {
+        val deferredToFlush = drainDeferredEmptyQuickNoteDrafts()
+        deferredToFlush.forEach { draft ->
+            cancelPendingPageSave(draft.pageId)
+            discardingQuickNotePageIds.add(draft.pageId)
+        }
         viewModelScope.launch {
+            deferredToFlush.forEach { draft ->
+                try {
+                    runCatching { silentPageDeleter(draft.page) }
+                } finally {
+                    discardingQuickNotePageIds.remove(draft.pageId)
+                }
+            }
             val created = pageCreator(journalId)
             _activePageMetadata.value = created.toActivePageMetadata()
             openPageCanvas(journalId, created.id, autoOpenNewNote = true)

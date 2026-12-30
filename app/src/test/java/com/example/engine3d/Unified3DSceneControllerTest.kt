@@ -2651,6 +2651,139 @@ class Unified3DSceneControllerTest {
         assertEquals("j-2", controller.activeJournalId)
     }
 
+    @Test
+    fun `returnFromCanvas invokes onCanvasZoomOutSettled only after canvasZoomSpring converges to zero`() {
+        var settledCount = 0
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onCanvasZoomOutSettled = { settledCount++ }
+        )
+        controller.setViewport(1080, 1920)
+        val journals = sampleJournals(2)
+        val pages = samplePages("j-0", 3)
+        controller.updateData(journals, pages, currentJournalId = "j-0", pageCounts = mapOf("j-0" to 3))
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller, 60)
+
+        controller.returnFromCanvas("j-0", "j-0-p-2")
+        assertEquals(0, settledCount)
+        assertEquals("j-0-p-2", controller.zoomingPageId)
+
+        // Mid-animation: still zooming out, callback must NOT have fired yet
+        repeat(4) { controller.stepPhysics(1f / 60f) }
+        assertTrue(controller.canvasZoomSpring.value > 0.1f)
+        assertEquals(0, settledCount)
+
+        // After convergence to 0f: callback fires exactly once and zoomingPageId is cleared
+        settlePhysics(controller, 120)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+        org.junit.Assert.assertNull(controller.zoomingPageId)
+        assertEquals(1, settledCount)
+
+        // Additional physics steps must NOT re-fire callback
+        settlePhysics(controller, 30)
+        assertEquals(1, settledCount)
+    }
+
+    @Test
+    fun `updateData resets zoomingPageId pendingReturnPageId and canvasZoomSpring when target page is deleted`() {
+        var settledCount = 0
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onCanvasZoomOutSettled = { settledCount++ }
+        )
+        controller.setViewport(1080, 1920)
+        val journals = sampleJournals(2)
+        val initialPages = samplePages("j-0", 3)
+        controller.updateData(journals, initialPages, currentJournalId = "j-0", pageCounts = mapOf("j-0" to 3))
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller, 60)
+
+        // Case 1: Active zoomingPageId deleted from non-empty list mid-zoom-out
+        controller.returnFromCanvas("j-0", "j-0-p-2")
+        assertEquals(1f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals("j-0-p-2", controller.zoomingPageId)
+
+        val remainingPages = initialPages.dropLast(1)
+        controller.updateData(journals, remainingPages, currentJournalId = "j-0", pageCounts = mapOf("j-0" to 2))
+
+        org.junit.Assert.assertNull("Deleted zoomingPageId must be cleared", controller.zoomingPageId)
+        assertEquals("canvasZoomSpring must reset to 0f when zooming target disappears", 0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals(0f, controller.canvasZoomSpring.target, 1e-4f)
+        assertEquals(1, settledCount)
+
+        // Case 2: pendingReturnPageId (target not present when returnFromCanvas was called) absent from incoming list
+        controller.returnFromCanvas("j-0", "j-0-deleted-draft")
+        assertEquals(1f, controller.canvasZoomSpring.value, 1e-4f)
+        controller.updateData(journals, remainingPages, currentJournalId = "j-0", pageCounts = mapOf("j-0" to 2))
+
+        org.junit.Assert.assertNull("Missing pendingReturnPageId must clear zoomingPageId", controller.zoomingPageId)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals(2, settledCount)
+
+        // Case 3: Deleting the only remaining page in a journal -> empty list transitions cleanly without OOB
+        val singlePage = samplePages("j-1", 1)
+        controller.updateData(journals, singlePage, currentJournalId = "j-1", pageCounts = mapOf("j-1" to 1))
+        controller.openJournal("j-1", preferGrid = false)
+        settlePhysics(controller, 60)
+        controller.returnFromCanvas("j-1", singlePage.first().id)
+
+        controller.updateData(journals, emptyList(), currentJournalId = "j-1", pageCounts = mapOf("j-1" to 0))
+        org.junit.Assert.assertNull(controller.zoomingPageId)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertEquals(0f, controller.fanPageSpring.value, 1e-4f)
+        assertEquals(3, settledCount)
+        // Stepping physics on empty page list must not throw
+        settlePhysics(controller, 30)
+    }
+
+    @Test
+    fun `paper3DTextureView missing zoom target guards prevent grid black flash and fan wrong page swap`() {
+        val pages = samplePages("j-0", 2)
+
+        // Grid mode: valid zoom target dims non-target cards; missing zoom target keeps alpha at 1f
+        assertTrue(Paper3DTextureView.hasActiveZoomTargetInPages(pages, "j-0-p-1", 0.85f))
+        assertEquals(
+            0f,
+            Paper3DTextureView.computeMorphNonTargetZoomAlphaScale(hasValidZoomTarget = true, canvasZoom = 0.85f),
+            1e-4f
+        )
+
+        assertFalse(Paper3DTextureView.hasActiveZoomTargetInPages(pages, "j-0-deleted-draft", 0.85f))
+        assertFalse(Paper3DTextureView.hasActiveZoomTargetInPages(pages, null, 0.85f))
+        assertEquals(
+            "When zoom target is missing, non-target grid cards must NOT be dimmed to 0f",
+            1f,
+            Paper3DTextureView.computeMorphNonTargetZoomAlphaScale(hasValidZoomTarget = false, canvasZoom = 0.85f),
+            1e-4f
+        )
+
+        // Fan Spread mode: returns activeIdx only when matching zoomingPageId, and -1 when target was deleted
+        assertEquals(
+            1,
+            Paper3DTextureView.resolveSteppedFanZoomTargetIndex(pages, activeIdx = 1, zoomingPageId = "j-0-p-1", canvasZoom = 0.75f)
+        )
+        assertEquals(
+            "Deleted draft must resolve to -1 instead of falling back to pages[activeIdx]",
+            -1,
+            Paper3DTextureView.resolveSteppedFanZoomTargetIndex(pages, activeIdx = 1, zoomingPageId = "j-0-deleted-draft", canvasZoom = 0.75f)
+        )
+        assertEquals(
+            -1,
+            Paper3DTextureView.resolveSteppedFanZoomTargetIndex(pages, activeIdx = 1, zoomingPageId = null, canvasZoom = 0.75f)
+        )
+    }
+
     private fun projectWorldPointToScreen(
         controller: Unified3DSceneController,
         wx: Float,

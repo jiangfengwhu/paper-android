@@ -78,7 +78,8 @@ class Unified3DSceneController(
     private val onShelfJournalReordered: (journalId: String, targetIndex: Int) -> Unit = { _, _ -> },
     private val onRequestCreateNewPage: (journalId: String, insertAfterIndex: Int?) -> Unit = { _, _ -> },
     private val onJournalLastPageChanged: (journalId: String, pageIndex: Int) -> Unit = { _, _ -> },
-    private val onCrossJournalPagesDropped: (sourceJournalId: String, pageIds: List<String>, targetJournalId: String) -> Unit = { _, _, _ -> }
+    private val onCrossJournalPagesDropped: (sourceJournalId: String, pageIds: List<String>, targetJournalId: String) -> Unit = { _, _, _ -> },
+    private val onCanvasZoomOutSettled: () -> Unit = {}
 ) {
     // Scene datasets (mutated safely via synchronized lock from UI thread, read on GL thread)
     private val lock = Any()
@@ -210,6 +211,7 @@ class Unified3DSceneController(
     var zoomingPageId: String? = null
         private set
     private var pendingReturnPageId: String? = null
+    private var awaitingCanvasZoomOutSettle: Boolean = false
     private var pendingRestoreJournalId: String? = null
     private val rememberedPageIndexByJournal = HashMap<String, Int>()
     private var canvasAlignedNotified = false
@@ -411,7 +413,10 @@ class Unified3DSceneController(
         requestFrame: Boolean = true
     ) {
         val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        var didSettleCanvasZoomOut = false
         synchronized(lock) {
+            val previousPagesBelongedToActiveJournal = pages.isNotEmpty() &&
+                (activeJournalId == null || pages.first().journalId == activeJournalId)
             if (draggingJournalId == null) {
                 journals = newJournals.toList()
             }
@@ -450,6 +455,7 @@ class Unified3DSceneController(
             }
 
             if (newPages.isNotEmpty()) {
+                val pagesBelongToActiveJournal = activeJournalId == null || newPages.first().journalId == activeJournalId
                 val pendingId = pendingReturnPageId
                 if (pendingId != null) {
                     val matchIdx = newPages.indexOfFirst { it.id == pendingId }
@@ -461,6 +467,35 @@ class Unified3DSceneController(
                         recordRememberedPageIndexLocked(currentJournalId, matchIdx, pageChangesToNotify)
                         pendingReturnPageId = null
                         pendingRestoreJournalId = null
+                    } else if (pagesBelongToActiveJournal && mode != SceneMode.CANVAS_HANDOFF) {
+                        pendingReturnPageId = null
+                        if (zoomingPageId == pendingId) {
+                            zoomingPageId = null
+                            canvasZoomSpring.snapTo(0f)
+                            isLiveCanvasPinchExiting = false
+                            if (awaitingCanvasZoomOutSettle) {
+                                awaitingCanvasZoomOutSettle = false
+                                didSettleCanvasZoomOut = true
+                            }
+                        }
+                    }
+                }
+
+                val activeZoomId = zoomingPageId
+                if (activeZoomId != null &&
+                    pagesBelongToActiveJournal &&
+                    mode != SceneMode.CANVAS_HANDOFF &&
+                    newPages.none { it.id == activeZoomId }
+                ) {
+                    zoomingPageId = null
+                    if (pendingReturnPageId == activeZoomId) {
+                        pendingReturnPageId = null
+                    }
+                    canvasZoomSpring.snapTo(0f)
+                    isLiveCanvasPinchExiting = false
+                    if (awaitingCanvasZoomOutSettle) {
+                        awaitingCanvasZoomOutSettle = false
+                        didSettleCanvasZoomOut = true
                     }
                 }
 
@@ -523,13 +558,32 @@ class Unified3DSceneController(
                     pendingAutoZoomJournalId = null
                     pendingAutoZoomPageId = null
                 }
+                val isSameJournalEmpty = currentJournalId == null || activeJournalId == null || currentJournalId == activeJournalId
+                val knownCount = activeJournalId?.let { journalPageCounts[it] }
+                val journalConfirmedEmpty = previousPagesBelongedToActiveJournal || knownCount == null || knownCount <= 0
+                if (mode != SceneMode.CANVAS_HANDOFF && isSameJournalEmpty && journalConfirmedEmpty) {
+                    if (zoomingPageId != null || pendingReturnPageId != null || canvasZoomSpring.value > 0.001f || canvasZoomSpring.target > 0.001f) {
+                        zoomingPageId = null
+                        pendingReturnPageId = null
+                        canvasZoomSpring.snapTo(0f)
+                        isLiveCanvasPinchExiting = false
+                    }
+                    if (awaitingCanvasZoomOutSettle) {
+                        awaitingCanvasZoomOutSettle = false
+                        didSettleCanvasZoomOut = true
+                    }
+                }
                 accordionFlipActive = false
                 fanPageSpring.snapTo(0f)
+                gridScrollSpring.snapTo(0f)
             }
             clampGridScroll(snap = false)
             emitHudIfChanged(force = true)
         }
         pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        if (didSettleCanvasZoomOut) {
+            onCanvasZoomOutSettled()
+        }
         if (requestFrame) {
             onRequestFrame()
         }
@@ -571,6 +625,7 @@ class Unified3DSceneController(
     }
 
     fun openJournal(journalId: String, preferGrid: Boolean = false) {
+        var didSettleCanvasZoomOut = false
         synchronized(lock) {
             val idx = journals.indexOfFirst { it.id == journalId }
             if (idx >= 0) {
@@ -581,6 +636,11 @@ class Unified3DSceneController(
             selectedPageIds = emptySet()
             canvasAlignedNotified = false
             zoomingPageId = null
+            pendingReturnPageId = null
+            if (awaitingCanvasZoomOutSettle) {
+                awaitingCanvasZoomOutSettle = false
+                didSettleCanvasZoomOut = true
+            }
             canvasZoomSpring.snapTo(0f)
             accordionFlipActive = false
             accordionFlipInitSlope = 0f
@@ -610,16 +670,27 @@ class Unified3DSceneController(
             launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
             emitHudIfChanged(force = true)
         }
+        if (didSettleCanvasZoomOut) {
+            onCanvasZoomOutSettled()
+        }
         onJournalOpened(journalId)
         onRequestFrame()
     }
 
     fun backToShelf() {
         var pageChangeToNotify: Pair<String, Int>? = null
+        var didSettleCanvasZoomOut = false
         synchronized(lock) {
+            if (awaitingCanvasZoomOutSettle) {
+                awaitingCanvasZoomOutSettle = false
+                didSettleCanvasZoomOut = true
+            }
             pageChangeToNotify = backToShelfLocked()
         }
         pageChangeToNotify?.let { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        if (didSettleCanvasZoomOut) {
+            onCanvasZoomOutSettled()
+        }
         onReturnedToShelf()
         onRequestFrame()
     }
@@ -643,6 +714,8 @@ class Unified3DSceneController(
         selectedPageIds = emptySet()
         clearPageDragStateLocked(restoreInitialOrder = true)
         zoomingPageId = null
+        pendingReturnPageId = null
+        awaitingCanvasZoomOutSettle = false
         canvasAlignedNotified = false
         isLiveCanvasPinchExiting = false
         accordionFlipActive = false
@@ -957,6 +1030,7 @@ class Unified3DSceneController(
 
     fun zoomIntoPage(pageId: String) {
         val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
+        var didInterruptOtherZoomOut = false
         synchronized(lock) {
             val jId = activeJournalId ?: focusedJournal()?.id ?: return
             activeJournalId = jId
@@ -966,7 +1040,14 @@ class Unified3DSceneController(
             pendingAutoZoomPageId = null
             settlingDragPageId = null
             settlingDragPageIds = emptyList()
+            if (awaitingCanvasZoomOutSettle) {
+                awaitingCanvasZoomOutSettle = false
+                if (zoomingPageId != pageId) {
+                    didInterruptOtherZoomOut = true
+                }
+            }
             zoomingPageId = pageId
+            pendingReturnPageId = null
             canvasAlignedNotified = false
             isLiveCanvasPinchExiting = false
             val pIdx = pages.indexOfFirst { it.id == pageId }
@@ -984,6 +1065,9 @@ class Unified3DSceneController(
             emitHudIfChanged(force = true)
         }
         pageChangesToNotify.forEach { (jId, idx) -> onJournalLastPageChanged(jId, idx) }
+        if (didInterruptOtherZoomOut) {
+            onCanvasZoomOutSettled()
+        }
         onRequestFrame()
     }
 
@@ -1003,6 +1087,7 @@ class Unified3DSceneController(
                 didInitialFocus = true
             }
             zoomingPageId = pageId
+            awaitingCanvasZoomOutSettle = false
             settlingDragPageId = null
             settlingDragPageIds = emptyList()
             pendingAutoZoomJournalId = null
@@ -1100,6 +1185,7 @@ class Unified3DSceneController(
             pendingAutoZoomJournalId = null
             pendingAutoZoomPageId = null
             isLiveCanvasPinchExiting = false
+            awaitingCanvasZoomOutSettle = true
             mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
             bookOpenAnimActive = false
             bookOpenSpring.snapTo(1f)
@@ -1140,6 +1226,7 @@ class Unified3DSceneController(
                 }
             }
             isLiveCanvasPinchExiting = true
+            awaitingCanvasZoomOutSettle = false
             canvasAlignedNotified = true
             mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
             bookOpenAnimActive = false
@@ -1181,6 +1268,7 @@ class Unified3DSceneController(
             isLiveCanvasPinchExiting = false
             if (committed) {
                 canvasAlignedNotified = false
+                awaitingCanvasZoomOutSettle = true
                 mode = if (gridFanSpring.target >= 0.5f) SceneMode.GRID else SceneMode.FAN_SPREAD
                 bookOpenAnimActive = false
                 bookOpenSpring.snapTo(1f)
@@ -1193,6 +1281,7 @@ class Unified3DSceneController(
                 canvasZoomSpring.target = 0f
                 emitHudIfChanged(force = true)
             } else {
+                awaitingCanvasZoomOutSettle = false
                 mode = SceneMode.CANVAS_HANDOFF
                 canvasAlignedNotified = true
                 bookOpenAnimActive = false
@@ -1218,6 +1307,7 @@ class Unified3DSceneController(
         var keepAnimating = false
         var notifyCanvasPair: Pair<String, String>? = null
         var didEnterCrossJournalShelf = false
+        var didSettleCanvasZoomOut = false
         val snapshot: RenderSnapshot
 
         synchronized(lock) {
@@ -1433,6 +1523,23 @@ class Unified3DSceneController(
                 }
             }
 
+            // Check convergence of 2D -> 3D Canvas zoom-out so deferred blank quick-note drafts can be
+            // silently cleaned up only AFTER the zoom-out spring settles to 0f.
+            if (awaitingCanvasZoomOutSettle &&
+                mode != SceneMode.CANVAS_HANDOFF &&
+                !isPinching &&
+                !isLiveCanvasPinchExiting &&
+                canvasZoomSpring.target <= 0.001f
+            ) {
+                if (canvasZoomSpring.value <= 0.005f && abs(canvasZoomSpring.velocity) < 0.08f) {
+                    canvasZoomSpring.snapTo(0f)
+                    zoomingPageId = null
+                    pendingReturnPageId = null
+                    awaitingCanvasZoomOutSettle = false
+                    didSettleCanvasZoomOut = true
+                }
+            }
+
             recomputeCameraMatrices()
             emitHudIfChanged(force = false)
 
@@ -1473,6 +1580,9 @@ class Unified3DSceneController(
 
         if (didEnterCrossJournalShelf) {
             onReturnedToShelf()
+        }
+        if (didSettleCanvasZoomOut) {
+            onCanvasZoomOutSettled()
         }
         notifyCanvasPair?.let { (jId, pId) ->
             onCanvasAligned(jId, pId)

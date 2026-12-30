@@ -667,4 +667,51 @@ class ContinuousPinchZoom3DHandoffTest {
         assertNull("Settled sub-threshold pinch cancel must clear activeJournalId", controller.activeJournalId)
         assertEquals(0, openedCount)
     }
+
+    @Test
+    fun `live pinch exit commit invokes onCanvasZoomOutSettled only after zoom spring converges`() {
+        var settledCount = 0
+        var backToPagesCount = 0
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onCanvasZoomOutSettled = { settledCount++ }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = samplePages("j-0", 3),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 3)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller, 60)
+        controller.syncToCanvasSession("j-0", "j-0-p-2")
+
+        val coordinator = MainCanvasLivePinchExitCoordinator(
+            invalidatePageTexture = {},
+            resume3DRendering = {},
+            pause3DRendering = {},
+            sceneController = controller,
+            onSkipExitFadeChanged = {},
+            onBackToPages = { backToPagesCount++ }
+        )
+
+        coordinator.onStart("j-0", "j-0-p-2")
+        coordinator.onUpdate(0.70f)
+        coordinator.onEnd(committed = true, releaseZoomVelocity = -1.2f)
+
+        assertEquals(1, backToPagesCount)
+        assertEquals("Deferred cleanup must not fire immediately on pinch commit", 0, settledCount)
+        assertTrue(controller.canvasZoomSpring.value > 0.1f)
+
+        settlePhysics(controller, 120)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+        assertNull(controller.zoomingPageId)
+        assertEquals("onCanvasZoomOutSettled must fire once after pinch-exit zoom settles", 1, settledCount)
+    }
 }
