@@ -600,6 +600,8 @@ object StrokeRenderer {
     /**
      * Expressive Ink Fountain Pen non-linear velocity + pressure radius curve.
      * Shared 1:1 between dry-ink [drawFountainPen] and live wet-ink [LiveStrokeSession].
+     * Follows iOS Paper Expressive Ink physics: slow deliberate strokes stay fine and controllable
+     * (~0.42x base radius), while faster sweeping strokes smoothly expand along an S-curve up to ~1.45x.
      */
     internal fun computeFountainPenTargetRadius(
         baseRadius: Float,
@@ -608,8 +610,10 @@ object StrokeRenderer {
         taper: Float
     ): Float {
         val safeSpeed = if (speed.isFinite()) speed.coerceIn(0f, 6f) else 0f
-        // Fast strokes taper crisply to a calligraphic hairline; slow deliberate strokes pool rich ink
-        val speedFactor = (0.26f + 1.22f / (1f + (safeSpeed * 0.72f).pow(1.45f))).coerceIn(0.26f, 1.48f)
+        // Monotonically increasing smooth S-curve: slow = ~0.42x fine detail, fast = up to ~1.45x expressive sweep
+        val speedPow = (safeSpeed * 0.80f).pow(1.9f)
+        val sCurve = speedPow / (1f + speedPow)
+        val speedFactor = (0.42f + 1.03f * sCurve).coerceIn(0.42f, 1.45f)
         val p = sanitizePressure(pressure)
         val pressureFactor = 0.48f + p.pow(0.85f) * 1.08f
         return (baseRadius * speedFactor * pressureFactor * taper.coerceIn(0.15f, 1.2f))
@@ -898,6 +902,92 @@ object StrokeRenderer {
         val rawSteps = ceil((distPx / spacing).toDouble()).toInt().coerceAtLeast(1)
         val adaptiveCap = max(40, (distPx / max(0.75f, minRadius * 0.45f)).toInt() + 1).coerceAtMost(512)
         return rawSteps.coerceAtMost(adaptiveCap)
+    }
+
+    /**
+     * Control-polygon arc-length upper bound `|P0 -> C| + |C -> P1|` for a quadratic Bézier curve,
+     * used for adaptive subdivision step calculation.
+     */
+    internal fun computeQuadraticBezierControlLength(
+        x0: Float,
+        y0: Float,
+        cx: Float,
+        cy: Float,
+        x1: Float,
+        y1: Float
+    ): Float {
+        val len = hypot(cx - x0, cy - y0) + hypot(x1 - cx, y1 - cy)
+        return if (len.isFinite()) len.coerceAtLeast(0f) else 0f
+    }
+
+    /**
+     * Samples a quadratic Bézier curve `B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P1` along with linearly
+     * interpolated radius `r(t) = r0 + (r1 - r0) * t` using adaptive step count clamped to `[1, maxSteps]`.
+     */
+    internal inline fun subdivideQuadraticBezier(
+        x0: Float,
+        y0: Float,
+        cx: Float,
+        cy: Float,
+        x1: Float,
+        y1: Float,
+        r0: Float,
+        r1: Float,
+        steps: Int,
+        maxSteps: Int = 512,
+        startStep: Int = 0,
+        onSample: (x: Float, y: Float, radius: Float, t: Float) -> Unit
+    ) {
+        val clampedSteps = steps.coerceIn(1, maxSteps.coerceAtLeast(1))
+        val invSteps = 1f / clampedSteps
+        val sStart = startStep.coerceIn(0, clampedSteps)
+        for (s in sStart..clampedSteps) {
+            val t = s * invSteps
+            val omt = 1f - t
+            val bx = omt * omt * x0 + 2f * omt * t * cx + t * t * x1
+            val by = omt * omt * y0 + 2f * omt * t * cy + t * t * y1
+            val br = r0 + (r1 - r0) * t
+            onSample(bx, by, br, t)
+        }
+    }
+
+    /**
+     * Shared midpoint quadratic Bézier subdivider for three consecutive smoothed points
+     * `(pPrev, pCurr, pNext)`. Uses front midpoint `m0 = mid(pPrev, pCurr)` and back midpoint
+     * `m1 = mid(pCurr, pNext)` as endpoints with `pCurr` as the control point.
+     */
+    internal inline fun subdivideMidpointQuadraticBezier(
+        prevX: Float,
+        prevY: Float,
+        currX: Float,
+        currY: Float,
+        nextX: Float,
+        nextY: Float,
+        r0: Float,
+        r1: Float,
+        steps: Int,
+        maxSteps: Int = 512,
+        startStep: Int = 0,
+        onSample: (x: Float, y: Float, radius: Float, t: Float) -> Unit
+    ) {
+        val m0x = (prevX + currX) * 0.5f
+        val m0y = (prevY + currY) * 0.5f
+        val m1x = (currX + nextX) * 0.5f
+        val m1y = (currY + nextY) * 0.5f
+        subdivideQuadraticBezier(
+            x0 = m0x,
+            y0 = m0y,
+            cx = currX,
+            cy = currY,
+            x1 = m1x,
+            y1 = m1y,
+            r0 = r0,
+            r1 = r1,
+            steps = steps,
+            maxSteps = maxSteps,
+            startStep = startStep,
+            onSample = onSample
+        )
     }
 
     private const val SMUDGE_PATCH_SIZE = 24
@@ -2095,6 +2185,9 @@ object StrokeRenderer {
 
         var prevWidth = baseRadius * 0.40f
         var cumulativeDist = 0f
+        val useBezier = !isSmartShape && pts.size >= 3
+        var prevMidRadius = prevWidth
+
         for (i in 0 until pts.size - 1) {
             val p0 = pts[i]
             val p1 = pts[i + 1]
@@ -2122,13 +2215,72 @@ object StrokeRenderer {
             val r1 = prevWidth * 0.52f + targetRadius * 0.48f
             prevWidth = r1
 
-            val steps = computeFountainPenSteps(dist, r0, r1)
-            for (s in 0..steps) {
-                val t = s.toFloat() / steps
-                val cx = x0 + (x1 - x0) * t
-                val cy = y0 + (y1 - y0) * t
-                val cr = r0 + (r1 - r0) * t
-                canvas.drawCircle(cx, cy, cr, paint)
+            if (!useBezier) {
+                val steps = computeFountainPenSteps(dist, r0, r1)
+                for (s in 0..steps) {
+                    val t = s.toFloat() / steps
+                    val cx = x0 + (x1 - x0) * t
+                    val cy = y0 + (y1 - y0) * t
+                    val cr = r0 + (r1 - r0) * t
+                    canvas.drawCircle(cx, cy, cr, paint)
+                }
+            } else {
+                val rMid = (r0 + r1) * 0.5f
+                if (i == 0) {
+                    // Head half-segment: pts[0] -> mid(pts[0], pts[1])
+                    val m0x = (x0 + x1) * 0.5f
+                    val m0y = (y0 + y1) * 0.5f
+                    val headDist = dist * 0.5f
+                    val headSteps = computeFountainPenSteps(headDist, r0, rMid)
+                    subdivideQuadraticBezier(
+                        x0 = x0, y0 = y0,
+                        cx = (x0 + m0x) * 0.5f, cy = (y0 + m0y) * 0.5f,
+                        x1 = m0x, y1 = m0y,
+                        r0 = r0, r1 = rMid,
+                        steps = headSteps
+                    ) { bx, by, br, _ ->
+                        canvas.drawCircle(bx, by, br, paint)
+                    }
+                    prevMidRadius = rMid
+                } else {
+                    // Interior midpoint quadratic Bézier: mid(pts[i-1], pts[i]) -> ctrl=pts[i] -> mid(pts[i], pts[i+1])
+                    val pPrev = pts[i - 1]
+                    val prevX = sanitizeCoord(pPrev.x) * width
+                    val prevY = sanitizeCoord(pPrev.y) * height
+                    val m0x = (prevX + x0) * 0.5f
+                    val m0y = (prevY + y0) * 0.5f
+                    val m1x = (x0 + x1) * 0.5f
+                    val m1y = (y0 + y1) * 0.5f
+                    val arcLen = computeQuadraticBezierControlLength(m0x, m0y, x0, y0, m1x, m1y)
+                    val quadSteps = computeFountainPenSteps(arcLen, prevMidRadius, rMid)
+                    subdivideMidpointQuadraticBezier(
+                        prevX = prevX, prevY = prevY,
+                        currX = x0, currY = y0,
+                        nextX = x1, nextY = y1,
+                        r0 = prevMidRadius, r1 = rMid,
+                        steps = quadSteps
+                    ) { bx, by, br, _ ->
+                        canvas.drawCircle(bx, by, br, paint)
+                    }
+                    prevMidRadius = rMid
+                }
+
+                if (i == pts.size - 2) {
+                    // Tail half-segment: mid(pts[n-2], pts[n-1]) -> pts[n-1]
+                    val mLastX = (x0 + x1) * 0.5f
+                    val mLastY = (y0 + y1) * 0.5f
+                    val tailDist = dist * 0.5f
+                    val tailSteps = computeFountainPenSteps(tailDist, prevMidRadius, r1)
+                    subdivideQuadraticBezier(
+                        x0 = mLastX, y0 = mLastY,
+                        cx = (mLastX + x1) * 0.5f, cy = (mLastY + y1) * 0.5f,
+                        x1 = x1, y1 = y1,
+                        r0 = prevMidRadius, r1 = r1,
+                        steps = tailSteps
+                    ) { bx, by, br, _ ->
+                        canvas.drawCircle(bx, by, br, paint)
+                    }
+                }
             }
             cumulativeDist += dist
         }
@@ -2170,6 +2322,43 @@ object StrokeRenderer {
         )
     }
 
+    private fun stampPencilSample(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseSizePx: Float,
+        radiusX: Float,
+        radiusY: Float,
+        tiltFactor: Float,
+        orientDeg: Float,
+        paperGrainEnabled: Boolean,
+        rng: Random?,
+        paint: Paint,
+        ovalRect: RectF
+    ) {
+        if (tiltFactor > 0.15f) {
+            val jx = if (paperGrainEnabled && rng != null) (rng.nextFloat() - 0.5f) * radiusX * 0.24f else 0f
+            val jy = if (paperGrainEnabled && rng != null) (rng.nextFloat() - 0.5f) * radiusY * 0.34f else 0f
+            val grainScale = if (paperGrainEnabled && rng != null) 0.90f + rng.nextFloat() * 0.20f else 1f
+            val rx = radiusX * grainScale
+            val ry = radiusY * grainScale
+            canvas.save()
+            canvas.translate(cx + jx, cy + jy)
+            canvas.rotate(orientDeg)
+            ovalRect.set(-rx, -ry, rx, ry)
+            canvas.drawOval(ovalRect, paint)
+            canvas.restore()
+        } else if (paperGrainEnabled && rng != null) {
+            // Organic graphite tooth micro-jitter & subtle grain radius modulation
+            val jx = (rng.nextFloat() - 0.5f) * baseSizePx * 0.42f
+            val jy = (rng.nextFloat() - 0.5f) * baseSizePx * 0.42f
+            val grainScale = 0.88f + rng.nextFloat() * 0.24f
+            canvas.drawCircle(cx + jx, cy + jy, radiusX * grainScale, paint)
+        } else {
+            canvas.drawCircle(cx, cy, radiusX, paint)
+        }
+    }
+
     private fun drawPencil(
         canvas: Canvas,
         stroke: CanvasStroke,
@@ -2179,6 +2368,7 @@ object StrokeRenderer {
         paperGrainEnabled: Boolean
     ) {
         val pts = smoothPoints(stroke.points)
+        if (pts.isEmpty()) return
         val baseColor = stroke.colorArgb.toInt()
         val shader = if (paperGrainEnabled) createScaledPaperGrainShader(scale) else null
 
@@ -2191,22 +2381,15 @@ object StrokeRenderer {
         val safeBase = if (stroke.baseSize.isFinite()) stroke.baseSize.coerceAtLeast(0.5f) else 6.0f
         val baseSize = (safeBase * scale * 0.66f).coerceAtLeast(1.4f)
         val rng = Random(stroke.id.hashCode())
-        val segCount = if (pts.size <= 1) pts.size else pts.size - 1
+        val ovalRect = RectF()
 
-        for (i in 0 until segCount) {
-            val p0 = pts[i]
-            val p1 = pts[min(i + 1, pts.size - 1)]
-            val x0 = sanitizeCoord(p0.x) * width
-            val y0 = sanitizeCoord(p0.y) * height
-            val x1 = sanitizeCoord(p1.x) * width
-            val y1 = sanitizeCoord(p1.y) * height
-            val dist = hypot(x1 - x0, y1 - y0)
-            val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
-            val speed = (dist / scale) / dt
-
-            val pressure = sanitizePressure(p0.pressure)
-            val tilt = sanitizeTilt(p0.tilt)
-            val orientDeg = computePencilTiltRotationDegrees(p0.orientation)
+        fun configurePencilPaint(
+            samplePoint: StrokePoint,
+            speed: Float
+        ): Triple<Float, Float, Pair<Float, Float>> {
+            val pressure = sanitizePressure(samplePoint.pressure)
+            val tilt = sanitizeTilt(samplePoint.tilt)
+            val orientDeg = computePencilTiltRotationDegrees(samplePoint.orientation)
             // Stylus Tilt support: tilting > 0.28 rad broadens into textured charcoal side-shading!
             val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
             val radiusX = baseSize * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
@@ -2217,32 +2400,164 @@ object StrokeRenderer {
             } else {
                 (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
             }
+            return Triple(radiusX, radiusY, tiltFactor to orientDeg)
+        }
 
-            val steps = computePencilStepCount(dist, baseSize, radiusX, radiusY, tiltFactor)
-            for (s in 0..steps) {
-                val t = s.toFloat() / steps
-                val cx = x0 + (x1 - x0) * t
-                val cy = y0 + (y1 - y0) * t
-                if (tiltFactor > 0.15f) {
-                    val jx = if (paperGrainEnabled) (rng.nextFloat() - 0.5f) * radiusX * 0.24f else 0f
-                    val jy = if (paperGrainEnabled) (rng.nextFloat() - 0.5f) * radiusY * 0.34f else 0f
-                    val grainScale = if (paperGrainEnabled) 0.90f + rng.nextFloat() * 0.20f else 1f
-                    val rx = radiusX * grainScale
-                    val ry = radiusY * grainScale
-                    canvas.save()
-                    canvas.translate(cx + jx, cy + jy)
-                    canvas.rotate(orientDeg)
-                    canvas.drawOval(RectF(-rx, -ry, rx, ry), paint)
-                    canvas.restore()
-                } else if (paperGrainEnabled) {
-                    // Organic graphite tooth micro-jitter & subtle grain radius modulation
-                    val jx = (rng.nextFloat() - 0.5f) * baseSize * 0.42f
-                    val jy = (rng.nextFloat() - 0.5f) * baseSize * 0.42f
-                    val grainScale = 0.88f + rng.nextFloat() * 0.24f
-                    canvas.drawCircle(cx + jx, cy + jy, radiusX * grainScale, paint)
-                } else {
-                    canvas.drawCircle(cx, cy, radiusX, paint)
+        if (pts.size == 1) {
+            val p0 = pts[0]
+            val x0 = sanitizeCoord(p0.x) * width
+            val y0 = sanitizeCoord(p0.y) * height
+            val (radiusX, radiusY, tiltAndOrient) = configurePencilPaint(p0, speed = 0f)
+            stampPencilSample(
+                canvas, x0, y0, baseSize, radiusX, radiusY,
+                tiltAndOrient.first, tiltAndOrient.second,
+                paperGrainEnabled, rng, paint, ovalRect
+            )
+            return
+        }
+
+        val useBezier = !stroke.isSmartShape && pts.size >= 3
+        if (!useBezier) {
+            for (i in 0 until pts.size - 1) {
+                val p0 = pts[i]
+                val p1 = pts[i + 1]
+                val x0 = sanitizeCoord(p0.x) * width
+                val y0 = sanitizeCoord(p0.y) * height
+                val x1 = sanitizeCoord(p1.x) * width
+                val y1 = sanitizeCoord(p1.y) * height
+                val dist = hypot(x1 - x0, y1 - y0)
+                val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+                val speed = (dist / scale) / dt
+
+                val (radiusX, radiusY, tiltAndOrient) = configurePencilPaint(p0, speed)
+                val tiltFactor = tiltAndOrient.first
+                val orientDeg = tiltAndOrient.second
+                val steps = computePencilStepCount(dist, baseSize, radiusX, radiusY, tiltFactor)
+                for (s in 0..steps) {
+                    val t = s.toFloat() / steps
+                    val cx = x0 + (x1 - x0) * t
+                    val cy = y0 + (y1 - y0) * t
+                    stampPencilSample(
+                        canvas, cx, cy, baseSize, radiusX, radiusY,
+                        tiltFactor, orientDeg,
+                        paperGrainEnabled, rng, paint, ovalRect
+                    )
                 }
+            }
+            return
+        }
+
+        // 1. Head half-segment: initial touch-down dot at pts[0] (speed=0f, matching live ACTION_DOWN)
+        // followed by pts[0] -> mid(pts[0], pts[1])
+        run {
+            val p0 = pts[0]
+            val p1 = pts[1]
+            val x0 = sanitizeCoord(p0.x) * width
+            val y0 = sanitizeCoord(p0.y) * height
+            val x1 = sanitizeCoord(p1.x) * width
+            val y1 = sanitizeCoord(p1.y) * height
+            val (dotRx, dotRy, dotTiltOrient) = configurePencilPaint(p0, speed = 0f)
+            stampPencilSample(
+                canvas, x0, y0, baseSize, dotRx, dotRy,
+                dotTiltOrient.first, dotTiltOrient.second,
+                paperGrainEnabled, rng, paint, ovalRect
+            )
+            val m0x = (x0 + x1) * 0.5f
+            val m0y = (y0 + y1) * 0.5f
+            val segDist = hypot(x1 - x0, y1 - y0)
+            val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+            val speed = (segDist / scale) / dt
+            val (radiusX, radiusY, tiltAndOrient) = configurePencilPaint(p0, speed)
+            val tiltFactor = tiltAndOrient.first
+            val orientDeg = tiltAndOrient.second
+            val headSteps = computePencilStepCount(segDist * 0.5f, baseSize, radiusX, radiusY, tiltFactor)
+            subdivideQuadraticBezier(
+                x0 = x0, y0 = y0,
+                cx = (x0 + m0x) * 0.5f, cy = (y0 + m0y) * 0.5f,
+                x1 = m0x, y1 = m0y,
+                r0 = radiusX, r1 = radiusX,
+                steps = headSteps,
+                maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                startStep = 1
+            ) { bx, by, _, _ ->
+                stampPencilSample(
+                    canvas, bx, by, baseSize, radiusX, radiusY,
+                    tiltFactor, orientDeg,
+                    paperGrainEnabled, rng, paint, ovalRect
+                )
+            }
+        }
+
+        // 2. Interior midpoint quadratic Bézier segments: mid(pts[i-1], pts[i]) -> ctrl=pts[i] -> mid(pts[i], pts[i+1])
+        for (i in 1 until pts.size - 1) {
+            val pPrev = pts[i - 1]
+            val pCurr = pts[i]
+            val pNext = pts[i + 1]
+            val prevX = sanitizeCoord(pPrev.x) * width
+            val prevY = sanitizeCoord(pPrev.y) * height
+            val currX = sanitizeCoord(pCurr.x) * width
+            val currY = sanitizeCoord(pCurr.y) * height
+            val nextX = sanitizeCoord(pNext.x) * width
+            val nextY = sanitizeCoord(pNext.y) * height
+            val m0x = (prevX + currX) * 0.5f
+            val m0y = (prevY + currY) * 0.5f
+            val m1x = (currX + nextX) * 0.5f
+            val m1y = (currY + nextY) * 0.5f
+            val arcLen = computeQuadraticBezierControlLength(m0x, m0y, currX, currY, m1x, m1y)
+            val dt = max(1L, (pNext.timestamp - pPrev.timestamp) / 2L).toFloat()
+            val speed = (arcLen / scale) / dt
+            val (radiusX, radiusY, tiltAndOrient) = configurePencilPaint(pCurr, speed)
+            val tiltFactor = tiltAndOrient.first
+            val orientDeg = tiltAndOrient.second
+            val quadSteps = computePencilStepCount(arcLen, baseSize, radiusX, radiusY, tiltFactor)
+            subdivideMidpointQuadraticBezier(
+                prevX = prevX, prevY = prevY,
+                currX = currX, currY = currY,
+                nextX = nextX, nextY = nextY,
+                r0 = radiusX, r1 = radiusX,
+                steps = quadSteps,
+                maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                startStep = 1
+            ) { bx, by, _, _ ->
+                stampPencilSample(
+                    canvas, bx, by, baseSize, radiusX, radiusY,
+                    tiltFactor, orientDeg,
+                    paperGrainEnabled, rng, paint, ovalRect
+                )
+            }
+        }
+
+        // 3. Tail half-segment: mid(pts[n-2], pts[n-1]) -> pts[n-1]
+        run {
+            val pPrev = pts[pts.size - 2]
+            val pLast = pts[pts.size - 1]
+            val prevX = sanitizeCoord(pPrev.x) * width
+            val prevY = sanitizeCoord(pPrev.y) * height
+            val lastX = sanitizeCoord(pLast.x) * width
+            val lastY = sanitizeCoord(pLast.y) * height
+            val mLastX = (prevX + lastX) * 0.5f
+            val mLastY = (prevY + lastY) * 0.5f
+            val segDist = hypot(lastX - prevX, lastY - prevY)
+            val dt = max(1L, pLast.timestamp - pPrev.timestamp).toFloat()
+            val speed = (segDist / scale) / dt
+            val (radiusX, radiusY, tiltAndOrient) = configurePencilPaint(pLast, speed)
+            val tiltFactor = tiltAndOrient.first
+            val orientDeg = tiltAndOrient.second
+            val tailSteps = computePencilStepCount(segDist * 0.5f, baseSize, radiusX, radiusY, tiltFactor)
+            subdivideQuadraticBezier(
+                x0 = mLastX, y0 = mLastY,
+                cx = (mLastX + lastX) * 0.5f, cy = (mLastY + lastY) * 0.5f,
+                x1 = lastX, y1 = lastY,
+                r0 = radiusX, r1 = radiusX,
+                steps = tailSteps,
+                maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                startStep = 1
+            ) { bx, by, _, _ ->
+                stampPencilSample(
+                    canvas, bx, by, baseSize, radiusX, radiusY,
+                    tiltFactor, orientDeg,
+                    paperGrainEnabled, rng, paint, ovalRect
+                )
             }
         }
     }
@@ -2748,6 +3063,7 @@ object StrokeRenderer {
 
         // Fountain pen sequential state
         private var prevWidth: Float = 1f
+        private var fpPrevMidRadius: Float = 1f
         private var fpCumulativeDist: Float = 0f
         private val fpStrokeBounds = RectF()
         private var fpHasBounds: Boolean = false
@@ -2755,6 +3071,7 @@ object StrokeRenderer {
 
         // Pencil sequential state
         private var pencilRng: Random = Random(0)
+        private var pencilTailDrawn: Boolean = false
 
         // Marker spatially chunked path state (pooled chunks + reusable merge scratch paths)
         private var markerNibW: Float = 6f
@@ -2981,6 +3298,7 @@ object StrokeRenderer {
                 BrushTool.FOUNTAIN_PEN -> {
                     val baseRadius = (this.baseSize * scale * 0.55f).coerceAtLeast(1.1f)
                     prevWidth = baseRadius * 0.40f
+                    fpPrevMidRadius = prevWidth
                     fpCumulativeDist = 0f
                     fpStrokeBounds.setEmpty()
                     fpHasBounds = false
@@ -2994,6 +3312,7 @@ object StrokeRenderer {
                 }
                 BrushTool.PENCIL -> {
                     pencilRng = Random(strokeSeed)
+                    pencilTailDrawn = false
                     compositeAlpha = 255
                     reusablePaint.reset()
                     reusablePaint.isAntiAlias = true
@@ -3227,8 +3546,10 @@ object StrokeRenderer {
             pendingFullRedraw = false
             pendingDirtyRect.setEmpty()
             fpCumulativeDist = 0f
+            fpPrevMidRadius = 1f
             fpStrokeBounds.setEmpty()
             fpHasBounds = false
+            pencilTailDrawn = false
             pressureSum = 0f
             pressureCount = 0
             wcPrevWidthPx = 10f
@@ -3396,7 +3717,7 @@ object StrokeRenderer {
             val includeTail = pendingIncludeTail
             when (tool) {
                 BrushTool.FOUNTAIN_PEN -> appendFountainPen(wetCanvas, includeTail)
-                BrushTool.PENCIL -> appendPencil(wetCanvas)
+                BrushTool.PENCIL -> appendPencil(wetCanvas, includeTail)
                 BrushTool.MARKER -> flushMarker(wetCanvas)
                 BrushTool.WATERCOLOR -> flushWatercolor(wetCanvas)
                 BrushTool.SMUDGE -> appendSmudge(wetCanvas, sourceInkBitmap)
@@ -3769,15 +4090,48 @@ object StrokeRenderer {
                     val targetRadius = computeFountainPenTargetRadius(baseRadius, speed, p1.pressure, entryTaper)
                     val r0 = prevWidth * ratio
                     val r1 = r0 * 0.52f + targetRadius * 0.48f
-                    val steps = computeFountainPenSteps(dist, r0, r1)
-                    for (s in 0..steps) {
-                        val t = s.toFloat() / steps
-                        canvas.drawCircle(
-                            x0 + (x1 - x0) * t,
-                            y0 + (y1 - y0) * t,
-                            r0 + (r1 - r0) * t,
-                            reusablePaint
-                        )
+                    if (!isSmartShape && finalizedSmoothCount >= 2) {
+                        val pPrev = smoothedPoints[finalizedSmoothCount - 2]
+                        val prevX = sanitizeCoord(pPrev.x) * viewWidth
+                        val prevY = sanitizeCoord(pPrev.y) * viewHeight
+                        val m0x = (prevX + x0) * 0.5f
+                        val m0y = (prevY + y0) * 0.5f
+                        val m1x = (x0 + x1) * 0.5f
+                        val m1y = (y0 + y1) * 0.5f
+                        val rStartMid = fpPrevMidRadius * ratio
+                        val rEndMid = (r0 + r1) * 0.5f
+                        val arcLen = computeQuadraticBezierControlLength(m0x, m0y, x0, y0, m1x, m1y)
+                        val quadSteps = computeFountainPenSteps(arcLen, rStartMid, rEndMid)
+                        subdivideMidpointQuadraticBezier(
+                            prevX = prevX, prevY = prevY,
+                            currX = x0, currY = y0,
+                            nextX = x1, nextY = y1,
+                            r0 = rStartMid, r1 = rEndMid,
+                            steps = quadSteps
+                        ) { bx, by, br, _ ->
+                            canvas.drawCircle(bx, by, br, reusablePaint)
+                        }
+                        val tailSteps = computeFountainPenSteps(dist * 0.5f, rEndMid, r1)
+                        subdivideQuadraticBezier(
+                            x0 = m1x, y0 = m1y,
+                            cx = (m1x + x1) * 0.5f, cy = (m1y + y1) * 0.5f,
+                            x1 = x1, y1 = y1,
+                            r0 = rEndMid, r1 = r1,
+                            steps = tailSteps
+                        ) { bx, by, br, _ ->
+                            canvas.drawCircle(bx, by, br, reusablePaint)
+                        }
+                    } else {
+                        val steps = computeFountainPenSteps(dist, r0, r1)
+                        for (s in 0..steps) {
+                            val t = s.toFloat() / steps
+                            canvas.drawCircle(
+                                x0 + (x1 - x0) * t,
+                                y0 + (y1 - y0) * t,
+                                r0 + (r1 - r0) * t,
+                                reusablePaint
+                            )
+                        }
                     }
                 }
                 BrushTool.PENCIL -> {
@@ -3796,30 +4150,63 @@ object StrokeRenderer {
                     } else {
                         (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
                     }
-                    val steps = computePencilStepCount(dist, baseSizePx, radiusX, radiusY, tiltFactor)
                     val tailRng = if (paperGrainEnabled && tiltFactor > 0.15f) {
                         Random(strokeSeed xor (finalizedSmoothCount * 0x9E3779B9.toInt()))
                     } else {
                         null
                     }
-                    for (s in 1..steps) {
-                        val t = s.toFloat() / steps
-                        val cx = x0 + (x1 - x0) * t
-                        val cy = y0 + (y1 - y0) * t
-                        if (tiltFactor > 0.15f) {
-                            val jx = if (tailRng != null) (tailRng.nextFloat() - 0.5f) * radiusX * 0.24f else 0f
-                            val jy = if (tailRng != null) (tailRng.nextFloat() - 0.5f) * radiusY * 0.34f else 0f
-                            val grainScale = if (tailRng != null) 0.90f + tailRng.nextFloat() * 0.20f else 1f
-                            val rx = radiusX * grainScale
-                            val ry = radiusY * grainScale
-                            canvas.save()
-                            canvas.translate(cx + jx, cy + jy)
-                            canvas.rotate(orientDeg)
-                            reusableRectF.set(-rx, -ry, rx, ry)
-                            canvas.drawOval(reusableRectF, reusablePaint)
-                            canvas.restore()
-                        } else {
-                            canvas.drawCircle(cx, cy, radiusX, reusablePaint)
+                    if (!isSmartShape && finalizedSmoothCount >= 2) {
+                        val pPrev = smoothedPoints[finalizedSmoothCount - 2]
+                        val prevX = sanitizeCoord(pPrev.x) * viewWidth
+                        val prevY = sanitizeCoord(pPrev.y) * viewHeight
+                        val m0x = (prevX + x0) * 0.5f
+                        val m0y = (prevY + y0) * 0.5f
+                        val m1x = (x0 + x1) * 0.5f
+                        val m1y = (y0 + y1) * 0.5f
+                        val arcLen = computeQuadraticBezierControlLength(m0x, m0y, x0, y0, m1x, m1y)
+                        val quadSteps = computePencilStepCount(arcLen, baseSizePx, radiusX, radiusY, tiltFactor)
+                        subdivideMidpointQuadraticBezier(
+                            prevX = prevX, prevY = prevY,
+                            currX = x0, currY = y0,
+                            nextX = x1, nextY = y1,
+                            r0 = radiusX, r1 = radiusX,
+                            steps = quadSteps,
+                            maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                            startStep = 1
+                        ) { bx, by, _, _ ->
+                            stampPencilSample(
+                                canvas, bx, by, baseSizePx, radiusX, radiusY,
+                                tiltFactor, orientDeg,
+                                paperGrainEnabled, tailRng, reusablePaint, reusableRectF
+                            )
+                        }
+                        val tailSteps = computePencilStepCount(dist * 0.5f, baseSizePx, radiusX, radiusY, tiltFactor)
+                        subdivideQuadraticBezier(
+                            x0 = m1x, y0 = m1y,
+                            cx = (m1x + x1) * 0.5f, cy = (m1y + y1) * 0.5f,
+                            x1 = x1, y1 = y1,
+                            r0 = radiusX, r1 = radiusX,
+                            steps = tailSteps,
+                            maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                            startStep = 1
+                        ) { bx, by, _, _ ->
+                            stampPencilSample(
+                                canvas, bx, by, baseSizePx, radiusX, radiusY,
+                                tiltFactor, orientDeg,
+                                paperGrainEnabled, tailRng, reusablePaint, reusableRectF
+                            )
+                        }
+                    } else {
+                        val steps = computePencilStepCount(dist, baseSizePx, radiusX, radiusY, tiltFactor)
+                        for (s in 1..steps) {
+                            val t = s.toFloat() / steps
+                            val cx = x0 + (x1 - x0) * t
+                            val cy = y0 + (y1 - y0) * t
+                            stampPencilSample(
+                                canvas, cx, cy, baseSizePx, radiusX, radiusY,
+                                tiltFactor, orientDeg,
+                                paperGrainEnabled, tailRng, reusablePaint, reusableRectF
+                            )
                         }
                     }
                 }
@@ -4549,13 +4936,55 @@ object StrokeRenderer {
                 includeFountainPenBounds(x0, y0, max(r0, r1))
                 includeFountainPenBounds(x1, y1, max(r0, r1))
 
-                val steps = computeFountainPenSteps(dist, r0, r1)
-                for (s in 0..steps) {
-                    val t = s.toFloat() / steps
-                    val cx = x0 + (x1 - x0) * t
-                    val cy = y0 + (y1 - y0) * t
-                    val cr = r0 + (r1 - r0) * t
-                    canvas.drawCircle(cx, cy, cr, reusablePaint)
+                if (isSmartShape) {
+                    val steps = computeFountainPenSteps(dist, r0, r1)
+                    for (s in 0..steps) {
+                        val t = s.toFloat() / steps
+                        val cx = x0 + (x1 - x0) * t
+                        val cy = y0 + (y1 - y0) * t
+                        val cr = r0 + (r1 - r0) * t
+                        canvas.drawCircle(cx, cy, cr, reusablePaint)
+                    }
+                } else {
+                    val rMid = (r0 + r1) * 0.5f
+                    if (i == 0) {
+                        // Head half-segment: pts[0] -> mid(pts[0], pts[1])
+                        val m0x = (x0 + x1) * 0.5f
+                        val m0y = (y0 + y1) * 0.5f
+                        val headSteps = computeFountainPenSteps(dist * 0.5f, r0, rMid)
+                        subdivideQuadraticBezier(
+                            x0 = x0, y0 = y0,
+                            cx = (x0 + m0x) * 0.5f, cy = (y0 + m0y) * 0.5f,
+                            x1 = m0x, y1 = m0y,
+                            r0 = r0, r1 = rMid,
+                            steps = headSteps
+                        ) { bx, by, br, _ ->
+                            canvas.drawCircle(bx, by, br, reusablePaint)
+                        }
+                        fpPrevMidRadius = rMid
+                    } else {
+                        // Interior midpoint quadratic Bézier with 1-point lookahead:
+                        // mid(pts[i-1], pts[i]) -> ctrl=pts[i] -> mid(pts[i], pts[i+1])
+                        val pPrev = smoothedPoints[i - 1]
+                        val prevX = sanitizeCoord(pPrev.x) * width
+                        val prevY = sanitizeCoord(pPrev.y) * height
+                        val m0x = (prevX + x0) * 0.5f
+                        val m0y = (prevY + y0) * 0.5f
+                        val m1x = (x0 + x1) * 0.5f
+                        val m1y = (y0 + y1) * 0.5f
+                        val arcLen = computeQuadraticBezierControlLength(m0x, m0y, x0, y0, m1x, m1y)
+                        val quadSteps = computeFountainPenSteps(arcLen, fpPrevMidRadius, rMid)
+                        subdivideMidpointQuadraticBezier(
+                            prevX = prevX, prevY = prevY,
+                            currX = x0, currY = y0,
+                            nextX = x1, nextY = y1,
+                            r0 = fpPrevMidRadius, r1 = rMid,
+                            steps = quadSteps
+                        ) { bx, by, br, _ ->
+                            canvas.drawCircle(bx, by, br, reusablePaint)
+                        }
+                        fpPrevMidRadius = rMid
+                    }
                 }
                 fpCumulativeDist += dist
                 nextSegmentIndex++
@@ -4563,22 +4992,170 @@ object StrokeRenderer {
             }
         }
 
-        private fun appendPencil(canvas: Canvas) {
+        private fun appendPencil(canvas: Canvas, includeTail: Boolean) {
+            if (finalizedSmoothCount == 0) return
             val baseSizePx = (baseSize * scale * 0.66f).coerceAtLeast(1.4f)
             if (!initialDotDrawn && finalizedSmoothCount == 1) {
                 val p0 = smoothedPoints[0]
-                stampPencilSegment(canvas, p0, p0, baseSizePx)
+                stampPencilSingleDot(canvas, p0, baseSizePx)
                 initialDotDrawn = true
                 return
             }
             val segEnd = finalizedSmoothCount - 1
+            if (isSmartShape) {
+                while (nextSegmentIndex < segEnd) {
+                    val p0 = smoothedPoints[nextSegmentIndex]
+                    val p1 = smoothedPoints[nextSegmentIndex + 1]
+                    stampPencilSegment(canvas, p0, p1, baseSizePx)
+                    nextSegmentIndex++
+                    totalSegmentsProcessed++
+                }
+                return
+            }
+
             while (nextSegmentIndex < segEnd) {
-                val p0 = smoothedPoints[nextSegmentIndex]
-                val p1 = smoothedPoints[nextSegmentIndex + 1]
-                stampPencilSegment(canvas, p0, p1, baseSizePx)
+                val i = nextSegmentIndex
+                if (i == 0) {
+                    val p0 = smoothedPoints[0]
+                    val p1 = smoothedPoints[1]
+                    if (!initialDotDrawn) {
+                        stampPencilSingleDot(canvas, p0, baseSizePx)
+                        initialDotDrawn = true
+                    }
+                    val x0 = sanitizeCoord(p0.x) * width
+                    val y0 = sanitizeCoord(p0.y) * height
+                    val x1 = sanitizeCoord(p1.x) * width
+                    val y1 = sanitizeCoord(p1.y) * height
+                    val m0x = (x0 + x1) * 0.5f
+                    val m0y = (y0 + y1) * 0.5f
+                    val segDist = hypot(x1 - x0, y1 - y0)
+                    val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+                    val speed = (segDist / scale) / dt
+                    val (radiusX, radiusY, tiltAndOrient) = configureLivePencilPaint(p0, speed, baseSizePx)
+                    val tiltFactor = tiltAndOrient.first
+                    val orientDeg = tiltAndOrient.second
+                    val headSteps = computePencilStepCount(segDist * 0.5f, baseSizePx, radiusX, radiusY, tiltFactor)
+                    subdivideQuadraticBezier(
+                        x0 = x0, y0 = y0,
+                        cx = (x0 + m0x) * 0.5f, cy = (y0 + m0y) * 0.5f,
+                        x1 = m0x, y1 = m0y,
+                        r0 = radiusX, r1 = radiusX,
+                        steps = headSteps,
+                        maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                        startStep = 1
+                    ) { bx, by, _, _ ->
+                        stampPencilSample(
+                            canvas, bx, by, baseSizePx, radiusX, radiusY,
+                            tiltFactor, orientDeg,
+                            paperGrainEnabled, pencilRng, reusablePaint, reusableRectF
+                        )
+                    }
+                } else {
+                    val pPrev = smoothedPoints[i - 1]
+                    val pCurr = smoothedPoints[i]
+                    val pNext = smoothedPoints[i + 1]
+                    val prevX = sanitizeCoord(pPrev.x) * width
+                    val prevY = sanitizeCoord(pPrev.y) * height
+                    val currX = sanitizeCoord(pCurr.x) * width
+                    val currY = sanitizeCoord(pCurr.y) * height
+                    val nextX = sanitizeCoord(pNext.x) * width
+                    val nextY = sanitizeCoord(pNext.y) * height
+                    val m0x = (prevX + currX) * 0.5f
+                    val m0y = (prevY + currY) * 0.5f
+                    val m1x = (currX + nextX) * 0.5f
+                    val m1y = (currY + nextY) * 0.5f
+                    val arcLen = computeQuadraticBezierControlLength(m0x, m0y, currX, currY, m1x, m1y)
+                    val dt = max(1L, (pNext.timestamp - pPrev.timestamp) / 2L).toFloat()
+                    val speed = (arcLen / scale) / dt
+                    val (radiusX, radiusY, tiltAndOrient) = configureLivePencilPaint(pCurr, speed, baseSizePx)
+                    val tiltFactor = tiltAndOrient.first
+                    val orientDeg = tiltAndOrient.second
+                    val quadSteps = computePencilStepCount(arcLen, baseSizePx, radiusX, radiusY, tiltFactor)
+                    subdivideMidpointQuadraticBezier(
+                        prevX = prevX, prevY = prevY,
+                        currX = currX, currY = currY,
+                        nextX = nextX, nextY = nextY,
+                        r0 = radiusX, r1 = radiusX,
+                        steps = quadSteps,
+                        maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                        startStep = 1
+                    ) { bx, by, _, _ ->
+                        stampPencilSample(
+                            canvas, bx, by, baseSizePx, radiusX, radiusY,
+                            tiltFactor, orientDeg,
+                            paperGrainEnabled, pencilRng, reusablePaint, reusableRectF
+                        )
+                    }
+                }
                 nextSegmentIndex++
                 totalSegmentsProcessed++
             }
+
+            if (includeTail && !pencilTailDrawn && finalizedSmoothCount >= 2) {
+                val pPrev = smoothedPoints[finalizedSmoothCount - 2]
+                val pLast = smoothedPoints[finalizedSmoothCount - 1]
+                val prevX = sanitizeCoord(pPrev.x) * width
+                val prevY = sanitizeCoord(pPrev.y) * height
+                val lastX = sanitizeCoord(pLast.x) * width
+                val lastY = sanitizeCoord(pLast.y) * height
+                val mLastX = (prevX + lastX) * 0.5f
+                val mLastY = (prevY + lastY) * 0.5f
+                val segDist = hypot(lastX - prevX, lastY - prevY)
+                val dt = max(1L, pLast.timestamp - pPrev.timestamp).toFloat()
+                val speed = (segDist / scale) / dt
+                val (radiusX, radiusY, tiltAndOrient) = configureLivePencilPaint(pLast, speed, baseSizePx)
+                val tiltFactor = tiltAndOrient.first
+                val orientDeg = tiltAndOrient.second
+                val tailSteps = computePencilStepCount(segDist * 0.5f, baseSizePx, radiusX, radiusY, tiltFactor)
+                subdivideQuadraticBezier(
+                    x0 = mLastX, y0 = mLastY,
+                    cx = (mLastX + lastX) * 0.5f, cy = (mLastY + lastY) * 0.5f,
+                    x1 = lastX, y1 = lastY,
+                    r0 = radiusX, r1 = radiusX,
+                    steps = tailSteps,
+                    maxSteps = PENCIL_MAX_SEGMENT_STEPS,
+                    startStep = 1
+                ) { bx, by, _, _ ->
+                    stampPencilSample(
+                        canvas, bx, by, baseSizePx, radiusX, radiusY,
+                        tiltFactor, orientDeg,
+                        paperGrainEnabled, pencilRng, reusablePaint, reusableRectF
+                    )
+                }
+                pencilTailDrawn = true
+                totalSegmentsProcessed++
+            }
+        }
+
+        private fun configureLivePencilPaint(
+            samplePoint: StrokePoint,
+            speed: Float,
+            baseSizePx: Float
+        ): Triple<Float, Float, Pair<Float, Float>> {
+            val pressure = sanitizePressure(samplePoint.pressure)
+            val tilt = sanitizeTilt(samplePoint.tilt)
+            val orientDeg = computePencilTiltRotationDegrees(samplePoint.orientation)
+            val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
+            val radiusX = baseSizePx * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
+            val radiusY = baseSizePx * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
+            val rawAlpha = computePencilAlpha(pressure, speed, tiltFactor, opacity)
+            reusablePaint.alpha = if (paperGrainEnabled) {
+                rawAlpha
+            } else {
+                (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
+            }
+            return Triple(radiusX, radiusY, tiltFactor to orientDeg)
+        }
+
+        private fun stampPencilSingleDot(canvas: Canvas, p0: StrokePoint, baseSizePx: Float) {
+            val x0 = sanitizeCoord(p0.x) * width
+            val y0 = sanitizeCoord(p0.y) * height
+            val (radiusX, radiusY, tiltAndOrient) = configureLivePencilPaint(p0, speed = 0f, baseSizePx = baseSizePx)
+            stampPencilSample(
+                canvas, x0, y0, baseSizePx, radiusX, radiusY,
+                tiltAndOrient.first, tiltAndOrient.second,
+                paperGrainEnabled, pencilRng, reusablePaint, reusableRectF
+            )
         }
 
         private fun stampPencilSegment(canvas: Canvas, p0: StrokePoint, p1: StrokePoint, baseSizePx: Float) {
@@ -4590,44 +5167,20 @@ object StrokeRenderer {
             val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
             val speed = (dist / scale) / dt
 
-            val pressure = sanitizePressure(p0.pressure)
-            val tilt = sanitizeTilt(p0.tilt)
-            val orientDeg = computePencilTiltRotationDegrees(p0.orientation)
-            val tiltFactor = ((tilt - 0.28f) / 0.9f).coerceIn(0f, 1f)
-            val radiusX = baseSizePx * (0.62f + pressure * 0.68f) * (1f + tiltFactor * 2.45f)
-            val radiusY = baseSizePx * (0.52f + pressure * 0.56f) * (1f + tiltFactor * 0.52f)
-            val rawAlpha = computePencilAlpha(pressure, speed, tiltFactor, opacity)
-            reusablePaint.alpha = if (paperGrainEnabled) {
-                rawAlpha
-            } else {
-                (rawAlpha * SMOOTH_PENCIL_ALPHA_FACTOR).toInt().coerceIn(18, 220)
-            }
+            val (radiusX, radiusY, tiltAndOrient) = configureLivePencilPaint(p0, speed, baseSizePx)
+            val tiltFactor = tiltAndOrient.first
+            val orientDeg = tiltAndOrient.second
 
             val steps = computePencilStepCount(dist, baseSizePx, radiusX, radiusY, tiltFactor)
             for (s in 0..steps) {
                 val t = s.toFloat() / steps
                 val cx = x0 + (x1 - x0) * t
                 val cy = y0 + (y1 - y0) * t
-                if (tiltFactor > 0.15f) {
-                    val jx = if (paperGrainEnabled) (pencilRng.nextFloat() - 0.5f) * radiusX * 0.24f else 0f
-                    val jy = if (paperGrainEnabled) (pencilRng.nextFloat() - 0.5f) * radiusY * 0.34f else 0f
-                    val grainScale = if (paperGrainEnabled) 0.90f + pencilRng.nextFloat() * 0.20f else 1f
-                    val rx = radiusX * grainScale
-                    val ry = radiusY * grainScale
-                    canvas.save()
-                    canvas.translate(cx + jx, cy + jy)
-                    canvas.rotate(orientDeg)
-                    reusableRectF.set(-rx, -ry, rx, ry)
-                    canvas.drawOval(reusableRectF, reusablePaint)
-                    canvas.restore()
-                } else if (paperGrainEnabled) {
-                    val jx = (pencilRng.nextFloat() - 0.5f) * baseSizePx * 0.42f
-                    val jy = (pencilRng.nextFloat() - 0.5f) * baseSizePx * 0.42f
-                    val grainScale = 0.88f + pencilRng.nextFloat() * 0.24f
-                    canvas.drawCircle(cx + jx, cy + jy, radiusX * grainScale, reusablePaint)
-                } else {
-                    canvas.drawCircle(cx, cy, radiusX, reusablePaint)
-                }
+                stampPencilSample(
+                    canvas, cx, cy, baseSizePx, radiusX, radiusY,
+                    tiltFactor, orientDeg,
+                    paperGrainEnabled, pencilRng, reusablePaint, reusableRectF
+                )
             }
         }
 
