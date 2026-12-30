@@ -392,6 +392,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val paperDarkMode: Boolean
     )
 
+    private data class LoupeSmudgeBaseCacheKey(
+        val bitmapWidth: Int,
+        val bitmapHeight: Int,
+        val strokesVersion: Int,
+        val cutoffStrokeId: String,
+        val cutoffIndex: Int,
+        val compositeWatercolors: Boolean,
+        val hiddenLassoIds: Set<String>,
+        val paperGrainEnabled: Boolean,
+        val paperDarkMode: Boolean,
+        val paperTemplate: PaperTemplate = PaperTemplate.PURE_WHITE,
+        val pageBackgroundArgb: Long? = null,
+        val isSpreadGutter: Boolean = false,
+        val visibleBasePhotos: List<CollagePhotoItem> = emptyList(),
+        val photoBitmapCacheVersion: Int = 0
+    )
+
     private data class LoupeNoteTextPaintKey(
         val color: Int,
         val textSizeBits: Int,
@@ -470,6 +487,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var loupeHdCompositeCacheKey: LoupeHdCacheKey? = null
     private var loupeHdBackdropBitmap: Bitmap? = null
     private var loupeHdBackdropCanvas: Canvas? = null
+    // On-demand truncated smudge base snapshot (allocated only on pages with smudge + post-smudge strokes)
+    private var loupeSmudgeBaseBitmap: Bitmap? = null
+    private var loupeSmudgeBaseCanvas: Canvas? = null
+    private var loupeSmudgeBaseCacheKey: LoupeSmudgeBaseCacheKey? = null
+    internal var totalLoupeSmudgeBaseRebuildsForTest: Int = 0
+        private set
+    internal var lastLoupeLiveSmudgeSourceBitmapForTest: Bitmap? = null
+        private set
+    internal var lastLiftedDirectSmudgeSourceBitmapForTest: Bitmap? = null
+        private set
     internal var loupeHdSegmentedAllocatedBitmapsForTest: Int = 0
         private set
     internal var loupeHdSegmentedRecycledBitmapsForTest: Int = 0
@@ -1031,6 +1058,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 emptyList()
             }
             dryInkDirty = true
+            if (strokes.none { it.tool == BrushTool.SMUDGE.name }) {
+                clearLoupeSmudgeBaseCache()
+            } else {
+                invalidateLoupeSmudgeBaseCacheKey()
+            }
         }
         val photosChanged = if (photos !== this.photos) {
             val changed = this.photos != photos
@@ -1061,6 +1093,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             syncPhotoBitmapCache()
             flattenedCompositeDirty = true
             invalidateDoubleBufferSnapshotsInCheckpoints()
+            invalidateLoupeSmudgeBaseCacheKey()
         }
         val prevPaperBaseColor = PaperRenderer.getPaperBaseColor(this.paperTemplate, this.pageBackgroundArgb)
         val nextPaperBaseColor = PaperRenderer.getPaperBaseColor(template, pageBackgroundArgb)
@@ -1074,6 +1107,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             paperDirty = true
             flattenedCompositeDirty = true
             invalidateDoubleBufferSnapshotsInCheckpoints()
+            invalidateLoupeSmudgeBaseCacheKey()
         }
         if (grainChanged || paperDarkModeChanged) {
             dryInkDirty = true
@@ -1153,6 +1187,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (lassoPhotosChanged) {
             flattenedCompositeDirty = true
             invalidateDoubleBufferSnapshotsInCheckpoints()
+            invalidateLoupeSmudgeBaseCacheKey()
         }
         this.selectedLassoIds = selectedLassoIds
         this.selectedLassoPhotoIds = selectedLassoPhotoIds
@@ -1165,12 +1200,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (!hasLassoSelection) {
             if (lassoIdsChanged || isDraggingLasso || isTwoFingerLassoTransforming) {
                 dryInkDirty = true
+                invalidateLoupeSmudgeBaseCacheKey()
             }
             resetLassoTransformState()
             invalidateLassoLiftedSnapshot(recycleBitmap = true)
             releaseLassoSmudgeSourceBitmap()
         } else if (lassoIdsChanged) {
             dryInkDirty = true
+            invalidateLoupeSmudgeBaseCacheKey()
         }
 
         val rulerChanged = syncRulerSelectionState(triggerInvalidate = false)
@@ -1421,6 +1458,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getLoupeLiveStrokeSessionForTest(): StrokeRenderer.LiveStrokeSession = loupeLiveStrokeSession
 
     internal fun getLoupeHdWetInkBitmapForTest(): Bitmap? = loupeHdWetInkBitmap
+
+    internal fun getLoupeSmudgeBaseBitmapForTest(): Bitmap? = loupeSmudgeBaseBitmap
+
+    internal fun isLoupeSmudgeBaseCacheValidForTest(): Boolean =
+        loupeSmudgeBaseCacheKey != null && loupeSmudgeBaseBitmap?.let { !it.isRecycled } == true
 
     internal fun getCachedPhotoBitmapsForTest(): Map<String, Bitmap> =
         photoBitmapCache.mapValues { it.value.bitmap }
@@ -3531,6 +3573,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
             it.id in selectedLassoIds && it.tool != BrushTool.SPOTLIGHT.name
         }
         if (liftedStrokes.isEmpty()) return
+        val hasSmudge = liftedStrokes.any { it.tool == BrushTool.SMUDGE.name }
+        val smudgeSourceInk = if (hasSmudge) {
+            rebuildDryInkIfNeeded()
+            resolveSmudgeSourceBitmapForWetInk().also {
+                lastLiftedDirectSmudgeSourceBitmapForTest = it
+            }
+        } else {
+            dryInkBitmap
+        }
         val segments = partitionLiftedStrokeSegments(liftedStrokes)
         for (seg in segments) {
             val segPaint = if (seg.isOpticalMultiply) {
@@ -3544,12 +3595,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
             val segSave = canvas.saveLayer(null, segPaint)
             for (k in seg.startIndex until seg.endIndex) {
+                val stroke = liftedStrokes[k]
+                val sourceForStroke = if (stroke.tool == BrushTool.SMUDGE.name) {
+                    smudgeSourceInk
+                } else {
+                    dryInkBitmap
+                }
                 StrokeRenderer.renderStroke(
                     canvas = canvas,
-                    stroke = liftedStrokes[k],
+                    stroke = stroke,
                     width = wF,
                     height = hF,
-                    sourceInkBitmap = dryInkBitmap,
+                    sourceInkBitmap = sourceForStroke,
                     paperGrainEnabled = paperGrainEnabled,
                     paperBaseColorArgb = currentPaperBaseColor
                 )
@@ -4179,6 +4236,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeHdBackdropCanvas = null
     }
 
+    private fun invalidateLoupeSmudgeBaseCacheKey() {
+        loupeSmudgeBaseCacheKey = null
+    }
+
+    private fun clearLoupeSmudgeBaseCache() {
+        loupeSmudgeBaseBitmap?.let { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        loupeSmudgeBaseBitmap = null
+        loupeSmudgeBaseCanvas = null
+        loupeSmudgeBaseCacheKey = null
+    }
+
     private fun clearLoupeHdDryInkCache() {
         loupeHdDryInkBitmap?.let { bmp ->
             if (!bmp.isRecycled) bmp.recycle()
@@ -4186,6 +4256,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeHdDryInkBitmap = null
         loupeHdDryInkCanvas = null
         loupeHdCacheKey = null
+        clearLoupeSmudgeBaseCache()
         clearLoupeHdSegmentedBuffers()
         clearLoupeVisibleStrokesCache()
         clearLoupeHdWetInkCache(recycleBitmap = true)
@@ -4202,8 +4273,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
     ) {
         val livePts = smartShapePoints ?: activePoints
         if (livePts.isEmpty()) return
-        if (activeDrawingTool == BrushTool.SMUDGE) {
+        val sourceInkBitmap = if (activeDrawingTool == BrushTool.SMUDGE) {
             rebuildDryInkIfNeeded()
+            resolveSmudgeSourceBitmapForWetInk().also {
+                lastLoupeLiveSmudgeSourceBitmapForTest = it
+            }
+        } else {
+            dryInkBitmap
         }
         val rawDim = ceil(loupeRadius * 2f).toInt().coerceAtLeast(1)
         val bmpDim = rawDim.coerceAtMost(LOUPE_HD_CACHE_MAX_DIM)
@@ -4271,7 +4347,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     width = wF,
                     height = hF,
                     points = livePts,
-                    sourceInkBitmap = dryInkBitmap,
+                    sourceInkBitmap = sourceInkBitmap,
                     strokeSeed = activeStrokeId?.hashCode() ?: "wet_live".hashCode(),
                     isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
                     patternId = patternId,
@@ -4295,7 +4371,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 loupeLiveStrokeSession.appendPoints(
                     wetCanvas = wetCanvas,
                     rawPoints = livePts,
-                    sourceInkBitmap = dryInkBitmap,
+                    sourceInkBitmap = sourceInkBitmap,
                     includeTail = smartShapeApplied
                 )
             } finally {
@@ -4320,7 +4396,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 canvas.drawBitmap(targetBmp, null, loupeHdDestRect, eraserDstOutPaint)
             }
             if (includeTail) {
-                loupeLiveStrokeSession.drawLiveTailPreview(canvas, livePts, wF, hF, dryInkBitmap)
+                loupeLiveStrokeSession.drawLiveTailPreview(canvas, livePts, wF, hF, sourceInkBitmap)
             }
         } else if (loupeLiveStrokeSession.usesUnifiedTranslucentComposite()) {
             val layerSaveCount = when (activeDrawingTool) {
@@ -4353,7 +4429,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         rawPoints = livePts,
                         viewWidth = wF,
                         viewHeight = hF,
-                        sourceInkBitmap = dryInkBitmap,
+                        sourceInkBitmap = sourceInkBitmap,
                         applyCompositeAlpha = false
                     )
                 }
@@ -4371,7 +4447,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     rawPoints = livePts,
                     viewWidth = wF,
                     viewHeight = hF,
-                    sourceInkBitmap = dryInkBitmap,
+                    sourceInkBitmap = sourceInkBitmap,
                     applyCompositeAlpha = true
                 )
             }
@@ -4398,6 +4474,231 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return false
     }
 
+    private fun hasRenderableStrokesAfter(
+        cutoffIndexInclusive: Int,
+        hiddenLassoIds: Set<String>
+    ): Boolean {
+        for (i in (cutoffIndexInclusive + 1) until strokes.size) {
+            val s = strokes[i]
+            if (hiddenLassoIds.isNotEmpty() && s.id in hiddenLassoIds) continue
+            if (s.tool == BrushTool.SPOTLIGHT.name || s.tool == BrushTool.CUT_LASSO.name) continue
+            return true
+        }
+        return false
+    }
+
+    private fun getOrBuildLoupeSmudgeBaseBitmap(
+        cutoffIndexInclusive: Int,
+        cutoffStrokeId: String,
+        hiddenLassoIds: Set<String>,
+        currentPaperBaseColor: Int,
+        compositeWatercolors: Boolean
+    ): Bitmap? {
+        val dryBmp = dryInkBitmap
+        val bmpW = (dryBmp?.takeIf { !it.isRecycled }?.width ?: width).coerceAtLeast(1)
+        val bmpH = (dryBmp?.takeIf { !it.isRecycled }?.height ?: height).coerceAtLeast(1)
+        val currentPaperDarkMode = PaperRenderer.isDarkColor(currentPaperBaseColor)
+        val basePhotos = if (compositeWatercolors) getVisibleBasePhotosForComposite() else emptyList()
+        val desiredKey = LoupeSmudgeBaseCacheKey(
+            bitmapWidth = bmpW,
+            bitmapHeight = bmpH,
+            strokesVersion = strokesVersion,
+            cutoffStrokeId = cutoffStrokeId,
+            cutoffIndex = cutoffIndexInclusive,
+            compositeWatercolors = compositeWatercolors,
+            hiddenLassoIds = if (hiddenLassoIds.isEmpty()) emptySet() else hiddenLassoIds.toSet(),
+            paperGrainEnabled = paperGrainEnabled,
+            paperDarkMode = currentPaperDarkMode,
+            paperTemplate = if (compositeWatercolors) paperTemplate else PaperTemplate.PURE_WHITE,
+            pageBackgroundArgb = if (compositeWatercolors) pageBackgroundArgb else null,
+            isSpreadGutter = if (compositeWatercolors) isSpreadGutter else false,
+            visibleBasePhotos = if (basePhotos.isEmpty()) emptyList() else basePhotos.toList(),
+            photoBitmapCacheVersion = if (compositeWatercolors) photoBitmapCacheVersion else 0
+        )
+        val existingBmp = loupeSmudgeBaseBitmap
+        if (loupeSmudgeBaseCacheKey == desiredKey &&
+            existingBmp != null &&
+            !existingBmp.isRecycled
+        ) {
+            return existingBmp
+        }
+
+        val targetBmp = if (existingBmp != null &&
+            !existingBmp.isRecycled &&
+            existingBmp.width == bmpW &&
+            existingBmp.height == bmpH
+        ) {
+            existingBmp
+        } else {
+            existingBmp?.let { if (!it.isRecycled) it.recycle() }
+            val created = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            loupeSmudgeBaseBitmap = created
+            loupeSmudgeBaseCanvas = Canvas(created)
+            created
+        }
+        val targetCanvas = loupeSmudgeBaseCanvas ?: Canvas(targetBmp).also { loupeSmudgeBaseCanvas = it }
+        val cW = bmpW.toFloat()
+        val cH = bmpH.toFloat()
+
+        if (!compositeWatercolors) {
+            targetCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            val end = cutoffIndexInclusive.coerceAtMost(strokes.lastIndex)
+            for (i in 0..end) {
+                val stroke = strokes[i]
+                if (hiddenLassoIds.isNotEmpty() && stroke.id in hiddenLassoIds) continue
+                if (stroke.tool == BrushTool.SPOTLIGHT.name || stroke.tool == BrushTool.CUT_LASSO.name) continue
+                StrokeRenderer.renderStroke(
+                    canvas = targetCanvas,
+                    stroke = stroke,
+                    width = cW,
+                    height = cH,
+                    sourceInkBitmap = targetBmp,
+                    paperGrainEnabled = paperGrainEnabled,
+                    paperBaseColorArgb = currentPaperBaseColor
+                )
+            }
+        } else {
+            drawCleanBackdropOnto(targetCanvas, cW, cH)
+            val segBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            try {
+                val segCvs = Canvas(segBmp)
+                var segIsOpticalMultiply = false
+                var segHasContent = false
+                var hasCommittedSegments = false
+
+                fun flushSegIntoTarget() {
+                    if (!segHasContent || segBmp.isRecycled) return
+                    val paint = if (segIsOpticalMultiply) {
+                        StrokeRenderer.configureOpticalMultiplyCompositePaint(
+                            paint = dryInkWatercolorCompositePaint,
+                            alpha = 255,
+                            paperBaseColorArgb = currentPaperBaseColor
+                        )
+                    } else {
+                        null
+                    }
+                    targetCanvas.drawBitmap(segBmp, 0f, 0f, paint)
+                    segCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    segHasContent = false
+                    hasCommittedSegments = true
+                }
+
+                val end = cutoffIndexInclusive.coerceAtMost(strokes.lastIndex)
+                for (i in 0..end) {
+                    val stroke = strokes[i]
+                    if (hiddenLassoIds.isNotEmpty() && stroke.id in hiddenLassoIds) continue
+                    val tool = BrushTool.entries.firstOrNull { it.name == stroke.tool } ?: BrushTool.FOUNTAIN_PEN
+                    if (tool == BrushTool.SPOTLIGHT || tool == BrushTool.CUT_LASSO) continue
+
+                    if (tool == BrushTool.ERASER) {
+                        if (!hasCommittedSegments && segHasContent) {
+                            StrokeRenderer.renderStroke(
+                                canvas = segCvs,
+                                stroke = stroke,
+                                width = cW,
+                                height = cH,
+                                sourceInkBitmap = segBmp,
+                                paperGrainEnabled = paperGrainEnabled,
+                                paperBaseColorArgb = currentPaperBaseColor
+                            )
+                        } else {
+                            flushSegIntoTarget()
+                            if (hasCommittedSegments) {
+                                segCvs.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
+                                StrokeRenderer.renderStroke(
+                                    canvas = segCvs,
+                                    stroke = stroke,
+                                    width = cW,
+                                    height = cH,
+                                    sourceInkBitmap = segBmp,
+                                    paperGrainEnabled = paperGrainEnabled,
+                                    paperBaseColorArgb = currentPaperBaseColor
+                                )
+                                val cachedPaper = paperBitmap
+                                if (basePhotos.isEmpty() &&
+                                    cachedPaper != null &&
+                                    !cachedPaper.isRecycled &&
+                                    !paperDirty &&
+                                    cachedPaper.width == segBmp.width &&
+                                    cachedPaper.height == segBmp.height
+                                ) {
+                                    segCvs.drawBitmap(cachedPaper, 0f, 0f, dryInkEraserRestoreSrcOutPaint)
+                                } else {
+                                    val saveCount = segCvs.saveLayer(0f, 0f, cW, cH, dryInkEraserRestoreSrcOutPaint)
+                                    drawCleanBackdropOnto(segCvs, cW, cH)
+                                    segCvs.restoreToCount(saveCount)
+                                }
+                                targetCanvas.drawBitmap(segBmp, 0f, 0f, null)
+                                segCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                            }
+                        }
+                        continue
+                    }
+
+                    if (tool == BrushTool.SMUDGE) {
+                        when (
+                            StrokeRenderer.resolveSegmentedSmudgeTargetMode(
+                                hasCommittedSegments = hasCommittedSegments,
+                                activeSegmentHasContent = segHasContent,
+                                activeSegmentIsOpticalMultiply = segIsOpticalMultiply
+                            )
+                        ) {
+                            StrokeRenderer.SmudgeTargetMode.ACTIVE_OPTICAL_MULTIPLY_SEGMENT -> {
+                                StrokeRenderer.renderStroke(
+                                    canvas = segCvs,
+                                    stroke = stroke,
+                                    width = cW,
+                                    height = cH,
+                                    sourceInkBitmap = segBmp,
+                                    paperGrainEnabled = paperGrainEnabled,
+                                    paperBaseColorArgb = currentPaperBaseColor
+                                )
+                                segHasContent = true
+                            }
+                            StrokeRenderer.SmudgeTargetMode.FLUSH_AND_SMUDGE_FLATTENED_COMPOSITE -> {
+                                flushSegIntoTarget()
+                                StrokeRenderer.renderStroke(
+                                    canvas = targetCanvas,
+                                    stroke = stroke,
+                                    width = cW,
+                                    height = cH,
+                                    sourceInkBitmap = targetBmp,
+                                    paperGrainEnabled = paperGrainEnabled,
+                                    paperBaseColorArgb = currentPaperBaseColor
+                                )
+                                hasCommittedSegments = true
+                            }
+                        }
+                        continue
+                    }
+
+                    val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(tool)
+                    if (segHasContent && segIsOpticalMultiply != isOpticalMultiply) {
+                        flushSegIntoTarget()
+                    }
+                    segIsOpticalMultiply = isOpticalMultiply
+                    StrokeRenderer.renderStroke(
+                        canvas = segCvs,
+                        stroke = stroke,
+                        width = cW,
+                        height = cH,
+                        sourceInkBitmap = segBmp,
+                        paperGrainEnabled = paperGrainEnabled,
+                        paperBaseColorArgb = currentPaperBaseColor
+                    )
+                    segHasContent = true
+                }
+                flushSegIntoTarget()
+            } finally {
+                if (!segBmp.isRecycled) segBmp.recycle()
+            }
+        }
+
+        loupeSmudgeBaseCacheKey = desiredKey
+        totalLoupeSmudgeBaseRebuildsForTest++
+        return targetBmp
+    }
+
     private fun drawCroppedDryInkBaseForLoupe(
         canvas: Canvas,
         wF: Float,
@@ -4409,7 +4710,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         loupeRadius: Float = 0f,
         focusCanvasX: Float = 0f,
         focusCanvasY: Float = 0f,
-        effectiveScale: Float = 1f
+        effectiveScale: Float = 1f,
+        cutoffStrokeId: String? = null,
+        hiddenLassoIds: Set<String> = emptySet()
     ) {
         rebuildDryInkIfNeeded()
         fun drawCroppedBitmap(bmp: Bitmap, paint: Paint?) {
@@ -4443,6 +4746,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 canvas.restoreToCount(saveCount)
             } else {
                 canvas.drawBitmap(bmp, loupeHdSmudgeSrcRect, loupeHdSmudgeDstRect, paint)
+            }
+        }
+
+        if (cutoffStrokeId != null) {
+            val cutoffIndex = strokes.indexOfLast { it.id == cutoffStrokeId }
+            if (cutoffIndex >= 0 && hasRenderableStrokesAfter(cutoffIndex, hiddenLassoIds)) {
+                val truncatedBmp = getOrBuildLoupeSmudgeBaseBitmap(
+                    cutoffIndexInclusive = cutoffIndex,
+                    cutoffStrokeId = cutoffStrokeId,
+                    hiddenLassoIds = hiddenLassoIds,
+                    currentPaperBaseColor = currentPaperBaseColor,
+                    compositeWatercolors = compositeWatercolors
+                )
+                if (truncatedBmp != null) {
+                    drawCroppedBitmap(truncatedBmp, null)
+                    return
+                }
             }
         }
 
@@ -4503,9 +4823,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         effectiveScale: Float,
         wF: Float,
         hF: Float,
-        visiblePhotos: List<CollagePhotoItem>,
-        currentPaperBaseColor: Int,
-        smudgeBaseBounds: CanvasZoomMath.CanvasBounds? = null
+        visiblePhotos: List<CollagePhotoItem>
     ) {
         targetCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         targetCanvas.save()
@@ -4524,17 +4842,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (visiblePhotos.isNotEmpty()) {
             drawPhotosLayer(targetCanvas, wF, hF, visiblePhotos)
         }
-        if (smudgeBaseBounds != null) {
-            drawCroppedDryInkBaseForLoupe(
-                canvas = targetCanvas,
-                wF = wF,
-                hF = hF,
-                loupeViewportBounds = smudgeBaseBounds,
-                currentPaperBaseColor = currentPaperBaseColor,
-                compositeWatercolors = true,
-                isLiveEraser = false
-            )
-        }
         targetCanvas.restore()
     }
 
@@ -4549,7 +4856,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         hF: Float,
         visiblePhotos: List<CollagePhotoItem>,
         currentPaperBaseColor: Int,
-        smudgeBaseBounds: CanvasZoomMath.CanvasBounds? = null
+        smudgeBaseBounds: CanvasZoomMath.CanvasBounds? = null,
+        smudgeCutoffStrokeId: String? = null,
+        hiddenLassoIds: Set<String> = emptySet()
     ): Bitmap {
         val bmpToScreenRatio = bmpDim.toFloat() / (loupeRadius * 2f).coerceAtLeast(1f)
         val hasDryEraser = strokesToRender.any { it.tool == BrushTool.ERASER.name }
@@ -4567,9 +4876,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 effectiveScale = effectiveScale,
                 wF = wF,
                 hF = hF,
-                visiblePhotos = visiblePhotos,
-                currentPaperBaseColor = currentPaperBaseColor,
-                smudgeBaseBounds = smudgeBaseBounds
+                visiblePhotos = visiblePhotos
             )
             compositeCvs.drawBitmap(bdBmp, 0f, 0f, checkpointRestorePaint)
             bdBmp
@@ -4583,11 +4890,28 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 effectiveScale = effectiveScale,
                 wF = wF,
                 hF = hF,
-                visiblePhotos = visiblePhotos,
-                currentPaperBaseColor = currentPaperBaseColor,
-                smudgeBaseBounds = smudgeBaseBounds
+                visiblePhotos = visiblePhotos
             )
             null
+        }
+
+        if (smudgeBaseBounds != null) {
+            compositeCvs.save()
+            compositeCvs.translate(bmpDim * 0.5f, bmpDim * 0.5f)
+            compositeCvs.scale(effectiveScale * bmpToScreenRatio, effectiveScale * bmpToScreenRatio)
+            compositeCvs.translate(-focusCanvasX, -focusCanvasY)
+            drawCroppedDryInkBaseForLoupe(
+                canvas = compositeCvs,
+                wF = wF,
+                hF = hF,
+                loupeViewportBounds = smudgeBaseBounds,
+                currentPaperBaseColor = currentPaperBaseColor,
+                compositeWatercolors = true,
+                isLiveEraser = false,
+                cutoffStrokeId = smudgeCutoffStrokeId,
+                hiddenLassoIds = hiddenLassoIds
+            )
+            compositeCvs.restore()
         }
 
         scratchCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
@@ -4739,7 +5063,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         visiblePhotos: List<CollagePhotoItem>,
         currentPaperBaseColor: Int,
         isLiveEraser: Boolean,
-        smudgeBaseBounds: CanvasZoomMath.CanvasBounds? = null
+        smudgeBaseBounds: CanvasZoomMath.CanvasBounds? = null,
+        smudgeCutoffStrokeId: String? = null,
+        hiddenLassoIds: Set<String> = emptySet()
     ) {
         if (strokesToRender.isEmpty()) return
         val hasDryEraser = strokesToRender.any { it.tool == BrushTool.ERASER.name }
@@ -4803,7 +5129,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             hF = hF,
             visiblePhotos = visiblePhotos,
             currentPaperBaseColor = currentPaperBaseColor,
-            smudgeBaseBounds = smudgeBaseBounds
+            smudgeBaseBounds = smudgeBaseBounds,
+            smudgeCutoffStrokeId = smudgeCutoffStrokeId,
+            hiddenLassoIds = hiddenLassoIds
         )
         drawLoupeHdCompositeBitmap(
             canvas = canvas,
@@ -4943,7 +5271,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     hF = hF,
                     loupeViewportBounds = loupeViewportBounds,
                     currentPaperBaseColor = currentPaperBaseColor,
-                    compositeWatercolors = false
+                    compositeWatercolors = false,
+                    cutoffStrokeId = visibleStrokes[lastSmudgeIdx].id,
+                    hiddenLassoIds = hiddenLassoIds
                 )
                 for (i in (lastSmudgeIdx + 1) until visibleStrokes.size) {
                     StrokeRenderer.renderStroke(
@@ -5139,6 +5469,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     !hasHiddenLassoBeforeStroke(visibleStrokes[lastSmudgeIdx].id, hiddenLassoIds)
                 ) {
                     lastLoupeHdSmudgeReplayModeForTest = "HYBRID_SMUDGE_BASE"
+                    val lastSmudgeStrokeId = visibleStrokes[lastSmudgeIdx].id
                     val postSmudgeStrokes = if (lastSmudgeIdx + 1 < visibleStrokes.size) {
                         visibleStrokes.subList(lastSmudgeIdx + 1, visibleStrokes.size)
                     } else {
@@ -5159,7 +5490,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             visiblePhotos = visiblePhotos,
                             currentPaperBaseColor = currentPaperBaseColor,
                             isLiveEraser = isLiveEraser,
-                            smudgeBaseBounds = loupeViewportBounds
+                            smudgeBaseBounds = loupeViewportBounds,
+                            smudgeCutoffStrokeId = lastSmudgeStrokeId,
+                            hiddenLassoIds = hiddenLassoIds
                         )
                     } else {
                         drawCroppedDryInkBaseForLoupe(
@@ -5173,7 +5506,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             loupeRadius = loupeRadius,
                             focusCanvasX = focusCanvasX,
                             focusCanvasY = focusCanvasY,
-                            effectiveScale = effectiveScale
+                            effectiveScale = effectiveScale,
+                            cutoffStrokeId = lastSmudgeStrokeId,
+                            hiddenLassoIds = hiddenLassoIds
                         )
                         if (postSmudgeStrokes.isNotEmpty()) {
                             renderLoupeSegmentedWatercolorStrokes(
@@ -5225,7 +5560,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                 hF = hF,
                                 loupeViewportBounds = loupeViewportBounds,
                                 currentPaperBaseColor = currentPaperBaseColor,
-                                compositeWatercolors = false
+                                compositeWatercolors = false,
+                                cutoffStrokeId = visibleStrokes[lastSmudgeIdx].id,
+                                hiddenLassoIds = hiddenLassoIds
                             )
                             for (i in (lastSmudgeIdx + 1) until visibleStrokes.size) {
                                 StrokeRenderer.renderStroke(
