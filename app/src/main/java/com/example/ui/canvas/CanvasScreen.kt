@@ -739,8 +739,9 @@ fun CanvasScreen(
     val pageId = pageMetadata?.id
     val context = LocalContext.current
     val canvasCoroutineScope = rememberCoroutineScope()
-    val fallbackPrefsRepository = remember(context) { PreferencesRepository(context) }
-    val activePrefsRepository = preferencesRepository ?: fallbackPrefsRepository
+    val activePrefsRepository = remember(context, preferencesRepository) {
+        preferencesRepository ?: PreferencesRepository(context)
+    }
     val gestureHintController = remember(activePrefsRepository) { ContextualGestureHintController() }
     val latestRewindGestureEnabled by rememberUpdatedState(settings.rewindGestureEnabled)
     val latestOnStrokeCompleted by rememberUpdatedState(onStrokeCompleted)
@@ -1856,7 +1857,7 @@ fun CanvasScreen(
                     handler(customPageIdx, argb)
                 } else {
                     canvasCoroutineScope.launch {
-                        fallbackPrefsRepository.addColorToCustomPalettePage(customPageIdx, argb)
+                        activePrefsRepository.addColorToCustomPalettePage(customPageIdx, argb)
                     }
                 }
             },
@@ -1866,7 +1867,7 @@ fun CanvasScreen(
                     handler(customPageIdx, slotIdx, argb)
                 } else {
                     canvasCoroutineScope.launch {
-                        fallbackPrefsRepository.replaceCustomPaletteColor(customPageIdx, slotIdx, argb)
+                        activePrefsRepository.replaceCustomPaletteColor(customPageIdx, slotIdx, argb)
                     }
                 }
             },
@@ -1876,7 +1877,7 @@ fun CanvasScreen(
                     handler(customPageIdx, slotIdx)
                 } else {
                     canvasCoroutineScope.launch {
-                        fallbackPrefsRepository.removeCustomPaletteColor(customPageIdx, slotIdx)
+                        activePrefsRepository.removeCustomPaletteColor(customPageIdx, slotIdx)
                     }
                 }
             },
@@ -1886,7 +1887,7 @@ fun CanvasScreen(
                     handler()
                 } else {
                     canvasCoroutineScope.launch {
-                        val newCustomIdx = fallbackPrefsRepository.createCustomPalettePage()
+                        val newCustomIdx = activePrefsRepository.createCustomPalettePage()
                         onSelectPaletteIndex(PaletteCatalog.curatedGroups.size + newCustomIdx)
                     }
                 }
@@ -1897,7 +1898,7 @@ fun CanvasScreen(
                     handler(customPageIdx)
                 } else {
                     canvasCoroutineScope.launch {
-                        val remaining = fallbackPrefsRepository.deleteCustomPalettePage(customPageIdx)
+                        val remaining = activePrefsRepository.deleteCustomPalettePage(customPageIdx)
                         val maxIndex = PaletteCatalog.curatedGroups.size + maxOf(1, remaining) - 1
                         onSelectPaletteIndex(toolState.activePaletteIndex.coerceIn(0, maxIndex))
                     }
@@ -1939,6 +1940,7 @@ fun CanvasScreen(
             onApplyTemplate = onApplyTemplate,
             onToggleGrain = onToggleGrain,
             onSetPageTint = onSetPageBackgroundTint,
+            preferencesRepository = activePrefsRepository,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .onGloballyPositioned { coords ->

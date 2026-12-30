@@ -208,7 +208,9 @@ class WebDavCredentialStore(
     private val cipher: CredentialCipher = defaultCipher()
 ) {
     private val appContext = context.applicationContext ?: context
-    private val prefs = appContext.getSharedPreferences(PREFS_FILE_NAME, Context.MODE_PRIVATE)
+    private val prefs by lazy {
+        appContext.getSharedPreferences(PREFS_FILE_NAME, Context.MODE_PRIVATE)
+    }
 
     private val _passwordVersion = MutableStateFlow(0L)
     internal val passwordVersion: StateFlow<Long> = _passwordVersion.asStateFlow()
@@ -287,6 +289,10 @@ class WebDavCredentialStore(
         return !prefs.getString(KEY_WEBDAV_PASS_ENC, null).isNullOrBlank()
     }
 
+    suspend fun hasEncryptedPasswordAsync(): Boolean = withContext(Dispatchers.IO) {
+        hasEncryptedPassword()
+    }
+
     fun clearPassword() {
         synchronized(cacheLock) {
             prefs.edit().remove(KEY_WEBDAV_PASS_ENC).apply()
@@ -294,6 +300,10 @@ class WebDavCredentialStore(
             cachedState = WebDavPasswordReadResult.NotSet
             _passwordVersion.value = _passwordVersion.value + 1
         }
+    }
+
+    suspend fun clearPasswordAsync() = withContext(Dispatchers.IO) {
+        clearPassword()
     }
 
     internal fun invalidateCacheForTest() {
