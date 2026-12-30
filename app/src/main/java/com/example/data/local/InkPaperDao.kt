@@ -83,6 +83,9 @@ interface InkPaperDao {
     @Query("SELECT id, contentJson FROM pages WHERE id IN (:pageIds)")
     suspend fun getPageContentsByIds(pageIds: List<String>): List<PageContentProjection>
 
+    @Query("SELECT id, journalId FROM pages WHERE id IN (:pageIds)")
+    suspend fun getPageJournalProjectionsByIds(pageIds: List<String>): List<PageJournalProjection>
+
     @Query("SELECT * FROM pages WHERE id = :pageId")
     fun observePage(pageId: String): Flow<PageEntity?>
 
@@ -121,6 +124,9 @@ interface InkPaperDao {
 
     @Query("UPDATE pages SET paperTemplate = :template, updatedAt = :updatedAt WHERE id = :pageId")
     suspend fun updatePageTemplate(pageId: String, template: String, updatedAt: Long)
+
+    @Query("UPDATE pages SET paperTemplate = :template, updatedAt = :updatedAt WHERE id IN (:pageIds)")
+    suspend fun updatePagesTemplateByIds(pageIds: List<String>, template: String, updatedAt: Long)
 
     @Query("UPDATE pages SET paperTemplate = :template, updatedAt = :updatedAt WHERE journalId = :journalId")
     suspend fun updateJournalPagesTemplate(journalId: String, template: String, updatedAt: Long)
@@ -185,6 +191,11 @@ data class JournalPageCount(
 data class PageContentProjection(
     val id: String,
     val contentJson: String
+)
+
+data class PageJournalProjection(
+    val id: String,
+    val journalId: String
 )
 
 data class PageIndexProjection(

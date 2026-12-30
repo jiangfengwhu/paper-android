@@ -15,12 +15,14 @@ import com.example.data.model.EraserSoftness
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.StylusPreset
 import com.example.engine.RollerPattern
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import java.util.WeakHashMap
 
@@ -315,8 +317,10 @@ class PreferencesRepository(
     internal val credentialStore: WebDavCredentialStore = WebDavCredentialStore(context)
 ) {
 
+    internal var dataStoreOverrideForTest: DataStore<Preferences>? = null
+
     private val dataStore: DataStore<Preferences>
-        get() = getStudioDataStore(context)
+        get() = dataStoreOverrideForTest ?: getStudioDataStore(context)
 
     internal object Keys {
         val PALM_REJECTION = booleanPreferencesKey("palm_rejection")
@@ -609,10 +613,11 @@ class PreferencesRepository(
     }
         .filterNotNull()
         .distinctUntilChanged()
+        .flowOn(Dispatchers.IO)
 
     private suspend fun migrateLegacyWebDavPassword(legacyPass: String): Boolean {
         if (legacyPass.isNotEmpty() && !credentialStore.hasEncryptedPassword()) {
-            if (!credentialStore.savePassword(legacyPass)) {
+            if (!credentialStore.savePasswordAsync(legacyPass)) {
                 return false
             }
         }
@@ -826,7 +831,7 @@ class PreferencesRepository(
     }
 
     suspend fun saveWebDavConfig(url: String, user: String, pass: String): Result<Unit> {
-        if (!credentialStore.savePassword(pass)) {
+        if (!credentialStore.savePasswordAsync(pass)) {
             return Result.failure(IllegalStateException(KEYSTORE_PASSWORD_SAVE_ERROR))
         }
         dataStore.edit { prefs ->
@@ -930,6 +935,44 @@ class PreferencesRepository(
             if (current[journalId] == safeIdx) return@edit
             current[journalId] = safeIdx
             prefs[Keys.JOURNAL_LAST_PAGES] = encodeJournalLastPages(current)
+        }
+    }
+
+    suspend fun applyPageMovePreferenceUpdates(
+        sourceRemainingCounts: Map<String, Int>,
+        targetJournalId: String,
+        targetPageIndex: Int,
+        movedPageIds: Set<String>
+    ) {
+        if (sourceRemainingCounts.isEmpty() && targetJournalId.isBlank() && movedPageIds.isEmpty()) return
+        dataStore.edit { prefs ->
+            val current = decodeJournalLastPages(prefs[Keys.JOURNAL_LAST_PAGES]).toMutableMap()
+            var indicesChanged = false
+            sourceRemainingCounts.forEach { (sourceJournalId, remainingCount) ->
+                val prevIdx = current[sourceJournalId]
+                if (prevIdx != null) {
+                    val clamped = prevIdx.coerceIn(0, (remainingCount - 1).coerceAtLeast(0))
+                    if (clamped != prevIdx) {
+                        current[sourceJournalId] = clamped
+                        indicesChanged = true
+                    }
+                }
+            }
+            if (targetJournalId.isNotBlank()) {
+                val safeTargetIdx = targetPageIndex.coerceAtLeast(0)
+                if (current[targetJournalId] != safeTargetIdx) {
+                    current[targetJournalId] = safeTargetIdx
+                    indicesChanged = true
+                }
+            }
+            if (indicesChanged) {
+                prefs[Keys.JOURNAL_LAST_PAGES] = encodeJournalLastPages(current)
+            }
+            val lastPageId = prefs[Keys.LAST_PAGE_ID].orEmpty()
+            if (lastPageId.isNotEmpty() && lastPageId in movedPageIds && targetJournalId.isNotBlank()) {
+                prefs[Keys.LAST_JOURNAL_ID] = targetJournalId
+                prefs[Keys.LAST_PAGE_ID] = lastPageId
+            }
         }
     }
 

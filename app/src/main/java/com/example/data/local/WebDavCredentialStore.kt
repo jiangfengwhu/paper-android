@@ -7,9 +7,11 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
@@ -233,6 +235,10 @@ class WebDavCredentialStore(
         return true
     }
 
+    suspend fun savePasswordAsync(password: String): Boolean = withContext(Dispatchers.IO) {
+        savePassword(password)
+    }
+
     fun readPasswordState(): WebDavPasswordReadResult {
         val raw = prefs.getString(KEY_WEBDAV_PASS_ENC, null)
         if (raw.isNullOrBlank()) {
@@ -263,6 +269,10 @@ class WebDavCredentialStore(
             }
         }
         return result
+    }
+
+    suspend fun readPasswordStateAsync(): WebDavPasswordReadResult = withContext(Dispatchers.IO) {
+        readPasswordState()
     }
 
     fun readPassword(): String {
