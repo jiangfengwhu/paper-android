@@ -1324,6 +1324,9 @@ internal fun CanvasLayerHost(
             viewModel.navigateToAdjacentPage(delta)
         },
         onStrokeCompleted = { stroke -> viewModel.addStroke(stroke) },
+        onSmartShapeStrokeCompleted = { rawStroke, snappedStroke ->
+            viewModel.addStroke(stroke = snappedStroke, preSnapRawStroke = rawStroke)
+        },
         onUndo = { viewModel.undo() },
         onRedo = { viewModel.redo() },
         onClearCanvas = { viewModel.clearPageStrokes() },

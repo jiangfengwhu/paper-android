@@ -589,7 +589,8 @@ fun CanvasScreen(
     onConsumeAutoOpenNewNote: (() -> Unit)? = null,
     autoEditPhotoId: String? = null,
     onConsumeAutoEditPhotoId: (() -> Unit)? = null,
-    onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null
+    onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null,
+    onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null
 ) {
     CanvasScreen(
         pageMetadata = page?.toActivePageMetadata(),
@@ -658,7 +659,8 @@ fun CanvasScreen(
         autoOpenNewNote = autoOpenNewNote,
         onConsumeAutoOpenNewNote = onConsumeAutoOpenNewNote,
         autoEditPhotoId = autoEditPhotoId,
-        onConsumeAutoEditPhotoId = onConsumeAutoEditPhotoId
+        onConsumeAutoEditPhotoId = onConsumeAutoEditPhotoId,
+        onSmartShapeStrokeCompleted = onSmartShapeStrokeCompleted
     )
 }
 
@@ -731,7 +733,8 @@ fun CanvasScreen(
     onConsumeAutoOpenNewNote: (() -> Unit)? = null,
     autoEditPhotoId: String? = null,
     onConsumeAutoEditPhotoId: (() -> Unit)? = null,
-    onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null
+    onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null,
+    onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null
 ) {
     val pageId = pageMetadata?.id
     val context = LocalContext.current
@@ -740,6 +743,8 @@ fun CanvasScreen(
     val activePrefsRepository = preferencesRepository ?: fallbackPrefsRepository
     val gestureHintController = remember(activePrefsRepository) { ContextualGestureHintController() }
     val latestRewindGestureEnabled by rememberUpdatedState(settings.rewindGestureEnabled)
+    val latestOnStrokeCompleted by rememberUpdatedState(onStrokeCompleted)
+    val latestOnSmartShapeStrokeCompleted by rememberUpdatedState(onSmartShapeStrokeCompleted)
     val latestOnUndo by rememberUpdatedState(onUndo)
     val latestOnRedo by rememberUpdatedState(onRedo)
     val latestOnPinchExitStart by rememberUpdatedState(onPinchExitStart)
@@ -1024,7 +1029,16 @@ fun CanvasScreen(
                     drawingSurfaceViewRef[0] = this
                     this.onStrokeCompleted = { stroke ->
                         gestureHintController.onStrokeCompleted(latestRewindGestureEnabled)
-                        onStrokeCompleted(stroke)
+                        latestOnStrokeCompleted(stroke)
+                    }
+                    this.onSmartShapeStrokeCompleted = { rawStroke, snappedStroke ->
+                        gestureHintController.onStrokeCompleted(latestRewindGestureEnabled)
+                        val smartShapeHandler = latestOnSmartShapeStrokeCompleted
+                        if (smartShapeHandler != null) {
+                            smartShapeHandler(rawStroke, snappedStroke)
+                        } else {
+                            latestOnStrokeCompleted(snappedStroke)
+                        }
                     }
                     this.onUndoRequested = { latestOnUndo() }
                     this.onRedoRequested = { latestOnRedo() }
