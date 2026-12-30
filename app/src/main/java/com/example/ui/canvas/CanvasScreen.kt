@@ -1889,6 +1889,10 @@ fun CanvasScreen(
             hasPhotos = content.photos.isNotEmpty(),
             isPhotoEditMode = isPhotoEditMode,
             isDrawingActive = toolState.isDrawingActive || isCanvasDrawingActive,
+            shouldAutoHideForChrome = showNewNoteDialog || editingNote != null || live3DPinchHandoffActive,
+            shouldAutoHideForChromeProvider = {
+                viewportState.isTransforming || viewportState.scale < 0.98f
+            },
             onTogglePhotoEditMode = {
                 if (isPhotoEditMode) {
                     exitPhotoEditMode()
@@ -1911,9 +1915,11 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .onGloballyPositioned { coords ->
-                    val heightPx = coords.size.height.toFloat()
-                    if (heightPx > 0f && abs(measuredToolTrayHeightPx - heightPx) > 0.5f) {
-                        measuredToolTrayHeightPx = heightPx
+                    if (!toolState.isDrawingActive && !isCanvasDrawingActive) {
+                        val heightPx = coords.size.height.toFloat()
+                        if (heightPx > 0f && abs(measuredToolTrayHeightPx - heightPx) > 0.5f) {
+                            measuredToolTrayHeightPx = heightPx
+                        }
                     }
                 }
                 .graphicsLayer {

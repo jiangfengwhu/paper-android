@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
@@ -1051,21 +1052,34 @@ class PhysicalToolTrayGestureTest {
         assertEquals("Tap in bottom hotzone must not expand tray", 1, expandRequests)
         assertEquals("Tap in bottom hotzone must commit a stroke", 2, completedStrokes.size)
 
-        // 4. Stylus upward drag in bottom hotzone expands tray with zero residual ink strokes
+        // 3b. Downward drag in bottom hotzone replays original down coordinate, pressure, and timestamp
+        dispatchTouch(3500L, 3500L, MotionEvent.ACTION_DOWN, 480f, hotzoneY)
+        dispatchTouch(3500L, 3520L, MotionEvent.ACTION_MOVE, 480f, hotzoneY + touchSlop + 24f)
+        dispatchTouch(3500L, 3540L, MotionEvent.ACTION_UP, 480f, hotzoneY + touchSlop + 48f)
+        assertEquals("Downward drag in bottom hotzone must not expand tray", 1, expandRequests)
+        assertEquals("Downward drag in bottom hotzone must commit a stroke", 3, completedStrokes.size)
+        val downwardFirstPoint = completedStrokes.last().points.first()
+        assertEquals(0.48f, downwardFirstPoint.x, 0.02f)
+        assertEquals(0.6f, downwardFirstPoint.pressure, 0.05f)
+        assertEquals(3500L, downwardFirstPoint.timestamp)
+
+        // 4. Stylus upward drag in bottom hotzone draws immediately unimpeded and must NOT expand tray
         syncViewState(palmRejection = true)
         dispatchTouch(4000L, 4000L, MotionEvent.ACTION_DOWN, 600f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
-        assertFalse("Deferred stylus bottom-edge down must not start stroke immediately", view.isDrawingStrokeForTest())
+        assertTrue("Stylus bottom-edge down must start stroke immediately without deferral", view.isDrawingStrokeForTest())
         dispatchTouch(4000L, 4020L, MotionEvent.ACTION_MOVE, 600f, hotzoneY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_STYLUS)
         dispatchTouch(4000L, 4040L, MotionEvent.ACTION_UP, 600f, hotzoneY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_STYLUS)
-        assertEquals("Stylus upward swipe in bottom hotzone must expand tray", 2, expandRequests)
-        assertEquals("Stylus upward swipe in bottom hotzone must not commit a stroke", 2, completedStrokes.size)
+        assertEquals("Stylus upward swipe in bottom hotzone must not expand tray", 1, expandRequests)
+        assertEquals("Stylus upward swipe in bottom hotzone must commit a stroke", 4, completedStrokes.size)
+        assertEquals(0.6f, completedStrokes.last().points.first().x, 0.02f)
 
-        // 5. Stylus horizontal drag in bottom hotzone replays with stylus identity even under palm rejection
+        // 5. Stylus horizontal drag in bottom hotzone draws immediately with stylus identity even under palm rejection
         dispatchTouch(4500L, 4500L, MotionEvent.ACTION_DOWN, 260f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
+        assertTrue("Stylus horizontal bottom-edge down must start stroke immediately", view.isDrawingStrokeForTest())
         dispatchTouch(4500L, 4520L, MotionEvent.ACTION_MOVE, 260f + touchSlop + 40f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
         dispatchTouch(4500L, 4540L, MotionEvent.ACTION_UP, 260f + touchSlop + 80f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
-        assertEquals("Stylus horizontal drag in bottom hotzone must not expand tray", 2, expandRequests)
-        assertEquals("Stylus horizontal drag in bottom hotzone must commit a stroke under palm rejection", 3, completedStrokes.size)
+        assertEquals("Stylus horizontal drag in bottom hotzone must not expand tray", 1, expandRequests)
+        assertEquals("Stylus horizontal drag in bottom hotzone must commit a stroke under palm rejection", 5, completedStrokes.size)
 
         // 6. Flush bottom-edge hotzone covers bottom inset edge (below safeBottomY) without stray strokes
         syncViewState(palmRejection = false)
@@ -1074,35 +1088,29 @@ class PhysicalToolTrayGestureTest {
         dispatchTouch(5000L, 5000L, MotionEvent.ACTION_DOWN, 500f, flushBottomEdgeY)
         dispatchTouch(5000L, 5020L, MotionEvent.ACTION_MOVE, 500f, flushBottomEdgeY - (touchSlop + 40f))
         dispatchTouch(5000L, 5040L, MotionEvent.ACTION_UP, 500f, flushBottomEdgeY - (touchSlop + 80f))
-        assertEquals("Upward swipe starting at flush bottom edge must expand tray", 3, expandRequests)
-        assertEquals("Flush bottom-edge tray recall must not commit stray ink", 3, completedStrokes.size)
+        assertEquals("Upward swipe starting at flush bottom edge must expand tray", 2, expandRequests)
+        assertEquals("Flush bottom-edge tray recall must not commit stray ink", 5, completedStrokes.size)
 
         // 7. System gesture cancellation (ACTION_CANCEL) cancels cleanly without expanding or drawing
         dispatchTouch(5500L, 5500L, MotionEvent.ACTION_DOWN, 500f, flushBottomEdgeY)
         dispatchTouch(5500L, 5515L, MotionEvent.ACTION_CANCEL, 500f, flushBottomEdgeY - 4f)
-        assertEquals("Canceled system gesture must not expand tray", 3, expandRequests)
-        assertEquals("Canceled system gesture must not commit ink", 3, completedStrokes.size)
+        assertEquals("Canceled system gesture must not expand tray", 2, expandRequests)
+        assertEquals("Canceled system gesture must not commit ink", 5, completedStrokes.size)
 
-        // 8. Photo edit mode allows both finger and stylus bottom-edge upward recall with zero ink
+        // 8. Photo edit mode allows non-stylus bottom-edge upward recall with zero ink
         syncViewState(photoEditMode = true)
         dispatchTouch(6000L, 6000L, MotionEvent.ACTION_DOWN, 500f, flushBottomEdgeY, MotionEvent.TOOL_TYPE_FINGER)
         dispatchTouch(6000L, 6020L, MotionEvent.ACTION_MOVE, 500f, flushBottomEdgeY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_FINGER)
         dispatchTouch(6000L, 6040L, MotionEvent.ACTION_UP, 500f, flushBottomEdgeY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_FINGER)
-        assertEquals("Finger upward swipe in photo edit mode must expand tray", 4, expandRequests)
-        assertEquals("Photo edit mode recall must not commit ink", 3, completedStrokes.size)
-
-        dispatchTouch(6500L, 6500L, MotionEvent.ACTION_DOWN, 520f, hotzoneY, MotionEvent.TOOL_TYPE_STYLUS)
-        dispatchTouch(6500L, 6520L, MotionEvent.ACTION_MOVE, 520f, hotzoneY - (touchSlop + 40f), MotionEvent.TOOL_TYPE_STYLUS)
-        dispatchTouch(6500L, 6540L, MotionEvent.ACTION_UP, 520f, hotzoneY - (touchSlop + 80f), MotionEvent.TOOL_TYPE_STYLUS)
-        assertEquals("Stylus upward swipe in photo edit mode must expand tray", 5, expandRequests)
-        assertEquals("Stylus photo edit mode recall must not commit ink", 3, completedStrokes.size)
+        assertEquals("Finger upward swipe in photo edit mode must expand tray", 3, expandRequests)
+        assertEquals("Photo edit mode recall must not commit ink", 5, completedStrokes.size)
 
         // 9. Non-upward touch in photo edit mode bottom hotzone must not draw ink or expand tray
         dispatchTouch(7000L, 7000L, MotionEvent.ACTION_DOWN, 400f, hotzoneY, MotionEvent.TOOL_TYPE_FINGER)
         dispatchTouch(7000L, 7020L, MotionEvent.ACTION_MOVE, 400f + touchSlop + 40f, hotzoneY, MotionEvent.TOOL_TYPE_FINGER)
         dispatchTouch(7000L, 7040L, MotionEvent.ACTION_UP, 400f + touchSlop + 80f, hotzoneY, MotionEvent.TOOL_TYPE_FINGER)
-        assertEquals("Horizontal drag in photo edit mode must not expand tray", 5, expandRequests)
-        assertEquals("Horizontal drag in photo edit mode must not commit ink", 3, completedStrokes.size)
+        assertEquals("Horizontal drag in photo edit mode must not expand tray", 3, expandRequests)
+        assertEquals("Horizontal drag in photo edit mode must not commit ink", 5, completedStrokes.size)
     }
 
     @Test
@@ -1210,14 +1218,11 @@ class PhysicalToolTrayGestureTest {
             restoredAlpha != null && restoredAlpha >= 0.7f
         )
 
-        // Tap handle expands tray
+        // Direct touch tap or swipe on collapsed handle passes through to underlying canvas (does NOT intercept/expand)
         composeRule.onNodeWithTag("show_tray_button").performClick()
         composeRule.waitForIdle()
-        assertTrue("Tapping collapsed tray handle should expand tray", toolState.trayExpanded)
+        assertFalse("Direct tap on collapsed handle must pass through without expanding tray", toolState.trayExpanded)
 
-        // Collapse again and swipe up on handle expands tray
-        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
-        composeRule.waitForIdle()
         composeRule.onNodeWithTag("show_tray_button")
             .assertIsDisplayed()
             .performTouchInput {
@@ -1228,6 +1233,150 @@ class PhysicalToolTrayGestureTest {
                 )
             }
         composeRule.waitForIdle()
-        assertTrue("Swiping up on collapsed tray handle should expand tray", toolState.trayExpanded)
+        assertFalse("Direct swipe on collapsed handle must pass through to DrawingSurfaceView arbitration", toolState.trayExpanded)
+
+        // Accessibility OnClick semantics action still expands tray cleanly
+        composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertTrue("Accessibility OnClick on collapsed tray handle must expand tray", toolState.trayExpanded)
+    }
+
+    @Test
+    fun shouldAutoHideMainTray_respectsDrawingChromeAndColorMixerExemption() {
+        assertFalse(shouldAutoHideMainTray(isDrawingActive = false, showColorMixer = false, shouldAutoHideForChrome = false))
+        assertTrue(shouldAutoHideMainTray(isDrawingActive = true, showColorMixer = false, shouldAutoHideForChrome = false))
+        assertTrue(shouldAutoHideMainTray(isDrawingActive = false, showColorMixer = false, shouldAutoHideForChrome = true))
+        // Color mixer open always exempts main tray from auto-hiding
+        assertFalse(shouldAutoHideMainTray(isDrawingActive = true, showColorMixer = true, shouldAutoHideForChrome = false))
+        assertFalse(shouldAutoHideMainTray(isDrawingActive = true, showColorMixer = true, shouldAutoHideForChrome = true))
+    }
+
+    @Test
+    fun expandedTray_autoHidesWhileDrawing_debouncesRestore_preservesManualCollapse_andExemptsColorMixer() {
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = true, isDrawingActive = false))
+        var shouldAutoHideForChrome by mutableStateOf(false)
+        var setTrayExpandedCalls = 0
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                    onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                    onSetTrayExpanded = {
+                        setTrayExpandedCalls++
+                        toolState = toolState.copy(trayExpanded = it)
+                    },
+                    onPickPhoto = {},
+                    shouldAutoHideForChrome = shouldAutoHideForChrome,
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        // Initially expanded and visible
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertIsDisplayed()
+
+        fun advanceClock(ms: Long) {
+            composeRule.waitForIdle()
+            val start = composeRule.mainClock.currentTime
+            while (composeRule.mainClock.currentTime - start < ms) {
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.waitForIdle()
+            }
+        }
+
+        // 1. Drawing starts -> main tray auto-hides promptly without mutating trayExpanded preference
+        composeRule.mainClock.autoAdvance = false
+        val startClockMs = composeRule.mainClock.currentTime
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = true) }
+        composeRule.waitForIdle()
+        while (composeRule.mainClock.currentTime - startClockMs < 500L) {
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.waitForIdle()
+            if (composeRule.onAllNodesWithTag("physical_tool_tray_bar").fetchSemanticsNodes().isEmpty()) {
+                break
+            }
+        }
+        val elapsedMs = composeRule.mainClock.currentTime - startClockMs
+        assertTrue(
+            "Expected main tray to auto-hide promptly on drawing start (took ${elapsedMs}ms)",
+            elapsedMs <= 360L
+        )
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
+        assertTrue("Auto-hide must not overwrite user trayExpanded preference", toolState.trayExpanded)
+        assertEquals("Auto-hide must not invoke onSetTrayExpanded", 0, setTrayExpandedCalls)
+        composeRule.onNodeWithTag("show_tray_button").assertDoesNotExist()
+
+        // 2. Pen lifts, then a new stroke starts within debounce window -> stays hidden without flickering back
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = false) }
+        advanceClock(180L)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = true) }
+        advanceClock(250L)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
+
+        // 3. Pen lifts and stays idle past debounce delay -> smoothly restores main tray
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = false) }
+        advanceClock(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS + 240L)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertIsDisplayed()
+        assertTrue(toolState.trayExpanded)
+
+        // 4. Inline color mixer open exempts main tray from auto-hiding while live-testing strokes
+        composeRule.runOnUiThread {
+            toolState = toolState.copy(showColorMixer = true, isDrawingActive = true)
+        }
+        advanceClock(250L)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertIsDisplayed()
+
+        // 5. Chrome hide signal (e.g., viewport transforming or note editing) hides expanded tray when mixer closed
+        composeRule.runOnUiThread {
+            toolState = toolState.copy(showColorMixer = false, isDrawingActive = false)
+        }
+        advanceClock(400L)
+        composeRule.runOnUiThread {
+            shouldAutoHideForChrome = true
+        }
+        advanceClock(400L)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
+        composeRule.runOnUiThread { shouldAutoHideForChrome = false }
+        advanceClock(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS + 400L)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertIsDisplayed()
+
+        // 6. Manually collapsed tray stays collapsed after drawing and pen-up debounce
+        composeRule.runOnUiThread {
+            toolState = toolState.copy(trayExpanded = false, isDrawingActive = true)
+        }
+        advanceClock(360L)
+        composeRule.runOnUiThread {
+            toolState = toolState.copy(isDrawingActive = false)
+        }
+        advanceClock(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS + 360L)
+        assertFalse("Manually collapsed tray must remain collapsed after drawing", toolState.trayExpanded)
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
+        composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed()
+        composeRule.mainClock.autoAdvance = true
     }
 }
