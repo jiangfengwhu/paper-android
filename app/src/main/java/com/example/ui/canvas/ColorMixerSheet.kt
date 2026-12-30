@@ -49,7 +49,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,9 +61,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -107,6 +111,7 @@ import com.example.data.local.applyCustomPaletteSlotAssignment
 import com.example.data.local.normalizeCustomPaletteSlotPage
 import com.example.data.model.PaletteCatalog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -327,6 +332,15 @@ internal fun blendPigments(colorA: Color, colorB: Color?, mixRatio: Float): Colo
     )
 }
 
+private fun colorHslLightness(color: Color): Float {
+    val r = color.red.coerceIn(0f, 1f)
+    val g = color.green.coerceIn(0f, 1f)
+    val b = color.blue.coerceIn(0f, 1f)
+    val maxC = max(r, max(g, b))
+    val minC = min(r, min(g, b))
+    return (maxC + minC) * 0.5f
+}
+
 internal fun adjustSinglePigmentTone(
     baseColor: Color,
     deltaRadians: Float
@@ -492,9 +506,11 @@ fun InlineColorMixerPanel(
     var activeSlot by remember { mutableIntStateOf(1) } // 0 = A, 1 = B
     var mixRatio by remember { mutableFloatStateOf(0f) } // 0 = pure A, 1 = pure B
     var swirlAngleDeg by remember { mutableFloatStateOf(0f) }
+    var isSwirlDragging by remember { mutableStateOf(false) }
     val mixerHistory = remember { mutableStateListOf<MixerBowlSnapshot>() }
     var lastEmittedArgb by remember { mutableStateOf(initialColorArgb) }
     val pendingEmittedArgbs = remember { ArrayDeque<Long>() }
+    val currentOnColorChanged by rememberUpdatedState(onColorChanged)
     var savedFeedbackPulse by remember { mutableIntStateOf(0) }
     var savedFeedbackLabel by remember { mutableStateOf(context.getString(R.string.mixer_feedback_saved)) }
     var savedFeedbackTone by remember { mutableStateOf(MixerFeedbackTone.SUCCESS) }
@@ -546,7 +562,9 @@ fun InlineColorMixerPanel(
             pendingEmittedArgbs.clear()
             lastEmittedArgb = initialColorArgb
             targetColorA = Color(initialColorArgb)
+            targetColorB = null
             mixRatio = 0f
+            activeSlot = 0
         }
     }
 
@@ -580,43 +598,67 @@ fun InlineColorMixerPanel(
         }
     }
 
-    // Smooth visual colors for porcelain bowl rendering
-    val displayColorA by animateColorAsState(
+    // Smooth visual colors for porcelain bowl rendering (kept as State to isolate reads to draw phase)
+    val displayColorAState = animateColorAsState(
         targetValue = targetColorA,
         animationSpec = tween(durationMillis = 180),
         label = "inlineMixerColorA"
     )
-    val displayColorB by animateColorAsState(
+    val displayColorBState = animateColorAsState(
         targetValue = targetColorB ?: targetColorA,
         animationSpec = tween(durationMillis = 180),
         label = "inlineMixerColorB"
     )
 
-    val logicalMixedColor = remember(targetColorA, targetColorB, mixRatio) {
-        blendPigments(targetColorA, targetColorB, mixRatio)
+    val logicalMixedColorState = remember {
+        derivedStateOf { blendPigments(targetColorA, targetColorB, mixRatio) }
     }
-    val displayMixedColor = remember(displayColorA, displayColorB, targetColorB, mixRatio) {
-        blendPigments(displayColorA, if (targetColorB == null) null else displayColorB, mixRatio)
+    val displayMixedColorState = remember {
+        derivedStateOf {
+            blendPigments(
+                displayColorAState.value,
+                if (targetColorB == null) null else displayColorBState.value,
+                mixRatio
+            )
+        }
     }
-    val swirlAnchors = remember(displayColorA, displayColorB, targetColorB) {
-        computeSubtractiveSwirlAnchors(
-            colorA = displayColorA,
-            colorB = if (targetColorB == null) null else displayColorB
-        )
+    val swirlAnchorsState = remember {
+        derivedStateOf {
+            computeSubtractiveSwirlAnchors(
+                colorA = displayColorAState.value,
+                colorB = if (targetColorB == null) null else displayColorBState.value
+            )
+        }
+    }
+    val mixedArgbState = remember {
+        derivedStateOf { logicalMixedColorState.value.toArgb().toLong() and 0xFFFFFFFFL }
     }
 
-    val mixedArgb = (logicalMixedColor.toArgb().toLong() and 0xFFFFFFFFL)
-    val hexLabel = String.format("#%06X", (mixedArgb and 0xFFFFFFL))
-
-    // Real-time sync of active brush color and bottom color well preview
-    LaunchedEffect(mixedArgb) {
-        if (mixedArgb != lastEmittedArgb) {
-            lastEmittedArgb = mixedArgb
+    fun commitMixedColor(argb: Long) {
+        if (argb != lastEmittedArgb) {
+            lastEmittedArgb = argb
             if (pendingEmittedArgbs.size >= 16) {
                 pendingEmittedArgbs.removeFirst()
             }
-            pendingEmittedArgbs.addLast(mixedArgb)
-            onColorChanged(mixedArgb)
+            pendingEmittedArgbs.addLast(argb)
+            currentOnColorChanged(argb)
+        }
+    }
+
+    // Commit discrete changes immediately, defer continuous swirl drags until gesture end/cancel/dispose
+    LaunchedEffect(Unit) {
+        snapshotFlow { if (isSwirlDragging) null else mixedArgbState.value }
+            .distinctUntilChanged()
+            .collect { argb ->
+                if (argb != null && !isSwirlDragging) {
+                    commitMixedColor(argb)
+                }
+            }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            commitMixedColor(mixedArgbState.value)
         }
     }
 
@@ -703,9 +745,13 @@ fun InlineColorMixerPanel(
     )
 
     val canUndo = mixerHistory.isNotEmpty()
-    val canReset = targetColorA.toArgb() != sessionInitialColor.toArgb() ||
-        targetColorB != null ||
-        mixRatio > 1e-4f
+    val canReset by remember(sessionInitialColor) {
+        derivedStateOf {
+            targetColorA.toArgb() != sessionInitialColor.toArgb() ||
+                targetColorB != null ||
+                mixRatio > 1e-4f
+        }
+    }
 
     fun undoMixerStep() {
         if (mixerHistory.isEmpty()) return
@@ -848,6 +894,7 @@ fun InlineColorMixerPanel(
     }
 
     fun triggerSaveFavorite(argbToSave: Long) {
+        commitMixedColor(argbToSave)
         val pageIdx = currentSafeCustomPageIndex
         val resultHandler = currentOnSaveFavoriteWithResult
         val result = if (resultHandler != null) {
@@ -867,6 +914,7 @@ fun InlineColorMixerPanel(
     }
 
     fun triggerAssignToSlot(slotIndex: Int, argbToSave: Long) {
+        commitMixedColor(argbToSave)
         val pageIdx = currentSafeCustomPageIndex
         val resultHandler = currentOnAssignColorToSlotWithResult
         val result = if (resultHandler != null) {
@@ -897,7 +945,6 @@ fun InlineColorMixerPanel(
     val currentTapSwatch by rememberUpdatedState(::tapSwatchColor)
     val currentTriggerSave by rememberUpdatedState(::triggerSaveFavorite)
     val currentTriggerAssignToSlot by rememberUpdatedState(::triggerAssignToSlot)
-    val currentMixedArgb by rememberUpdatedState(mixedArgb)
     val currentOnBowlBoundsChanged by rememberUpdatedState(onBowlBoundsChanged)
 
     LaunchedEffect(externalInjectedColor) {
@@ -1131,7 +1178,7 @@ fun InlineColorMixerPanel(
                         )
                     }
                     IconButton(
-                        onClick = { triggerSaveFavorite(mixedArgb) },
+                        onClick = { triggerSaveFavorite(mixedArgbState.value) },
                         modifier = headerActionButtonModifier
                             .testTag("mixer_save_favorite_button")
                     ) {
@@ -1163,16 +1210,7 @@ fun InlineColorMixerPanel(
 
         @Composable
         fun MixingBowlContent() {
-            val bowlStateDescription = if (targetColorB != null) {
-                stringResource(R.string.mixer_bowl_state_mixed, hexLabel, (mixRatio * 100).toInt())
-            } else {
-                stringResource(R.string.mixer_bowl_state_single, hexLabel)
-            }
-            val bowlContentDescription = stringResource(
-                R.string.cd_mixer_bowl_state,
-                stringResource(R.string.action_color_mixer),
-                bowlStateDescription
-            )
+            val mixerTitle = stringResource(R.string.action_color_mixer)
             Box(
                 modifier = Modifier
                     .size(bowlOuterSize)
@@ -1199,12 +1237,19 @@ fun InlineColorMixerPanel(
                     )
                     .testTag("color_mixer_bowl")
                     .semantics {
-                        contentDescription = bowlContentDescription
-                        stateDescription = bowlStateDescription
+                        val currentHex = String.format("#%06X", mixedArgbState.value and 0xFFFFFFL)
+                        val stateDesc = if (targetColorB != null) {
+                            context.getString(R.string.mixer_bowl_state_mixed, currentHex, (mixRatio * 100).toInt())
+                        } else {
+                            context.getString(R.string.mixer_bowl_state_single, currentHex)
+                        }
+                        contentDescription = context.getString(R.string.cd_mixer_bowl_state, mixerTitle, stateDesc)
+                        stateDescription = stateDesc
                     }
                     .pointerInput(targetColorB) {
                         var prevAngle: Float? = null
                         var tickAccum = 0f
+                        var hitBoundaryDirection = 0
                         var dragStartSnapshot: MixerBowlSnapshot? = null
                         var dragSnapshotPushed = false
                         fun finishSwirlDrag() {
@@ -1218,62 +1263,119 @@ fun InlineColorMixerPanel(
                                 }
                             }
                             prevAngle = null
+                            tickAccum = 0f
+                            hitBoundaryDirection = 0
                             dragStartSnapshot = null
                             dragSnapshotPushed = false
+                            isSwirlDragging = false
+                            commitMixedColor(mixedArgbState.value)
                         }
-                        detectDragGestures(
-                            onDragStart = {
-                                prevAngle = null
-                                tickAccum = 0f
-                                dragStartSnapshot = currentBowlSnapshot()
-                                dragSnapshotPushed = false
-                            },
-                            onDragEnd = {
-                                finishSwirlDrag()
-                            },
-                            onDragCancel = {
-                                finishSwirlDrag()
-                            }
-                        ) { change, _ ->
-                            change.consume()
-                            val cx = size.width * 0.5f
-                            val cy = size.height * 0.5f
-                            val angle = atan2(
-                                (change.position.y - cy).toDouble(),
-                                (change.position.x - cx).toDouble()
-                            ).toFloat()
-                            val last = prevAngle
-                            if (last != null) {
-                                var delta = angle - last
-                                if (delta > PI) delta -= (2.0 * PI).toFloat()
-                                if (delta < -PI) delta += (2.0 * PI).toFloat()
-                                swirlAngleDeg += Math.toDegrees(delta.toDouble()).toFloat()
-                                if (targetColorB != null) {
-                                    val nextRatio = (mixRatio + delta * 0.14f).coerceIn(0f, 1f)
-                                    if (abs(nextRatio - mixRatio) > 1e-4f) {
-                                        if (!dragSnapshotPushed) {
-                                            dragStartSnapshot?.let { mixerHistory.pushBoundedSnapshot(it) }
-                                            dragSnapshotPushed = true
-                                        }
-                                        mixRatio = nextRatio
-                                    }
-                                } else {
-                                    val nextColor = adjustSinglePigmentTone(targetColorA, delta)
-                                    if (nextColor.toArgb() != targetColorA.toArgb()) {
-                                        if (!dragSnapshotPushed) {
-                                            dragStartSnapshot?.let { mixerHistory.pushBoundedSnapshot(it) }
-                                            dragSnapshotPushed = true
-                                        }
-                                        targetColorA = nextColor
-                                    }
-                                }
-                                tickAccum += abs(delta)
-                                if (tickAccum > 0.55f) {
+                        try {
+                            detectDragGestures(
+                                onDragStart = {
+                                    isSwirlDragging = true
+                                    prevAngle = null
                                     tickAccum = 0f
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    hitBoundaryDirection = 0
+                                    dragStartSnapshot = currentBowlSnapshot()
+                                    dragSnapshotPushed = false
+                                },
+                                onDragEnd = {
+                                    finishSwirlDrag()
+                                },
+                                onDragCancel = {
+                                    finishSwirlDrag()
                                 }
+                            ) { change, _ ->
+                                change.consume()
+                                val cx = size.width * 0.5f
+                                val cy = size.height * 0.5f
+                                val angle = atan2(
+                                    (change.position.y - cy).toDouble(),
+                                    (change.position.x - cx).toDouble()
+                                ).toFloat()
+                                val last = prevAngle
+                                if (last != null) {
+                                    var delta = angle - last
+                                    if (delta > PI) delta -= (2.0 * PI).toFloat()
+                                    if (delta < -PI) delta += (2.0 * PI).toFloat()
+                                    swirlAngleDeg += Math.toDegrees(delta.toDouble()).toFloat()
+                                    val absDelta = abs(delta)
+                                    if (targetColorB != null) {
+                                        val nextRatio = (mixRatio + absDelta * 0.14f).coerceIn(0f, 1f)
+                                        val ratioChanged = abs(nextRatio - mixRatio) > 1e-4f
+                                        if (ratioChanged) {
+                                            if (!dragSnapshotPushed) {
+                                                dragStartSnapshot?.let { mixerHistory.pushBoundedSnapshot(it) }
+                                                dragSnapshotPushed = true
+                                            }
+                                            mixRatio = nextRatio
+                                            if (nextRatio >= 1f - 1e-4f) {
+                                                if (hitBoundaryDirection != 1) {
+                                                    hitBoundaryDirection = 1
+                                                    tickAccum = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                }
+                                            } else {
+                                                hitBoundaryDirection = 0
+                                                tickAccum += absDelta
+                                                if (tickAccum > 0.55f) {
+                                                    tickAccum = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                            }
+                                        } else if (mixRatio >= 1f - 1e-4f && absDelta > 1e-5f) {
+                                            if (hitBoundaryDirection != 1) {
+                                                hitBoundaryDirection = 1
+                                                tickAccum = 0f
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
+                                        }
+                                    } else {
+                                        val nextColor = adjustSinglePigmentTone(targetColorA, delta)
+                                        val colorChanged = nextColor.toArgb() != targetColorA.toArgb()
+                                        val nextL = colorHslLightness(nextColor)
+                                        val atUpperBound = delta > 0f && nextL >= 0.94f - 0.005f
+                                        val atLowerBound = delta < 0f && nextL <= 0.06f + 0.005f
+                                        if (colorChanged) {
+                                            if (!dragSnapshotPushed) {
+                                                dragStartSnapshot?.let { mixerHistory.pushBoundedSnapshot(it) }
+                                                dragSnapshotPushed = true
+                                            }
+                                            targetColorA = nextColor
+                                        }
+                                        when {
+                                            atUpperBound -> {
+                                                if (hitBoundaryDirection != 1) {
+                                                    hitBoundaryDirection = 1
+                                                    tickAccum = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                }
+                                            }
+                                            atLowerBound -> {
+                                                if (hitBoundaryDirection != -1) {
+                                                    hitBoundaryDirection = -1
+                                                    tickAccum = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                }
+                                            }
+                                            colorChanged -> {
+                                                hitBoundaryDirection = 0
+                                                tickAccum += absDelta
+                                                if (tickAccum > 0.55f) {
+                                                    tickAccum = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                prevAngle = angle
                             }
-                            prevAngle = angle
+                        } finally {
+                            if (isSwirlDragging) {
+                                finishSwirlDrag()
+                            }
                         }
                     },
                 contentAlignment = Alignment.Center
@@ -1338,15 +1440,18 @@ fun InlineColorMixerPanel(
                     Canvas(modifier = Modifier.size(bowlCanvasSize)) {
                         val r = size.minDimension * 0.5f
                         val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                        val currentDisplayMixedColor = displayMixedColorState.value
+                        val currentSwirlAngleDeg = swirlAngleDeg
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU && agslShader != null) {
+                            val currentSwirlAnchors = swirlAnchorsState.value
                             agslShader.setFloatUniform("uResolution", size.width, size.height)
-                            agslShader.setFloatUniform("uColorA", swirlAnchors.color00.red, swirlAnchors.color00.green, swirlAnchors.color00.blue)
-                            agslShader.setFloatUniform("uMix25", swirlAnchors.color25.red, swirlAnchors.color25.green, swirlAnchors.color25.blue)
-                            agslShader.setFloatUniform("uMix50", swirlAnchors.color50.red, swirlAnchors.color50.green, swirlAnchors.color50.blue)
-                            agslShader.setFloatUniform("uMix75", swirlAnchors.color75.red, swirlAnchors.color75.green, swirlAnchors.color75.blue)
-                            agslShader.setFloatUniform("uColorB", swirlAnchors.color100.red, swirlAnchors.color100.green, swirlAnchors.color100.blue)
-                            agslShader.setFloatUniform("uMixed", displayMixedColor.red, displayMixedColor.green, displayMixedColor.blue)
-                            agslShader.setFloatUniform("uSwirlRad", Math.toRadians(swirlAngleDeg.toDouble()).toFloat())
+                            agslShader.setFloatUniform("uColorA", currentSwirlAnchors.color00.red, currentSwirlAnchors.color00.green, currentSwirlAnchors.color00.blue)
+                            agslShader.setFloatUniform("uMix25", currentSwirlAnchors.color25.red, currentSwirlAnchors.color25.green, currentSwirlAnchors.color25.blue)
+                            agslShader.setFloatUniform("uMix50", currentSwirlAnchors.color50.red, currentSwirlAnchors.color50.green, currentSwirlAnchors.color50.blue)
+                            agslShader.setFloatUniform("uMix75", currentSwirlAnchors.color75.red, currentSwirlAnchors.color75.green, currentSwirlAnchors.color75.blue)
+                            agslShader.setFloatUniform("uColorB", currentSwirlAnchors.color100.red, currentSwirlAnchors.color100.green, currentSwirlAnchors.color100.blue)
+                            agslShader.setFloatUniform("uMixed", currentDisplayMixedColor.red, currentDisplayMixedColor.green, currentDisplayMixedColor.blue)
+                            agslShader.setFloatUniform("uSwirlRad", Math.toRadians(currentSwirlAngleDeg.toDouble()).toFloat())
                             agslShader.setFloatUniform("uMixRatio", if (targetColorB == null) 0f else mixRatio)
                             drawCircle(
                                 brush = androidx.compose.ui.graphics.ShaderBrush(agslShader),
@@ -1366,7 +1471,9 @@ fun InlineColorMixerPanel(
                             )
 
                             if (targetColorB != null) {
-                                val rad = Math.toRadians(swirlAngleDeg.toDouble())
+                                val currentDisplayColorA = displayColorAState.value
+                                val currentDisplayColorB = displayColorBState.value
+                                val rad = Math.toRadians(currentSwirlAngleDeg.toDouble())
                                 val offsetA = Offset(
                                     center.x + (cos(rad) * r * 0.24f).toFloat(),
                                     center.y + (sin(rad) * r * 0.24f).toFloat()
@@ -1378,7 +1485,7 @@ fun InlineColorMixerPanel(
 
                                 drawCircle(
                                     brush = Brush.radialGradient(
-                                        colors = listOf(displayColorA.copy(alpha = 0.85f), displayColorA.copy(alpha = 0.0f)),
+                                        colors = listOf(currentDisplayColorA.copy(alpha = 0.85f), currentDisplayColorA.copy(alpha = 0.0f)),
                                         center = offsetA,
                                         radius = r * 0.68f
                                     ),
@@ -1387,7 +1494,7 @@ fun InlineColorMixerPanel(
                                 )
                                 drawCircle(
                                     brush = Brush.radialGradient(
-                                        colors = listOf(displayColorB.copy(alpha = 0.85f), displayColorB.copy(alpha = 0.0f)),
+                                        colors = listOf(currentDisplayColorB.copy(alpha = 0.85f), currentDisplayColorB.copy(alpha = 0.0f)),
                                         center = offsetB,
                                         radius = r * 0.68f
                                     ),
@@ -1398,7 +1505,7 @@ fun InlineColorMixerPanel(
 
                             // Core blended pigment pool
                             drawCircle(
-                                color = displayMixedColor,
+                                color = currentDisplayMixedColor,
                                 radius = if (targetColorB == null) r * 0.72f else r * 0.56f,
                                 center = center
                             )
@@ -1407,7 +1514,7 @@ fun InlineColorMixerPanel(
                         // Subtle swirling glossy highlight arc
                         drawArc(
                             color = Color.White.copy(alpha = 0.42f),
-                            startAngle = swirlAngleDeg - 40f,
+                            startAngle = currentSwirlAngleDeg - 40f,
                             sweepAngle = 85f,
                             useCenter = false,
                             topLeft = Offset(center.x - r * 0.44f, center.y - r * 0.44f),
@@ -1425,7 +1532,9 @@ fun InlineColorMixerPanel(
                             .onGloballyPositioned { centerBeadPosInRoot = it.positionInRoot() }
                             .shadow(6.dp, CircleShape, ambientColor = Color(0x88000000))
                             .clip(CircleShape)
-                            .background(logicalMixedColor)
+                            .drawBehind {
+                                drawCircle(color = logicalMixedColorState.value)
+                            }
                             .border(2.dp, Color.White.copy(alpha = 0.88f), CircleShape)
                             .testTag("mixer_center_bead")
                             .semantics { contentDescription = centerBeadDesc }
@@ -1434,7 +1543,7 @@ fun InlineColorMixerPanel(
                                     onDragStart = { startOffset ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         activeDrag = ActiveBeadDrag(
-                                            argb = currentMixedArgb,
+                                            argb = mixedArgbState.value,
                                             source = DragBeadSource.MIXED_TO_FAVORITE,
                                             pointerInRoot = centerBeadPosInRoot + startOffset
                                         )
@@ -1482,7 +1591,7 @@ fun InlineColorMixerPanel(
         @Composable
         fun FavoriteDropZone(compactHorizontal: Boolean, modifier: Modifier = Modifier) {
             Surface(
-                onClick = { triggerSaveFavorite(mixedArgb) },
+                onClick = { triggerSaveFavorite(mixedArgbState.value) },
                 shape = RoundedCornerShape(if (compactHorizontal) 12.dp else 14.dp),
                 color = if (isMixedDragOverFavorite) {
                     MixerSaveGreen.copy(alpha = 0.26f)
@@ -1954,7 +2063,7 @@ fun InlineColorMixerPanel(
                                             if (slotColorArgb != null) {
                                                 currentTapSwatch(slotColorArgb)
                                             } else {
-                                                currentTriggerAssignToSlot(slotIdx, currentMixedArgb)
+                                                currentTriggerAssignToSlot(slotIdx, mixedArgbState.value)
                                             }
                                         }
                                         .testTag("mixer_palette_slot_$slotIdx")

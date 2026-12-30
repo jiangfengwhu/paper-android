@@ -150,4 +150,48 @@ class ToolStatePersistenceTest {
         assertEquals(chosenPaletteIndex, restored.activePaletteIndex)
         assertEquals(EraserSoftness.HARD, restored.eraserSoftness)
     }
+
+    @Test
+    fun viewModel_selectColorUpdatesImmediatelyDebouncesPersistenceAndFlushesOnCleared() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = InkPaperViewModel(app, autoSeed = false, preferencesRepository = prefs)
+
+        // Rapid burst of color selections + duplicate trailing call
+        val burstColors = listOf(
+            0xFF112233L,
+            0xFF223344L,
+            0xFF334455L,
+            0xFF445566L,
+            0xFF556677L,
+            0xFF556677L
+        )
+        burstColors.forEach { argb ->
+            vm.selectColor(argb)
+            assertEquals(argb, vm.toolState.value.activeColorArgb)
+        }
+
+        val finalBurstColor = burstColors.last()
+        withTimeout(2_000) {
+            while (prefs.getPersistedToolState().activeColorArgb != finalBurstColor) {
+                delay(10)
+            }
+        }
+        assertEquals(finalBurstColor, prefs.getPersistedToolState().activeColorArgb)
+
+        // Selecting a new color and clearing the ViewModel before debounce elapses still flushes it to disk
+        val flushedOnClearedColor = 0xFF8899AAL
+        vm.selectColor(flushedOnClearedColor)
+        assertEquals(flushedOnClearedColor, vm.toolState.value.activeColorArgb)
+
+        val onClearedMethod = InkPaperViewModel::class.java.getDeclaredMethod("onCleared")
+        onClearedMethod.isAccessible = true
+        onClearedMethod.invoke(vm)
+
+        withTimeout(2_000) {
+            while (prefs.getPersistedToolState().activeColorArgb != flushedOnClearedColor) {
+                delay(10)
+            }
+        }
+        assertEquals(flushedOnClearedColor, prefs.getPersistedToolState().activeColorArgb)
+    }
 }
