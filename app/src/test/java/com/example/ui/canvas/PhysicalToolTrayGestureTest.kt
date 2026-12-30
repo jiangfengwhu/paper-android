@@ -12,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertContentDescriptionEquals
@@ -34,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import com.example.data.local.CustomPaletteWriteResult
+import com.example.data.local.StudioSettings
 import com.example.data.local.applyCustomPaletteSlotAssignment
 import com.example.data.local.applyCustomPaletteSlotRemove
 import com.example.data.local.applyCustomPaletteSlotSwap
@@ -41,6 +43,7 @@ import com.example.R
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.EraserSoftness
+import com.example.data.model.PageContent
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StylusPreset
@@ -1223,11 +1226,14 @@ class PhysicalToolTrayGestureTest {
             restoredAlpha != null && restoredAlpha >= 0.7f
         )
 
-        // Direct touch tap or swipe on collapsed handle passes through to underlying canvas (does NOT intercept/expand)
+        // Direct touch tap on collapsed handle expands tray cleanly
         composeRule.onNodeWithTag("show_tray_button").performClick()
         composeRule.waitForIdle()
-        assertFalse("Direct tap on collapsed handle must pass through without expanding tray", toolState.trayExpanded)
+        assertTrue("Direct tap on collapsed handle must expand tray", toolState.trayExpanded)
 
+        // Collapse again -> direct upward swipe on collapsed handle expands tray cleanly
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("show_tray_button")
             .assertIsDisplayed()
             .performTouchInput {
@@ -1238,9 +1244,11 @@ class PhysicalToolTrayGestureTest {
                 )
             }
         composeRule.waitForIdle()
-        assertFalse("Direct swipe on collapsed handle must pass through to DrawingSurfaceView arbitration", toolState.trayExpanded)
+        assertTrue("Direct swipe up on collapsed handle must expand tray", toolState.trayExpanded)
 
-        // Accessibility OnClick semantics action still expands tray cleanly
+        // Collapse again -> Accessibility OnClick semantics action still expands tray cleanly
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("show_tray_button")
             .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.OnClick)
@@ -1960,5 +1968,147 @@ class PhysicalToolTrayGestureTest {
             selectionsAtInterrupt,
             pageSelections.size
         )
+    }
+
+    @Test
+    fun canvasScreen_collapsedHandleExpandsOnFingerAndStylusTapOrSwipeWithoutInk_andOutsideBottomEdgeAllowsDirectStylusStroke() {
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = false))
+        val committedStrokes = mutableListOf<CanvasStroke>()
+        var rootView: View? = null
+
+        composeRule.setContent {
+            rootView = LocalView.current
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = PageContent(),
+                    toolState = toolState,
+                    settings = StudioSettings(
+                        palmRejectionEnabled = false,
+                        smartShapeEnabled = false
+                    ),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = { committedStrokes += it },
+                    onUndo = { true },
+                    onRedo = { true },
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = { toolState = toolState.copy(isDrawingActive = it) },
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val composeHostView = requireNotNull(rootView) { "Expected LocalView host for MotionEvent dispatch" }
+
+        fun dispatchRootMotion(
+            downTime: Long,
+            eventTime: Long,
+            action: Int,
+            x: Float,
+            y: Float,
+            toolType: Int
+        ) {
+            composeRule.runOnUiThread {
+                val props = arrayOf(MotionEvent.PointerProperties().apply {
+                    id = 0
+                    this.toolType = toolType
+                })
+                val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                    this.x = x
+                    this.y = y
+                    pressure = 0.6f
+                    size = 0.1f
+                })
+                val ev = MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+                composeHostView.dispatchTouchEvent(ev)
+                ev.recycle()
+            }
+        }
+
+        val handleBoundsPx = composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+            .boundsInRoot
+        val handleCenterX = handleBoundsPx.center.x
+        val handleCenterY = handleBoundsPx.center.y
+        val swipeUpDistancePx = with(composeRule.density) { 48.dp.toPx() }
+
+        // 1. Finger tap on collapsed handle expands tray with zero canvas strokes
+        dispatchRootMotion(1000L, 1000L, MotionEvent.ACTION_DOWN, handleCenterX, handleCenterY, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchRootMotion(1000L, 1040L, MotionEvent.ACTION_UP, handleCenterX, handleCenterY, MotionEvent.TOOL_TYPE_FINGER)
+        composeRule.waitForIdle()
+        assertTrue("Finger tap on collapsed handle must expand tray", toolState.trayExpanded)
+        assertTrue("Finger tap on collapsed handle must not commit ink", committedStrokes.isEmpty())
+
+        // 2. Finger upward swipe on collapsed handle expands tray with zero canvas strokes
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        dispatchRootMotion(2000L, 2000L, MotionEvent.ACTION_DOWN, handleCenterX, handleCenterY, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchRootMotion(2000L, 2020L, MotionEvent.ACTION_MOVE, handleCenterX, handleCenterY - swipeUpDistancePx * 0.5f, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchRootMotion(2000L, 2040L, MotionEvent.ACTION_MOVE, handleCenterX, handleCenterY - swipeUpDistancePx, MotionEvent.TOOL_TYPE_FINGER)
+        dispatchRootMotion(2000L, 2060L, MotionEvent.ACTION_UP, handleCenterX, handleCenterY - swipeUpDistancePx, MotionEvent.TOOL_TYPE_FINGER)
+        composeRule.waitForIdle()
+        assertTrue("Finger upward swipe on collapsed handle must expand tray", toolState.trayExpanded)
+        assertTrue("Finger upward swipe on collapsed handle must not commit ink", committedStrokes.isEmpty())
+
+        // 3. Stylus tap on collapsed handle expands tray with zero canvas strokes
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        dispatchRootMotion(3000L, 3000L, MotionEvent.ACTION_DOWN, handleCenterX, handleCenterY, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchRootMotion(3000L, 3040L, MotionEvent.ACTION_UP, handleCenterX, handleCenterY, MotionEvent.TOOL_TYPE_STYLUS)
+        composeRule.waitForIdle()
+        assertTrue("Stylus tap on collapsed handle must expand tray", toolState.trayExpanded)
+        assertTrue("Stylus tap on collapsed handle must not commit ink", committedStrokes.isEmpty())
+
+        // 4. Stylus upward swipe on collapsed handle expands tray with zero canvas strokes
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        dispatchRootMotion(4000L, 4000L, MotionEvent.ACTION_DOWN, handleCenterX, handleCenterY, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchRootMotion(4000L, 4020L, MotionEvent.ACTION_MOVE, handleCenterX, handleCenterY - swipeUpDistancePx * 0.5f, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchRootMotion(4000L, 4040L, MotionEvent.ACTION_MOVE, handleCenterX, handleCenterY - swipeUpDistancePx, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchRootMotion(4000L, 4060L, MotionEvent.ACTION_UP, handleCenterX, handleCenterY - swipeUpDistancePx, MotionEvent.TOOL_TYPE_STYLUS)
+        composeRule.waitForIdle()
+        assertTrue("Stylus upward swipe on collapsed handle must expand tray", toolState.trayExpanded)
+        assertTrue("Stylus upward swipe on collapsed handle must not commit ink", committedStrokes.isEmpty())
+
+        // 5. Stylus stroke along bottom edge OUTSIDE the collapsed handle draws directly without expanding tray
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        val outsideHandleX = (handleBoundsPx.left - with(composeRule.density) { 48.dp.toPx() }).coerceAtLeast(16f)
+        dispatchRootMotion(5000L, 5000L, MotionEvent.ACTION_DOWN, outsideHandleX, handleCenterY, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchRootMotion(5000L, 5020L, MotionEvent.ACTION_MOVE, outsideHandleX + 24f, handleCenterY - 60f, MotionEvent.TOOL_TYPE_STYLUS)
+        dispatchRootMotion(5000L, 5040L, MotionEvent.ACTION_UP, outsideHandleX + 48f, handleCenterY - 120f, MotionEvent.TOOL_TYPE_STYLUS)
+        composeRule.waitForIdle()
+        assertFalse("Stylus drawing on bottom edge outside handle must not expand tray", toolState.trayExpanded)
+        assertEquals("Stylus drawing on bottom edge outside handle must commit stroke directly", 1, committedStrokes.size)
     }
 }
