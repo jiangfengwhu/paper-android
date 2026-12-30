@@ -2,19 +2,25 @@ package com.example.ui.canvas
 
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
+import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.NormalizedPoint
+import com.example.data.model.NoteBlockStyle
+import com.example.data.model.PaperNoteFormatter
+import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.StrokePoint
 import com.example.engine.CollagePhotoRenderer
 import com.example.engine.StrokeRenderer
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
 import kotlin.math.sin
 
 /**
@@ -36,6 +42,15 @@ object LassoStrokeGeometry {
     private const val FULL_PHOTO_ENCLOSURE_RATIO = 0.92f
     private const val MAX_CROP_POLYGON_VERTICES = 128
     private const val MAX_OUTLINE_POLYGON_VERTICES = 160
+    private const val MAX_FILL_CLIP_VERTICES = 192
+    private const val MAX_FILL_INPUT_VERTICES = 96
+    private const val MAX_LASSO_BOOL_VERTICES = 72
+    private const val MIN_FILL_AREA_PX2 = 16.0
+    private const val FILL_FULL_ENCLOSURE_RATIO = 0.992
+    private const val ERASER_CAPSULE_ARC_STEPS = 4
+    private const val POLY_EPS = 1e-4
+    private const val POLY_QUANT_SCALE = 100.0
+    private const val MAX_BOOLEAN_PIECES_BEFORE_STITCH = 240
 
     data class LassoClipResult(
         val updatedStrokes: List<CanvasStroke>,
@@ -258,36 +273,45 @@ object LassoStrokeGeometry {
                 }
             }
 
-            // Special handling for FILL silhouette strokes (closed area; cannot split into open polylines)
+            // Special handling for FILL silhouette strokes: exact 2D polygon boolean clipping
+            // (subtract chronologically subsequent erasers, then intersect & subtract lassoPolygon).
             if (stroke.tool == BrushTool.FILL.name) {
-                val visiblePts = if (subsequentErasers.isEmpty()) {
-                    stroke.points
-                } else {
-                    stroke.points.filterNot { pt ->
-                        isPointErasedByAny(
-                            StrokeRenderer.sanitizeCoord(pt.x) * wF,
-                            StrokeRenderer.sanitizeCoord(pt.y) * hF,
-                            subsequentErasers
-                        )
-                    }
-                }
-                val hasVisibleInside = visiblePts.size >= 3 && visiblePts.any { pt ->
-                    StrokeRenderer.isPointInsidePolygon(pt.x, pt.y, lassoPolygon)
-                }
-                if (!hasVisibleInside) {
+                val fillResult = clipFillStrokeForLassoPolygon(
+                    stroke = stroke,
+                    lassoPolygon = lassoPolygon,
+                    subsequentErasers = subsequentErasers,
+                    wF = wF,
+                    hF = hF
+                )
+                if (!fillResult.hasSelection) {
                     inPlaceResult.add(stroke)
-                } else if (visiblePts.size == stroke.points.size && subsequentErasers.isEmpty()) {
+                } else if (fillResult.selectOriginalInPlace) {
                     inPlaceResult.add(stroke)
                     selectedIds.add(stroke.id)
                     hitOriginalStrokeIds.add(stroke.id)
                 } else {
-                    val clipped = stroke.copy(
-                        id = "s_${UUID.randomUUID()}",
-                        points = visiblePts
-                    )
-                    liftedSelected.add(clipped)
-                    selectedIds.add(clipped.id)
                     hitOriginalStrokeIds.add(stroke.id)
+                    for (remPoly in fillResult.remainingPolygons) {
+                        inPlaceResult.add(
+                            stroke.copy(
+                                id = "s_${UUID.randomUUID()}",
+                                points = remPoly
+                            )
+                        )
+                    }
+                    val hasSubsequentErasersOnCanvas = erasers.any { it.index > idx }
+                    for (selPoly in fillResult.selectedPolygons) {
+                        val frag = stroke.copy(
+                            id = "s_${UUID.randomUUID()}",
+                            points = selPoly
+                        )
+                        if (hasSubsequentErasersOnCanvas) {
+                            liftedSelected.add(frag)
+                        } else {
+                            inPlaceResult.add(frag)
+                        }
+                        selectedIds.add(frag.id)
+                    }
                     didModifyStrokes = true
                 }
                 continue
@@ -1120,5 +1144,1165 @@ object LassoStrokeGeometry {
         } else {
             listOf(first, last)
         }
+    }
+
+    // =========================================================================
+    // 2D Polygon Boolean Engine for BrushTool.FILL Clipping
+    // =========================================================================
+
+    private data class Vec2(val x: Double, val y: Double)
+
+    private data class QuantVertex(val qx: Long, val qy: Long) {
+        fun toVec2(): Vec2 = Vec2(qx / POLY_QUANT_SCALE, qy / POLY_QUANT_SCALE)
+    }
+
+    private data class QuantEdge(val from: QuantVertex, val to: QuantVertex)
+
+    private class ConvexPiece(
+        val verts: List<Vec2>,
+        val minX: Double,
+        val minY: Double,
+        val maxX: Double,
+        val maxY: Double
+    )
+
+    private data class FillClipOutcome(
+        val hasSelection: Boolean,
+        val selectOriginalInPlace: Boolean = false,
+        val selectedPolygons: List<List<StrokePoint>> = emptyList(),
+        val remainingPolygons: List<List<StrokePoint>> = emptyList()
+    )
+
+    private fun clipFillStrokeForLassoPolygon(
+        stroke: CanvasStroke,
+        lassoPolygon: List<StrokePoint>,
+        subsequentErasers: List<EraserGeometry>,
+        wF: Float,
+        hF: Float
+    ): FillClipOutcome {
+        val fillPoly = buildPixelPolygonFromStrokePoints(
+            points = stroke.points,
+            wF = wF,
+            hF = hF,
+            maxVertices = MAX_FILL_INPUT_VERTICES
+        )
+        if (fillPoly.size < 3 || abs(signedPolygonAreaDouble(fillPoly)) < MIN_FILL_AREA_PX2) {
+            return FillClipOutcome(hasSelection = false)
+        }
+        val lassoPoly = buildPixelPolygonFromStrokePoints(
+            points = lassoPolygon,
+            wF = wF,
+            hF = hF,
+            maxVertices = MAX_LASSO_BOOL_VERTICES
+        )
+        if (lassoPoly.size < 3 || abs(signedPolygonAreaDouble(lassoPoly)) < MIN_FILL_AREA_PX2) {
+            return FillClipOutcome(hasSelection = false)
+        }
+
+        val fillCcw = ensureCcwVec2(fillPoly)
+        val lassoCcw = ensureCcwVec2(lassoPoly)
+        val originalArea = abs(signedPolygonAreaDouble(fillCcw))
+
+        // Step 1: Decompose fill polygon into disjoint convex pieces (triangles or single convex poly)
+        var visiblePieces = triangulateSimplePolygon(fillCcw)
+        if (visiblePieces.isEmpty()) {
+            return FillClipOutcome(hasSelection = false)
+        }
+
+        // Step 2: Subtract all chronologically subsequent eraser capsule geometries
+        if (subsequentErasers.isNotEmpty()) {
+            for (eraser in subsequentErasers) {
+                val capsules = buildEraserCapsulePolygons(eraser)
+                for (capsule in capsules) {
+                    if (visiblePieces.isEmpty()) break
+                    visiblePieces = subtractConvexFromPieces(visiblePieces, capsule)
+                    if (visiblePieces.size > MAX_BOOLEAN_PIECES_BEFORE_STITCH) {
+                        val compacted = stitchPiecesToSimplePolygons(visiblePieces, maxVertices = MAX_FILL_INPUT_VERTICES)
+                        visiblePieces = compacted.flatMap { triangulateSimplePolygon(ensureCcwVec2(it)) }
+                    }
+                }
+                if (visiblePieces.isEmpty()) break
+            }
+        }
+        if (visiblePieces.isEmpty()) {
+            return FillClipOutcome(hasSelection = false)
+        }
+
+        // Step 3: Decompose lasso polygon into convex pieces (1 piece if convex, else ear-clipped triangles)
+        val lassoPieces = triangulateSimplePolygon(lassoCcw)
+        if (lassoPieces.isEmpty()) {
+            return FillClipOutcome(hasSelection = false)
+        }
+
+        // Step 4: Boolean intersection (visible ∩ lasso) -> lifted selected fragments
+        val selectedPieces = intersectPieceSets(visiblePieces, lassoPieces)
+        val selectedArea = selectedPieces.sumOf { abs(signedPolygonAreaDouble(it.verts)) }
+        if (selectedArea < MIN_FILL_AREA_PX2) {
+            return FillClipOutcome(hasSelection = false)
+        }
+
+        // Step 5: Boolean difference (visible \ lasso) -> remaining in-place fragments
+        var remainingPieces = visiblePieces
+        for (lp in lassoPieces) {
+            if (remainingPieces.isEmpty()) break
+            remainingPieces = subtractConvexFromPieces(remainingPieces, lp.verts)
+        }
+        val remainingArea = remainingPieces.sumOf { abs(signedPolygonAreaDouble(it.verts)) }
+
+        // If the entire fill is selected and untouched by any subsequent eraser, keep original stroke in place
+        if (subsequentErasers.isEmpty() &&
+            remainingArea < MIN_FILL_AREA_PX2 &&
+            selectedArea >= originalArea * FILL_FULL_ENCLOSURE_RATIO
+        ) {
+            return FillClipOutcome(hasSelection = true, selectOriginalInPlace = true)
+        }
+
+        val selectedPolysPx = stitchPiecesToSimplePolygons(selectedPieces, maxVertices = MAX_FILL_CLIP_VERTICES)
+        if (selectedPolysPx.isEmpty()) {
+            return FillClipOutcome(hasSelection = false)
+        }
+        val remainingPolysPx = if (remainingArea >= MIN_FILL_AREA_PX2) {
+            stitchPiecesToSimplePolygons(remainingPieces, maxVertices = MAX_FILL_CLIP_VERTICES)
+        } else {
+            emptyList()
+        }
+
+        val samplePoint = stroke.points.firstOrNull()
+        val pressure = samplePoint?.pressure ?: 0.5f
+        val timestamp = samplePoint?.timestamp ?: 0L
+        val selectedStrokePolys = selectedPolysPx.mapNotNull { poly ->
+            pixelPolygonToStrokePoints(poly, wF, hF, pressure, timestamp)
+        }
+        if (selectedStrokePolys.isEmpty()) {
+            return FillClipOutcome(hasSelection = false)
+        }
+        val remainingStrokePolys = remainingPolysPx.mapNotNull { poly ->
+            pixelPolygonToStrokePoints(poly, wF, hF, pressure, timestamp)
+        }
+        return FillClipOutcome(
+            hasSelection = true,
+            selectOriginalInPlace = false,
+            selectedPolygons = selectedStrokePolys,
+            remainingPolygons = remainingStrokePolys
+        )
+    }
+
+    private fun buildPixelPolygonFromStrokePoints(
+        points: List<StrokePoint>,
+        wF: Float,
+        hF: Float,
+        maxVertices: Int
+    ): List<Vec2> {
+        if (points.size < 3) return emptyList()
+        val raw = ArrayList<Vec2>(points.size)
+        for (pt in points) {
+            val px = StrokeRenderer.sanitizeCoord(pt.x).toDouble() * wF.toDouble()
+            val py = StrokeRenderer.sanitizeCoord(pt.y).toDouble() * hF.toDouble()
+            if (raw.isEmpty() || hypot(px - raw.last().x, py - raw.last().y) > 0.25) {
+                raw.add(Vec2(px, py))
+            }
+        }
+        if (raw.size >= 2 && hypot(raw.first().x - raw.last().x, raw.first().y - raw.last().y) <= 0.25) {
+            raw.removeAt(raw.lastIndex)
+        }
+        if (raw.size < 3) return emptyList()
+        val cleaned = removeCollinearVerticesVec2(raw, eps = 0.05)
+        if (cleaned.size <= maxVertices) return cleaned
+        return simplifyClosedVec2Polygon(cleaned, epsilon = 1.25, maxVertices = maxVertices)
+    }
+
+    private fun pixelPolygonToStrokePoints(
+        poly: List<Vec2>,
+        wF: Float,
+        hF: Float,
+        pressure: Float,
+        timestamp: Long
+    ): List<StrokePoint>? {
+        if (poly.size < 3) return null
+        val invW = 1.0 / wF.toDouble().coerceAtLeast(1.0)
+        val invH = 1.0 / hF.toDouble().coerceAtLeast(1.0)
+        // StrokeRenderer.drawFillSilhouette applies 1-2-1 Laplacian smoothing (smoothPoints)
+        // followed by quadratic Bezier midpoint interpolation (buildSmoothPath). Inserting
+        // collinear corner-pin points ~3px from each vertex on long edges keeps clipped
+        // straight edges and keyhole bridges razor-sharp while keeping point counts small.
+        val pinned = ArrayList<Vec2>(poly.size * 3 + 1)
+        val n = poly.size
+        for (i in 0 until n) {
+            val a = poly[i]
+            val b = poly[(i + 1) % n]
+            pinned.add(a)
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val len = hypot(dx, dy)
+            if (len > 8.0) {
+                val pinDist = min(3.0, len * 0.25)
+                val t = pinDist / len
+                pinned.add(Vec2(a.x + dx * t, a.y + dy * t))
+                pinned.add(Vec2(b.x - dx * t, b.y - dy * t))
+            }
+        }
+        pinned.add(poly.first())
+        return pinned.map { v ->
+            StrokePoint(
+                x = (v.x * invW).toFloat(),
+                y = (v.y * invH).toFloat(),
+                pressure = pressure,
+                timestamp = timestamp
+            )
+        }
+    }
+
+    private fun signedPolygonAreaDouble(poly: List<Vec2>): Double {
+        val n = poly.size
+        if (n < 3) return 0.0
+        var sum = 0.0
+        for (i in 0 until n) {
+            val a = poly[i]
+            val b = poly[(i + 1) % n]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return sum * 0.5
+    }
+
+    private fun ensureCcwVec2(poly: List<Vec2>): List<Vec2> {
+        return if (signedPolygonAreaDouble(poly) < 0.0) poly.asReversed() else poly
+    }
+
+    private fun toConvexPiece(verts: List<Vec2>): ConvexPiece {
+        var minX = Double.MAX_VALUE
+        var minY = Double.MAX_VALUE
+        var maxX = -Double.MAX_VALUE
+        var maxY = -Double.MAX_VALUE
+        for (v in verts) {
+            if (v.x < minX) minX = v.x
+            if (v.y < minY) minY = v.y
+            if (v.x > maxX) maxX = v.x
+            if (v.y > maxY) maxY = v.y
+        }
+        return ConvexPiece(verts, minX, minY, maxX, maxY)
+    }
+
+    private fun piecesOverlapAabb(a: ConvexPiece, b: ConvexPiece): Boolean =
+        a.maxX >= b.minX - POLY_EPS &&
+            a.minX <= b.maxX + POLY_EPS &&
+            a.maxY >= b.minY - POLY_EPS &&
+            a.minY <= b.maxY + POLY_EPS
+
+    private fun isConvexVec2(poly: List<Vec2>): Boolean {
+        val n = poly.size
+        if (n < 3) return false
+        var sign = 0
+        for (i in 0 until n) {
+            val a = poly[i]
+            val b = poly[(i + 1) % n]
+            val c = poly[(i + 2) % n]
+            val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if (abs(cross) > 1e-6) {
+                val cur = if (cross > 0.0) 1 else -1
+                if (sign == 0) sign = cur else if (sign != cur) return false
+            }
+        }
+        return sign != 0
+    }
+
+    private fun triangulateSimplePolygon(ccwPoly: List<Vec2>): List<ConvexPiece> {
+        val cleaned = removeCollinearVerticesVec2(ccwPoly, eps = 1e-4)
+        if (cleaned.size < 3) return emptyList()
+        val poly = ensureCcwVec2(cleaned)
+        if (abs(signedPolygonAreaDouble(poly)) < 1e-3) return emptyList()
+        if (poly.size == 3 || isConvexVec2(poly)) {
+            return listOf(toConvexPiece(poly))
+        }
+
+        val indices = MutableList(poly.size) { it }
+        val triangles = ArrayList<ConvexPiece>(poly.size - 2)
+        var guard = poly.size * poly.size + 8
+        while (indices.size > 3 && guard-- > 0) {
+            val m = indices.size
+            var earFound = false
+            for (i in 0 until m) {
+                val iPrev = indices[(i + m - 1) % m]
+                val iCurr = indices[i]
+                val iNext = indices[(i + 1) % m]
+                val a = poly[iPrev]
+                val b = poly[iCurr]
+                val c = poly[iNext]
+                val cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                if (cross <= 1e-7) continue
+                var containsOther = false
+                for (j in 0 until m) {
+                    val idx = indices[j]
+                    if (idx == iPrev || idx == iCurr || idx == iNext) continue
+                    if (isPointInTriangleInclusive(poly[idx], a, b, c)) {
+                        containsOther = true
+                        break
+                    }
+                }
+                if (!containsOther) {
+                    val tri = listOf(a, b, c)
+                    if (abs(signedPolygonAreaDouble(tri)) > 1e-4) {
+                        triangles.add(toConvexPiece(tri))
+                    }
+                    indices.removeAt(i)
+                    earFound = true
+                    break
+                }
+            }
+            if (!earFound) {
+                // Fallback for nearly self-touching / degenerate vertices: clip best convex corner
+                var bestIdx = -1
+                var bestCross = -Double.MAX_VALUE
+                for (i in 0 until m) {
+                    val a = poly[indices[(i + m - 1) % m]]
+                    val b = poly[indices[i]]
+                    val c = poly[indices[(i + 1) % m]]
+                    val cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                    if (cross > bestCross) {
+                        bestCross = cross
+                        bestIdx = i
+                    }
+                }
+                if (bestIdx >= 0 && bestCross > 1e-7) {
+                    val a = poly[indices[(bestIdx + m - 1) % m]]
+                    val b = poly[indices[bestIdx]]
+                    val c = poly[indices[(bestIdx + 1) % m]]
+                    val tri = listOf(a, b, c)
+                    if (abs(signedPolygonAreaDouble(tri)) > 1e-4) {
+                        triangles.add(toConvexPiece(tri))
+                    }
+                    indices.removeAt(bestIdx)
+                } else {
+                    break
+                }
+            }
+        }
+        if (indices.size == 3) {
+            val tri = listOf(poly[indices[0]], poly[indices[1]], poly[indices[2]])
+            if (signedPolygonAreaDouble(tri) > 1e-4) {
+                triangles.add(toConvexPiece(tri))
+            }
+        }
+        return triangles
+    }
+
+    private fun isPointInTriangleInclusive(p: Vec2, a: Vec2, b: Vec2, c: Vec2): Boolean {
+        val c1 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+        val c2 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x)
+        val c3 = (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x)
+        return c1 >= -1e-7 && c2 >= -1e-7 && c3 >= -1e-7
+    }
+
+    private fun clipConvexByHalfPlane(
+        verts: List<Vec2>,
+        edgeStart: Vec2,
+        edgeEnd: Vec2,
+        keepLeft: Boolean
+    ): List<Vec2> {
+        if (verts.size < 3) return emptyList()
+        val ex = edgeEnd.x - edgeStart.x
+        val ey = edgeEnd.y - edgeStart.y
+        val out = ArrayList<Vec2>(verts.size + 2)
+        var s = verts.last()
+        var sSide = ex * (s.y - edgeStart.y) - ey * (s.x - edgeStart.x)
+        var sInside = if (keepLeft) sSide >= -1e-7 else sSide <= 1e-7
+        for (e in verts) {
+            val eSide = ex * (e.y - edgeStart.y) - ey * (e.x - edgeStart.x)
+            val eInside = if (keepLeft) eSide >= -1e-7 else eSide <= 1e-7
+            if (eInside) {
+                if (!sInside) {
+                    intersectLineVec2(s, e, edgeStart, edgeEnd)?.let { out.add(it) }
+                }
+                out.add(e)
+            } else if (sInside) {
+                intersectLineVec2(s, e, edgeStart, edgeEnd)?.let { out.add(it) }
+            }
+            s = e
+            sSide = eSide
+            sInside = eInside
+        }
+        return dedupConsecutiveVec2(out)
+    }
+
+    private fun intersectLineVec2(s: Vec2, e: Vec2, a: Vec2, b: Vec2): Vec2? {
+        val dx1 = e.x - s.x
+        val dy1 = e.y - s.y
+        val dx2 = b.x - a.x
+        val dy2 = b.y - a.y
+        val denom = dx1 * dy2 - dy1 * dx2
+        if (abs(denom) < 1e-12) return null
+        val t = (((a.x - s.x) * dy2 - (a.y - s.y) * dx2) / denom).coerceIn(0.0, 1.0)
+        return Vec2(s.x + dx1 * t, s.y + dy1 * t)
+    }
+
+    private fun intersectConvexPieces(a: ConvexPiece, bCcw: List<Vec2>): ConvexPiece? {
+        var clipped = a.verts
+        for (i in bCcw.indices) {
+            val eStart = bCcw[i]
+            val eEnd = bCcw[(i + 1) % bCcw.size]
+            clipped = clipConvexByHalfPlane(clipped, eStart, eEnd, keepLeft = true)
+            if (clipped.size < 3) return null
+        }
+        if (abs(signedPolygonAreaDouble(clipped)) < 1e-3) return null
+        return toConvexPiece(ensureCcwVec2(clipped))
+    }
+
+    private fun intersectPieceSets(
+        aPieces: List<ConvexPiece>,
+        bPieces: List<ConvexPiece>
+    ): List<ConvexPiece> {
+        val out = ArrayList<ConvexPiece>()
+        for (ap in aPieces) {
+            for (bp in bPieces) {
+                if (!piecesOverlapAabb(ap, bp)) continue
+                intersectConvexPieces(ap, bp.verts)?.let { out.add(it) }
+            }
+        }
+        return out
+    }
+
+    private fun subtractConvexFromPieces(
+        pieces: List<ConvexPiece>,
+        cutterCcw: List<Vec2>
+    ): List<ConvexPiece> {
+        if (pieces.isEmpty() || cutterCcw.size < 3) return pieces
+        val cutterPiece = toConvexPiece(cutterCcw)
+        val out = ArrayList<ConvexPiece>(pieces.size + 4)
+        for (p in pieces) {
+            if (!piecesOverlapAabb(p, cutterPiece)) {
+                out.add(p)
+                continue
+            }
+            var rem = p.verts
+            var hit = false
+            for (i in cutterCcw.indices) {
+                val eStart = cutterCcw[i]
+                val eEnd = cutterCcw[(i + 1) % cutterCcw.size]
+                val outside = clipConvexByHalfPlane(rem, eStart, eEnd, keepLeft = false)
+                if (outside.size >= 3 && abs(signedPolygonAreaDouble(outside)) > 1e-3) {
+                    out.add(toConvexPiece(ensureCcwVec2(outside)))
+                }
+                val inside = clipConvexByHalfPlane(rem, eStart, eEnd, keepLeft = true)
+                if (inside.size < 3 || abs(signedPolygonAreaDouble(inside)) <= 1e-3) {
+                    // Entire remainder was outside this half-plane; no part intersects cutter
+                    rem = emptyList()
+                    break
+                }
+                rem = inside
+                hit = true
+            }
+            // If `rem` is still non-empty after all half-planes, it is the subtracted intersection `p ∩ cutter` -> discard it.
+            // If `!hit` and we never added anything (degenerate), preserve `p` safely.
+            if (!hit && rem.isEmpty() && out.isEmpty()) {
+                out.add(p)
+            }
+        }
+        return out
+    }
+
+    private fun buildEraserCapsulePolygons(eraser: EraserGeometry): List<List<Vec2>> {
+        val r = eraser.radiusPx.toDouble().coerceAtLeast(1.0)
+        val n = eraser.xs.size
+        if (n == 0) return emptyList()
+        if (n == 1) {
+            val cx = eraser.xs[0].toDouble()
+            val cy = eraser.ys[0].toDouble()
+            val sides = 12
+            return listOf(
+                List(sides) { i ->
+                    val angle = (2.0 * PI * i) / sides
+                    Vec2(cx + r * cos(angle), cy + r * sin(angle))
+                }
+            )
+        }
+        // Simplify eraser polyline so long strokes stay compact without losing geometric accuracy
+        val rawPts = List(n) { i -> Vec2(eraser.xs[i].toDouble(), eraser.ys[i].toDouble()) }
+        val simplified = rdpSimplifyVec2(rawPts, max(2.0, r * 0.15))
+        val capsules = ArrayList<List<Vec2>>(simplified.size)
+        for (i in 0 until simplified.size - 1) {
+            val a = simplified[i]
+            val b = simplified[i + 1]
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val len = hypot(dx, dy)
+            if (len < 1e-3) {
+                if (capsules.isEmpty()) {
+                    val sides = 12
+                    capsules.add(
+                        List(sides) { k ->
+                            val angle = (2.0 * PI * k) / sides
+                            Vec2(a.x + r * cos(angle), a.y + r * sin(angle))
+                        }
+                    )
+                }
+                continue
+            }
+            val baseAngle = atan2(dy, dx)
+            val poly = ArrayList<Vec2>((ERASER_CAPSULE_ARC_STEPS + 1) * 2)
+            // Semicircle around B from (baseAngle - PI/2) to (baseAngle + PI/2) -> CCW
+            for (k in 0..ERASER_CAPSULE_ARC_STEPS) {
+                val theta = baseAngle - PI * 0.5 + PI * (k.toDouble() / ERASER_CAPSULE_ARC_STEPS)
+                poly.add(Vec2(b.x + r * cos(theta), b.y + r * sin(theta)))
+            }
+            // Semicircle around A from (baseAngle + PI/2) to (baseAngle + 3*PI/2) -> CCW
+            for (k in 0..ERASER_CAPSULE_ARC_STEPS) {
+                val theta = baseAngle + PI * 0.5 + PI * (k.toDouble() / ERASER_CAPSULE_ARC_STEPS)
+                poly.add(Vec2(a.x + r * cos(theta), a.y + r * sin(theta)))
+            }
+            capsules.add(ensureCcwVec2(poly))
+        }
+        return capsules
+    }
+
+    private fun quantizeVec2(v: Vec2): QuantVertex =
+        QuantVertex((v.x * POLY_QUANT_SCALE).roundToLong(), (v.y * POLY_QUANT_SCALE).roundToLong())
+
+    private fun stitchPiecesToSimplePolygons(
+        pieces: List<ConvexPiece>,
+        maxVertices: Int
+    ): List<List<Vec2>> {
+        if (pieces.isEmpty()) return emptyList()
+
+        // 1. Quantize all piece vertices and collect unique vertices
+        val uniqueVerts = LinkedHashSet<QuantVertex>()
+        val quantPieces = ArrayList<List<QuantVertex>>(pieces.size)
+        for (p in pieces) {
+            val qv = ArrayList<QuantVertex>(p.verts.size)
+            for (v in p.verts) {
+                val q = quantizeVec2(v)
+                if (qv.isEmpty() || qv.last() != q) {
+                    qv.add(q)
+                }
+            }
+            if (qv.size >= 2 && qv.first() == qv.last()) {
+                qv.removeAt(qv.lastIndex)
+            }
+            if (qv.size >= 3) {
+                quantPieces.add(qv)
+                uniqueVerts.addAll(qv)
+            }
+        }
+        if (quantPieces.isEmpty()) return emptyList()
+
+        val allVertsList = uniqueVerts.toList()
+        val allVertsVec = Array(allVertsList.size) { allVertsList[it].toVec2() }
+
+        // 2. Subdivide T-junction edges and cancel opposite interior shared edges
+        val edgeCounts = LinkedHashMap<QuantEdge, Int>()
+        val splitBuf = ArrayList<Pair<Double, QuantVertex>>()
+        val tJunctionTolPx = 0.08
+        for (qp in quantPieces) {
+            val m = qp.size
+            for (i in 0 until m) {
+                val u = qp[i]
+                val v = qp[(i + 1) % m]
+                if (u == v) continue
+                val uv = u.toVec2()
+                val vv = v.toVec2()
+                val minX = min(uv.x, vv.x) - tJunctionTolPx
+                val maxX = max(uv.x, vv.x) + tJunctionTolPx
+                val minY = min(uv.y, vv.y) - tJunctionTolPx
+                val maxY = max(uv.y, vv.y) + tJunctionTolPx
+                val abx = vv.x - uv.x
+                val aby = vv.y - uv.y
+                val abLenSq = abx * abx + aby * aby
+                if (abLenSq < 1e-8) continue
+
+                splitBuf.clear()
+                for (k in allVertsList.indices) {
+                    val cand = allVertsList[k]
+                    if (cand == u || cand == v) continue
+                    val cv = allVertsVec[k]
+                    if (cv.x < minX || cv.x > maxX || cv.y < minY || cv.y > maxY) continue
+                    val t = ((cv.x - uv.x) * abx + (cv.y - uv.y) * aby) / abLenSq
+                    if (t <= 1e-5 || t >= 1.0 - 1e-5) continue
+                    val projX = uv.x + abx * t
+                    val projY = uv.y + aby * t
+                    if (hypot(cv.x - projX, cv.y - projY) <= tJunctionTolPx) {
+                        splitBuf.add(t to cand)
+                    }
+                }
+                if (splitBuf.isEmpty()) {
+                    addOrCancelDirectedEdge(edgeCounts, u, v)
+                } else {
+                    splitBuf.sortBy { it.first }
+                    var prev = u
+                    for ((_, mid) in splitBuf) {
+                        if (mid != prev) {
+                            addOrCancelDirectedEdge(edgeCounts, prev, mid)
+                            prev = mid
+                        }
+                    }
+                    if (v != prev) {
+                        addOrCancelDirectedEdge(edgeCounts, prev, v)
+                    }
+                }
+            }
+        }
+
+        // 3. Chain remaining directed boundary edges into closed loops
+        val adj = HashMap<QuantVertex, MutableList<QuantVertex>>()
+        for ((edge, count) in edgeCounts) {
+            if (count <= 0) continue
+            val list = adj.getOrPut(edge.from) { ArrayList() }
+            repeat(count) { list.add(edge.to) }
+        }
+
+        val rawLoops = ArrayList<List<Vec2>>()
+        val startCandidates = adj.keys.toList()
+        for (start in startCandidates) {
+            while (true) {
+                val nextList = adj[start]
+                if (nextList == null || nextList.isEmpty()) break
+                val firstNext = nextList.removeAt(0)
+                val loop = ArrayList<QuantVertex>()
+                loop.add(start)
+                var prev = start
+                var curr = firstNext
+                var steps = 0
+                val maxSteps = edgeCounts.size + 16
+                while (curr != start && steps++ < maxSteps) {
+                    loop.add(curr)
+                    val outs = adj[curr]
+                    if (outs == null || outs.isEmpty()) break
+                    val nextIdx = if (outs.size == 1) {
+                        0
+                    } else {
+                        pickSharpestRightTurnEdgeIndex(prev, curr, outs)
+                    }
+                    prev = curr
+                    curr = outs.removeAt(nextIdx)
+                }
+                if (curr == start && loop.size >= 3) {
+                    val vecLoop = removeCollinearVerticesVec2(loop.map { it.toVec2() }, eps = 0.05)
+                    if (vecLoop.size >= 3 && abs(signedPolygonAreaDouble(vecLoop)) >= MIN_FILL_AREA_PX2) {
+                        rawLoops.add(vecLoop)
+                    }
+                }
+            }
+        }
+        if (rawLoops.isEmpty()) return emptyList()
+
+        // 4. Separate outer CCW boundaries (area > 0) and inner CW holes (area < 0)
+        val outerLoops = ArrayList<List<Vec2>>()
+        val holeLoops = ArrayList<List<Vec2>>()
+        for (loop in rawLoops) {
+            val area = signedPolygonAreaDouble(loop)
+            if (area >= MIN_FILL_AREA_PX2) {
+                outerLoops.add(simplifyClosedVec2Polygon(loop, epsilon = 0.75, maxVertices = maxVertices))
+            } else if (area <= -MIN_FILL_AREA_PX2) {
+                holeLoops.add(simplifyClosedVec2Polygon(loop, epsilon = 0.75, maxVertices = maxVertices / 2))
+            }
+        }
+        if (outerLoops.isEmpty()) return emptyList()
+        if (holeLoops.isEmpty()) return outerLoops
+
+        // 5. Assign each CW hole to its smallest enclosing CCW outer loop
+        val holesByOuter = Array(outerLoops.size) { ArrayList<List<Vec2>>() }
+        val outerAreas = DoubleArray(outerLoops.size) { signedPolygonAreaDouble(outerLoops[it]) }
+        for (hole in holeLoops) {
+            val probe = hole.first()
+            var bestOuter = -1
+            var bestArea = Double.MAX_VALUE
+            for (i in outerLoops.indices) {
+                if (outerAreas[i] < bestArea && isPointInsideVec2Polygon(probe, outerLoops[i])) {
+                    bestArea = outerAreas[i]
+                    bestOuter = i
+                }
+            }
+            if (bestOuter >= 0) {
+                holesByOuter[bestOuter].add(hole)
+            }
+        }
+
+        // 6. Bridge each hole into its enclosing outer loop via keyhole cut (rightmost hole first)
+        val result = ArrayList<List<Vec2>>(outerLoops.size)
+        for (i in outerLoops.indices) {
+            var currentOuter = outerLoops[i]
+            val holes = holesByOuter[i]
+            if (holes.isNotEmpty()) {
+                holes.sortByDescending { h -> h.maxOf { it.x } }
+                for (hole in holes) {
+                    currentOuter = bridgeHoleIntoOuterPolygon(currentOuter, hole)
+                }
+            }
+            if (currentOuter.size >= 3) {
+                result.add(currentOuter)
+            }
+        }
+        return result
+    }
+
+    private fun addOrCancelDirectedEdge(
+        edgeCounts: MutableMap<QuantEdge, Int>,
+        from: QuantVertex,
+        to: QuantVertex
+    ) {
+        val rev = QuantEdge(to, from)
+        val revCount = edgeCounts[rev] ?: 0
+        if (revCount > 0) {
+            if (revCount == 1) edgeCounts.remove(rev) else edgeCounts[rev] = revCount - 1
+        } else {
+            val fwd = QuantEdge(from, to)
+            edgeCounts[fwd] = (edgeCounts[fwd] ?: 0) + 1
+        }
+    }
+
+    private fun pickSharpestRightTurnEdgeIndex(
+        prev: QuantVertex,
+        curr: QuantVertex,
+        candidates: List<QuantVertex>
+    ): Int {
+        val inDx = (curr.qx - prev.qx).toDouble()
+        val inDy = (curr.qy - prev.qy).toDouble()
+        val backAngle = atan2(-inDy, -inDx)
+        var bestIdx = 0
+        var bestDelta = Double.MAX_VALUE
+        for (i in candidates.indices) {
+            val nxt = candidates[i]
+            val outAngle = atan2((nxt.qy - curr.qy).toDouble(), (nxt.qx - curr.qx).toDouble())
+            var delta = outAngle - backAngle
+            while (delta <= 1e-9) delta += 2.0 * PI
+            if (delta < bestDelta) {
+                bestDelta = delta
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun bridgeHoleIntoOuterPolygon(outer: List<Vec2>, holeCw: List<Vec2>): List<Vec2> {
+        if (outer.size < 3 || holeCw.size < 3) return outer
+        // Ensure hole is CW (opposite winding to CCW outer) so WINDING fill carves the hole cleanly
+        val hole = if (signedPolygonAreaDouble(holeCw) > 0.0) holeCw.asReversed() else holeCw
+
+        // Find rightmost vertex M of hole
+        var hIdx = 0
+        for (i in 1 until hole.size) {
+            if (hole[i].x > hole[hIdx].x || (hole[i].x == hole[hIdx].x && hole[i].y > hole[hIdx].y)) {
+                hIdx = i
+            }
+        }
+        val m = hole[hIdx]
+
+        // Find nearest intersection of horizontal ray (+x) from M with outer edges
+        var bestRayX = Double.MAX_VALUE
+        var bestEdgeIdx = -1
+        for (i in outer.indices) {
+            val a = outer[i]
+            val b = outer[(i + 1) % outer.size]
+            if ((a.y <= m.y && b.y > m.y) || (b.y <= m.y && a.y > m.y)) {
+                val t = (m.y - a.y) / (b.y - a.y)
+                val ix = a.x + t * (b.x - a.x)
+                if (ix >= m.x - 1e-6 && ix < bestRayX) {
+                    bestRayX = ix
+                    bestEdgeIdx = i
+                }
+            }
+        }
+
+        // Determine visible outer vertex oIdx using Eberly's mutually-visible vertex test
+        var oIdx = -1
+        if (bestEdgeIdx >= 0) {
+            val aIdx = bestEdgeIdx
+            val bIdx = (bestEdgeIdx + 1) % outer.size
+            val pIdx = if (outer[aIdx].x >= outer[bIdx].x) aIdx else bIdx
+            val p = outer[pIdx]
+            val intersectionPt = Vec2(bestRayX, m.y)
+            oIdx = pIdx
+            // Check if any reflex vertex of outer lies inside triangle (M, I, P)
+            var bestAngle = Double.MAX_VALUE
+            var bestDistSq = Double.MAX_VALUE
+            val triCcw = ensureCcwVec2(listOf(m, intersectionPt, p))
+            val triArea = abs(signedPolygonAreaDouble(triCcw))
+            if (triArea > 1e-6) {
+                for (i in outer.indices) {
+                    if (i == pIdx) continue
+                    val cand = outer[i]
+                    if (cand.x < m.x - 1e-6) continue
+                    if (isPointInTriangleInclusive(cand, triCcw[0], triCcw[1], triCcw[2])) {
+                        val dx = cand.x - m.x
+                        val dy = cand.y - m.y
+                        val ang = abs(atan2(dy, dx))
+                        val dSq = dx * dx + dy * dy
+                        if (ang < bestAngle - 1e-6 || (abs(ang - bestAngle) <= 1e-6 && dSq < bestDistSq)) {
+                            bestAngle = ang
+                            bestDistSq = dSq
+                            oIdx = i
+                        }
+                    }
+                }
+            }
+        }
+        if (oIdx < 0) {
+            // Safe fallback: pick closest outer vertex
+            var bestDist = Double.MAX_VALUE
+            for (i in outer.indices) {
+                val d = hypot(outer[i].x - m.x, outer[i].y - m.y)
+                if (d < bestDist) {
+                    bestDist = d
+                    oIdx = i
+                }
+            }
+        }
+
+        // Splice hole into outer using a zero-width midpoint-anchored bridge so StrokeRenderer's
+        // smoothPoints + buildSmoothPath cancels outgoing & incoming bridge curves identically.
+        val oPt = outer[oIdx]
+        val bridgeMid = Vec2((oPt.x + m.x) * 0.5, (oPt.y + m.y) * 0.5)
+        val merged = ArrayList<Vec2>(outer.size + hole.size + 6)
+        for (i in 0..oIdx) {
+            merged.add(outer[i])
+        }
+        merged.add(bridgeMid)
+        for (k in 0..hole.size) {
+            merged.add(hole[(hIdx + k) % hole.size])
+        }
+        merged.add(bridgeMid)
+        for (i in oIdx until outer.size) {
+            merged.add(outer[i])
+        }
+        return merged
+    }
+
+    private fun isPointInsideVec2Polygon(p: Vec2, poly: List<Vec2>): Boolean {
+        val n = poly.size
+        if (n < 3) return false
+        var inside = false
+        var j = n - 1
+        for (i in 0 until n) {
+            val xi = poly[i].x
+            val yi = poly[i].y
+            val xj = poly[j].x
+            val yj = poly[j].y
+            val intersects = ((yi > p.y) != (yj > p.y)) &&
+                (p.x < (xj - xi) * (p.y - yi) / ((yj - yi).takeIf { abs(it) > 1e-9 } ?: 1e-9) + xi)
+            if (intersects) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
+    private fun dedupConsecutiveVec2(pts: List<Vec2>): List<Vec2> {
+        if (pts.size <= 1) return pts
+        val out = ArrayList<Vec2>(pts.size)
+        for (p in pts) {
+            if (out.isEmpty() || hypot(p.x - out.last().x, p.y - out.last().y) > 1e-4) {
+                out.add(p)
+            }
+        }
+        if (out.size >= 2 && hypot(out.first().x - out.last().x, out.first().y - out.last().y) <= 1e-4) {
+            out.removeAt(out.lastIndex)
+        }
+        return out
+    }
+
+    private fun removeCollinearVerticesVec2(pts: List<Vec2>, eps: Double): List<Vec2> {
+        val dedup = dedupConsecutiveVec2(pts)
+        if (dedup.size <= 3) return dedup
+        val out = ArrayList<Vec2>(dedup.size)
+        val n = dedup.size
+        for (i in 0 until n) {
+            val prev = dedup[(i + n - 1) % n]
+            val curr = dedup[i]
+            val next = dedup[(i + 1) % n]
+            val abx = next.x - prev.x
+            val aby = next.y - prev.y
+            val abLen = hypot(abx, aby)
+            if (abLen < 1e-6) continue
+            val dist = abs((curr.x - prev.x) * aby - (curr.y - prev.y) * abx) / abLen
+            if (dist > eps) {
+                out.add(curr)
+            }
+        }
+        return if (out.size >= 3) out else dedup
+    }
+
+    private fun simplifyClosedVec2Polygon(
+        points: List<Vec2>,
+        epsilon: Double,
+        maxVertices: Int
+    ): List<Vec2> {
+        val cleaned = removeCollinearVerticesVec2(points, eps = 0.05)
+        if (cleaned.size <= 3) return cleaned
+        var simplified = rdpSimplifyVec2(cleaned, epsilon)
+        if (simplified.size < 3) simplified = cleaned
+        if (simplified.size > maxVertices) {
+            val step = simplified.size.toDouble() / maxVertices.toDouble()
+            simplified = List(maxVertices) { i ->
+                simplified[(i * step).toInt().coerceIn(0, simplified.lastIndex)]
+            }
+        }
+        return simplified
+    }
+
+    private fun rdpSimplifyVec2(points: List<Vec2>, epsilon: Double): List<Vec2> {
+        if (points.size <= 3) return points
+        var maxDist = 0.0
+        var index = 0
+        val first = points.first()
+        val last = points.last()
+        val abx = last.x - first.x
+        val aby = last.y - first.y
+        val abLenSq = abx * abx + aby * aby
+        for (i in 1 until points.lastIndex) {
+            val p = points[i]
+            val dist = if (abLenSq <= 1e-9) {
+                hypot(p.x - first.x, p.y - first.y)
+            } else {
+                val t = (((p.x - first.x) * abx + (p.y - first.y) * aby) / abLenSq).coerceIn(0.0, 1.0)
+                hypot(p.x - (first.x + abx * t), p.y - (first.y + aby * t))
+            }
+            if (dist > maxDist) {
+                maxDist = dist
+                index = i
+            }
+        }
+        return if (maxDist > epsilon) {
+            val left = rdpSimplifyVec2(points.subList(0, index + 1), epsilon)
+            val right = rdpSimplifyVec2(points.subList(index, points.size), epsilon)
+            left.dropLast(1) + right
+        } else {
+            listOf(first, last)
+        }
+    }
+
+    // =========================================================================
+    // Text Note Bounding Box, Lasso Hit-Testing, and Similarity Transform
+    // =========================================================================
+
+    /**
+     * Estimates the normalized canvas bounding box `[left, top, right, bottom]` of a
+     * [CanvasTextNote] using the shared [PaperNoteLayoutSpec] layout metrics.
+     */
+    fun estimateNoteNormalizedBounds(
+        note: CanvasTextNote,
+        canvasWidth: Float = 1000f,
+        canvasHeight: Float = 1000f
+    ): FloatArray {
+        val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
+        val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
+        val left = StrokeRenderer.sanitizeCoord(note.x)
+        val top = StrokeRenderer.sanitizeCoord(note.y)
+        val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
+        val bodySpec = PaperNoteLayoutSpec.compute(
+            blockStyle = NoteBlockStyle.BODY,
+            baseFontSizeSp = note.fontSizeSp,
+            canvasWidthPx = wF,
+            anchorNormX = left
+        )
+        val parsedLines = PaperNoteLayoutSpec.parseRenderedLines(note.text, blockStyle)
+        var maxLineWidthPx = 0f
+        var totalHeightPx = 0f
+        for (idx in parsedLines.indices) {
+            val line = parsedLines[idx]
+            val isLast = idx == parsedLines.lastIndex
+            if (PaperNoteLayoutSpec.isBlankLine(line)) {
+                totalHeightPx += PaperNoteLayoutSpec.computeBlankLineHeightPx(note.fontSizeSp, wF)
+                totalHeightPx += PaperNoteLayoutSpec.rowSpacingAfterPx(
+                    style = line.style,
+                    scale = bodySpec.scale,
+                    isBlankLine = true,
+                    isLastLine = isLast
+                )
+                continue
+            }
+            val lineSpec = PaperNoteLayoutSpec.compute(
+                blockStyle = line.style,
+                baseFontSizeSp = note.fontSizeSp,
+                canvasWidthPx = wF,
+                anchorNormX = left
+            )
+            var textWidthPx = 0f
+            for (ch in line.text) {
+                textWidthPx += if (ch.code > 0x2E7F) {
+                    lineSpec.effectiveFontSizePx * 1.0f
+                } else {
+                    lineSpec.effectiveFontSizePx * 0.58f
+                }
+            }
+            val maxWrapW = (lineSpec.maxTextWidthPx.toFloat() - lineSpec.leadingDecorationWidthPx)
+                .coerceAtLeast(lineSpec.effectiveFontSizePx * 2f)
+            val wrappedLineCount = max(1, ceil((textWidthPx / maxWrapW).toDouble()).toInt())
+            val usedLineWidthPx = min(textWidthPx, maxWrapW) + lineSpec.leadingDecorationWidthPx
+            if (usedLineWidthPx > maxLineWidthPx) {
+                maxLineWidthPx = usedLineWidthPx
+            }
+            val singleLineH = lineSpec.effectiveFontSizePx * lineSpec.composeLineHeightMultiplier
+            totalHeightPx += wrappedLineCount * singleLineH
+            totalHeightPx += PaperNoteLayoutSpec.rowSpacingAfterPx(
+                style = line.style,
+                scale = lineSpec.scale,
+                isBlankLine = false,
+                isLastLine = isLast
+            )
+        }
+        val minBoxW = max(48f * bodySpec.scale, bodySpec.padXPx * 2f + bodySpec.effectiveFontSizePx * 1.5f)
+        val minBoxH = max(32f * bodySpec.scale, bodySpec.padYPx * 2f + bodySpec.effectiveFontSizePx)
+        val boxWidthPx = (maxLineWidthPx + bodySpec.padXPx * 2f)
+            .coerceIn(minBoxW, bodySpec.effectiveMaxBoxWidthPx.coerceAtLeast(minBoxW))
+        val boxHeightPx = (totalHeightPx + bodySpec.padYPx * 2f).coerceAtLeast(minBoxH)
+        return floatArrayOf(
+            left,
+            top,
+            left + boxWidthPx / wF,
+            top + boxHeightPx / hF
+        )
+    }
+
+    /**
+     * Hit-tests [notes] against [lassoPolygon] by checking whether each note's bounding box
+     * overlaps or is contained by [lassoPolygon].
+     */
+    fun selectNotesForLassoPolygon(
+        notes: List<CanvasTextNote>,
+        lassoPolygon: List<StrokePoint>,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): Set<String> {
+        if (notes.isEmpty() || lassoPolygon.size < 3) return emptySet()
+        val outline = normalizeLassoOutlinePolygon(lassoPolygon)
+        if (outline.size < 3) return emptySet()
+        var polyMinX = Float.MAX_VALUE
+        var polyMinY = Float.MAX_VALUE
+        var polyMaxX = -Float.MAX_VALUE
+        var polyMaxY = -Float.MAX_VALUE
+        for (pt in outline) {
+            if (pt.x < polyMinX) polyMinX = pt.x
+            if (pt.y < polyMinY) polyMinY = pt.y
+            if (pt.x > polyMaxX) polyMaxX = pt.x
+            if (pt.y > polyMaxY) polyMaxY = pt.y
+        }
+        val selected = LinkedHashSet<String>()
+        for (note in notes) {
+            val b = estimateNoteNormalizedBounds(note, canvasWidth, canvasHeight)
+            val left = b[0]
+            val top = b[1]
+            val right = b[2]
+            val bottom = b[3]
+            if (right < polyMinX || left > polyMaxX || bottom < polyMinY || top > polyMaxY) {
+                continue
+            }
+            if (doesRectIntersectNormalizedPolygon(left, top, right, bottom, outline)) {
+                selected.add(note.id)
+            }
+        }
+        return selected
+    }
+
+    private fun doesRectIntersectNormalizedPolygon(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        polygon: List<NormalizedPoint>
+    ): Boolean {
+        val cx = (left + right) * 0.5f
+        val cy = (top + bottom) * 0.5f
+        if (isPointInsideNormalizedPolygon(cx, cy, polygon) ||
+            isPointInsideNormalizedPolygon(left, top, polygon) ||
+            isPointInsideNormalizedPolygon(right, top, polygon) ||
+            isPointInsideNormalizedPolygon(right, bottom, polygon) ||
+            isPointInsideNormalizedPolygon(left, bottom, polygon)
+        ) {
+            return true
+        }
+        for (pt in polygon) {
+            if (pt.x in left..right && pt.y in top..bottom) {
+                return true
+            }
+        }
+        val rectCorners = arrayOf(
+            NormalizedPoint(left, top),
+            NormalizedPoint(right, top),
+            NormalizedPoint(right, bottom),
+            NormalizedPoint(left, bottom)
+        )
+        for (i in polygon.indices) {
+            val p1 = polygon[i]
+            val p2 = polygon[(i + 1) % polygon.size]
+            for (k in 0 until 4) {
+                val r1 = rectCorners[k]
+                val r2 = rectCorners[(k + 1) % 4]
+                if (segmentsIntersect(p1.x, p1.y, p2.x, p2.y, r1.x, r1.y, r2.x, r2.y)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun segmentsIntersect(
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float,
+        cx: Float,
+        cy: Float,
+        dx: Float,
+        dy: Float
+    ): Boolean {
+        fun orient(px: Float, py: Float, qx: Float, qy: Float, rx: Float, ry: Float): Double =
+            (qx - px).toDouble() * (ry - py).toDouble() - (qy - py).toDouble() * (rx - px).toDouble()
+
+        val o1 = orient(ax, ay, bx, by, cx, cy)
+        val o2 = orient(ax, ay, bx, by, dx, dy)
+        val o3 = orient(cx, cy, dx, dy, ax, ay)
+        val o4 = orient(cx, cy, dx, dy, bx, by)
+        if (((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
+            ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Transforms a [CanvasTextNote] under the same 2D similarity transform as [transformStroke]
+     * and [transformPhoto]. Moves the note's center smoothly around ([pivotX], [pivotY]) and
+     * scales [CanvasTextNote.fontSizeSp] proportionally without skewing or stretching text glyphs.
+     */
+    fun transformNote(
+        note: CanvasTextNote,
+        dxNorm: Float,
+        dyNorm: Float,
+        scaleFactor: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float,
+        aspectRatio: Float = 1f,
+        canvasWidth: Float = 1000f,
+        canvasHeight: Float = if (aspectRatio.isFinite() && aspectRatio > 0f) 1000f / aspectRatio else 1000f
+    ): CanvasTextNote {
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 1f
+        val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
+        val safeRot = if (rotationRad.isFinite()) rotationRad else 0f
+        val safeDx = if (dxNorm.isFinite()) dxNorm else 0f
+        val safeDy = if (dyNorm.isFinite()) dyNorm else 0f
+        val safePivotX = if (pivotX.isFinite()) pivotX else 0.5f
+        val safePivotY = if (pivotY.isFinite()) pivotY else 0.5f
+        val cosA = cos(safeRot)
+        val sinA = sin(safeRot)
+
+        val bounds = estimateNoteNormalizedBounds(note, canvasWidth, canvasHeight)
+        val halfW = (bounds[2] - bounds[0]) * 0.5f
+        val halfH = (bounds[3] - bounds[1]) * 0.5f
+        val cx = bounds[0] + halfW
+        val cy = bounds[1] + halfH
+
+        val rx = (cx - safePivotX) * safeAspect * safeScale
+        val ry = (cy - safePivotY) * safeScale
+        val nextCx = (rx * cosA - ry * sinA) / safeAspect + safePivotX + safeDx
+        val nextCy = rx * sinA + ry * cosA + safePivotY + safeDy
+
+        val nextFontSizeSp = (note.fontSizeSp * safeScale).coerceIn(12f, 64f)
+        val effectiveFontScale = if (note.fontSizeSp > 0f) nextFontSizeSp / note.fontSizeSp else 1f
+        val nextX = (nextCx - halfW * effectiveFontScale).coerceIn(0.01f, 0.94f)
+        val nextY = (nextCy - halfH * effectiveFontScale).coerceIn(0.01f, 0.94f)
+
+        return note.copy(
+            x = nextX,
+            y = nextY,
+            fontSizeSp = nextFontSizeSp
+        )
     }
 }

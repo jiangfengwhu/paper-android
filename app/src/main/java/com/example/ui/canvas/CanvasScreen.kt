@@ -870,7 +870,11 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(toolState.selectedLassoStrokeIds, toolState.selectedLassoPhotoIds) {
+    LaunchedEffect(
+        toolState.selectedLassoStrokeIds,
+        toolState.selectedLassoPhotoIds,
+        toolState.selectedLassoNoteIds
+    ) {
         if (toolState.hasLassoSelection) {
             if (isPhotoEditMode) {
                 exitPhotoEditMode()
@@ -1150,6 +1154,7 @@ fun CanvasScreen(
                     preset = settings.stylusPreset,
                     selectedLassoIds = toolState.selectedLassoStrokeIds,
                     selectedLassoPhotoIds = toolState.selectedLassoPhotoIds,
+                    selectedLassoNoteIds = toolState.selectedLassoNoteIds,
                     selectedLassoPolygon = toolState.selectedLassoPolygon,
                     eyedropperActive = isEyedropperActive,
                     loupeActive = isLoupeActive,
@@ -1189,6 +1194,7 @@ fun CanvasScreen(
             FloatingTextNotesLayer(
                 notes = content.notes,
                 editingNoteId = editingNote?.id,
+                hiddenNoteIds = toolState.selectedLassoNoteIds,
                 containerWidthPx = containerWidthPx,
                 containerHeightPx = containerHeightPx,
                 noteTopSafeBottomPx = noteTopSafeBottomPx,
@@ -1556,13 +1562,15 @@ fun CanvasScreen(
                 ) {
                     val strokeSelCount = toolState.selectedLassoStrokeIds.size
                     val photoSelCount = toolState.selectedLassoPhotoIds.size
+                    val noteSelCount = toolState.selectedLassoNoteIds.size
+                    val nonPhotoSelCount = strokeSelCount + noteSelCount
                     val selectionLabel = when {
-                        strokeSelCount > 0 && photoSelCount > 0 ->
-                            stringResource(R.string.canvas_lasso_selected_mixed, strokeSelCount, photoSelCount)
+                        nonPhotoSelCount > 0 && photoSelCount > 0 ->
+                            stringResource(R.string.canvas_lasso_selected_mixed, nonPhotoSelCount, photoSelCount)
                         photoSelCount > 0 ->
                             stringResource(R.string.canvas_lasso_selected_photos, photoSelCount)
                         else ->
-                            stringResource(R.string.canvas_lasso_selected_strokes, strokeSelCount)
+                            stringResource(R.string.canvas_lasso_selected_strokes, nonPhotoSelCount)
                     }
                     Text(
                         text = selectionLabel,
@@ -3537,6 +3545,7 @@ private class NoteTopSafeOffsetCache {
 internal fun FloatingTextNotesLayer(
     notes: List<CanvasTextNote>,
     editingNoteId: String?,
+    hiddenNoteIds: Set<String> = emptySet(),
     containerWidthPx: Float,
     containerHeightPx: Float,
     noteTopSafeBottomPx: Float,
@@ -3615,7 +3624,7 @@ internal fun FloatingTextNotesLayer(
             .testTag("floating_text_notes_layer")
     ) {
         notes.forEach { note ->
-            if (editingNoteId != note.id) {
+            if (editingNoteId != note.id && note.id !in hiddenNoteIds) {
                 FloatingTextNoteItem(
                     note = note,
                     containerWidthPx = containerWidthPx,
