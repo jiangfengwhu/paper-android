@@ -1983,7 +1983,7 @@ class Paper3DTextureView(
         drawDeskShadow: Boolean = true
     ) {
         val pages = snap.pages
-        if (pages.isEmpty() || alpha <= 0.01f) return
+        if (!canRenderSteppedFanPages(pages, snap.activeJournalId) || alpha <= 0.01f) return
 
         val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
         val fanPos = snap.fanPage.coerceIn(
@@ -2835,6 +2835,21 @@ class Paper3DTextureView(
                 SceneMode.SHELF, SceneMode.GRID -> rememberedPageIndex ?: fanPage.roundToInt()
             }
             return pages[rawIdx.coerceIn(0, pages.lastIndex)]
+        }
+
+        /**
+         * Journal ownership guard for [drawSteppedFanBook]: prevents rendering stale pages from a
+         * previously focused journal while a newly pinched shelf journal's pages are still loading.
+         */
+        internal fun canRenderSteppedFanPages(
+            pages: List<com.example.data.local.PageEntity>,
+            activeJournalId: String?
+        ): Boolean {
+            if (pages.isEmpty()) return false
+            if (activeJournalId != null && pages.first().journalId != activeJournalId) {
+                return false
+            }
+            return true
         }
 
         internal fun isSettledGridRenderMode(openP: Float, gridFan: Float): Boolean =
