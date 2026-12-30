@@ -1509,7 +1509,10 @@ fun CanvasScreen(
             visible = isRewindActive || toolState.rewindIndicatorDelta != 0,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(160)),
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp)
         ) {
             val dialRewindingBack = when {
                 isRewindActive -> isRewindingBack

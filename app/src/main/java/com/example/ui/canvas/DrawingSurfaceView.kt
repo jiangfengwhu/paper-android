@@ -402,6 +402,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var loupeState = CanvasZoomMath.LoupeState()
     private var isDraggingLoupe = false
     private var isPinchingLoupe = false
+    private var isPendingLoupeOrRewind = false
     private var hasTriggeredLoupeCloseHaptic = false
     private var loupeDragGrabOffsetX = 0f
     private var loupeDragGrabOffsetY = 0f
@@ -686,6 +687,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (loupeState.active && (
                 !strokeStartedInLoupe ||
                     isPinchingLoupe ||
+                    isPendingLoupeOrRewind ||
                     (width > 0 && height > 0 &&
                         hitTestCurrentLoupe(quickEyedropperLastX, quickEyedropperLastY) != CanvasZoomMath.LoupeHitZone.INSIDE_DRAW)
                 )
@@ -700,7 +702,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             hasLassoSelection
         ) return@Runnable
         if (maxPointersInGesture != 1 || isMultiTouchTransforming || isSingleFingerRulerDragging ||
-            isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe || isPinchingLoupe
+            isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding || isDraggingLoupe || isPinchingLoupe || isPendingLoupeOrRewind
         ) {
             return@Runnable
         }
@@ -742,7 +744,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         if (maxPointersInGesture != 1 || isMultiTouchTransforming || isSingleFingerRulerDragging ||
             isTwoFingerRulerTransforming || isTwoFingerLassoTransforming || isRewinding ||
-            isDraggingLoupe || isPinchingLoupe || loupeState.active
+            isDraggingLoupe || isPinchingLoupe || isPendingLoupeOrRewind || loupeState.active
         ) {
             cancelPendingPhotoLongPress()
             return@Runnable
@@ -1060,7 +1062,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (!eyedropperActive && !isQuickEyedropperActive) eyedropperPoint = null
 
         val loupeActiveChanged = this.loupeState.active != loupeActive
-        val shouldSyncLoupeMagnification = !isPinchingLoupe || !loupeActive || loupeActiveChanged
+        val shouldSyncLoupeMagnification = (!isPinchingLoupe && !isPendingLoupeOrRewind) || !loupeActive || loupeActiveChanged
         val loupeMagChanged = shouldSyncLoupeMagnification &&
             abs(this.loupeState.magnification - loupeMagnification) > 0.01f
         val loupeChanged = loupeActiveChanged || loupeMagChanged
@@ -1068,6 +1070,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             this.loupeState = if (!loupeActive) {
                 isDraggingLoupe = false
                 isPinchingLoupe = false
+                isPendingLoupeOrRewind = false
                 hasTriggeredLoupeCloseHaptic = false
                 strokeStartedInLoupe = false
                 resetLoupeStrokeFollowTracking()
@@ -1126,6 +1129,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         cancelLivePinchExitIfActive()
         isDraggingLoupe = false
         isPinchingLoupe = false
+        isPendingLoupeOrRewind = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
@@ -1186,6 +1190,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
         prevPinchExitEventTime = 0L
         smoothedPinchExitZoomVelocity = 0f
         onPinchExitEnd?.invoke(false, CanvasZoomMath.IDENTITY_SCALE, 0f)
+    }
+
+    private fun abortLivePinchExitIfNeeded() {
+        if (!isLivePinchExiting) return
+        isLivePinchExiting = false
+        prevPinchExitEventTime = 0L
+        smoothedPinchExitZoomVelocity = 0f
+        onPinchExitUpdate?.invoke(CanvasZoomMath.IDENTITY_SCALE, offsetX, offsetY)
+        onPinchExitEnd?.invoke(false, viewScale, 0f)
+        invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -5009,6 +5023,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 activeStrokeRulerEdge = null
                 isDraggingLoupe = false
                 isPinchingLoupe = false
+                isPendingLoupeOrRewind = false
                 hasTriggeredLoupeCloseHaptic = false
                 strokeStartedInLoupe = false
                 hasTriggeredPinchExitHaptic = false
@@ -5141,28 +5156,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         invalidate()
                         return true
                     }
-                    if (loupeState.active &&
-                        !isEyedropperActive &&
-                        !isQuickEyedropperActive &&
-                        width > 0 &&
-                        height > 0 &&
-                        (wasDraggingLoupe || isTwoFingerGestureHittingCurrentLoupe(event))
-                    ) {
-                        if (isMultiTouchTransforming) {
-                            isMultiTouchTransforming = false
-                            onViewportTransformingChanged?.invoke(false)
-                        }
-                        isPinchingLoupe = true
-                        hasTriggeredLoupeCloseHaptic = CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
-                        prevSpan = getTwoFingerSpan(event)
-                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
-                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
-                        gestureStartSpan = prevSpan
-                        gestureStartFocusX = prevFocusX
-                        gestureStartFocusY = prevFocusY
-                        invalidate()
-                        return true
-                    }
                     if (isRulerEffective() &&
                         activeTool != BrushTool.CUT_LASSO &&
                         (wasSingleFingerRulerDragging ||
@@ -5177,6 +5170,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             ))
                     ) {
                         isMultiTouchTransforming = false
+                        isPendingLoupeOrRewind = false
+                        isPinchingLoupe = false
                         isTwoFingerRulerTransforming = true
                         rawRulerAngleDeg = rulerState.angleDeg
                         lastRulerSnapTargetDeg = CanvasRulerMath.snapAngle(rulerState.angleDeg).snappedTargetDeg
@@ -5184,6 +5179,43 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
                         prevAngle = getTwoFingerAngle(event)
                         cumulativeRewindAngle = 0f
+                        invalidate()
+                        return true
+                    }
+                    if (loupeState.active &&
+                        !isEyedropperActive &&
+                        !isQuickEyedropperActive &&
+                        width > 0 &&
+                        height > 0 &&
+                        (wasDraggingLoupe || isTwoFingerGestureHittingCurrentLoupe(event))
+                    ) {
+                        if (isMultiTouchTransforming) {
+                            isMultiTouchTransforming = false
+                            onViewportTransformingChanged?.invoke(false)
+                        }
+                        hasTriggeredLoupeCloseHaptic = CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
+                        prevSpan = getTwoFingerSpan(event)
+                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
+                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
+                        prevAngle = getTwoFingerAngle(event)
+                        gestureStartSpan = prevSpan
+                        gestureStartFocusX = prevFocusX
+                        gestureStartFocusY = prevFocusY
+                        gestureStartViewScale = viewScale
+                        gestureStartOffsetX = offsetX
+                        gestureStartOffsetY = offsetY
+                        totalGestureAngle = 0f
+                        cumulativeRewindAngle = 0f
+                        rewindMode = REWIND_MODE_NONE
+                        resetRewindOrbitTracking(prevFocusX, prevFocusY)
+                        resetRewindBoundaryState(notify = true)
+                        if (wasDraggingLoupe || !rewindGestureEnabled) {
+                            isPendingLoupeOrRewind = false
+                            isPinchingLoupe = true
+                        } else {
+                            isPinchingLoupe = false
+                            isPendingLoupeOrRewind = true
+                        }
                         invalidate()
                         return true
                     }
@@ -5269,6 +5301,58 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     gestureMoved = true
                     invalidate()
                     return true
+                }
+
+                if (isPendingLoupeOrRewind && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus && width > 0 && height > 0) {
+                    val focusX = (event.getX(0) + event.getX(1)) * 0.5f
+                    val focusY = (event.getY(0) + event.getY(1)) * 0.5f
+                    val span = getTwoFingerSpan(event)
+                    val angle = getTwoFingerAngle(event)
+
+                    var angleDelta = angle - prevAngle
+                    while (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
+                    while (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
+                    totalGestureAngle += angleDelta
+
+                    val safeStartSpan = gestureStartSpan.coerceAtLeast(10f)
+                    val spanChangeRatio = abs(span - gestureStartSpan) / safeStartSpan
+                    val totalFocusShift = hypot(focusX - gestureStartFocusX, focusY - gestureStartFocusY)
+                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                    val loupePanThresholdPx = LOUPE_ARBITRATION_PAN_THRESHOLD_DP * density
+
+                    val isLoupePinchOrPan = spanChangeRatio >= LOUPE_ARBITRATION_PINCH_RATIO ||
+                        totalFocusShift >= loupePanThresholdPx
+                    val isRewindTwist = rewindGestureEnabled &&
+                        abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD &&
+                        spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO
+
+                    if (isRewindTwist && !isLoupePinchOrPan) {
+                        isPendingLoupeOrRewind = false
+                        isPinchingLoupe = false
+                        hasTriggeredLoupeCloseHaptic = false
+                        isMultiTouchTransforming = true
+                        isPinchZoomLocked = false
+                        pinchCanExitBelowOne = viewScale <= CanvasZoomMath.ZOOM_EXIT_ELIGIBLE_THRESHOLD
+                        hasTriggeredSnapToOneHaptic = false
+                        onViewportTransformingChanged?.invoke(true)
+                        enterRewindMode(REWIND_MODE_TWIST, totalGestureAngle)
+                        prevSpan = span
+                        prevFocusX = focusX
+                        prevFocusY = focusY
+                        prevAngle = angle
+                        invalidate()
+                        return true
+                    } else if (isLoupePinchOrPan) {
+                        isPendingLoupeOrRewind = false
+                        isPinchingLoupe = true
+                        prevSpan = gestureStartSpan
+                        prevFocusX = gestureStartFocusX
+                        prevFocusY = gestureStartFocusY
+                        // Fall through immediately into isPinchingLoupe so zero pinch/pan delta is lost
+                    } else {
+                        prevAngle = angle
+                        return true
+                    }
                 }
 
                 if (isPinchingLoupe && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus && width > 0 && height > 0) {
@@ -5907,6 +5991,32 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     invalidate()
                     return true
                 }
+                if (isPendingLoupeOrRewind) {
+                    if (pointerCount <= 2) {
+                        isPendingLoupeOrRewind = false
+                        hasTriggeredLoupeCloseHaptic = false
+                        if (gestureMoved) {
+                            suppressRemainingPointersUntilUp = true
+                        }
+                    } else {
+                        val upIdx = event.actionIndex
+                        val p0 = if (upIdx == 0) 1 else 0
+                        val p1 = if (upIdx <= 1) 2 else 1
+                        prevSpan = hypot(event.getX(p0) - event.getX(p1), event.getY(p0) - event.getY(p1))
+                        prevFocusX = (event.getX(p0) + event.getX(p1)) * 0.5f
+                        prevFocusY = (event.getY(p0) + event.getY(p1)) * 0.5f
+                        prevAngle = atan2(
+                            (event.getY(p1) - event.getY(p0)).toDouble(),
+                            (event.getX(p1) - event.getX(p0)).toDouble()
+                        ).toFloat()
+                        gestureStartSpan = prevSpan
+                        gestureStartFocusX = prevFocusX
+                        gestureStartFocusY = prevFocusY
+                        totalGestureAngle = 0f
+                    }
+                    invalidate()
+                    return true
+                }
                 if (isPinchingLoupe) {
                     if (pointerCount <= 2) {
                         val closed = finishLoupePinch(allowClose = true)
@@ -6030,6 +6140,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
 
                 if (suppressRemainingPointersUntilUp) {
+                    abortLivePinchExitIfNeeded()
                     cancelActiveStroke()
                     resetGestureFlags()
                     return true
@@ -6049,6 +6160,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     resetGestureFlags()
                     invalidate()
                     return true
+                }
+
+                if (isPendingLoupeOrRewind) {
+                    isPendingLoupeOrRewind = false
+                    hasTriggeredLoupeCloseHaptic = false
+                    if (!isQuickMultiFingerTap) {
+                        resetGestureFlags()
+                        invalidate()
+                        return true
+                    }
                 }
 
                 if (isPinchingLoupe) {
@@ -6285,6 +6406,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         isDraggingLoupe = false
         isPinchingLoupe = false
+        isPendingLoupeOrRewind = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
         isPinchZoomLocked = false
@@ -6687,6 +6809,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun enterRewindMode(mode: Int, initialDeltaRad: Float) {
         restoreViewportSnapshotIfNeeded()
+        abortLivePinchExitIfNeeded()
         isRewinding = true
         rewindMode = mode
         gestureMoved = true
@@ -6899,6 +7022,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         suppressRemainingPointersUntilUp = false
         isDraggingLoupe = false
         isPinchingLoupe = false
+        isPendingLoupeOrRewind = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
@@ -7335,6 +7459,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val SMART_SHAPE_HOLD_TOLERANCE_DP = 8f
         internal const val LOUPE_AUTO_FOLLOW_TRIGGER_RATIO = 0.78f
         internal const val LOUPE_STATIONARY_SLOP_PX = 1.0f
+        internal const val LOUPE_ARBITRATION_PINCH_RATIO = 0.08f
+        internal const val LOUPE_ARBITRATION_PAN_THRESHOLD_DP = 12f
         internal const val LOUPE_HD_CACHE_STROKE_THRESHOLD = 24
         internal const val LOUPE_HD_CACHE_POINT_THRESHOLD = 160
         internal const val LOUPE_HD_CACHE_MAX_DIM = 1024
