@@ -1,6 +1,8 @@
 package com.example.data.local
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.first
@@ -734,5 +736,140 @@ class WebDavSyncAndCredentialTest {
         val recoveredSettings = customPrefs.settingsFlow.first()
         assertFalse(recoveredSettings.webDavCredentialDecryptionFailed)
         assertEquals("my-pass-2", recoveredSettings.webDavPass)
+    }
+
+    @Test
+    fun credentialStoreAndPreferencesRepository_deferSharedPreferencesUntilFirstAccess_andSupportAsyncApi() = runBlocking {
+        val getPrefsThreads = CopyOnWriteArrayList<String>()
+        val trackingContext = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+                getPrefsThreads.add(Thread.currentThread().name)
+                return super.getSharedPreferences(name, mode)
+            }
+        }
+
+        val cipher = SecretKeyAesGcmCipher()
+        val store = WebDavCredentialStore(trackingContext, cipher)
+        val defaultPrefsRepo = PreferencesRepository(trackingContext)
+        val injectedPrefsRepo = PreferencesRepository(trackingContext, store)
+
+        assertNotNull(defaultPrefsRepo)
+        assertNotNull(injectedPrefsRepo)
+        assertTrue(
+            "Constructing WebDavCredentialStore and PreferencesRepository must not eagerly call getSharedPreferences",
+            getPrefsThreads.isEmpty()
+        )
+
+        val callerThread = Thread.currentThread().name
+        assertFalse(store.hasEncryptedPasswordAsync())
+        assertEquals("First async access should open SharedPreferences once", 1, getPrefsThreads.size)
+        assertNotEquals(
+            "hasEncryptedPasswordAsync should open SharedPreferences off caller thread",
+            callerThread,
+            getPrefsThreads.first()
+        )
+
+        assertTrue(store.savePasswordAsync("async-secret-123"))
+        assertTrue(store.hasEncryptedPasswordAsync())
+        assertEquals(WebDavPasswordReadResult.Decrypted("async-secret-123"), store.readPasswordStateAsync())
+
+        store.clearPasswordAsync()
+        assertFalse(store.hasEncryptedPasswordAsync())
+        assertEquals(WebDavPasswordReadResult.NotSet, store.readPasswordStateAsync())
+    }
+
+    @Test
+    fun passwordStateFlowAndLegacyMigration_runCredentialIoOffCallerThread_andPreserveDecryptionFailure() = runBlocking {
+        val callerThread = Thread.currentThread().name
+        val workingCipher = SecretKeyAesGcmCipher()
+        var failDecrypt = false
+        val decryptThreads = CopyOnWriteArrayList<String>()
+        val recordingCipher = object : CredentialCipher {
+            override fun encrypt(plaintext: String): String? = workingCipher.encrypt(plaintext)
+            override fun decrypt(ciphertext: String): String? {
+                decryptThreads.add(Thread.currentThread().name)
+                return if (failDecrypt) null else workingCipher.decrypt(ciphertext)
+            }
+        }
+
+        // Seed encrypted password first
+        val seedStore = WebDavCredentialStore(context, workingCipher)
+        assertTrue(seedStore.savePasswordAsync("io-flow-secret"))
+
+        // 1. Cold passwordStateFlow collection must open prefs & decrypt on background IO thread
+        val flowPrefsThreads = CopyOnWriteArrayList<String>()
+        val flowTrackingContext = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+                flowPrefsThreads.add(Thread.currentThread().name)
+                return super.getSharedPreferences(name, mode)
+            }
+        }
+        val coldStore = WebDavCredentialStore(flowTrackingContext, recordingCipher)
+        val coldPrefs = PreferencesRepository(context, coldStore)
+        assertTrue("Cold construction must not touch SharedPreferences", flowPrefsThreads.isEmpty())
+
+        val (_, readResult) = coldPrefs.passwordStateFlow.first()
+        assertEquals(WebDavPasswordReadResult.Decrypted("io-flow-secret"), readResult)
+        assertEquals(1, flowPrefsThreads.size)
+        assertNotEquals(
+            "passwordStateFlow must open SharedPreferences off caller thread",
+            callerThread,
+            flowPrefsThreads.first()
+        )
+        assertTrue("passwordStateFlow must decrypt on cold read", decryptThreads.isNotEmpty())
+        assertTrue(
+            "passwordStateFlow must decrypt off caller thread",
+            decryptThreads.all { it != callerThread }
+        )
+
+        // 2. Keystore decryption failure path on passwordStateFlow still yields DecryptionFailed off caller thread
+        failDecrypt = true
+        decryptThreads.clear()
+        coldStore.invalidateCacheForTest()
+        val (_, failedResult) = coldPrefs.passwordStateFlow.first()
+        assertEquals(WebDavPasswordReadResult.DecryptionFailed, failedResult)
+        assertTrue("Decryption failure path should attempt decrypt", decryptThreads.isNotEmpty())
+        assertTrue(
+            "Decryption failure path must execute off caller thread",
+            decryptThreads.all { it != callerThread }
+        )
+
+        // 3. migrateLegacyWebDavPasswordIfNeeded must check & save encrypted credentials off caller thread
+        failDecrypt = false
+        seedStore.clearPasswordAsync()
+        val migrationPrefsThreads = CopyOnWriteArrayList<String>()
+        val migrationTrackingContext = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+                migrationPrefsThreads.add(Thread.currentThread().name)
+                return super.getSharedPreferences(name, mode)
+            }
+        }
+        val migrationStore = WebDavCredentialStore(migrationTrackingContext, workingCipher)
+        val migrationPrefs = PreferencesRepository(context, migrationStore)
+        assertTrue("Migration store construction must not touch SharedPreferences", migrationPrefsThreads.isEmpty())
+
+        migrationPrefs.writeLegacyPlaintextPasswordForTest("legacy-io-secret-777")
+        assertTrue(migrationPrefs.hasLegacyPlaintextWebDavPassword())
+
+        migrationPrefs.migrateLegacyWebDavPasswordIfNeeded()
+
+        assertFalse(
+            "Legacy plaintext password must be removed after migration",
+            migrationPrefs.hasLegacyPlaintextWebDavPassword()
+        )
+        assertEquals(1, migrationPrefsThreads.size)
+        assertNotEquals(
+            "migrateLegacyWebDavPasswordIfNeeded must access SharedPreferences off caller thread",
+            callerThread,
+            migrationPrefsThreads.first()
+        )
+        assertTrue(migrationStore.hasEncryptedPasswordAsync())
+        assertEquals(
+            WebDavPasswordReadResult.Decrypted("legacy-io-secret-777"),
+            migrationStore.readPasswordStateAsync()
+        )
     }
 }

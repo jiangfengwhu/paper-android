@@ -574,9 +574,10 @@ class PreferencesRepository(
             }
     }
 
-    private val passwordStateFlow: Flow<Pair<Long, WebDavPasswordReadResult>> =
+    internal val passwordStateFlow: Flow<Pair<Long, WebDavPasswordReadResult>> =
         credentialStore.passwordVersion
-            .map { version -> version to credentialStore.readPasswordState() }
+            .map { version -> version to credentialStore.readPasswordStateAsync() }
+            .flowOn(Dispatchers.IO)
 
     val settingsFlow: Flow<StudioSettings> = combine(
         parsedSettingsFlow,
@@ -616,7 +617,7 @@ class PreferencesRepository(
         .flowOn(Dispatchers.IO)
 
     private suspend fun migrateLegacyWebDavPassword(legacyPass: String): Boolean {
-        if (legacyPass.isNotEmpty() && !credentialStore.hasEncryptedPassword()) {
+        if (legacyPass.isNotEmpty() && !credentialStore.hasEncryptedPasswordAsync()) {
             if (!credentialStore.savePasswordAsync(legacyPass)) {
                 return false
             }
@@ -870,7 +871,7 @@ class PreferencesRepository(
     }
 
     internal suspend fun clearWebDavConfigForTest() {
-        credentialStore.clearPassword()
+        credentialStore.clearPasswordAsync()
         dataStore.edit { prefs ->
             prefs.remove(Keys.WEBDAV_URL)
             prefs.remove(Keys.WEBDAV_USER)

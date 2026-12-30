@@ -417,12 +417,15 @@ fun PhysicalToolTray(
     onApplyTemplate: (PaperTemplate, Boolean) -> Unit,
     onToggleGrain: (Boolean) -> Unit,
     onSetPageTint: (Long?) -> Unit,
+    preferencesRepository: PreferencesRepository? = null,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val context = LocalContext.current
-    val prefsRepository = remember(context) { PreferencesRepository(context) }
+    val prefsRepository = remember(context, preferencesRepository) {
+        preferencesRepository ?: PreferencesRepository(context)
+    }
     val persistedCustomSlotPages by remember(prefsRepository) {
         prefsRepository.customPaletteSlotPagesFlow
     }.collectAsState(initial = null)
