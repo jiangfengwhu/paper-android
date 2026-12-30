@@ -139,10 +139,13 @@ data class CanvasToolState(
     val rewindIndicatorDelta: Int = 0, // <0 rewinding, >0 forwarding, 0 hidden
     val selectedLassoStrokeIds: Set<String> = emptySet(),
     val selectedLassoPhotoIds: Set<String> = emptySet(),
+    val selectedLassoNoteIds: Set<String> = emptySet(),
     val selectedLassoPolygon: List<NormalizedPoint> = emptyList()
 ) {
     val hasLassoSelection: Boolean
-        get() = selectedLassoStrokeIds.isNotEmpty() || selectedLassoPhotoIds.isNotEmpty()
+        get() = selectedLassoStrokeIds.isNotEmpty() ||
+            selectedLassoPhotoIds.isNotEmpty() ||
+            selectedLassoNoteIds.isNotEmpty()
 }
 
 enum class ExportAction {
@@ -510,6 +513,8 @@ class InkPaperViewModel internal constructor(
     val lassoClipboardStrokes: StateFlow<List<CanvasStroke>> = _lassoClipboardStrokes.asStateFlow()
     private val _lassoClipboardPhotos = MutableStateFlow<List<CollagePhotoItem>>(emptyList())
     val lassoClipboardPhotos: StateFlow<List<CollagePhotoItem>> = _lassoClipboardPhotos.asStateFlow()
+    private val _lassoClipboardNotes = MutableStateFlow<List<CanvasTextNote>>(emptyList())
+    val lassoClipboardNotes: StateFlow<List<CanvasTextNote>> = _lassoClipboardNotes.asStateFlow()
     private var lassoClipboardSourcePageId: String? = null
     private var lassoClipboardPasteStepOnPage: Int = 0
 
@@ -1275,6 +1280,7 @@ class InkPaperViewModel internal constructor(
             it.copy(
                 selectedLassoStrokeIds = emptySet(),
                 selectedLassoPhotoIds = emptySet(),
+                selectedLassoNoteIds = emptySet(),
                 selectedLassoPolygon = emptyList(),
                 isDrawingActive = false,
                 showColorMixer = false,
@@ -2299,7 +2305,8 @@ class InkPaperViewModel internal constructor(
         aspectRatio: Float = 1f
     ) {
         val selectedPhotoIds = _toolState.value.selectedLassoPhotoIds
-        if (selectedIds.isEmpty() && selectedPhotoIds.isEmpty()) return
+        val selectedNoteIds = _toolState.value.selectedLassoNoteIds
+        if (selectedIds.isEmpty() && selectedPhotoIds.isEmpty() && selectedNoteIds.isEmpty()) return
         val current = _livePageContent.value
         val updatedStrokes = if (selectedIds.isEmpty()) {
             current.strokes
@@ -2364,7 +2371,24 @@ class InkPaperViewModel internal constructor(
                 )
             }
         }
-        if (commitContentMutation(current.copy(strokes = updatedStrokes, photos = updatedPhotos))) {
+        val updatedNotes = if (selectedNoteIds.isEmpty()) {
+            current.notes
+        } else {
+            current.notes.map { note ->
+                if (note.id !in selectedNoteIds) note
+                else LassoStrokeGeometry.transformNote(
+                    note = note,
+                    dxNorm = dxNorm,
+                    dyNorm = dyNorm,
+                    scaleFactor = scaleFactor,
+                    rotationRad = rotationRad,
+                    pivotX = pivotX,
+                    pivotY = pivotY,
+                    aspectRatio = aspectRatio
+                )
+            }
+        }
+        if (commitContentMutation(current.copy(strokes = updatedStrokes, photos = updatedPhotos, notes = updatedNotes))) {
             val currentPoly = _toolState.value.selectedLassoPolygon
             if (currentPoly.size >= 3) {
                 val transformedPoly = LassoStrokeGeometry.transformPolygon(
@@ -2383,9 +2407,9 @@ class InkPaperViewModel internal constructor(
     }
 
     /**
-     * Selects visible stroke fragments and freehand-cropped collage photos inside [polygon],
-     * discarding stroke segments already covered by chronologically subsequent [BrushTool.ERASER]
-     * strokes so erased marks never resurrect when moved or stamped.
+     * Selects visible stroke fragments, freehand-cropped collage photos, and text notes inside
+     * [polygon], discarding stroke segments already covered by chronologically subsequent
+     * [BrushTool.ERASER] strokes so erased marks never resurrect when moved or stamped.
      */
     fun selectStrokesByLassoPolygon(
         polygon: List<StrokePoint>,
@@ -2405,6 +2429,12 @@ class InkPaperViewModel internal constructor(
             canvasWidth = canvasWidth,
             canvasHeight = canvasHeight
         )
+        val selectedNoteIds = LassoStrokeGeometry.selectNotesForLassoPolygon(
+            notes = current.notes,
+            lassoPolygon = polygon,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight
+        )
         if (strokeClipResult.didModifyStrokes || photoClipResult.didModifyPhotos) {
             val nextContent = current.copy(
                 strokes = if (strokeClipResult.didModifyStrokes) strokeClipResult.updatedStrokes else current.strokes,
@@ -2414,7 +2444,9 @@ class InkPaperViewModel internal constructor(
                 return emptySet()
             }
         }
-        val hasSelection = strokeClipResult.selectedIds.isNotEmpty() || photoClipResult.selectedPhotoIds.isNotEmpty()
+        val hasSelection = strokeClipResult.selectedIds.isNotEmpty() ||
+            photoClipResult.selectedPhotoIds.isNotEmpty() ||
+            selectedNoteIds.isNotEmpty()
         val savedOutline = if (hasSelection) {
             LassoStrokeGeometry.normalizeLassoOutlinePolygon(polygon)
         } else {
@@ -2424,6 +2456,7 @@ class InkPaperViewModel internal constructor(
             it.copy(
                 selectedLassoStrokeIds = strokeClipResult.selectedIds,
                 selectedLassoPhotoIds = photoClipResult.selectedPhotoIds,
+                selectedLassoNoteIds = selectedNoteIds,
                 selectedLassoPolygon = savedOutline
             )
         }
@@ -2434,7 +2467,8 @@ class InkPaperViewModel internal constructor(
         strokes: List<CanvasStroke>,
         photos: List<CollagePhotoItem>,
         desiredDx: Float,
-        desiredDy: Float
+        desiredDy: Float,
+        notes: List<CanvasTextNote> = emptyList()
     ): Pair<Float, Float> {
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
@@ -2455,6 +2489,16 @@ class InkPaperViewModel internal constructor(
             if (photo.centerY - halfH < minY) minY = photo.centerY - halfH
             if (photo.centerX + halfW > maxX) maxX = photo.centerX + halfW
             if (photo.centerY + halfH > maxY) maxY = photo.centerY + halfH
+        }
+        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
+        val estW = 1000f
+        val estH = (1000f / aspect).coerceAtLeast(100f)
+        for (note in notes) {
+            val b = LassoStrokeGeometry.estimateNoteNormalizedBounds(note, estW, estH)
+            if (b[0] < minX) minX = b[0]
+            if (b[1] < minY) minY = b[1]
+            if (b[2] > maxX) maxX = b[2]
+            if (b[3] > maxY) maxY = b[3]
         }
         if (minX > maxX || minY > maxY) return 0f to 0f
 
@@ -2513,25 +2557,56 @@ class InkPaperViewModel internal constructor(
         }
     }
 
+    private fun cloneNotesWithNewIds(
+        source: List<CanvasTextNote>,
+        dx: Float,
+        dy: Float
+    ): List<CanvasTextNote> {
+        return source.map { note ->
+            note.copy(
+                id = "note_${UUID.randomUUID()}",
+                x = (note.x + dx).coerceIn(0.01f, 0.94f),
+                y = (note.y + dy).coerceIn(0.01f, 0.94f)
+            )
+        }
+    }
+
+    private fun formatMixedSelectionSummary(
+        strokeCount: Int,
+        photoCount: Int,
+        noteCount: Int
+    ): String {
+        val parts = ArrayList<String>(3)
+        if (strokeCount > 0) parts.add("$strokeCount 笔")
+        if (photoCount > 0) parts.add("$photoCount 张照片")
+        if (noteCount > 0) parts.add("$noteCount 条便签")
+        return parts.joinToString("、")
+    }
+
     fun stampSelectedStrokes(): Boolean {
         val ids = _toolState.value.selectedLassoStrokeIds
         val photoIds = _toolState.value.selectedLassoPhotoIds
-        if (ids.isEmpty() && photoIds.isEmpty()) return false
+        val noteIds = _toolState.value.selectedLassoNoteIds
+        if (ids.isEmpty() && photoIds.isEmpty() && noteIds.isEmpty()) return false
         val current = _livePageContent.value
         val selectedStrokes = current.strokes.filter { it.id in ids }
         val selectedPhotos = current.photos.filter { it.id in photoIds }
-        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty()) return false
+        val selectedNotes = current.notes.filter { it.id in noteIds }
+        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty() && selectedNotes.isEmpty()) return false
         val (dx, dy) = computeUniformSelectionGroupOffset(
-            selectedStrokes,
-            selectedPhotos,
-            LASSO_STAMP_OFFSET_X,
-            LASSO_STAMP_OFFSET_Y
+            strokes = selectedStrokes,
+            photos = selectedPhotos,
+            desiredDx = LASSO_STAMP_OFFSET_X,
+            desiredDy = LASSO_STAMP_OFFSET_Y,
+            notes = selectedNotes
         )
         val strokeCopies = cloneStrokesWithNewIds(selectedStrokes, dx, dy)
         val photoCopies = clonePhotosWithNewIds(selectedPhotos, dx, dy)
+        val noteCopies = cloneNotesWithNewIds(selectedNotes, dx, dy)
         val nextContent = current.copy(
             strokes = current.strokes + strokeCopies,
-            photos = current.photos + photoCopies
+            photos = current.photos + photoCopies,
+            notes = current.notes + noteCopies
         )
         if (commitContentMutation(nextContent)) {
             val shiftedOutline = _toolState.value.selectedLassoPolygon.map { pt ->
@@ -2541,10 +2616,13 @@ class InkPaperViewModel internal constructor(
                 it.copy(
                     selectedLassoStrokeIds = strokeCopies.map { c -> c.id }.toSet(),
                     selectedLassoPhotoIds = photoCopies.map { c -> c.id }.toSet(),
+                    selectedLassoNoteIds = noteCopies.map { c -> c.id }.toSet(),
                     selectedLassoPolygon = shiftedOutline
                 )
             }
             val msg = when {
+                noteCopies.isNotEmpty() ->
+                    "已盖章复制 ${formatMixedSelectionSummary(strokeCopies.size, photoCopies.size, noteCopies.size)}"
                 strokeCopies.isNotEmpty() && photoCopies.isNotEmpty() ->
                     "已盖章复制 ${strokeCopies.size} 笔与 ${photoCopies.size} 张照片"
                 photoCopies.isNotEmpty() ->
@@ -2571,11 +2649,13 @@ class InkPaperViewModel internal constructor(
         if (!targetCenterXNorm.isFinite() || !targetCenterYNorm.isFinite()) return false
         val ids = _toolState.value.selectedLassoStrokeIds
         val photoIds = _toolState.value.selectedLassoPhotoIds
-        if (ids.isEmpty() && photoIds.isEmpty()) return false
+        val noteIds = _toolState.value.selectedLassoNoteIds
+        if (ids.isEmpty() && photoIds.isEmpty() && noteIds.isEmpty()) return false
         val current = _livePageContent.value
         val selectedStrokes = current.strokes.filter { it.id in ids }
         val selectedPhotos = current.photos.filter { it.id in photoIds }
-        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty()) return false
+        val selectedNotes = current.notes.filter { it.id in noteIds }
+        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty() && selectedNotes.isEmpty()) return false
 
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
@@ -2597,6 +2677,16 @@ class InkPaperViewModel internal constructor(
             if (photo.centerX + halfW > maxX) maxX = photo.centerX + halfW
             if (photo.centerY + halfH > maxY) maxY = photo.centerY + halfH
         }
+        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
+        val estW = 1000f
+        val estH = (1000f / aspect).coerceAtLeast(100f)
+        for (note in selectedNotes) {
+            val b = LassoStrokeGeometry.estimateNoteNormalizedBounds(note, estW, estH)
+            if (b[0] < minX) minX = b[0]
+            if (b[1] < minY) minY = b[1]
+            if (b[2] > maxX) maxX = b[2]
+            if (b[3] > maxY) maxY = b[3]
+        }
         if (minX > maxX || minY > maxY) return false
 
         val currentCenterX = (minX + maxX) * 0.5f
@@ -2617,10 +2707,12 @@ class InkPaperViewModel internal constructor(
 
         val strokeCopies = cloneStrokesWithNewIds(selectedStrokes, dx, dy)
         val photoCopies = clonePhotosWithNewIds(selectedPhotos, dx, dy)
+        val noteCopies = cloneNotesWithNewIds(selectedNotes, dx, dy)
         return commitContentMutation(
             current.copy(
                 strokes = current.strokes + strokeCopies,
-                photos = current.photos + photoCopies
+                photos = current.photos + photoCopies,
+                notes = current.notes + noteCopies
             )
         )
     }
@@ -2632,7 +2724,8 @@ class InkPaperViewModel internal constructor(
     fun copySelectedStrokesToClipboard(): Boolean {
         val ids = _toolState.value.selectedLassoStrokeIds
         val photoIds = _toolState.value.selectedLassoPhotoIds
-        if (ids.isEmpty() && photoIds.isEmpty()) return false
+        val noteIds = _toolState.value.selectedLassoNoteIds
+        if (ids.isEmpty() && photoIds.isEmpty() && noteIds.isEmpty()) return false
         val current = _livePageContent.value
         val selectedStrokes = current.strokes
             .filter { it.id in ids }
@@ -2640,12 +2733,18 @@ class InkPaperViewModel internal constructor(
         val selectedPhotos = current.photos
             .filter { it.id in photoIds }
             .map { photo -> photo.copy(cropPolygon = photo.cropPolygon?.map { it.copy() }) }
-        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty()) return false
+        val selectedNotes = current.notes
+            .filter { it.id in noteIds }
+            .map { note -> note.copy() }
+        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty() && selectedNotes.isEmpty()) return false
         _lassoClipboardStrokes.value = selectedStrokes
         _lassoClipboardPhotos.value = selectedPhotos
+        _lassoClipboardNotes.value = selectedNotes
         lassoClipboardSourcePageId = _activePageId.value
         lassoClipboardPasteStepOnPage = 0
         val msg = when {
+            selectedNotes.isNotEmpty() ->
+                "已复制 ${formatMixedSelectionSummary(selectedStrokes.size, selectedPhotos.size, selectedNotes.size)}到剪贴板，可跨页粘贴"
             selectedStrokes.isNotEmpty() && selectedPhotos.isNotEmpty() ->
                 "已复制 ${selectedStrokes.size} 笔与 ${selectedPhotos.size} 张照片到剪贴板，可跨页粘贴"
             selectedPhotos.isNotEmpty() ->
@@ -2660,7 +2759,8 @@ class InkPaperViewModel internal constructor(
     fun cutSelectedStrokesToClipboard(): Boolean {
         val ids = _toolState.value.selectedLassoStrokeIds
         val photoIds = _toolState.value.selectedLassoPhotoIds
-        if (ids.isEmpty() && photoIds.isEmpty()) return false
+        val noteIds = _toolState.value.selectedLassoNoteIds
+        if (ids.isEmpty() && photoIds.isEmpty() && noteIds.isEmpty()) return false
         val current = _livePageContent.value
         val selectedStrokes = current.strokes
             .filter { it.id in ids }
@@ -2668,24 +2768,32 @@ class InkPaperViewModel internal constructor(
         val selectedPhotos = current.photos
             .filter { it.id in photoIds }
             .map { photo -> photo.copy(cropPolygon = photo.cropPolygon?.map { it.copy() }) }
-        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty()) return false
+        val selectedNotes = current.notes
+            .filter { it.id in noteIds }
+            .map { note -> note.copy() }
+        if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty() && selectedNotes.isEmpty()) return false
         val nextContent = current.copy(
             strokes = current.strokes.filterNot { it.id in ids },
-            photos = current.photos.filterNot { it.id in photoIds }
+            photos = current.photos.filterNot { it.id in photoIds },
+            notes = current.notes.filterNot { it.id in noteIds }
         )
         if (commitContentMutation(nextContent)) {
             _lassoClipboardStrokes.value = selectedStrokes
             _lassoClipboardPhotos.value = selectedPhotos
+            _lassoClipboardNotes.value = selectedNotes
             lassoClipboardSourcePageId = _activePageId.value
             lassoClipboardPasteStepOnPage = 0
             _toolState.update {
                 it.copy(
                     selectedLassoStrokeIds = emptySet(),
                     selectedLassoPhotoIds = emptySet(),
+                    selectedLassoNoteIds = emptySet(),
                     selectedLassoPolygon = emptyList()
                 )
             }
             val msg = when {
+                selectedNotes.isNotEmpty() ->
+                    "已剪切 ${formatMixedSelectionSummary(selectedStrokes.size, selectedPhotos.size, selectedNotes.size)}到剪贴板"
                 selectedStrokes.isNotEmpty() && selectedPhotos.isNotEmpty() ->
                     "已剪切 ${selectedStrokes.size} 笔与 ${selectedPhotos.size} 张照片到剪贴板"
                 selectedPhotos.isNotEmpty() ->
@@ -2702,7 +2810,8 @@ class InkPaperViewModel internal constructor(
     fun pasteLassoClipboardStrokes(): Boolean {
         val clipboardStrokes = _lassoClipboardStrokes.value
         val clipboardPhotos = _lassoClipboardPhotos.value
-        if (clipboardStrokes.isEmpty() && clipboardPhotos.isEmpty()) return false
+        val clipboardNotes = _lassoClipboardNotes.value
+        if (clipboardStrokes.isEmpty() && clipboardPhotos.isEmpty() && clipboardNotes.isEmpty()) return false
         val pageId = _loadedPageId.value
         if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
 
@@ -2714,13 +2823,21 @@ class InkPaperViewModel internal constructor(
         }
         val desiredDx = LASSO_PASTE_STEP_OFFSET_X * effectiveStep
         val desiredDy = LASSO_PASTE_STEP_OFFSET_Y * effectiveStep
-        val (dx, dy) = computeUniformSelectionGroupOffset(clipboardStrokes, clipboardPhotos, desiredDx, desiredDy)
+        val (dx, dy) = computeUniformSelectionGroupOffset(
+            strokes = clipboardStrokes,
+            photos = clipboardPhotos,
+            desiredDx = desiredDx,
+            desiredDy = desiredDy,
+            notes = clipboardNotes
+        )
         val pastedStrokes = cloneStrokesWithNewIds(clipboardStrokes, dx, dy)
         val pastedPhotos = clonePhotosWithNewIds(clipboardPhotos, dx, dy)
+        val pastedNotes = cloneNotesWithNewIds(clipboardNotes, dx, dy)
         val current = _livePageContent.value
         val nextContent = current.copy(
             strokes = current.strokes + pastedStrokes,
-            photos = current.photos + pastedPhotos
+            photos = current.photos + pastedPhotos,
+            notes = current.notes + pastedNotes
         )
         if (commitContentMutation(nextContent)) {
             lassoClipboardPasteStepOnPage += 1
@@ -2729,10 +2846,13 @@ class InkPaperViewModel internal constructor(
                     activeTool = BrushTool.CUT_LASSO,
                     selectedLassoStrokeIds = pastedStrokes.map { s -> s.id }.toSet(),
                     selectedLassoPhotoIds = pastedPhotos.map { p -> p.id }.toSet(),
+                    selectedLassoNoteIds = pastedNotes.map { n -> n.id }.toSet(),
                     selectedLassoPolygon = emptyList()
                 )
             }
             val msg = when {
+                pastedNotes.isNotEmpty() ->
+                    "已粘贴 ${formatMixedSelectionSummary(pastedStrokes.size, pastedPhotos.size, pastedNotes.size)}，拖动可调整位置"
                 pastedStrokes.isNotEmpty() && pastedPhotos.isNotEmpty() ->
                     "已粘贴 ${pastedStrokes.size} 笔与 ${pastedPhotos.size} 张照片，拖动可调整位置"
                 pastedPhotos.isNotEmpty() ->
@@ -2749,6 +2869,7 @@ class InkPaperViewModel internal constructor(
     fun clearLassoClipboard() {
         _lassoClipboardStrokes.value = emptyList()
         _lassoClipboardPhotos.value = emptyList()
+        _lassoClipboardNotes.value = emptyList()
         lassoClipboardSourcePageId = null
         lassoClipboardPasteStepOnPage = 0
     }
@@ -2756,17 +2877,20 @@ class InkPaperViewModel internal constructor(
     fun deleteSelectedStrokes() {
         val ids = _toolState.value.selectedLassoStrokeIds
         val photoIds = _toolState.value.selectedLassoPhotoIds
-        if (ids.isEmpty() && photoIds.isEmpty()) return
+        val noteIds = _toolState.value.selectedLassoNoteIds
+        if (ids.isEmpty() && photoIds.isEmpty() && noteIds.isEmpty()) return
         val current = _livePageContent.value
         val nextContent = current.copy(
             strokes = current.strokes.filterNot { it.id in ids },
-            photos = current.photos.filterNot { it.id in photoIds }
+            photos = current.photos.filterNot { it.id in photoIds },
+            notes = current.notes.filterNot { it.id in noteIds }
         )
         if (commitContentMutation(nextContent)) {
             _toolState.update {
                 it.copy(
                     selectedLassoStrokeIds = emptySet(),
                     selectedLassoPhotoIds = emptySet(),
+                    selectedLassoNoteIds = emptySet(),
                     selectedLassoPolygon = emptyList()
                 )
             }
@@ -2779,6 +2903,7 @@ class InkPaperViewModel internal constructor(
                 state.copy(
                     selectedLassoStrokeIds = emptySet(),
                     selectedLassoPhotoIds = emptySet(),
+                    selectedLassoNoteIds = emptySet(),
                     selectedLassoPolygon = emptyList()
                 )
             } else {
@@ -2835,25 +2960,33 @@ class InkPaperViewModel internal constructor(
             _livePageContent.value = to.content
             val currentStrokeSelection = _toolState.value.selectedLassoStrokeIds
             val currentPhotoSelection = _toolState.value.selectedLassoPhotoIds
-            if (currentStrokeSelection.isNotEmpty() || currentPhotoSelection.isNotEmpty()) {
+            val currentNoteSelection = _toolState.value.selectedLassoNoteIds
+            if (currentStrokeSelection.isNotEmpty() || currentPhotoSelection.isNotEmpty() || currentNoteSelection.isNotEmpty()) {
                 val fromStrokesById = from.content.strokes.associateBy { it.id }
                 val toStrokesById = to.content.strokes.associateBy { it.id }
                 val fromPhotosById = from.content.photos.associateBy { it.id }
                 val toPhotosById = to.content.photos.associateBy { it.id }
+                val fromNotesById = from.content.notes.associateBy { it.id }
+                val toNotesById = to.content.notes.associateBy { it.id }
                 val validStrokes = currentStrokeSelection.filterTo(LinkedHashSet()) { it in toStrokesById }
                 val validPhotos = currentPhotoSelection.filterTo(LinkedHashSet()) { it in toPhotosById }
+                val validNotes = currentNoteSelection.filterTo(LinkedHashSet()) { it in toNotesById }
                 val selectedContentChanged =
                     validStrokes.any { id -> fromStrokesById[id] != toStrokesById[id] } ||
-                        validPhotos.any { id -> fromPhotosById[id] != toPhotosById[id] }
-                val shouldClearPolygon = (validStrokes.isEmpty() && validPhotos.isEmpty()) || selectedContentChanged
+                        validPhotos.any { id -> fromPhotosById[id] != toPhotosById[id] } ||
+                        validNotes.any { id -> fromNotesById[id] != toNotesById[id] }
+                val shouldClearPolygon = (validStrokes.isEmpty() && validPhotos.isEmpty() && validNotes.isEmpty()) ||
+                    selectedContentChanged
                 val selectionChanged = validStrokes.size != currentStrokeSelection.size ||
-                    validPhotos.size != currentPhotoSelection.size
+                    validPhotos.size != currentPhotoSelection.size ||
+                    validNotes.size != currentNoteSelection.size
                 val polygonNeedsClear = shouldClearPolygon && _toolState.value.selectedLassoPolygon.isNotEmpty()
                 if (selectionChanged || polygonNeedsClear) {
                     _toolState.update {
                         it.copy(
                             selectedLassoStrokeIds = validStrokes,
                             selectedLassoPhotoIds = validPhotos,
+                            selectedLassoNoteIds = validNotes,
                             selectedLassoPolygon = if (shouldClearPolygon) emptyList() else it.selectedLassoPolygon
                         )
                     }
@@ -3159,6 +3292,7 @@ class InkPaperViewModel internal constructor(
                     activeTool = tool,
                     selectedLassoStrokeIds = emptySet(),
                     selectedLassoPhotoIds = emptySet(),
+                    selectedLassoNoteIds = emptySet(),
                     selectedLassoPolygon = emptyList()
                 )
             } else {
