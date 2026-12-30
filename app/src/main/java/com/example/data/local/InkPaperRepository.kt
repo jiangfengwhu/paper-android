@@ -1503,11 +1503,15 @@ class InkPaperRepository(
             )
             val jsonBytes = backupAdapter.toJson(payload).toByteArray(Charsets.UTF_8)
 
-            ZipOutputStream(BufferedOutputStream(outputStream)).use { zos ->
+            val zos = ZipOutputStream(BufferedOutputStream(outputStream))
+            var primaryError: Throwable? = null
+            try {
+                coroutineContext.ensureActive()
                 zos.putNextEntry(ZipEntry("library.json"))
                 zos.write(jsonBytes)
                 zos.closeEntry()
 
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 listOf(
                     "covers" to referencedMedia.coverFileNames,
                     "collage" to referencedMedia.collageFileNames
@@ -1516,16 +1520,41 @@ class InkPaperRepository(
                     if (!dir.isDirectory || referencedNames.isEmpty()) return@forEach
                     val canonicalDir = dir.canonicalFile
                     referencedNames.sorted().forEach { fileName ->
+                        coroutineContext.ensureActive()
                         val file = File(canonicalDir, fileName).canonicalFile
                         if (file.parentFile == canonicalDir && file.isFile) {
                             zos.putNextEntry(ZipEntry("assets/$dirName/${file.name}"))
-                            FileInputStream(file).use { fis -> fis.copyTo(zos) }
+                            FileInputStream(file).use { fis ->
+                                while (true) {
+                                    coroutineContext.ensureActive()
+                                    val bytesRead = fis.read(buffer)
+                                    if (bytesRead < 0) break
+                                    if (bytesRead > 0) {
+                                        zos.write(buffer, 0, bytesRead)
+                                    }
+                                }
+                            }
                             zos.closeEntry()
                         }
                     }
                 }
+            } catch (t: Throwable) {
+                primaryError = t
+                throw t
+            } finally {
+                try {
+                    zos.close()
+                } catch (closeErr: Throwable) {
+                    if (primaryError != null) {
+                        primaryError.addSuppressed(closeErr)
+                    } else {
+                        throw closeErr
+                    }
+                }
             }
             journals.size
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 

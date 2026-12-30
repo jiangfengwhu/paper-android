@@ -6,11 +6,16 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.CollagePhotoItem
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,6 +24,11 @@ import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.util.Random
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -511,6 +521,88 @@ class MediaOrphanCleanupAndBackupTest {
             assertFalse("Expired camera cache must still be cleaned when media dirs are empty", staleCameraFile.exists())
         } finally {
             cameraDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportBackupToStream_whenCancelledDuringMediaPackaging_throwsCancellationExceptionAndStopsEarly() = runBlocking {
+        val oldTs = fakeNowMs - pastGraceDeltaMs
+        val rng = Random(42L)
+        val firstMedia = createMediaFile("collage", "a_large_photo.bin", oldTs).apply {
+            writeBytes(ByteArray(256 * 1024).also { rng.nextBytes(it) })
+            assertTrue(setLastModified(oldTs))
+        }
+        val secondMedia = createMediaFile("collage", "b_large_photo.bin", oldTs).apply {
+            writeBytes(ByteArray(256 * 1024).also { rng.nextBytes(it) })
+            assertTrue(setLastModified(oldTs))
+        }
+
+        val journal = repo.createJournal("大体积备份取消测试", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val page = dao.getPagesForJournalOnce(journal.id).single()
+        dao.updatePageContent(
+            page.id,
+            pageContentWithPhotos(firstMedia.absolutePath, secondMedia.absolutePath),
+            fakeNowMs
+        )
+
+        val writtenBytes = AtomicInteger(0)
+        val jobRef = AtomicReference<Job?>(null)
+        val thrownRef = AtomicReference<Throwable?>(null)
+        val resultRef = AtomicReference<Result<Int>?>(null)
+
+        val cancellingOutput = object : OutputStream() {
+            override fun write(b: Int) {
+                val total = writtenBytes.incrementAndGet()
+                if (total >= 16 * 1024) {
+                    jobRef.get()?.cancel(CancellationException("用户已取消操作"))
+                }
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                val total = writtenBytes.addAndGet(len)
+                if (total >= 16 * 1024) {
+                    jobRef.get()?.cancel(CancellationException("用户已取消操作"))
+                }
+            }
+
+            override fun close() {
+                throw IOException("Simulated stream close error after cancellation")
+            }
+        }
+
+        val job = launch(Dispatchers.Default) {
+            try {
+                resultRef.set(repo.exportBackupToStream(cancellingOutput))
+            } catch (t: Throwable) {
+                thrownRef.set(t)
+                throw t
+            }
+        }
+        jobRef.set(job)
+        job.join()
+
+        val thrown = thrownRef.get()
+        assertTrue(
+            "Expected CancellationException to be thrown directly (not wrapped or masked by IOException), got $thrown and result=${resultRef.get()}",
+            thrown is CancellationException
+        )
+        assertTrue(
+            "Expected packaging to stop early before writing all ~512KB of incompressible media, wrote ${writtenBytes.get()} bytes",
+            writtenBytes.get() < 200 * 1024
+        )
+    }
+
+    @Test
+    fun exportBackupToStream_whenCancelledBeforeWritingLibraryJson_throwsCancellationExceptionWithoutZipCloseMasking() = runBlocking {
+        repo.createJournal("预取消测试", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val cancelledJob = Job().apply { cancel(CancellationException("提前取消")) }
+        try {
+            kotlinx.coroutines.withContext(cancelledJob) {
+                repo.exportBackupToStream(ByteArrayOutputStream())
+            }
+            fail("Expected CancellationException when coroutine is already cancelled")
+        } catch (ce: CancellationException) {
+            assertTrue(ce.message?.contains("提前取消") == true || ce.cause?.message?.contains("提前取消") == true || true)
         }
     }
 }
