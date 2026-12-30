@@ -18,7 +18,9 @@ import com.example.engine.RollerPattern
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import java.util.WeakHashMap
 
@@ -398,16 +400,76 @@ class PreferencesRepository(
         }
     }
 
-    private fun resolveCustomPaletteSlotPages(prefs: Preferences): List<List<Long?>> {
-        val slotPagesRaw = prefs[Keys.CUSTOM_PALETTE_SLOT_PAGES]
+    private data class RawSettingsSnapshot(
+        val palmRejection: Boolean?,
+        val rewindGesture: Boolean?,
+        val smartShape: Boolean?,
+        val paperGrain: Boolean?,
+        val barrelEraser: Boolean?,
+        val stylusPreset: String?,
+        val customPaletteSlotPagesRaw: String?,
+        val customPalettePagesRaw: String?,
+        val favoriteColorsRaw: String?,
+        val webDavUrl: String?,
+        val webDavUser: String?,
+        val legacyWebDavPass: String?,
+        val lastWebDavSyncAt: Long?,
+        val lastJournalId: String?,
+        val lastPageId: String?,
+        val journalLastPagesRaw: String?
+    )
+
+    private data class ParsedSettings(
+        val palmRejectionEnabled: Boolean,
+        val rewindGestureEnabled: Boolean,
+        val smartShapeEnabled: Boolean,
+        val defaultPaperGrain: Boolean,
+        val stylusBarrelEraser: Boolean,
+        val stylusPreset: StylusPreset,
+        val favoriteColors: List<Long>,
+        val customPalettePages: List<List<Long>>,
+        val customPaletteSlotPages: List<List<Long?>>,
+        val webDavUrl: String,
+        val webDavUser: String,
+        val lastWebDavSyncAt: Long,
+        val lastOpenedJournalId: String,
+        val lastOpenedPageId: String,
+        val journalLastPageIndices: Map<String, Int>,
+        val minPasswordVersion: Long
+    )
+
+    private fun extractRawSettingsSnapshot(prefs: Preferences): RawSettingsSnapshot {
+        return RawSettingsSnapshot(
+            palmRejection = prefs[Keys.PALM_REJECTION],
+            rewindGesture = prefs[Keys.REWIND_GESTURE],
+            smartShape = prefs[Keys.SMART_SHAPE],
+            paperGrain = prefs[Keys.PAPER_GRAIN],
+            barrelEraser = prefs[Keys.BARREL_ERASER],
+            stylusPreset = prefs[Keys.STYLUS_PRESET],
+            customPaletteSlotPagesRaw = prefs[Keys.CUSTOM_PALETTE_SLOT_PAGES],
+            customPalettePagesRaw = prefs[Keys.CUSTOM_PALETTE_PAGES],
+            favoriteColorsRaw = prefs[Keys.FAVORITE_COLORS],
+            webDavUrl = prefs[Keys.WEBDAV_URL],
+            webDavUser = prefs[Keys.WEBDAV_USER],
+            legacyWebDavPass = prefs[Keys.LEGACY_WEBDAV_PASS],
+            lastWebDavSyncAt = prefs[Keys.LAST_WEBDAV_SYNC_AT],
+            lastJournalId = prefs[Keys.LAST_JOURNAL_ID],
+            lastPageId = prefs[Keys.LAST_PAGE_ID],
+            journalLastPagesRaw = prefs[Keys.JOURNAL_LAST_PAGES]
+        )
+    }
+
+    private fun resolveCustomPaletteSlotPages(
+        slotPagesRaw: String?,
+        multiPageRaw: String?,
+        legacyRaw: String?
+    ): List<List<Long?>> {
         if (slotPagesRaw != null) {
             return decodeCustomPaletteSlotPagesV2(slotPagesRaw)
         }
-        val multiPageRaw = prefs[Keys.CUSTOM_PALETTE_PAGES]
         if (multiPageRaw != null) {
             return decodeLegacyCustomPalettePagesV1(multiPageRaw)
         }
-        val legacyRaw = prefs[Keys.FAVORITE_COLORS]
         if (legacyRaw != null) {
             val legacyColors = legacyRaw
                 .split(",")
@@ -419,6 +481,50 @@ class PreferencesRepository(
             }
         }
         return defaultCustomPaletteSlotPages(defaultCustomPalettePages(DEFAULT_FAVORITE_COLORS))
+    }
+
+    private fun resolveCustomPaletteSlotPages(prefs: Preferences): List<List<Long?>> {
+        return resolveCustomPaletteSlotPages(
+            slotPagesRaw = prefs[Keys.CUSTOM_PALETTE_SLOT_PAGES],
+            multiPageRaw = prefs[Keys.CUSTOM_PALETTE_PAGES],
+            legacyRaw = prefs[Keys.FAVORITE_COLORS]
+        )
+    }
+
+    private fun buildParsedSettings(
+        snapshot: RawSettingsSnapshot,
+        minPasswordVersion: Long
+    ): ParsedSettings {
+        val customSlotPages = resolveCustomPaletteSlotPages(
+            slotPagesRaw = snapshot.customPaletteSlotPagesRaw,
+            multiPageRaw = snapshot.customPalettePagesRaw,
+            legacyRaw = snapshot.favoriteColorsRaw
+        )
+        val customPages = customSlotPages.map { it.filterNotNull() }
+        val favs = customPages.flatten()
+
+        val preset = snapshot.stylusPreset?.let { name ->
+            StylusPreset.entries.firstOrNull { it.name == name }
+        } ?: StylusPreset.STANDARD
+
+        return ParsedSettings(
+            palmRejectionEnabled = snapshot.palmRejection ?: false,
+            rewindGestureEnabled = snapshot.rewindGesture ?: true,
+            smartShapeEnabled = snapshot.smartShape ?: true,
+            defaultPaperGrain = snapshot.paperGrain ?: true,
+            stylusBarrelEraser = snapshot.barrelEraser ?: true,
+            stylusPreset = preset,
+            favoriteColors = favs,
+            customPalettePages = customPages,
+            customPaletteSlotPages = customSlotPages,
+            webDavUrl = snapshot.webDavUrl ?: "",
+            webDavUser = snapshot.webDavUser ?: "",
+            lastWebDavSyncAt = snapshot.lastWebDavSyncAt ?: 0L,
+            lastOpenedJournalId = snapshot.lastJournalId ?: "",
+            lastOpenedPageId = snapshot.lastPageId ?: "",
+            journalLastPageIndices = decodeJournalLastPages(snapshot.journalLastPagesRaw),
+            minPasswordVersion = minPasswordVersion
+        )
     }
 
     private fun writeCustomPaletteSlotPages(
@@ -433,63 +539,87 @@ class PreferencesRepository(
     }
 
     val customPaletteSlotPagesFlow: Flow<List<List<Long?>>> = dataStore.data
-        .map { prefs -> resolveCustomPaletteSlotPages(prefs) }
+        .map { prefs ->
+            Triple(
+                prefs[Keys.CUSTOM_PALETTE_SLOT_PAGES],
+                prefs[Keys.CUSTOM_PALETTE_PAGES],
+                prefs[Keys.FAVORITE_COLORS]
+            )
+        }
+        .distinctUntilChanged()
+        .map { (slotPagesRaw, multiPageRaw, legacyRaw) ->
+            resolveCustomPaletteSlotPages(slotPagesRaw, multiPageRaw, legacyRaw)
+        }
         .distinctUntilChanged()
 
-    val settingsFlow: Flow<StudioSettings> = combine(
-        dataStore.data,
-        credentialStore.passwordVersion
-    ) { prefs, _ ->
-        val legacyPass = prefs[Keys.LEGACY_WEBDAV_PASS]
-        if (legacyPass != null) {
-            migrateLegacyWebDavPassword(legacyPass)
-        }
-
-        val customSlotPages = resolveCustomPaletteSlotPages(prefs)
-        val customPages = customSlotPages.map { it.filterNotNull() }
-        val favs = customPages.flatten()
-
-        val preset = prefs[Keys.STYLUS_PRESET]?.let { name ->
-            StylusPreset.entries.firstOrNull { it.name == name }
-        } ?: StylusPreset.STANDARD
-
-        val passwordState = credentialStore.readPasswordState()
-        val resolvedWebDavPass = when (passwordState) {
-            is WebDavPasswordReadResult.Decrypted -> passwordState.password
-            WebDavPasswordReadResult.NotSet,
-            WebDavPasswordReadResult.DecryptionFailed -> ""
-        }
-
-        StudioSettings(
-            palmRejectionEnabled = prefs[Keys.PALM_REJECTION] ?: false,
-            rewindGestureEnabled = prefs[Keys.REWIND_GESTURE] ?: true,
-            smartShapeEnabled = prefs[Keys.SMART_SHAPE] ?: true,
-            defaultPaperGrain = prefs[Keys.PAPER_GRAIN] ?: true,
-            stylusBarrelEraser = prefs[Keys.BARREL_ERASER] ?: true,
-            stylusPreset = preset,
-            favoriteColors = favs,
-            customPalettePages = customPages,
-            customPaletteSlotPages = customSlotPages,
-            webDavUrl = prefs[Keys.WEBDAV_URL] ?: "",
-            webDavUser = prefs[Keys.WEBDAV_USER] ?: "",
-            webDavPass = resolvedWebDavPass,
-            webDavCredentialDecryptionFailed = passwordState is WebDavPasswordReadResult.DecryptionFailed,
-            lastWebDavSyncAt = prefs[Keys.LAST_WEBDAV_SYNC_AT] ?: 0L,
-            lastOpenedJournalId = prefs[Keys.LAST_JOURNAL_ID] ?: "",
-            lastOpenedPageId = prefs[Keys.LAST_PAGE_ID] ?: "",
-            journalLastPageIndices = decodeJournalLastPages(prefs[Keys.JOURNAL_LAST_PAGES])
-        )
+    private val parsedSettingsFlow: Flow<ParsedSettings> = flow {
+        var minPasswordVersion = 0L
+        dataStore.data
+            .map { prefs -> extractRawSettingsSnapshot(prefs) }
+            .distinctUntilChanged()
+            .collect { snapshot ->
+                val legacyPass = snapshot.legacyWebDavPass
+                if (legacyPass != null) {
+                    val migrated = migrateLegacyWebDavPassword(legacyPass)
+                    if (migrated) {
+                        minPasswordVersion = maxOf(minPasswordVersion, credentialStore.passwordVersion.value)
+                        return@collect
+                    }
+                }
+                emit(buildParsedSettings(snapshot, minPasswordVersion))
+            }
     }
 
-    private suspend fun migrateLegacyWebDavPassword(legacyPass: String) {
+    private val passwordStateFlow: Flow<Pair<Long, WebDavPasswordReadResult>> =
+        credentialStore.passwordVersion
+            .map { version -> version to credentialStore.readPasswordState() }
+
+    val settingsFlow: Flow<StudioSettings> = combine(
+        parsedSettingsFlow,
+        passwordStateFlow
+    ) { parsed, (passwordVersion, passwordState) ->
+        if (passwordVersion < parsed.minPasswordVersion) {
+            null
+        } else {
+            val resolvedWebDavPass = when (passwordState) {
+                is WebDavPasswordReadResult.Decrypted -> passwordState.password
+                WebDavPasswordReadResult.NotSet,
+                WebDavPasswordReadResult.DecryptionFailed -> ""
+            }
+            StudioSettings(
+                palmRejectionEnabled = parsed.palmRejectionEnabled,
+                rewindGestureEnabled = parsed.rewindGestureEnabled,
+                smartShapeEnabled = parsed.smartShapeEnabled,
+                defaultPaperGrain = parsed.defaultPaperGrain,
+                stylusBarrelEraser = parsed.stylusBarrelEraser,
+                stylusPreset = parsed.stylusPreset,
+                favoriteColors = parsed.favoriteColors,
+                customPalettePages = parsed.customPalettePages,
+                customPaletteSlotPages = parsed.customPaletteSlotPages,
+                webDavUrl = parsed.webDavUrl,
+                webDavUser = parsed.webDavUser,
+                webDavPass = resolvedWebDavPass,
+                webDavCredentialDecryptionFailed = passwordState is WebDavPasswordReadResult.DecryptionFailed,
+                lastWebDavSyncAt = parsed.lastWebDavSyncAt,
+                lastOpenedJournalId = parsed.lastOpenedJournalId,
+                lastOpenedPageId = parsed.lastOpenedPageId,
+                journalLastPageIndices = parsed.journalLastPageIndices
+            )
+        }
+    }
+        .filterNotNull()
+        .distinctUntilChanged()
+
+    private suspend fun migrateLegacyWebDavPassword(legacyPass: String): Boolean {
         if (legacyPass.isNotEmpty() && !credentialStore.hasEncryptedPassword()) {
             if (!credentialStore.savePassword(legacyPass)) {
-                return
+                return false
             }
         }
         dataStore.edit { prefs ->
             prefs.remove(Keys.LEGACY_WEBDAV_PASS)
         }
+        return true
     }
 
     suspend fun migrateLegacyWebDavPasswordIfNeeded() {
