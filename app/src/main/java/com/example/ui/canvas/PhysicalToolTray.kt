@@ -109,6 +109,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.boundsInRoot
@@ -135,6 +137,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import com.example.data.local.CUSTOM_PALETTE_SLOTS_PER_PAGE
 import com.example.data.local.CustomPaletteWriteResult
@@ -1017,6 +1020,54 @@ fun PhysicalToolTray(
                 modifier = Modifier
                     .width(COLLAPSED_TRAY_HANDLE_TOUCH_WIDTH_DP)
                     .height(COLLAPSED_TRAY_HANDLE_TOUCH_HEIGHT_DP)
+                    .pointerInput(haptic) {
+                        val touchSlop = viewConfiguration.touchSlop.coerceAtLeast(1f)
+                        val dragExpandThresholdPx = maxOf(
+                            COLLAPSED_TRAY_HANDLE_DRAG_EXPAND_THRESHOLD_DP.toPx(),
+                            touchSlop
+                        )
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val supportedPointer = down.type == PointerType.Touch ||
+                                down.type == PointerType.Stylus ||
+                                down.type == PointerType.Eraser ||
+                                down.type == PointerType.Mouse
+                            if (!supportedPointer) {
+                                return@awaitEachGesture
+                            }
+                            down.consume()
+                            val downPos = down.position
+                            var triggeredExpand = false
+                            var movedBeyondTouchSlop = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    val isNormalUp = change.changedToUp()
+                                    change.consume()
+                                    if (!triggeredExpand && !movedBeyondTouchSlop && isNormalUp) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestOnSetTrayExpanded(true)
+                                    }
+                                    break
+                                }
+                                change.consume()
+                                if (triggeredExpand) {
+                                    continue
+                                }
+                                val dx = change.position.x - downPos.x
+                                val dy = change.position.y - downPos.y
+                                if (hypot(dx, dy) > touchSlop) {
+                                    movedBeyondTouchSlop = true
+                                }
+                                if (dy <= -dragExpandThresholdPx && abs(dy) > abs(dx) * 1.2f) {
+                                    triggeredExpand = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    latestOnSetTrayExpanded(true)
+                                }
+                            }
+                        }
+                    }
                     .semantics {
                         contentDescription = showTrayDesc
                         role = Role.Button

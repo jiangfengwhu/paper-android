@@ -6655,35 +6655,25 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         clearPendingBottomEdgeSwipe()
                         return true
                     }
-                    val pendingIsStylus = isStylusAtIndex(event, pendingIdx)
-                    if (pendingIsStylus) {
-                        if (isPhotoEditMode) {
-                            clearPendingBottomEdgeSwipe()
-                            suppressRemainingPointersUntilUp = true
-                            return true
-                        }
-                        replayPendingBottomEdgeDown()
-                    } else {
-                        val dx = event.getX(pendingIdx) - pendingBottomEdgeDownX
-                        val dy = event.getY(pendingIdx) - pendingBottomEdgeDownY
-                        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(1f)
-                        if (hypot(dx, dy) <= touchSlop) {
-                            return true
-                        }
-                        if (dy < -touchSlop && abs(dy) > abs(dx) * 1.4f) {
-                            clearPendingBottomEdgeSwipe()
-                            suppressRemainingPointersUntilUp = true
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onRequestExpandTray?.invoke()
-                            return true
-                        }
-                        if (isPhotoEditMode) {
-                            clearPendingBottomEdgeSwipe()
-                            suppressRemainingPointersUntilUp = true
-                            return true
-                        }
-                        replayPendingBottomEdgeDown()
+                    val dx = event.getX(pendingIdx) - pendingBottomEdgeDownX
+                    val dy = event.getY(pendingIdx) - pendingBottomEdgeDownY
+                    val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(1f)
+                    if (hypot(dx, dy) <= touchSlop) {
+                        return true
                     }
+                    if (dy < -touchSlop && abs(dy) > abs(dx) * 1.4f) {
+                        clearPendingBottomEdgeSwipe()
+                        suppressRemainingPointersUntilUp = true
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onRequestExpandTray?.invoke()
+                        return true
+                    }
+                    if (isPhotoEditMode) {
+                        clearPendingBottomEdgeSwipe()
+                        suppressRemainingPointersUntilUp = true
+                        return true
+                    }
+                    replayPendingBottomEdgeDown()
                 }
                 if (isDraggingLoupe && pointerCount == 1 && width > 0 && height > 0) {
                     val wF = width.toFloat()

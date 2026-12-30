@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.PageEntity
@@ -1387,8 +1389,10 @@ class CanvasScreenPhotoEditModeTest {
         var content by mutableStateOf(PageContent(photos = listOf(initialPhoto)))
         var toolState by mutableStateOf(CanvasToolState(trayExpanded = true))
         val committedStrokes = mutableListOf<CanvasStroke>()
+        var rootView: View? = null
 
         composeRule.setContent {
+            rootView = LocalView.current
             InkPaperTheme {
                 CanvasScreen(
                     page = null,
@@ -1444,10 +1448,91 @@ class CanvasScreenPhotoEditModeTest {
         composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
         composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
 
-        // Collapse tray while in Photo Edit Mode -> collapsed handle is visible and accessibility OnClick expands tray
+        // Collapse tray while in Photo Edit Mode -> direct finger tap on collapsed handle expands tray without exiting edit mode
         composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("collapsed_tray_handle_pill").assertIsDisplayed()
+        val handleBoundsPx = composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+            .boundsInRoot
+        composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertTrue("Direct finger tap on collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+        assertTrue("Direct finger tap on collapsed handle must not commit any strokes", committedStrokes.isEmpty())
+
+        // Collapse tray again -> direct finger upward swipe on collapsed handle expands tray without exiting edit mode
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("show_tray_button")
+            .assertIsDisplayed()
+            .performTouchInput {
+                swipeUp(
+                    startY = bottom - 4.dp.toPx(),
+                    endY = top - 24.dp.toPx(),
+                    durationMillis = 120
+                )
+            }
+        composeRule.waitForIdle()
+
+        assertTrue("Direct finger swipe up on collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+        assertTrue("Direct finger swipe up on collapsed handle must not commit any strokes", committedStrokes.isEmpty())
+
+        // Collapse tray again -> stylus tap and stylus upward swipe on collapsed handle expand tray without exiting edit mode
+        val composeHostView = requireNotNull(rootView) { "Expected LocalView host for stylus MotionEvent dispatch" }
+        fun dispatchStylus(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float) {
+            composeRule.runOnUiThread {
+                val props = arrayOf(MotionEvent.PointerProperties().apply {
+                    id = 0
+                    toolType = MotionEvent.TOOL_TYPE_STYLUS
+                })
+                val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                    this.x = x
+                    this.y = y
+                    pressure = 0.6f
+                    size = 0.1f
+                })
+                val ev = MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+                composeHostView.dispatchTouchEvent(ev)
+                ev.recycle()
+            }
+        }
+        val handleCenterX = handleBoundsPx.center.x
+        val handleCenterY = handleBoundsPx.center.y
+        val swipeUpDistancePx = with(composeRule.density) { 48.dp.toPx() }
+
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        dispatchStylus(1000L, 1000L, MotionEvent.ACTION_DOWN, handleCenterX, handleCenterY)
+        dispatchStylus(1000L, 1040L, MotionEvent.ACTION_UP, handleCenterX, handleCenterY)
+        composeRule.waitForIdle()
+        assertTrue("Stylus tap on collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+        assertTrue("Stylus tap on collapsed handle must not commit any strokes", committedStrokes.isEmpty())
+
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
+        dispatchStylus(2000L, 2000L, MotionEvent.ACTION_DOWN, handleCenterX, handleCenterY)
+        dispatchStylus(2000L, 2020L, MotionEvent.ACTION_MOVE, handleCenterX, handleCenterY - swipeUpDistancePx * 0.5f)
+        dispatchStylus(2000L, 2040L, MotionEvent.ACTION_MOVE, handleCenterX, handleCenterY - swipeUpDistancePx)
+        dispatchStylus(2000L, 2060L, MotionEvent.ACTION_UP, handleCenterX, handleCenterY - swipeUpDistancePx)
+        composeRule.waitForIdle()
+        assertTrue("Stylus upward swipe on collapsed handle in photo edit mode should expand tray", toolState.trayExpanded)
+        composeRule.onNodeWithTag("photo_edit_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_ph_recall").assertIsDisplayed()
+        assertTrue("Stylus upward swipe on collapsed handle must not commit any strokes", committedStrokes.isEmpty())
+
+        // Collapse tray again -> accessibility OnClick on collapsed handle still expands tray cleanly
+        composeRule.runOnUiThread { toolState = toolState.copy(trayExpanded = false) }
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("show_tray_button")
             .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.OnClick)
