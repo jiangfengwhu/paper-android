@@ -479,7 +479,12 @@ class CanvasCrossToolConflictTest {
 
         val rulerAfterTransform = view.getRulerStateForTest()
         assertTrue("Ruler should rotate when manipulated while overlapping loupe", rulerAfterTransform.angleDeg > 10f)
-        assertTrue("Ruler should translate when manipulated while overlapping loupe", abs(rulerAfterTransform.centerX - initialRuler.centerX) > 10f)
+        assertEquals(
+            "Ruler should translate at loupe-magnified scale (20 / 2.5 = 8px) when manipulated inside loupe",
+            8f,
+            rulerAfterTransform.centerX - initialRuler.centerX,
+            0.5f
+        )
         assertEquals("Loupe magnification must remain unchanged during ruler transform", initialLoupe.magnification, view.getLoupeStateForTest().magnification, 0.001f)
         assertEquals(
             "Loupe-projected ruler angle must stay immediately synchronized with updated ruler",

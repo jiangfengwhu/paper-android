@@ -605,6 +605,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var rulerDragLastX = 0f
     private var rulerDragLastY = 0f
     private var isTwoFingerRulerTransforming = false
+    private var twoFingerRulerStartedInLoupe = false
     private var isStylusBlockedOnRulerBody = false
     private var rawRulerAngleDeg = 0f
     private var lastRulerSnapTargetDeg: Float? = null
@@ -1239,6 +1240,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         resetLoupeStrokeFollowTracking()
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
+        twoFingerRulerStartedInLoupe = false
         activeStrokeRulerEdge = null
         onViewportChanged?.invoke(viewScale, offsetX, offsetY)
         invalidate()
@@ -1522,6 +1524,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun isSingleFingerRulerDraggingForTest(): Boolean = isSingleFingerRulerDragging
 
     internal fun isTwoFingerRulerTransformingForTest(): Boolean = isTwoFingerRulerTransforming
+
+    internal fun isTwoFingerRulerStartedInLoupeForTest(): Boolean = twoFingerRulerStartedInLoupe
 
     internal fun getActiveStrokeRulerEdgeForTest(): CanvasRulerMath.RulerEdge? = activeStrokeRulerEdge
 
@@ -6161,6 +6165,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (!desiredActive) {
                 resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
+                twoFingerRulerStartedInLoupe = false
                 isStylusBlockedOnRulerBody = false
                 activeStrokeRulerEdge = null
             }
@@ -6171,6 +6176,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         ) {
             resetSingleFingerRulerDrag()
             isTwoFingerRulerTransforming = false
+            twoFingerRulerStartedInLoupe = false
             isStylusBlockedOnRulerBody = false
             activeStrokeRulerEdge = null
             changed = true
@@ -6412,6 +6418,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 lassoTapMaxDisplacementPx = 0f
                 resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
+                twoFingerRulerStartedInLoupe = false
                 isStylusBlockedOnRulerBody = false
                 activeStrokeRulerEdge = null
                 isDraggingLoupe = false
@@ -6521,6 +6528,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 isDraggingLoupe = false
                 strokeStartedInLoupe = false
                 val wasSingleFingerRulerDragging = isSingleFingerRulerDragging
+                val wasSingleFingerRulerInLoupe = rulerDragStartedInLoupe
                 resetSingleFingerRulerDrag()
                 if (isDrawingStroke) {
                     cancelActiveStroke()
@@ -6549,31 +6557,55 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         invalidate()
                         return true
                     }
-                    if (isRulerEffective() &&
-                        activeTool != BrushTool.CUT_LASSO &&
-                        (wasSingleFingerRulerDragging ||
+                    if (isRulerEffective() && activeTool != BrushTool.CUT_LASSO) {
+                        val x0 = event.getX(0)
+                        val y0 = event.getY(0)
+                        val x1 = event.getX(1)
+                        val y1 = event.getY(1)
+                        val rulerHitPaddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
+                            resources.displayMetrics.density.coerceAtLeast(1f)
+                        val hitsLoupeRuler = !wasSingleFingerRulerDragging &&
+                            loupeState.active &&
+                            width > 0 &&
+                            height > 0 &&
+                            isTwoFingerGestureHittingCurrentLoupe(event) &&
                             CanvasRulerMath.isTwoFingerGestureHittingRuler(
-                                x0 = event.getX(0),
-                                y0 = event.getY(0),
-                                x1 = event.getX(1),
-                                y1 = event.getY(1),
+                                x0 = x0,
+                                y0 = y0,
+                                x1 = x1,
+                                y1 = y1,
+                                state = currentLoupeScreenRulerState(
+                                    loupeCx = loupeState.centerXNorm * width.toFloat(),
+                                    loupeCy = loupeState.centerYNorm * height.toFloat()
+                                ),
+                                paddingPx = rulerHitPaddingPx
+                            )
+                        val startedInLoupe = (wasSingleFingerRulerDragging && wasSingleFingerRulerInLoupe) || hitsLoupeRuler
+                        val matchedRuler = startedInLoupe ||
+                            wasSingleFingerRulerDragging ||
+                            CanvasRulerMath.isTwoFingerGestureHittingRuler(
+                                x0 = x0,
+                                y0 = y0,
+                                x1 = x1,
+                                y1 = y1,
                                 state = currentScreenRulerState(),
-                                paddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP *
-                                    resources.displayMetrics.density.coerceAtLeast(1f)
-                            ))
-                    ) {
-                        isMultiTouchTransforming = false
-                        isPendingLoupeOrRewind = false
-                        isPinchingLoupe = false
-                        isTwoFingerRulerTransforming = true
-                        rawRulerAngleDeg = rulerState.angleDeg
-                        lastRulerSnapTargetDeg = CanvasRulerMath.snapAngle(rulerState.angleDeg).snappedTargetDeg
-                        prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
-                        prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
-                        prevAngle = getTwoFingerAngle(event)
-                        cumulativeRewindAngle = 0f
-                        invalidate()
-                        return true
+                                paddingPx = rulerHitPaddingPx
+                            )
+                        if (matchedRuler) {
+                            isMultiTouchTransforming = false
+                            isPendingLoupeOrRewind = false
+                            isPinchingLoupe = false
+                            isTwoFingerRulerTransforming = true
+                            twoFingerRulerStartedInLoupe = startedInLoupe
+                            rawRulerAngleDeg = rulerState.angleDeg
+                            lastRulerSnapTargetDeg = CanvasRulerMath.snapAngle(rulerState.angleDeg).snappedTargetDeg
+                            prevFocusX = (x0 + x1) * 0.5f
+                            prevFocusY = (y0 + y1) * 0.5f
+                            prevAngle = getTwoFingerAngle(event)
+                            cumulativeRewindAngle = 0f
+                            invalidate()
+                            return true
+                        }
                     }
                     if (loupeState.active &&
                         !isEyedropperActive &&
@@ -6876,8 +6908,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val wF = width.toFloat().coerceAtLeast(1f)
                     val hF = height.toFloat().coerceAtLeast(1f)
                     val safeScale = viewScale.coerceAtLeast(CanvasRulerMath.MIN_VIEWPORT_SCALE)
-                    val nextCx = (rulerState.centerX + focusDx / safeScale).coerceIn(0f, wF)
-                    val nextCy = (rulerState.centerY + focusDy / safeScale).coerceIn(0f, hF)
+                    val effectiveScale = if (twoFingerRulerStartedInLoupe && loupeState.active) {
+                        safeScale * loupeState.magnification.coerceAtLeast(1f)
+                    } else {
+                        safeScale
+                    }
+                    val nextCx = (rulerState.centerX + focusDx / effectiveScale).coerceIn(0f, wF)
+                    val nextCy = (rulerState.centerY + focusDy / effectiveScale).coerceIn(0f, hF)
                     rulerState = rulerState.copy(
                         centerX = nextCx,
                         centerY = nextCy,
@@ -7430,6 +7467,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isTwoFingerRulerTransforming) {
                     if (pointerCount <= 2) {
                         isTwoFingerRulerTransforming = false
+                        twoFingerRulerStartedInLoupe = false
                         if (gestureMoved) {
                             suppressRemainingPointersUntilUp = true
                         }
@@ -7576,6 +7614,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 if (isTwoFingerRulerTransforming) {
                     isTwoFingerRulerTransforming = false
+                    twoFingerRulerStartedInLoupe = false
                     if (!isQuickMultiFingerTap) {
                         resetGestureFlags()
                         invalidate()
@@ -7792,6 +7831,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lassoTapMaxDisplacementPx = 0f
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
+        twoFingerRulerStartedInLoupe = false
         isStylusBlockedOnRulerBody = false
         activeStrokeRulerEdge = null
         if (isDrawingStroke) {
@@ -8415,6 +8455,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isMultiTouchTransforming = false
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
+        twoFingerRulerStartedInLoupe = false
         isStylusBlockedOnRulerBody = false
         lassoTapCandidate = false
         lassoTapMaxDisplacementPx = 0f
