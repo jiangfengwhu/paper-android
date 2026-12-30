@@ -308,6 +308,12 @@
     <string name="tray_clear_canvas_title">清空当前画页</string>
     <string name="tray_clear_canvas_message">确定要清空当前画页的所有笔触、照片与文字便签吗？清空后可通过提示条或双指轻点撤销。</string>
     <string name="tray_clear_canvas_confirm">清空</string>
+    <string name="tray_delete_custom_palette_title">删除当前色板页</string>
+    <string name="tray_delete_custom_palette_message">确定要删除“%1$s”及其中的所有自定义颜色吗？删除后无法恢复。</string>
+    <string name="tray_delete_custom_palette_confirm">删除</string>
+    <string name="tray_clear_custom_palette_title">清空当前色板页</string>
+    <string name="tray_clear_custom_palette_message">确定要清空“%1$s”中的所有自定义颜色吗？清空后无法恢复。</string>
+    <string name="tray_clear_custom_palette_confirm">清空</string>
     <string name="cd_tray_replace_with_current_color">替换为当前颜色</string>
     <string name="cd_tray_remove_from_custom_palette">移出自定义色卡</string>
     <string name="cd_tray_move_prev">向前移动</string>
