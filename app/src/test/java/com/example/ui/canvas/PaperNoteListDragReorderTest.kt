@@ -18,8 +18,11 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.NoteBlockStyle
@@ -810,5 +813,295 @@ class PaperNoteListDragReorderTest {
         composeRule.waitForIdle()
 
         assertEquals("- [x] 下段任务\n\n- [ ] 上段任务", savedText)
+    }
+
+    @Test
+    fun inlineEditor_pureBodyAndHeadingBodyNotes_enableDragReorderAndSaveUpdatedOrder() {
+        val headingAndBodyNote = CanvasTextNote(
+            id = "nt_heading_body_edit",
+            text = "# 创意构想\n第一段正文\n第二段正文",
+            x = 0.12f,
+            y = 0.20f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        var savedText: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = headingAndBodyNote,
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, _ -> savedText = text },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Drag handles must be displayed even when there are no checklist/bullet rows
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_note_row_drag_handle_2").assertIsDisplayed()
+
+        // Move row 2 up via accessibility reorder action -> [# 创意构想, 第二段正文, 第一段正文]
+        val handle2Actions = composeRule.onNodeWithTag("inline_note_row_drag_handle_2")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        composeRule.runOnIdle {
+            assertTrue(handle2Actions.first { it.label == "上移一项" }.action())
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("# 创意构想\n第二段正文\n第一段正文", savedText)
+    }
+
+    @Test
+    fun floatingTextNoteItem_pureBodyMultiLineNote_enablesLongPressDragReorder() {
+        var note by mutableStateOf(
+            CanvasTextNote(
+                id = "nt_float_body_reorder",
+                text = "第一段纯正文\n第二段纯正文\n第三段纯正文",
+                x = 0.12f,
+                y = 0.22f,
+                fontStyle = NoteFontStyle.SANS.name,
+                blockStyle = NoteBlockStyle.BODY.name
+            )
+        )
+        var reorderedCommitted: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    FloatingTextNoteItem(
+                        note = note,
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        viewportState = CanvasViewportState(),
+                        interactive = true,
+                        onEdit = {},
+                        onMove = { _, _ -> },
+                        onToggleChecklistItem = {},
+                        onCycleBlockStyle = {},
+                        onReorderListText = { newText ->
+                            reorderedCommitted = newText
+                            note = note.copy(text = newText)
+                        }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Long-press drag body row 0 downward across row 1 and row 2
+        composeRule.onNodeWithTag("body_row_nt_float_body_reorder_0", useUnmergedTree = true).performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 80L)
+            repeat(12) {
+                moveBy(Offset(0f, 22f))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals("第二段纯正文\n第三段纯正文\n第一段纯正文", reorderedCommitted)
+    }
+
+    @Test
+    fun inlineEditor_perLineHorizontalSwipe_cyclesSwipedRowStyleLeftAndRightAndPreservesTopHandle() {
+        val initialNote = CanvasTextNote(
+            id = "nt_inline_row_swipe",
+            text = "第一行正文\n第二行正文",
+            x = 0.12f,
+            y = 0.22f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        var savedText: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = initialNote,
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, _ -> savedText = text },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Top style swipe handle remains available as auxiliary control
+        composeRule.onNodeWithTag("inline_note_style_swipe_handle").assertIsDisplayed()
+
+        // Fast swipe right on row 0: BODY -> HEADING
+        composeRule.onNodeWithTag("inline_note_row_container_0").performTouchInput {
+            swipeRight(
+                startX = centerLeft.x + 8f,
+                endX = centerLeft.x + 180f,
+                durationMillis = 120L
+            )
+        }
+        composeRule.waitForIdle()
+
+        // Fast swipe left on row 1: BODY -> CHECKLIST
+        composeRule.onNodeWithTag("inline_note_row_container_1").performTouchInput {
+            swipeLeft(
+                startX = centerRight.x - 8f,
+                endX = centerRight.x - 180f,
+                durationMillis = 120L
+            )
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("# 第一行正文\n- [ ] 第二行正文", savedText)
+    }
+
+    @Test
+    fun inlineEditor_perLineSwipeConflictProtection_respectsSelectionCompositionTapAndLongPress() {
+        // Pure guard unit assertions
+        assertTrue(
+            shouldTriggerInlineRowStyleSwipe(
+                totalDx = 120f,
+                totalDy = 10f,
+                elapsedMs = 150L,
+                swipeThresholdPx = 96f,
+                wasConsumedByChild = false,
+                hasActiveSelection = false,
+                hasActiveComposition = false,
+                isRowDragActive = false
+            )
+        )
+        assertFalse(
+            "Must not trigger when text has active non-empty selection",
+            shouldTriggerInlineRowStyleSwipe(
+                totalDx = 120f,
+                totalDy = 10f,
+                elapsedMs = 150L,
+                swipeThresholdPx = 96f,
+                wasConsumedByChild = false,
+                hasActiveSelection = true,
+                hasActiveComposition = false,
+                isRowDragActive = false
+            )
+        )
+        assertFalse(
+            "Must not trigger during active IME composition",
+            shouldTriggerInlineRowStyleSwipe(
+                totalDx = 120f,
+                totalDy = 10f,
+                elapsedMs = 150L,
+                swipeThresholdPx = 96f,
+                wasConsumedByChild = false,
+                hasActiveSelection = false,
+                hasActiveComposition = true,
+                isRowDragActive = false
+            )
+        )
+        assertFalse(
+            "Must not trigger when gesture exceeds 500ms window",
+            shouldTriggerInlineRowStyleSwipe(
+                totalDx = 120f,
+                totalDy = 10f,
+                elapsedMs = 620L,
+                swipeThresholdPx = 96f,
+                wasConsumedByChild = false,
+                hasActiveSelection = false,
+                hasActiveComposition = false,
+                isRowDragActive = false
+            )
+        )
+        assertFalse(
+            "Must not trigger when vertical motion dominates",
+            shouldTriggerInlineRowStyleSwipe(
+                totalDx = 120f,
+                totalDy = 95f,
+                elapsedMs = 150L,
+                swipeThresholdPx = 96f,
+                wasConsumedByChild = false,
+                hasActiveSelection = false,
+                hasActiveComposition = false,
+                isRowDragActive = false
+            )
+        )
+
+        // Compose UI test: active text selection blocks horizontal swipe from cycling row style
+        val initialNote = CanvasTextNote(
+            id = "nt_inline_selection_guard",
+            text = "选择文字时不切样式",
+            x = 0.12f,
+            y = 0.22f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        var savedText: String? = null
+        var savedStyle: NoteBlockStyle? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = initialNote,
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, style ->
+                        savedText = text
+                        savedStyle = style
+                    },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Create a non-empty text selection on the input field
+        composeRule.onNodeWithTag("inline_note_text_input").performTextInputSelection(TextRange(0, 4))
+        composeRule.waitForIdle()
+
+        // Horizontal swipe must be ignored while text is selected
+        composeRule.onNodeWithTag("inline_note_row_container_0").performTouchInput {
+            swipeRight(
+                startX = centerLeft.x + 8f,
+                endX = centerLeft.x + 180f,
+                durationMillis = 120L
+            )
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_backdrop").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(NoteBlockStyle.BODY, savedStyle)
+        assertEquals("选择文字时不切样式", savedText)
     }
 }

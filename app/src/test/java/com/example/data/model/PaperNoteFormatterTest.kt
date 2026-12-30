@@ -601,4 +601,55 @@ class PaperNoteFormatterTest {
         val serialized = PaperNoteListEditorModel.serializeMixedRows(dragStep.rows).first
         assertEquals("- [x] 任务乙\n\n\n- [ ] 任务甲\n- [ ] 任务丙", serialized)
     }
+
+    @Test
+    fun resolveReadableNoteInkColorArgb_handlesDarkLightPaperCardTintsColoredInksAndLosslessRevert() {
+        val creamPaper = 0xFFFAF8F5.toInt()
+        val pureWhitePaper = 0xFFFFFFFF.toInt()
+        val obsidianPaper = 0xFF18181B.toInt()
+        val deepNavyPaper = 0xFF14213D.toInt()
+        val darkForestPaper = 0xFF234235.toInt()
+
+        val charcoalInk = 0xFF1F1C19L
+        val whiteInk = 0xFFFFFFFFL
+        val coralInk = 0xFFC85D3EL
+        val deepBlueInk = 0xFF1E3A5FL
+        val lightStickyTint = 0xDDFBF3D5L
+
+        // 1. Dark ink on light paper -> preserved as-is
+        assertEquals(charcoalInk, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(charcoalInk, creamPaper))
+        assertEquals(charcoalInk, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(charcoalInk, pureWhitePaper))
+
+        // 2. Dark ink on dark papers -> falls back to high-contrast white ink
+        assertEquals(PaperNoteLayoutSpec.HIGH_CONTRAST_LIGHT_INK_ARGB, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(charcoalInk, obsidianPaper))
+        assertEquals(PaperNoteLayoutSpec.HIGH_CONTRAST_LIGHT_INK_ARGB, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(charcoalInk, deepNavyPaper))
+        assertEquals(PaperNoteLayoutSpec.HIGH_CONTRAST_LIGHT_INK_ARGB, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(charcoalInk, darkForestPaper))
+
+        // 3. White ink on light paper -> falls back to high-contrast charcoal ink; preserved on dark paper
+        assertEquals(PaperNoteLayoutSpec.HIGH_CONTRAST_CHARCOAL_INK_ARGB, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(whiteInk, creamPaper))
+        assertEquals(whiteInk, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(whiteInk, obsidianPaper))
+
+        // 4. Translucent light sticky card over dark paper -> composited surface is light, so dark ink is NOT inverted
+        val stickySurfaceOverDark = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(deepNavyPaper, lightStickyTint)
+        assertEquals(charcoalInk, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(charcoalInk, stickySurfaceOverDark))
+
+        // 5. Colored ink boundary: vivid coral stays intact on both white & obsidian; dark navy ink adapts on obsidian
+        assertEquals(coralInk, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(coralInk, pureWhitePaper))
+        assertEquals(coralInk, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(coralInk, obsidianPaper))
+        assertEquals(PaperNoteLayoutSpec.HIGH_CONTRAST_LIGHT_INK_ARGB, PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(deepBlueInk, obsidianPaper))
+
+        // 6. Lossless reversion: switching dark -> light restores original ink without mutating note.colorArgb
+        val note = CanvasTextNote(id = "n_revert", text = "保持原色", x = 0.2f, y = 0.2f, colorArgb = charcoalInk)
+        val onDark = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
+            note.colorArgb,
+            PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(obsidianPaper, note.backgroundTintArgb)
+        )
+        val backOnLight = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
+            note.colorArgb,
+            PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(creamPaper, note.backgroundTintArgb)
+        )
+        assertEquals(PaperNoteLayoutSpec.HIGH_CONTRAST_LIGHT_INK_ARGB, onDark)
+        assertEquals(charcoalInk, backOnLight)
+        assertEquals(charcoalInk, note.colorArgb)
+    }
 }

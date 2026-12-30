@@ -898,22 +898,31 @@ class PaperTextNoteChecklistTest {
             }
         }
 
-        // Swiping horizontally inside the text editor block must NOT switch blockStyle
+        // Slow horizontal drag (> 500ms) inside the text editor must NOT switch blockStyle
         composeRule.onNodeWithTag("inline_note_text_input").performTouchInput {
-            swipeRight(startX = left + 10f, endX = right - 10f)
+            swipeRight(startX = left + 10f, endX = right - 10f, durationMillis = 650L)
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("inline_note_done_button").performClick()
         composeRule.waitForIdle()
-        assertEquals("Horizontal drag inside text field must not switch block style", NoteBlockStyle.BODY, savedStyle)
+        assertEquals("Slow horizontal drag inside text field must not switch block style", NoteBlockStyle.BODY, savedStyle)
 
-        // Swiping horizontally on the dedicated top style handle DOES cycle blockStyle (BODY -> HEADING)
+        // Fast horizontal swipe inside the text row DOES cycle blockStyle (BODY -> HEADING)
+        composeRule.onNodeWithTag("inline_note_text_input").performTouchInput {
+            swipeRight(startX = left + 10f, endX = right - 10f, durationMillis = 120L)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals("Fast horizontal swipe inside text row should cycle style to HEADING", NoteBlockStyle.HEADING, savedStyle)
+
+        // Swiping horizontally on the dedicated top style handle continues to cycle blockStyle (HEADING -> BULLET)
         composeRule.onNodeWithTag("inline_note_style_swipe_handle").performTouchInput {
             swipeRight(startX = centerX, endX = centerX + 200f)
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("inline_note_done_button").performClick()
         composeRule.waitForIdle()
-        assertEquals("Horizontal swipe on dedicated top handle should cycle style to HEADING", NoteBlockStyle.HEADING, savedStyle)
+        assertEquals("Horizontal swipe on dedicated top handle should cycle style to BULLET", NoteBlockStyle.BULLET, savedStyle)
     }
 }

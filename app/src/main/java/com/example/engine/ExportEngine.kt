@@ -698,8 +698,13 @@ object ExportEngine {
                 paperBaseColorArgb = paperBaseColorArgb,
                 noteBackgroundTintArgb = note.backgroundTintArgb
             )
-            val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+            val readableInkColorArgb = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
                 inkColorArgb = note.colorArgb,
+                surfaceBgArgb = effectiveSurfaceBgArgb
+            )
+            val readableInkColorInt = readableInkColorArgb.toInt()
+            val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
+                inkColorArgb = readableInkColorArgb,
                 surfaceBgArgb = effectiveSurfaceBgArgb
             )
 
@@ -740,7 +745,7 @@ object ExportEngine {
                     val isBold = PaperNoteFormatter.isBold(line.style)
                     val isChecked = line.style == NoteBlockStyle.CHECKLIST && line.checked
                     val itemPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = if (isChecked) checkedTextColorArgb else note.colorArgb.toInt()
+                        color = if (isChecked) checkedTextColorArgb else readableInkColorInt
                         textSize = lineMetrics.effectiveFontSizePx
                         typeface = if (isBold) boldTypeface else baseTypeface
                         isFakeBoldText = isBold
@@ -799,9 +804,9 @@ object ExportEngine {
             val uncheckedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(
                     170,
-                    Color.red(note.colorArgb.toInt()),
-                    Color.green(note.colorArgb.toInt()),
-                    Color.blue(note.colorArgb.toInt())
+                    Color.red(readableInkColorInt),
+                    Color.green(readableInkColorInt),
+                    Color.blue(readableInkColorInt)
                 )
                 style = Paint.Style.STROKE
                 strokeWidth = baseLayoutSpec.checklistCircleStrokeWidthPx
@@ -819,10 +824,10 @@ object ExportEngine {
             }
             val bulletDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(
-                    (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
-                    Color.red(note.colorArgb.toInt()),
-                    Color.green(note.colorArgb.toInt()),
-                    Color.blue(note.colorArgb.toInt())
+                    (Color.alpha(readableInkColorInt) * 0.88f).roundToInt().coerceIn(0, 255),
+                    Color.red(readableInkColorInt),
+                    Color.green(readableInkColorInt),
+                    Color.blue(readableInkColorInt)
                 )
                 style = Paint.Style.FILL
             }

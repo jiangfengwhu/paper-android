@@ -3429,19 +3429,27 @@ internal fun resolveHighContrastNoteInkColor(paperBaseColorInt: Int): Long {
 internal fun resolveDefaultNoteTextColor(
     activeColorArgb: Long,
     paperBaseColorInt: Int
-): Long {
-    val inkInt = activeColorArgb.toInt()
-    val inkLuma = (0.299f * android.graphics.Color.red(inkInt) +
-        0.587f * android.graphics.Color.green(inkInt) +
-        0.114f * android.graphics.Color.blue(inkInt)) / 255f
-    val paperLuma = (0.299f * android.graphics.Color.red(paperBaseColorInt) +
-        0.587f * android.graphics.Color.green(paperBaseColorInt) +
-        0.114f * android.graphics.Color.blue(paperBaseColorInt)) / 255f
-    return if (abs(inkLuma - paperLuma) >= 0.38f) {
-        activeColorArgb
-    } else {
-        resolveHighContrastNoteInkColor(paperBaseColorInt)
+): Long = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
+    inkColorArgb = activeColorArgb,
+    surfaceBgArgb = paperBaseColorInt
+)
+
+internal fun shouldTriggerInlineRowStyleSwipe(
+    totalDx: Float,
+    totalDy: Float,
+    elapsedMs: Long,
+    swipeThresholdPx: Float,
+    wasConsumedByChild: Boolean,
+    hasActiveSelection: Boolean,
+    hasActiveComposition: Boolean,
+    isRowDragActive: Boolean
+): Boolean {
+    if (wasConsumedByChild || hasActiveSelection || hasActiveComposition || isRowDragActive) {
+        return false
     }
+    return abs(totalDx) >= swipeThresholdPx &&
+        abs(totalDx) > abs(totalDy) * 1.5f &&
+        elapsedMs <= 500L
 }
 
 private fun resolveNoteFontFamily(fontStyle: NoteFontStyle) = when (fontStyle) {
@@ -4053,18 +4061,22 @@ internal fun FloatingTextNoteItem(
     val fallbackRowHeightPx = (baseLayoutSpec.effectiveFontSizePx * baseLayoutSpec.composeLineHeightMultiplier)
         .coerceAtLeast(24f)
     val bgTint = Color(note.backgroundTintArgb)
-    val inkColor = Color(note.colorArgb)
-    val reorderSurfaceStyle = resolveNoteReorderSurfaceStyle(
-        bgTintArgb = note.backgroundTintArgb,
-        inkColorArgb = note.colorArgb
-    )
     val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
         paperBaseColorArgb = paperBaseColorInt,
         noteBackgroundTintArgb = note.backgroundTintArgb
     )
+    val readableInkColorArgb = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
+        inkColorArgb = note.colorArgb,
+        surfaceBgArgb = effectiveSurfaceBgArgb
+    )
+    val inkColor = Color(readableInkColorArgb)
+    val reorderSurfaceStyle = resolveNoteReorderSurfaceStyle(
+        bgTintArgb = note.backgroundTintArgb,
+        inkColorArgb = readableInkColorArgb
+    )
     val checkedInkColor = Color(
         PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
-            inkColorArgb = note.colorArgb,
+            inkColorArgb = readableInkColorArgb,
             surfaceBgArgb = effectiveSurfaceBgArgb
         )
     )
@@ -4171,8 +4183,7 @@ internal fun FloatingTextNoteItem(
 
     val displayedRows = draggingRows ?: baseRows
     val nonBlankRowCount = baseRows.count { !PaperNoteLayoutSpec.isBlankRow(it) }
-    val canReorder = interactive && nonBlankRowCount > 1 && onReorderListText != null &&
-        baseRows.any { PaperNoteListEditorModel.isListStyle(it.style) }
+    val canReorder = interactive && nonBlankRowCount > 1 && onReorderListText != null
     val liftShadowPx = with(density) { 8.dp.toPx() }
 
     Box(
@@ -4773,6 +4784,10 @@ internal fun InlineCanvasTextNoteEditor(
     val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val swipeThresholdPx = with(density) { 44.dp.toPx() }
+    val rowSwipeThresholdPx = with(density) { 32.dp.toPx() }
+    val currentEditableRows by rememberUpdatedState(editableRows)
+    val currentRowFieldValues by rememberUpdatedState(rowFieldValues)
+    val currentDraggingRowId by rememberUpdatedState(draggingRowId)
 
     val activeRowIndex = editableRows.indexOfFirst { it.id == focusedRowId }
         .takeIf { it >= 0 }
@@ -4897,14 +4912,18 @@ internal fun InlineCanvasTextNoteEditor(
     val boxPadY = with(density) { layoutSpec.padYPx.toDp() }
     val unifiedMaxBoxWidthDp = with(density) { layoutSpec.effectiveMaxBoxWidthPx.toDp() }
     val fontFamily = resolveNoteFontFamily(fontStyle)
-    val inkColor = Color(colorArgb)
     val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
         paperBaseColorArgb = paperBaseColorInt,
         noteBackgroundTintArgb = bgTintArgb
     )
+    val readableInkColorArgb = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
+        inkColorArgb = colorArgb,
+        surfaceBgArgb = effectiveSurfaceBgArgb
+    )
+    val inkColor = Color(readableInkColorArgb)
     val checkedInkColor = Color(
         PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
-            inkColorArgb = colorArgb,
+            inkColorArgb = readableInkColorArgb,
             surfaceBgArgb = effectiveSurfaceBgArgb
         )
     )
@@ -4966,7 +4985,7 @@ internal fun InlineCanvasTextNoteEditor(
             .coerceAtLeast(48.dp)
         val editorSurfaceColor = resolveInlineNoteFocusSurfaceColor(
             bgTintArgb = bgTintArgb,
-            inkColorArgb = colorArgb,
+            inkColorArgb = readableInkColorArgb,
             isCompactFocused = isCompactFocused
         )
 
@@ -5109,7 +5128,7 @@ internal fun InlineCanvasTextNoteEditor(
                     .testTag("inline_note_editor_block")
             ) {
                 val nonBlankEditableCount = editableRows.count { !PaperNoteLayoutSpec.isBlankRow(it) }
-                val canReorder = nonBlankEditableCount > 1 && editableRows.any { PaperNoteListEditorModel.isListStyle(it.style) }
+                val canReorder = nonBlankEditableCount > 1
                 val rowSpacingPx = layoutSpec.checklistRowSpacingPx.coerceAtLeast(layoutSpec.bulletRowSpacingPx)
                 val dragHandleReserveDp = if (canReorder) 28.dp else 0.dp
                 val fallbackRowHeightPx = (layoutSpec.effectiveFontSizePx * layoutSpec.composeLineHeightMultiplier)
@@ -5117,7 +5136,7 @@ internal fun InlineCanvasTextNoteEditor(
                 val liftShadowPx = with(density) { 8.dp.toPx() }
                 val reorderSurfaceStyle = resolveNoteReorderSurfaceStyle(
                     bgTintArgb = bgTintArgb,
-                    inkColorArgb = colorArgb
+                    inkColorArgb = readableInkColorArgb
                 )
                 val isSinglePlainRow = editableRows.size == 1 && !PaperNoteListEditorModel.isListStyle(editableRows.first().style)
 
@@ -5183,6 +5202,99 @@ internal fun InlineCanvasTextNoteEditor(
                                 modifier = Modifier
                                     .zIndex(if (isRowDragging) 1f else 0f)
                                     .onSizeChanged { rowHeightsPx[row.id] = it.height }
+                                    .pointerInput(row.id) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            if (currentDraggingRowId != null) return@awaitEachGesture
+                                            val initialTfv = currentRowFieldValues[row.id]
+                                            if (initialTfv != null && (!initialTfv.selection.collapsed || initialTfv.composition != null)) {
+                                                return@awaitEachGesture
+                                            }
+                                            val downPos = down.position
+                                            val downTime = down.uptimeMillis
+                                            val touchSlop = viewConfiguration.touchSlop
+                                            val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
+                                            var lastPos = downPos
+                                            var lastTime = downTime
+                                            var movedPastSlop = false
+                                            var horizontalLocked = false
+                                            var wasConsumedByChild = false
+                                            var exceededLongPressBeforeMove = false
+
+                                            while (true) {
+                                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                if (change.isConsumed) {
+                                                    wasConsumedByChild = true
+                                                    break
+                                                }
+                                                if (!change.pressed) {
+                                                    lastPos = change.position
+                                                    lastTime = change.uptimeMillis
+                                                    break
+                                                }
+                                                lastPos = change.position
+                                                lastTime = change.uptimeMillis
+                                                val dx = lastPos.x - downPos.x
+                                                val dy = lastPos.y - downPos.y
+                                                if (!movedPastSlop) {
+                                                    if (lastTime - downTime >= longPressTimeoutMs) {
+                                                        exceededLongPressBeforeMove = true
+                                                        break
+                                                    }
+                                                    if (hypot(dx, dy) > touchSlop) {
+                                                        movedPastSlop = true
+                                                        if (abs(dx) > abs(dy) * 1.5f) {
+                                                            horizontalLocked = true
+                                                        } else {
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                                if (horizontalLocked) {
+                                                    if (lastTime - downTime > 500L) {
+                                                        break
+                                                    }
+                                                    change.consume()
+                                                }
+                                            }
+
+                                            val latestTfv = currentRowFieldValues[row.id]
+                                            val totalDx = lastPos.x - downPos.x
+                                            val totalDy = lastPos.y - downPos.y
+                                            val elapsed = (lastTime - downTime).coerceAtLeast(0L)
+                                            if (shouldTriggerInlineRowStyleSwipe(
+                                                    totalDx = totalDx,
+                                                    totalDy = totalDy,
+                                                    elapsedMs = elapsed,
+                                                    swipeThresholdPx = rowSwipeThresholdPx,
+                                                    wasConsumedByChild = wasConsumedByChild || exceededLongPressBeforeMove,
+                                                    hasActiveSelection = latestTfv != null && !latestTfv.selection.collapsed,
+                                                    hasActiveComposition = latestTfv?.composition != null,
+                                                    isRowDragActive = currentDraggingRowId != null
+                                                )
+                                            ) {
+                                                val rowsSnapshot = currentEditableRows
+                                                val targetIdx = rowsSnapshot.indexOfFirst { it.id == row.id }
+                                                if (targetIdx in rowsSnapshot.indices) {
+                                                    val targetRow = rowsSnapshot[targetIdx]
+                                                    val nextStyle = PaperNoteFormatter.cycleBlockStyle(
+                                                        current = targetRow.style,
+                                                        forward = totalDx > 0f
+                                                    )
+                                                    if (targetRow.style != nextStyle) {
+                                                        editableRows = PaperNoteListEditorModel.setRowStyle(
+                                                            rowsSnapshot,
+                                                            targetIdx,
+                                                            nextStyle
+                                                        )
+                                                        focusedRowId = row.id
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     .graphicsLayer {
                                         if (isRowDragging) {
                                             translationY = rowDragOffsetY
