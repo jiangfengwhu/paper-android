@@ -630,4 +630,154 @@ class GridStackDragAndCrossJournalDropTest {
         val gridSnap = latestHud.copy(mode = SceneMode.GRID, focusedJournalId = "j-2", isCrossJournalShelfDrag = false)
         assertEquals("j-0", resolveFocusedShelfJournalId(gridSnap, activeJournalId = "j-0"))
     }
+
+    @Test
+    fun fanSpreadLongPressReorderEndAndCancelAutoRestoreFanSpread() {
+        val reorderCalls = mutableListOf<Triple<String, String, Int>>()
+        val lastPageChanges = mutableListOf<Pair<String, Int>>()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) },
+            onJournalLastPageChanged = { jId, idx -> lastPageChanges.add(jId to idx) }
+        )
+        controller.setViewport(1080, 1920)
+        val initialPages = samplePages("j-0", 4)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = initialPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        // Part 1: Intra-journal reorder completion from FAN_SPREAD restores FAN_SPREAD at finalIdx
+        controller.scrollToFanPage(1)
+        settlePhysics(controller)
+        assertEquals(1, controller.fanPageSpring.value.toInt())
+
+        controller.onLongPress(540f, 960f)
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals("j-0-p-1", controller.draggingPageId)
+        repeat(25) { controller.stepPhysics(1f / 60f) }
+
+        val (p3x, p3y) = screenPointOfGridSlot(controller, 3)
+        controller.onReorderDragMove(p3x, p3y)
+        lastPageChanges.clear()
+        controller.onReorderDragEnd()
+
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.target, 1e-4f)
+        assertEquals(3f, controller.fanPageSpring.value, 1e-4f)
+        assertEquals(listOf(Triple("j-0", "j-0-p-1", 3)), reorderCalls)
+        assertEquals("j-0" to 3, lastPageChanges.lastOrNull())
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.value, 1e-3f)
+
+        // Part 2: Intra-journal drag cancel from FAN_SPREAD restores FAN_SPREAD and original page order/index
+        val pagesBeforeCancel = controller.pages.map { it.id }
+        controller.scrollToFanPage(2)
+        settlePhysics(controller)
+        val draggedId = controller.pages[2].id
+        reorderCalls.clear()
+        controller.onLongPress(540f, 960f)
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals(draggedId, controller.draggingPageId)
+        repeat(25) { controller.stepPhysics(1f / 60f) }
+
+        val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+        controller.onReorderDragMove(p0x, p0y)
+        controller.onReorderDragCancel()
+
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.target, 1e-4f)
+        assertEquals(2f, controller.fanPageSpring.value, 1e-4f)
+        assertEquals(pagesBeforeCancel, controller.pages.map { it.id })
+        assertTrue("Cancelled fan-originated drag must not emit reorder callbacks", reorderCalls.isEmpty())
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.value, 1e-3f)
+    }
+
+    @Test
+    fun fanSpreadCrossJournalDropBackRestoresFanSpreadWhileDropOnOtherJournalStaysOnShelf() {
+        val droppedCalls = mutableListOf<Triple<String, List<String>, String>>()
+        val lastPageChanges = mutableListOf<Pair<String, Int>>()
+        var reopenedJournalId: String? = null
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = { reopenedJournalId = it },
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onCrossJournalPagesDropped = { src, ids, dst -> droppedCalls.add(Triple(src, ids, dst)) },
+            onJournalLastPageChanged = { jId, idx -> lastPageChanges.add(jId to idx) }
+        )
+        controller.setViewport(1080, 1920)
+        val initialPages = samplePages("j-0", 4)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = initialPages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 2)
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.scrollToFanPage(1)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        // Part 1: Drag from FAN_SPREAD into cross-journal shelf mode, then drop back on source j-0 -> restores FAN_SPREAD
+        controller.onLongPress(540f, 960f)
+        assertEquals("j-0-p-1", controller.draggingPageId)
+        controller.onReorderDragMove(540f, 110f)
+        repeat(35) { controller.stepPhysics(0.016f) }
+        assertTrue(controller.isCrossJournalShelfDrag)
+        assertEquals(SceneMode.SHELF, controller.mode)
+
+        controller.shelfScroll.snapTo(0f)
+        controller.stepPhysics(0.016f)
+        val (j0x, j0y) = screenPointOfShelfSlot(controller, 0)
+        controller.onReorderDragMove(j0x, j0y)
+        assertEquals("j-0", controller.crossJournalHoveredJournalId)
+
+        reopenedJournalId = null
+        lastPageChanges.clear()
+        controller.onReorderDragEnd()
+
+        assertFalse(controller.isCrossJournalShelfDrag)
+        assertTrue(droppedCalls.isEmpty())
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.value, 1e-4f)
+        assertEquals(1f, controller.fanPageSpring.value, 1e-4f)
+        assertEquals("j-0", reopenedJournalId)
+        assertEquals(1, controller.getRememberedPageIndex("j-0"))
+        assertEquals(initialPages.map { it.id }, controller.pages.map { it.id })
+
+        // Part 2: Drag from FAN_SPREAD into cross-journal shelf mode and drop on DIFFERENT journal j-1 -> stays in SHELF
+        settlePhysics(controller)
+        controller.onLongPress(540f, 960f)
+        controller.onReorderDragMove(540f, 110f)
+        repeat(35) { controller.stepPhysics(0.016f) }
+        assertTrue(controller.isCrossJournalShelfDrag)
+
+        controller.shelfScroll.snapTo(1f)
+        controller.stepPhysics(0.016f)
+        val (j1x, j1y) = screenPointOfShelfSlot(controller, 1)
+        controller.onReorderDragMove(j1x, j1y)
+        assertEquals("j-1", controller.crossJournalHoveredJournalId)
+
+        controller.onReorderDragEnd()
+        assertFalse(controller.isCrossJournalShelfDrag)
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(listOf(Triple("j-0", listOf("j-0-p-1"), "j-1")), droppedCalls)
+    }
 }

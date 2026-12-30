@@ -3172,6 +3172,7 @@ class Unified3DSceneController(
         var commitShelfPair: Pair<String, Int>? = null
         var commitCrossJournalDrop: Triple<String, List<String>, String>? = null
         var reopenSourceJournalId: String? = null
+        val pageChangesToNotify = mutableListOf<Pair<String, Int>>()
         synchronized(lock) {
             val dragJournalId = draggingJournalId
             val dragPageId = draggingPageId
@@ -3205,6 +3206,7 @@ class Unified3DSceneController(
                     val targetId = crossJournalHoveredJournalId
                     val stackIds = if (draggingPageIds.isNotEmpty()) draggingPageIds.toList() else listOf(dragPageId)
                     val restoreMultiSelect = dragStartedInMultiSelect
+                    val restoreFanSpread = dragStartedFromFanSpread
                     val shouldCommitDrop = !cancelled &&
                         sourceId != null &&
                         targetId != null &&
@@ -3238,9 +3240,24 @@ class Unified3DSceneController(
                             if (srcIdx >= 0) {
                                 shelfScroll.target = srcIdx.toFloat()
                             }
-                            isMultiSelectMode = restoreMultiSelect
-                            mode = SceneMode.GRID
-                            gridFanSpring.snapTo(1f)
+                            if (restoreFanSpread) {
+                                isMultiSelectMode = false
+                                mode = SceneMode.FAN_SPREAD
+                                gridFanSpring.snapTo(0f)
+                                if (pages.isNotEmpty()) {
+                                    val restoredIdx = pages.indexOfFirst { it.id == dragPageId }
+                                        .let { if (it >= 0) it else fanPageSpring.value.roundToInt() }
+                                        .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                                    accordionFlipActive = false
+                                    fanPageSpring.snapTo(restoredIdx.toFloat())
+                                    lastHapticPageIndex = restoredIdx
+                                    recordRememberedPageIndexLocked(sourceId, restoredIdx, pageChangesToNotify)
+                                }
+                            } else {
+                                isMultiSelectMode = restoreMultiSelect
+                                mode = SceneMode.GRID
+                                gridFanSpring.snapTo(1f)
+                            }
                             launchBookOpenTransition(target = 1f, baseDurationSec = BOOK_OPEN_DURATION_SEC)
                             reopenSourceJournalId = sourceId
                         }
@@ -3250,10 +3267,25 @@ class Unified3DSceneController(
                 dragPageId != null -> {
                     val stackIds = if (draggingPageIds.isNotEmpty()) draggingPageIds.toList() else listOf(dragPageId)
                     val initialIds = dragInitialPageOrder.map { it.id }
+                    val restoreFanSpread = dragStartedFromFanSpread
+                    val jId = activeJournalId ?: dragSourceJournalId
                     if (cancelled) {
                         clearPageDragStateLocked(restoreInitialOrder = true)
                         gridReorderOffsetX.clear()
                         gridReorderOffsetY.clear()
+                        if (restoreFanSpread) {
+                            mode = SceneMode.FAN_SPREAD
+                            gridFanSpring.target = 0f
+                            if (pages.isNotEmpty()) {
+                                val restoredIdx = pages.indexOfFirst { it.id == dragPageId }
+                                    .let { if (it >= 0) it else fanPageSpring.value.roundToInt() }
+                                    .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                                accordionFlipActive = false
+                                fanPageSpring.snapTo(restoredIdx.toFloat())
+                                lastHapticPageIndex = restoredIdx
+                                recordRememberedPageIndexLocked(jId, restoredIdx, pageChangesToNotify)
+                            }
+                        }
                         emitHudIfChanged(force = true)
                     } else {
                         val finalIdx = pages.indexOfFirst { it.id == dragPageId }
@@ -3276,7 +3308,6 @@ class Unified3DSceneController(
                             settlingDragPageIds = emptyList()
                         }
 
-                        val jId = activeJournalId ?: dragSourceJournalId
                         val finalIds = pages.map { it.id }
                         if (jId != null) {
                             if (stackIds.size <= 1) {
@@ -3300,6 +3331,16 @@ class Unified3DSceneController(
                         inTopCrossJournalHotzone = false
                         topHotzoneDwellSec = 0f
                         dragLiftSpring.target = 0f
+                        if (restoreFanSpread) {
+                            mode = SceneMode.FAN_SPREAD
+                            gridFanSpring.target = 0f
+                            if (pages.isNotEmpty()) {
+                                accordionFlipActive = false
+                                fanPageSpring.snapTo(finalIdx.toFloat())
+                                lastHapticPageIndex = finalIdx
+                                recordRememberedPageIndexLocked(jId, finalIdx, pageChangesToNotify)
+                            }
+                        }
                         emitHudIfChanged(force = true)
                     }
                 }
@@ -3320,6 +3361,9 @@ class Unified3DSceneController(
         }
         reopenSourceJournalId?.let { srcId ->
             onJournalOpened(srcId)
+        }
+        pageChangesToNotify.forEach { (jId, idx) ->
+            onJournalLastPageChanged(jId, idx)
         }
         onRequestFrame()
     }
@@ -3623,11 +3667,13 @@ class Unified3DSceneController(
                     val hit = pickClosest(ray, shelfObbList)
                     if (hit != null) {
                         pinchTargetJournalId = hit.id
+                        activeJournalId = hit.id
                         val hitIdx = journals.indexOfFirst { it.id == hit.id }
                         if (hitIdx >= 0) {
                             shelfScroll.target = hitIdx.toFloat()
                         }
                         syncFanPageToRememberedLocked(hit.id)
+                        emitHudIfChanged(force = true)
                     } else {
                         val focused = focusedJournal()
                         if (focused != null && isPointInFocusedShelfPinchRegionLocked(focusX, focusY, ray)) {
@@ -3798,6 +3844,8 @@ class Unified3DSceneController(
                         zoomingPageId = null
                         if (bookOpenSpring.value > 0.001f) {
                             launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
+                        } else {
+                            activeJournalId = null
                         }
                     }
                 }
@@ -3922,7 +3970,13 @@ class Unified3DSceneController(
     }
 
     private fun emitHudIfChanged(force: Boolean) {
-        val jIdx = shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+        val pinchTargetIdx = if (mode == SceneMode.SHELF && isPinching && pinchTargetJournalId != null) {
+            journals.indexOfFirst { it.id == pinchTargetJournalId }.takeIf { it >= 0 }
+        } else {
+            null
+        }
+        val jIdx = pinchTargetIdx
+            ?: shelfScroll.value.roundToInt().coerceIn(0, (journals.size - 1).coerceAtLeast(0))
         val pIdx = fanPageSpring.value.roundToInt().coerceIn(0, (pages.size - 1).coerceAtLeast(0))
 
         // Project top-right corner of the focused 3D shelf book ONLY while in/near Shelf mode

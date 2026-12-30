@@ -1,6 +1,7 @@
 package com.example.engine3d
 
 import android.content.Context
+import android.opengl.Matrix
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -8,10 +9,12 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.MainCanvasLivePinchExitCoordinator
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.resolveFocusedShelfJournalId
 import com.example.ui.canvas.CanvasZoomMath
 import com.example.ui.canvas.DrawingSurfaceView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -523,5 +526,145 @@ class ContinuousPinchZoom3DHandoffTest {
         assertFalse(Paper3DTextureView.shouldDrawFanHardcoverBoards())
         assertEquals(0f, Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.CANVAS_HANDOFF, 1f, 0.18f), 1e-4f)
         assertEquals(0f, Paper3DTextureView.computeCanvasTransitionGutterStrength(SceneMode.FAN_SPREAD, 0.5f, 0.18f), 1e-4f)
+    }
+
+    private fun screenPointOfShelfSlot(controller: Unified3DSceneController, index: Int): Pair<Float, Float> {
+        val slot = controller.computeShelfSlot(index)
+        val centerY = slot.bottomY + slot.height * slot.scale * 0.5f
+        val clip = FloatArray(4)
+        Matrix.multiplyMV(clip, 0, controller.viewProjMatrix, 0, floatArrayOf(slot.centerX, centerY, slot.z, 1f), 0)
+        val sx = (clip[0] / clip[3] * 0.5f + 0.5f) * controller.viewportW
+        val sy = (0.5f - clip[1] / clip[3] * 0.5f) * controller.viewportH
+        return sx to sy
+    }
+
+    @Test
+    fun `shelf pinch on non-focused side journal preloads immediately guards fan pages and zooms into canvas`() {
+        var latestHud = SceneHudSnapshot()
+        var alignedPair: Pair<String, String>? = null
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { jId, pId -> alignedPair = jId to pId },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        val journals = sampleJournals(3)
+        val j0Pages = samplePages("j-0", 4)
+        val j1Pages = samplePages("j-1", 3)
+        controller.updateData(
+            newJournals = journals,
+            newPages = j0Pages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 3, "j-2" to 1)
+        )
+        controller.scrollToJournalIndex(0)
+        settlePhysics(controller)
+        assertEquals("j-0", latestHud.focusedJournalId)
+        assertNull(controller.activeJournalId)
+
+        // Pinch begin on non-focused side journal j-1
+        val (j1x, j1y) = screenPointOfShelfSlot(controller, 1)
+        controller.onPinchBegin(j1x, j1y)
+
+        // Immediately binds activeJournalId and emits focusedJournalId = j-1 for Room preload
+        assertEquals("j-1", controller.activeJournalId)
+        assertEquals("j-1", latestHud.focusedJournalId)
+        assertEquals(1, latestHud.focusedJournalIndex)
+        assertEquals("j-1", resolveFocusedShelfJournalId(latestHud, controller.activeJournalId))
+
+        // Before j-1 pages arrive, ownership guard must reject stale j-0 pages in drawSteppedFanBook & opening page
+        assertFalse(
+            "Stepped fan guard must block rendering stale j-0 pages while activeJournalId is j-1",
+            Paper3DTextureView.canRenderSteppedFanPages(controller.pages, controller.activeJournalId)
+        )
+        assertNull(
+            Paper3DTextureView.resolveShelfOpeningPage(
+                pages = controller.pages,
+                openingJournalId = controller.activeJournalId,
+                mode = controller.mode,
+                fanPage = controller.fanPageSpring.value,
+                rememberedPageIndex = 0
+            )
+        )
+
+        // Pinching past open=1 before j-1 pages arrive keeps canvasZoomSpring at 0f
+        controller.onPinchScale(2.1f)
+        assertEquals(1f, controller.bookOpenSpring.value, 1e-4f)
+        assertEquals(0f, controller.canvasZoomSpring.value, 1e-4f)
+
+        // Simulate async Room preload completing with j-1 pages during the active pinch
+        controller.updateData(
+            newJournals = journals,
+            newPages = j1Pages,
+            currentJournalId = "j-1",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 3, "j-2" to 1)
+        )
+        assertTrue(
+            "Stepped fan guard must allow rendering once j-1 pages match activeJournalId",
+            Paper3DTextureView.canRenderSteppedFanPages(controller.pages, controller.activeJournalId)
+        )
+
+        // Continuing outward pinch now smoothly advances canvasZoomSpring into CANVAS_HANDOFF
+        controller.onPinchScale(1.25f)
+        assertTrue(
+            "canvasZoomSpring must advance past 0.34f once target pages arrive (got ${controller.canvasZoomSpring.value})",
+            controller.canvasZoomSpring.value > 0.34f
+        )
+
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+        assertEquals("j-1" to "j-1-p-0", alignedPair)
+    }
+
+    @Test
+    fun `shelf pinch cancel on non-focused side journal closes book and restores focus consistency`() {
+        var latestHud = SceneHudSnapshot()
+        var openedCount = 0
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = { openedCount++ },
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(3),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 1)
+        )
+        controller.scrollToJournalIndex(0)
+        settlePhysics(controller)
+        assertEquals("j-0", latestHud.focusedJournalId)
+
+        // Case 1: Immediate cancel without opening -> clears activeJournalId and restores shelf focus immediately
+        val (j1x, j1y) = screenPointOfShelfSlot(controller, 1)
+        controller.onPinchBegin(j1x, j1y)
+        assertEquals("j-1", controller.activeJournalId)
+        assertEquals("j-1", latestHud.focusedJournalId)
+        controller.onPinchEnd()
+        assertNull("Immediate pinch cancel must clear activeJournalId", controller.activeJournalId)
+        assertEquals("j-0", latestHud.focusedJournalId)
+        assertEquals(0, openedCount)
+
+        // Reset scroll to j-0 and test Case 2: Sub-threshold outward pinch then cancel -> smoothly closes and clears activeJournalId
+        controller.scrollToJournalIndex(0)
+        settlePhysics(controller)
+        val (sideX, sideY) = screenPointOfShelfSlot(controller, 1)
+        controller.onPinchBegin(sideX, sideY)
+        controller.onPinchScale(1.18f) // bookOpen ~= 0.198 (< 0.34 threshold)
+        assertTrue(controller.bookOpenSpring.value in 0.05f..0.33f)
+        controller.onPinchEnd()
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(0f, controller.bookOpenSpring.value, 1e-4f)
+        assertNull("Settled sub-threshold pinch cancel must clear activeJournalId", controller.activeJournalId)
+        assertEquals(0, openedCount)
     }
 }
