@@ -272,6 +272,7 @@ private enum class TraySwatchDragSource {
 }
 
 private data class ActiveTraySwatchDrag(
+    val sessionId: Long,
     val source: TraySwatchDragSource,
     val argb: Long,
     val sourcePageIndex: Int,
@@ -489,7 +490,40 @@ fun PhysicalToolTray(
     var inlineMixerBowlBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var pendingExternalMixerInject by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     val customSlotBoundsInRoot = remember { mutableStateMapOf<Pair<Int, Int>, Rect>() }
+    val nextTrayDragSessionId = remember { longArrayOf(0L) }
     var activeTrayDrag by remember { mutableStateOf<ActiveTraySwatchDrag?>(null) }
+
+    fun startTraySwatchDrag(
+        source: TraySwatchDragSource,
+        argb: Long,
+        sourcePageIndex: Int,
+        sourceSlotIndex: Int,
+        pointerInRoot: Offset
+    ): Long {
+        val sessionId = ++nextTrayDragSessionId[0]
+        activeTrayDrag = ActiveTraySwatchDrag(
+            sessionId = sessionId,
+            source = source,
+            argb = argb,
+            sourcePageIndex = sourcePageIndex,
+            sourceSlotIndex = sourceSlotIndex,
+            pointerInRoot = pointerInRoot
+        )
+        return sessionId
+    }
+
+    fun updateTraySwatchDragPointer(sessionId: Long, pointerInRoot: Offset): Boolean {
+        val current = activeTrayDrag ?: return false
+        if (current.sessionId != sessionId) return false
+        activeTrayDrag = current.copy(pointerInRoot = pointerInRoot)
+        return true
+    }
+
+    fun clearTraySwatchDrag(sessionId: Long) {
+        if (activeTrayDrag?.sessionId == sessionId) {
+            activeTrayDrag = null
+        }
+    }
 
     LaunchedEffect(drawerFeedbackPulse) {
         if (drawerFeedbackPulse > 0) {
@@ -510,6 +544,7 @@ fun PhysicalToolTray(
     val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
 
     val collapseTray: () -> Unit = {
+        activeTrayDrag = null
         if (latestShowColorMixer) latestOnCloseColorMixer()
         openDrawer = TrayDrawer.NONE
         latestOnSetTrayExpanded(false)
@@ -563,11 +598,23 @@ fun PhysicalToolTray(
         shouldAutoHideForChrome = resolvedChromeAutoHide
     )
     val effectiveTrayAutoHidden = toolState.trayExpanded && rawShouldAutoHideTray
+    val isMainTrayVisible = toolState.trayExpanded && !effectiveTrayAutoHidden
+    val canShowTraySwatchDrag = isMainTrayVisible && !rawShouldAutoHideTray && openDrawer == TrayDrawer.COLOR
 
-    // Auto-close drawers when tray auto-hides for drawing or chrome-hide (keep inline color mixer open for live swatch testing)
+    // Auto-close drawers and clear active swatch drag when tray auto-hides for drawing or chrome-hide (keep inline color mixer open for live swatch testing)
     LaunchedEffect(rawShouldAutoHideTray) {
-        if (rawShouldAutoHideTray && openDrawer != TrayDrawer.NONE) {
-            openDrawer = TrayDrawer.NONE
+        if (rawShouldAutoHideTray) {
+            activeTrayDrag = null
+            if (openDrawer != TrayDrawer.NONE) {
+                openDrawer = TrayDrawer.NONE
+            }
+        }
+    }
+
+    // Clear active swatch drag whenever the tray hides or the color drawer closes
+    LaunchedEffect(rawShouldAutoHideTray, isMainTrayVisible, openDrawer) {
+        if (rawShouldAutoHideTray || !isMainTrayVisible || openDrawer != TrayDrawer.COLOR) {
+            activeTrayDrag = null
         }
     }
 
@@ -835,12 +882,14 @@ fun PhysicalToolTray(
         return bestSlot
     }
 
-    val isDragOverMixerBowl = activeTrayDrag?.let { drag ->
+    val visibleTrayDrag = activeTrayDrag?.takeIf { canShowTraySwatchDrag }
+
+    val isDragOverMixerBowl = visibleTrayDrag?.let { drag ->
         !latestEffectiveMixerBowlBounds.isEmpty &&
             latestEffectiveMixerBowlBounds.inflate(20f).contains(drag.pointerInRoot)
     } ?: false
 
-    val isDragInDeleteZone = activeTrayDrag?.let { drag ->
+    val isDragInDeleteZone = visibleTrayDrag?.let { drag ->
         drag.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER &&
             !isDragOverMixerBowl &&
             isSwatchDragInDeleteZone(
@@ -850,7 +899,7 @@ fun PhysicalToolTray(
             )
     } ?: false
 
-    val edgePagingDirection = activeTrayDrag?.let { drag ->
+    val edgePagingDirection = visibleTrayDrag?.let { drag ->
         if (isDragInDeleteZone || isDragOverMixerBowl) {
             0
         } else {
@@ -893,10 +942,12 @@ fun PhysicalToolTray(
     val latestPaletteLastIndex by rememberUpdatedState(palettePages.lastIndex)
 
     // Edge-hover auto-paging during swatch drag (~350ms per page within inner 28dp strip edges)
-    LaunchedEffect(edgePagingDirection, activeTrayDrag != null) {
-        if (activeTrayDrag == null || edgePagingDirection == 0) return@LaunchedEffect
-        while (activeTrayDrag != null && edgePagingDirection != 0) {
+    LaunchedEffect(edgePagingDirection, activeTrayDrag?.sessionId, canShowTraySwatchDrag) {
+        val dragSessionId = activeTrayDrag?.sessionId ?: return@LaunchedEffect
+        if (!canShowTraySwatchDrag || edgePagingDirection == 0) return@LaunchedEffect
+        while (canShowTraySwatchDrag && activeTrayDrag?.sessionId == dragSessionId && edgePagingDirection != 0) {
             delay(SWATCH_DRAG_EDGE_PAGING_DELAY_MS)
+            if (!canShowTraySwatchDrag || activeTrayDrag?.sessionId != dragSessionId) break
             val current = palettePagerState.currentPage
             val target = (current + edgePagingDirection).coerceIn(0, latestPaletteLastIndex.coerceAtLeast(0))
             if (target != current) {
@@ -997,7 +1048,6 @@ fun PhysicalToolTray(
         }
 
         // Expanded 1:1 Matte Dark Charcoal Tool Tray + Mutually-Exclusive Slide-Up Drawers
-        val isMainTrayVisible = toolState.trayExpanded && !effectiveTrayAutoHidden
         AnimatedVisibility(
             visible = isMainTrayVisible,
             enter = fadeIn(tween(160)) + slideInVertically(
@@ -1386,7 +1436,7 @@ fun PhysicalToolTray(
 
                                                                                 // Phase 2: Long-press elapsed -> claim pointer on Initial pass for physical reorder / drag-out delete
                                                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                                activeTrayDrag = ActiveTraySwatchDrag(
+                                                                                val dragSessionId = startTraySwatchDrag(
                                                                                     source = TraySwatchDragSource.CUSTOM_SWATCH_REORDER,
                                                                                     argb = argb,
                                                                                     sourcePageIndex = page.customPageIndex,
@@ -1394,66 +1444,73 @@ fun PhysicalToolTray(
                                                                                     pointerInRoot = swatchRootPos + lastPos
                                                                                 )
 
-                                                                                while (true) {
-                                                                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                                                                    val change = event.changes.firstOrNull { it.id == down.id }
-                                                                                        ?: event.changes.firstOrNull()
-                                                                                        ?: break
-                                                                                    val releasePoint = swatchRootPos + change.position
-                                                                                    if (!change.pressed) {
-                                                                                        change.consume()
-                                                                                        if (!tryDropIntoMixerBowl(releasePoint, argb)) {
-                                                                                            val inDelete = isSwatchDragInDeleteZone(
-                                                                                                pointerY = releasePoint.y,
-                                                                                                stripBoundsInRoot = latestPaletteStripBounds,
-                                                                                                verticalThresholdPx = swatchDeleteThresholdPx
-                                                                                            )
-                                                                                            if (inDelete) {
-                                                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                                                latestOnRemoveCustomPaletteColor(page.customPageIndex, slotIdx)
-                                                                                                showDrawerFeedback(
-                                                                                                    context.getString(R.string.tray_feedback_removed_slot_swatch, slotIdx + 1),
-                                                                                                    isWarning = false
-                                                                                                )
-                                                                                            } else {
-                                                                                                val pages = latestPalettePages
-                                                                                                val activePage = pages.getOrNull(
-                                                                                                    palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
-                                                                                                )
-                                                                                                if (activePage != null && activePage.isCustom) {
-                                                                                                    val targetPageIdx = activePage.customPageIndex
-                                                                                                    val targetSlot = findHoveredCustomSlot(releasePoint, targetPageIdx)
-                                                                                                    if (targetSlot != null &&
-                                                                                                        (targetPageIdx != page.customPageIndex || targetSlot != slotIdx)
-                                                                                                    ) {
-                                                                                                        val moved = moveSlotAcrossPagesAndReport(
-                                                                                                            fromPageIdx = page.customPageIndex,
-                                                                                                            fromSlotIdx = slotIdx,
-                                                                                                            toPageIdx = targetPageIdx,
-                                                                                                            toSlotIdx = targetSlot
+                                                                                try {
+                                                                                    while (true) {
+                                                                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                                                                            ?: event.changes.firstOrNull()
+                                                                                            ?: break
+                                                                                        val releasePoint = swatchRootPos + change.position
+                                                                                        if (!change.pressed) {
+                                                                                            if (!change.isConsumed && activeTrayDrag?.sessionId == dragSessionId) {
+                                                                                                change.consume()
+                                                                                                if (!tryDropIntoMixerBowl(releasePoint, argb)) {
+                                                                                                    val inDelete = isSwatchDragInDeleteZone(
+                                                                                                        pointerY = releasePoint.y,
+                                                                                                        stripBoundsInRoot = latestPaletteStripBounds,
+                                                                                                        verticalThresholdPx = swatchDeleteThresholdPx
+                                                                                                    )
+                                                                                                    if (inDelete) {
+                                                                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                                                        latestOnRemoveCustomPaletteColor(page.customPageIndex, slotIdx)
+                                                                                                        showDrawerFeedback(
+                                                                                                            context.getString(R.string.tray_feedback_removed_slot_swatch, slotIdx + 1),
+                                                                                                            isWarning = false
                                                                                                         )
-                                                                                                        if (moved) {
-                                                                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                                            val feedback = if (targetPageIdx == page.customPageIndex) {
-                                                                                                                context.getString(R.string.tray_feedback_moved_to_slot, targetSlot + 1)
-                                                                                                            } else {
-                                                                                                                context.getString(
-                                                                                                                    R.string.tray_feedback_moved_to_page_slot,
-                                                                                                                    targetPageIdx + 1,
-                                                                                                                    targetSlot + 1
+                                                                                                    } else {
+                                                                                                        val pages = latestPalettePages
+                                                                                                        val activePage = pages.getOrNull(
+                                                                                                            palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
+                                                                                                        )
+                                                                                                        if (activePage != null && activePage.isCustom) {
+                                                                                                            val targetPageIdx = activePage.customPageIndex
+                                                                                                            val targetSlot = findHoveredCustomSlot(releasePoint, targetPageIdx)
+                                                                                                            if (targetSlot != null &&
+                                                                                                                (targetPageIdx != page.customPageIndex || targetSlot != slotIdx)
+                                                                                                            ) {
+                                                                                                                val moved = moveSlotAcrossPagesAndReport(
+                                                                                                                    fromPageIdx = page.customPageIndex,
+                                                                                                                    fromSlotIdx = slotIdx,
+                                                                                                                    toPageIdx = targetPageIdx,
+                                                                                                                    toSlotIdx = targetSlot
                                                                                                                 )
+                                                                                                                if (moved) {
+                                                                                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                                                                    val feedback = if (targetPageIdx == page.customPageIndex) {
+                                                                                                                        context.getString(R.string.tray_feedback_moved_to_slot, targetSlot + 1)
+                                                                                                                    } else {
+                                                                                                                        context.getString(
+                                                                                                                            R.string.tray_feedback_moved_to_page_slot,
+                                                                                                                            targetPageIdx + 1,
+                                                                                                                            targetSlot + 1
+                                                                                                                        )
+                                                                                                                    }
+                                                                                                                    showDrawerFeedback(feedback, isWarning = false)
+                                                                                                                }
                                                                                                             }
-                                                                                                            showDrawerFeedback(feedback, isWarning = false)
                                                                                                         }
                                                                                                     }
                                                                                                 }
                                                                                             }
+                                                                                            break
                                                                                         }
-                                                                                        activeTrayDrag = null
-                                                                                        break
+                                                                                        if (!updateTraySwatchDragPointer(dragSessionId, releasePoint)) {
+                                                                                            break
+                                                                                        }
+                                                                                        change.consume()
                                                                                     }
-                                                                                    change.consume()
-                                                                                    activeTrayDrag = activeTrayDrag?.copy(pointerInRoot = releasePoint)
+                                                                                } finally {
+                                                                                    clearTraySwatchDrag(dragSessionId)
                                                                                 }
                                                                             }
                                                                         }
@@ -1708,7 +1765,7 @@ fun PhysicalToolTray(
 
                                                                             // Long-press elapsed: claim pointer on Initial pass for cross-page / mixer drag
                                                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                            activeTrayDrag = ActiveTraySwatchDrag(
+                                                                            val dragSessionId = startTraySwatchDrag(
                                                                                 source = TraySwatchDragSource.PRESET_SWATCH_DRAG,
                                                                                 argb = argb,
                                                                                 sourcePageIndex = pageIdx,
@@ -1716,39 +1773,46 @@ fun PhysicalToolTray(
                                                                                 pointerInRoot = presetSwatchRootPos + lastPos
                                                                             )
 
-                                                                            while (true) {
-                                                                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                                                                val change = event.changes.firstOrNull { it.id == down.id }
-                                                                                    ?: event.changes.firstOrNull()
-                                                                                    ?: break
-                                                                                val releasePoint = presetSwatchRootPos + change.position
-                                                                                if (!change.pressed) {
-                                                                                    change.consume()
-                                                                                    if (!tryDropIntoMixerBowl(releasePoint, argb)) {
-                                                                                        val pages = latestPalettePages
-                                                                                        val activePage = pages.getOrNull(
-                                                                                            palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
-                                                                                        )
-                                                                                        if (activePage != null && activePage.isCustom) {
-                                                                                            val targetSlot = findHoveredCustomSlot(
-                                                                                                releasePoint,
-                                                                                                activePage.customPageIndex
-                                                                                            )
-                                                                                            if (targetSlot != null) {
-                                                                                                val res = assignSlotAndReport(
-                                                                                                    activePage.customPageIndex,
-                                                                                                    targetSlot,
-                                                                                                    argb
+                                                                            try {
+                                                                                while (true) {
+                                                                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                                                                        ?: event.changes.firstOrNull()
+                                                                                        ?: break
+                                                                                    val releasePoint = presetSwatchRootPos + change.position
+                                                                                    if (!change.pressed) {
+                                                                                        if (!change.isConsumed && activeTrayDrag?.sessionId == dragSessionId) {
+                                                                                            change.consume()
+                                                                                            if (!tryDropIntoMixerBowl(releasePoint, argb)) {
+                                                                                                val pages = latestPalettePages
+                                                                                                val activePage = pages.getOrNull(
+                                                                                                    palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
                                                                                                 )
-                                                                                                reportWriteResultInDrawer(res)
+                                                                                                if (activePage != null && activePage.isCustom) {
+                                                                                                    val targetSlot = findHoveredCustomSlot(
+                                                                                                        releasePoint,
+                                                                                                        activePage.customPageIndex
+                                                                                                    )
+                                                                                                    if (targetSlot != null) {
+                                                                                                        val res = assignSlotAndReport(
+                                                                                                            activePage.customPageIndex,
+                                                                                                            targetSlot,
+                                                                                                            argb
+                                                                                                        )
+                                                                                                        reportWriteResultInDrawer(res)
+                                                                                                    }
+                                                                                                }
                                                                                             }
                                                                                         }
+                                                                                        break
                                                                                     }
-                                                                                    activeTrayDrag = null
-                                                                                    break
+                                                                                    if (!updateTraySwatchDragPointer(dragSessionId, releasePoint)) {
+                                                                                        break
+                                                                                    }
+                                                                                    change.consume()
                                                                                 }
-                                                                                change.consume()
-                                                                                activeTrayDrag = activeTrayDrag?.copy(pointerInRoot = releasePoint)
+                                                                            } finally {
+                                                                                clearTraySwatchDrag(dragSessionId)
                                                                             }
                                                                         }
                                                                     }
@@ -2882,80 +2946,89 @@ fun PhysicalToolTray(
                                             var totalDx = 0f
                                             var totalDy = 0f
                                             var draggingFromWell = false
+                                            var dragSessionId: Long? = null
 
-                                            while (true) {
-                                                val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == down.id }
-                                                    ?: event.changes.firstOrNull()
-                                                    ?: break
-                                                if (!change.pressed) {
-                                                    if (!draggingFromWell && !change.isConsumed) {
-                                                        toggleColorDrawer()
-                                                    } else if (draggingFromWell) {
-                                                        change.consume()
-                                                        val releasePoint = colorWellRootPos + change.position
-                                                        val dragArgb = activeTrayDrag?.argb ?: latestActiveColorArgb
-                                                        if (!tryDropIntoMixerBowl(releasePoint, dragArgb)) {
-                                                            val pages = latestPalettePages
-                                                            val currentPageIdx = palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
-                                                            val currentCustomPage = pages.getOrNull(currentPageIdx)?.takeIf { it.isCustom }
-                                                                ?: pages.firstOrNull { it.isCustom }
-                                                            if (currentCustomPage != null) {
-                                                                val targetSlot = findHoveredCustomSlot(releasePoint, currentCustomPage.customPageIndex)
-                                                                if (targetSlot != null) {
-                                                                    val res = assignSlotAndReport(
-                                                                        currentCustomPage.customPageIndex,
-                                                                        targetSlot,
-                                                                        dragArgb
-                                                                    )
-                                                                    reportWriteResultInDrawer(res)
+                                            try {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                                        ?: event.changes.firstOrNull()
+                                                        ?: break
+                                                    if (!change.pressed) {
+                                                        if (!draggingFromWell && !change.isConsumed) {
+                                                            toggleColorDrawer()
+                                                        } else if (draggingFromWell) {
+                                                            val sessionId = dragSessionId
+                                                            val currentDrag = activeTrayDrag
+                                                            if (!change.isConsumed && sessionId != null && currentDrag?.sessionId == sessionId) {
+                                                                change.consume()
+                                                                val releasePoint = colorWellRootPos + change.position
+                                                                val dragArgb = currentDrag.argb
+                                                                if (!tryDropIntoMixerBowl(releasePoint, dragArgb)) {
+                                                                    val pages = latestPalettePages
+                                                                    val currentPageIdx = palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
+                                                                    val currentCustomPage = pages.getOrNull(currentPageIdx)?.takeIf { it.isCustom }
+                                                                        ?: pages.firstOrNull { it.isCustom }
+                                                                    if (currentCustomPage != null) {
+                                                                        val targetSlot = findHoveredCustomSlot(releasePoint, currentCustomPage.customPageIndex)
+                                                                        if (targetSlot != null) {
+                                                                            val res = assignSlotAndReport(
+                                                                                currentCustomPage.customPageIndex,
+                                                                                targetSlot,
+                                                                                dragArgb
+                                                                            )
+                                                                            reportWriteResultInDrawer(res)
+                                                                        }
+                                                                    }
                                                                 }
                                                             }
                                                         }
-                                                        activeTrayDrag = null
+                                                        break
                                                     }
-                                                    break
-                                                }
 
-                                                val delta = change.positionChange()
-                                                totalDx += delta.x
-                                                totalDy += delta.y
-                                                val dist = (change.position - down.position).getDistance()
+                                                    val delta = change.positionChange()
+                                                    totalDx += delta.x
+                                                    totalDy += delta.y
+                                                    val dist = (change.position - down.position).getDistance()
 
-                                                if (!draggingFromWell && dist > touchSlop) {
-                                                    // Yield pure downward drag to tray collapse regardless of drawer state; claim upward/sideways drag
-                                                    if (totalDy > touchSlop * 0.8f && abs(totalDy) > abs(totalDx) * 1.4f) {
-                                                        return@awaitEachGesture
-                                                    }
-                                                    change.consume()
-                                                    draggingFromWell = true
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    if (latestShowColorMixer) latestOnCloseColorMixer()
-                                                    openDrawer = TrayDrawer.COLOR
-                                                    val pages = latestPalettePages
-                                                    val currentPageIdx = palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
-                                                    if (pages.getOrNull(currentPageIdx)?.isCustom != true) {
-                                                        val firstCustomPageIdx = pages.indexOfFirst { it.isCustom }
-                                                        if (firstCustomPageIdx >= 0) {
-                                                            latestOnSelectPaletteIndex(firstCustomPageIdx)
-                                                            pagerCoroutineScope.launch {
-                                                                palettePagerState.scrollToPage(firstCustomPageIdx)
+                                                    if (!draggingFromWell && dist > touchSlop) {
+                                                        // Yield pure downward drag to tray collapse regardless of drawer state; claim upward/sideways drag
+                                                        if (totalDy > touchSlop * 0.8f && abs(totalDy) > abs(totalDx) * 1.4f) {
+                                                            return@awaitEachGesture
+                                                        }
+                                                        change.consume()
+                                                        draggingFromWell = true
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        if (latestShowColorMixer) latestOnCloseColorMixer()
+                                                        openDrawer = TrayDrawer.COLOR
+                                                        val pages = latestPalettePages
+                                                        val currentPageIdx = palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
+                                                        if (pages.getOrNull(currentPageIdx)?.isCustom != true) {
+                                                            val firstCustomPageIdx = pages.indexOfFirst { it.isCustom }
+                                                            if (firstCustomPageIdx >= 0) {
+                                                                latestOnSelectPaletteIndex(firstCustomPageIdx)
+                                                                pagerCoroutineScope.launch {
+                                                                    palettePagerState.scrollToPage(firstCustomPageIdx)
+                                                                }
                                                             }
                                                         }
+                                                        dragSessionId = startTraySwatchDrag(
+                                                            source = TraySwatchDragSource.COLOR_WELL_TO_SLOT,
+                                                            argb = latestActiveColorArgb,
+                                                            sourcePageIndex = -1,
+                                                            sourceSlotIndex = -1,
+                                                            pointerInRoot = colorWellRootPos + change.position
+                                                        )
+                                                    } else if (draggingFromWell) {
+                                                        val sessionId = dragSessionId
+                                                        if (sessionId == null || !updateTraySwatchDragPointer(sessionId, colorWellRootPos + change.position)) {
+                                                            break
+                                                        }
+                                                        change.consume()
                                                     }
-                                                    activeTrayDrag = ActiveTraySwatchDrag(
-                                                        source = TraySwatchDragSource.COLOR_WELL_TO_SLOT,
-                                                        argb = latestActiveColorArgb,
-                                                        sourcePageIndex = -1,
-                                                        sourceSlotIndex = -1,
-                                                        pointerInRoot = colorWellRootPos + change.position
-                                                    )
-                                                } else if (draggingFromWell) {
-                                                    change.consume()
-                                                    activeTrayDrag = activeTrayDrag?.copy(
-                                                        pointerInRoot = colorWellRootPos + change.position
-                                                    )
                                                 }
+                                            } finally {
+                                                dragSessionId?.let(::clearTraySwatchDrag)
                                             }
                                         }
                                     }
@@ -3070,7 +3143,7 @@ fun PhysicalToolTray(
         }
 
         // Non-shifting floating delete-zone indicator during custom swatch drag
-        if (activeTrayDrag?.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER) {
+        if (visibleTrayDrag?.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = if (isDragInDeleteZone) Color(0xE8D9534F) else Color(0xDC26262C),
@@ -3110,7 +3183,7 @@ fun PhysicalToolTray(
         }
 
         // Floating dragged swatch bead overlay above the tray during custom swatch reorder/delete or color-well drag
-        activeTrayDrag?.let { drag ->
+        visibleTrayDrag?.let { drag ->
             val beadDiameterPx = with(density) { 36.dp.toPx() }
             val localOffset = drag.pointerInRoot - trayRootPosInRoot
             Box(
