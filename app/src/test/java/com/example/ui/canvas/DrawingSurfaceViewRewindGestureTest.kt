@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import com.example.data.local.PageEntity
@@ -750,6 +751,256 @@ class DrawingSurfaceViewRewindGestureTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("paper_rewind_clock_dial").assertDoesNotExist()
+    }
+
+    @Test
+    fun twoFingerRewind_afterSlightInwardPinchAtIdentity_abortsLivePinchExitAndResetsOnReleaseAndCancel() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var pinchExitStartCount = 0
+        val pinchExitUpdates = mutableListOf<Float>()
+        val pinchExitEnds = mutableListOf<Triple<Boolean, Float, Float>>()
+        var undoCount = 0
+        surface.onPinchExitStart = { pinchExitStartCount++ }
+        surface.onPinchExitUpdate = { sc, _, _ -> pinchExitUpdates.add(sc) }
+        surface.onPinchExitEnd = { committed, finalScale, vel ->
+            pinchExitEnds.add(Triple(committed, finalScale, vel))
+        }
+        surface.onUndoRequested = { undoCount++; true }
+
+        val cx = 500f
+        val cy = 1000f
+        val startRadius = 200f
+        val downTime = SystemClock.uptimeMillis()
+
+        // 1. Slight inward pinch at 1.0x (shrink ~6% -> viewScale ~0.94 < 0.9995f, enters isLivePinchExiting)
+        //    followed by CCW twist (-0.025 rad * 16 = -0.40 rad) while spanChangeRatio < 0.15f -> enters Rewind!
+        val radii = listOf(196f, 192f, 188f) + List(16) { 188f }
+        val angles = listOf(0f, 0f, 0f) + List(16) { -0.025f }
+
+        val endTime = dispatchTwoFingerRotation(
+            view = surface,
+            cx = cx,
+            cy = cy,
+            startAngle = 0f,
+            radius = startRadius,
+            stepRadii = radii,
+            stepAngles = angles,
+            downTime = downTime,
+            frameIntervalMs = 16L,
+            liftAtEnd = false
+        )
+
+        assertEquals("Slight inward pinch at 1.0x should start live pinch exit", 1, pinchExitStartCount)
+        assertEquals("Entering Rewind must abort live pinch exit exactly once", 1, pinchExitEnds.size)
+        assertFalse("Aborted pinch exit must pass committed=false", pinchExitEnds.first().first)
+        assertEquals(1.0f, pinchExitEnds.first().second, 0.001f)
+        assertEquals(0f, pinchExitEnds.first().third, 0.001f)
+        assertEquals(CanvasZoomMath.IDENTITY_SCALE, pinchExitUpdates.last(), 0.001f)
+        assertFalse("isLivePinchExiting must be cleared on Rewind entry", getPrivateBoolean(surface, "isLivePinchExiting"))
+        assertEquals("Viewport scale must be restored to 1.0x", 1.0f, getPrivateFloat(surface, "viewScale"), 0.001f)
+        assertTrue("Rewind must trigger undo after aborting pinch exit", undoCount >= 1)
+
+        // 2. Lift finger 1 (sets suppressRemainingPointersUntilUp) then lift finger 0 (ACTION_UP)
+        val finalAngle = -0.40f
+        val x0 = cx - cos(finalAngle) * 188f
+        val y0 = cy - sin(finalAngle) * 188f
+        val x1 = cx + cos(finalAngle) * 188f
+        val y1 = cy + sin(finalAngle) * 188f
+        val up1 = obtainMultiPointerEvent(
+            downTime = downTime,
+            eventTime = endTime + 16L,
+            action = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(0, 1),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(x0, x1),
+            ys = floatArrayOf(y0, y1)
+        )
+        surface.onTouchEvent(up1)
+        up1.recycle()
+
+        val up0 = obtainSinglePointerEvent(
+            downTime = downTime,
+            eventTime = endTime + 32L,
+            action = MotionEvent.ACTION_UP,
+            pointerId = 0,
+            toolType = MotionEvent.TOOL_TYPE_FINGER,
+            x = x0,
+            y = y0
+        )
+        surface.onTouchEvent(up0)
+        up0.recycle()
+
+        assertFalse("isLivePinchExiting must remain false after lift", getPrivateBoolean(surface, "isLivePinchExiting"))
+        assertEquals("Must not fire duplicate onPinchExitEnd when already aborted", 1, pinchExitEnds.size)
+
+        // 3. Fallback guard: if ACTION_CANCEL arrives under suppressRemainingPointersUntilUp with isLivePinchExiting=true
+        setPrivateBoolean(surface, "isLivePinchExiting", true)
+        setPrivateBoolean(surface, "suppressRemainingPointersUntilUp", true)
+        val cancelEvent = obtainSinglePointerEvent(
+            downTime = endTime + 100L,
+            eventTime = endTime + 116L,
+            action = MotionEvent.ACTION_CANCEL,
+            pointerId = 0,
+            toolType = MotionEvent.TOOL_TYPE_FINGER,
+            x = cx,
+            y = cy
+        )
+        surface.onTouchEvent(cancelEvent)
+        cancelEvent.recycle()
+
+        assertFalse("ACTION_CANCEL fallback must clear isLivePinchExiting", getPrivateBoolean(surface, "isLivePinchExiting"))
+        assertEquals("ACTION_CANCEL fallback must invoke onPinchExitEnd(false, ...)", 2, pinchExitEnds.size)
+        assertFalse(pinchExitEnds.last().first)
+    }
+
+    @Test
+    fun canvasScreen_rewindClockDial_positionedInTopCenterSafeAreaAwayFromCanvasCenter() {
+        var toolState by mutableStateOf(CanvasToolState())
+        val page = PageEntity(
+            id = "p_rewind_top",
+            journalId = "j_1",
+            pageIndex = 0,
+            title = "Rewind Safe Area",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            updatedAt = 1000L
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = page,
+                    pageIndexLabel = "1 / 1",
+                    content = PageContent(),
+                    toolState = toolState,
+                    settings = StudioSettings(rewindGestureEnabled = true),
+                    canUndo = true,
+                    canRedo = true,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { true },
+                    onRedo = { true },
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = { delta ->
+                        toolState = toolState.copy(rewindIndicatorDelta = delta)
+                    },
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        val surface = findDrawingSurfaceView(composeRule.activity.window.decorView)!!
+        val downTime = SystemClock.uptimeMillis()
+        composeRule.runOnUiThread {
+            dispatchTwoFingerRotation(
+                view = surface,
+                cx = surface.width * 0.5f,
+                cy = surface.height * 0.5f,
+                startAngle = 0f,
+                radius = 120f,
+                stepRadii = List(9) { 120f },
+                stepAngles = List(9) { -0.02f },
+                downTime = downTime,
+                frameIntervalMs = 16L,
+                liftAtEnd = false
+            )
+        }
+        composeRule.waitForIdle()
+
+        val surfaceBounds = composeRule.onNodeWithTag("drawing_canvas_surface").getUnclippedBoundsInRoot()
+        val dialBounds = composeRule.onNodeWithTag("paper_rewind_clock_dial").getUnclippedBoundsInRoot()
+        val surfaceCenterY = (surfaceBounds.top + surfaceBounds.bottom) / 2f
+        val surfaceCenterX = (surfaceBounds.left + surfaceBounds.right) / 2f
+        val dialCenterX = (dialBounds.left + dialBounds.right) / 2f
+
+        assertTrue(
+            "Rewind dial bottom (${dialBounds.bottom}) must stay above canvas vertical center ($surfaceCenterY)",
+            dialBounds.bottom < surfaceCenterY
+        )
+        assertTrue(
+            "Rewind dial top (${dialBounds.top}) must sit below the top toolbar safe inset",
+            dialBounds.top.value >= 56f
+        )
+        assertTrue(
+            "Rewind dial should remain horizontally centered (dialCenterX=$dialCenterX, surfaceCenterX=$surfaceCenterX)",
+            abs(dialCenterX.value - surfaceCenterX.value) <= 4f
+        )
+    }
+
+    @Test
+    fun twoFingerRewind_overActiveLoupe_equidistantTwistTriggersRewindWithoutAlteringLoupe() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var undoCount = 0
+        var redoCount = 0
+        val activeEvents = mutableListOf<Pair<Boolean, Boolean>>()
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
+        surface.onRewindActiveChanged = { active, isBack -> activeEvents.add(active to isBack) }
+
+        val initialLoupe = CanvasZoomMath.LoupeState(
+            active = true,
+            centerXNorm = 0.5f,
+            centerYNorm = 0.42f,
+            magnification = 2.5f
+        )
+        surface.setLoupeStateForTest(initialLoupe)
+
+        val loupeCx = 500f
+        val loupeCy = 840f
+        val radius = 110f
+        val downTime = SystemClock.uptimeMillis()
+
+        // Equidistant CCW twist directly over the loupe center (-0.44 rad -> 1 undo + -0.10 rad remainder)
+        // followed by CW twist (+0.48 rad -> +0.38 rad net >= 0.34 rad -> 1 redo)
+        val steps = List(22) { -0.02f } + List(24) { 0.02f }
+        dispatchTwoFingerRotation(
+            view = surface,
+            cx = loupeCx,
+            cy = loupeCy,
+            startAngle = 0f,
+            radius = radius,
+            stepRadii = List(steps.size) { radius },
+            stepAngles = steps,
+            downTime = downTime,
+            frameIntervalMs = 16L,
+            liftAtEnd = true
+        )
+
+        assertTrue("Equidistant twist over active loupe must activate Rewind", activeEvents.any { it.first && it.second })
+        assertEquals("Rewind must deactivate on lift", false, activeEvents.last().first)
+        assertEquals("Expected 1 undo step from CCW twist over loupe", 1, undoCount)
+        assertEquals("Expected 1 redo step from CW twist over loupe", 1, redoCount)
+
+        val loupeAfter = surface.getLoupeStateForTest()
+        assertTrue("Loupe must remain active after Rewind", loupeAfter.active)
+        assertEquals("Loupe magnification must remain unchanged", initialLoupe.magnification, loupeAfter.magnification, 0.001f)
+        assertEquals("Loupe centerX must remain unchanged", initialLoupe.centerXNorm, loupeAfter.centerXNorm, 0.001f)
+        assertEquals("Loupe centerY must remain unchanged", initialLoupe.centerYNorm, loupeAfter.centerYNorm, 0.001f)
     }
 
     // -------------------------------------------------------------------------
@@ -1581,5 +1832,17 @@ class DrawingSurfaceViewRewindGestureTest {
         val field = DrawingSurfaceView::class.java.getDeclaredField(fieldName)
         field.isAccessible = true
         field.setFloat(view, value)
+    }
+
+    private fun getPrivateBoolean(view: DrawingSurfaceView, fieldName: String): Boolean {
+        val field = DrawingSurfaceView::class.java.getDeclaredField(fieldName)
+        field.isAccessible = true
+        return field.getBoolean(view)
+    }
+
+    private fun setPrivateBoolean(view: DrawingSurfaceView, fieldName: String, value: Boolean) {
+        val field = DrawingSurfaceView::class.java.getDeclaredField(fieldName)
+        field.isAccessible = true
+        field.setBoolean(view, value)
     }
 }

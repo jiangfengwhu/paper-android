@@ -1226,15 +1226,20 @@ class CanvasZoomSnapAndLoupeTest {
         assertTrue(recover.exitedCloseThreshold)
         assertFalse(CanvasZoomMath.shouldCloseLoupeOnPinchRelease(recover.nextMagnification))
 
-        // Two-finger hit-test: inside, outer tolerance band, midpoint hit, and far outside
+        // Two-finger hit-test: inside, compact midpoint tolerance band (<=12dp), midpoint straddle, single-finger graze, and far outside
         val cx = 500f
         val cy = 800f
         val r = 240f
         val density = 3f
+        assertTrue("Tolerance constant must be tightened to <= 12dp", CanvasZoomMath.LOUPE_TWO_FINGER_HIT_TOLERANCE_DP <= 12f)
         assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx - 80f, cy, cx + 80f, cy, cx, cy, r, density))
-        // One finger in outer tolerance band (r + 20dp < r + 36dp)
-        assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx + r + 20f * density, cy, cx + r + 180f * density, cy, cx, cy, r, density))
-        // Both fingers outside tolerance band, but midpoint straddles loupe center
+        // Midpoint within compact outer tolerance band (r + 8dp <= r + 12dp)
+        assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx + r + 8f * density - 40f, cy, cx + r + 8f * density + 40f, cy, cx, cy, r, density))
+        // Single finger grazing near edge while midpoint lies outside -> must NOT hijack
+        assertFalse(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx + r + 4f * density, cy, cx + r + 140f * density, cy, cx, cy, r, density))
+        // Midpoint beyond 12dp tolerance band (r + 20dp) -> must NOT hit
+        assertFalse(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx + r + 20f * density - 30f, cy, cx + r + 20f * density + 30f, cy, cx, cy, r, density))
+        // Both fingers outside tolerance band, but midpoint straddles loupe center -> hits
         assertTrue(CanvasZoomMath.isTwoFingerGestureHittingLoupe(cx - r - 150f, cy, cx + r + 150f, cy, cx, cy, r, density))
         // Both fingers and midpoint clearly outside
         assertFalse(CanvasZoomMath.isTwoFingerGestureHittingLoupe(100f, 1600f, 300f, 1600f, cx, cy, r, density))
@@ -1466,6 +1471,134 @@ class CanvasZoomSnapAndLoupeTest {
         assertEquals(2.5f, surface.getLoupeStateForTest().magnification, 0.001f)
         assertEquals(0, closedCount)
         assertEquals("Stylus stroke must commit cleanly", 1, committedStrokes.size)
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeAndRulerConcurrent_twoFingerOnRulerPrioritizesRulerOverLoupe() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        CanvasRulerSelection.setActive(true)
+        try {
+            val initialRuler = CanvasRulerState(
+                active = true,
+                centerX = 500f,
+                centerY = 840f,
+                angleDeg = 0f,
+                halfLengthPx = 360f,
+                halfThicknessPx = 56f
+            )
+            surface.setRulerStateForTest(initialRuler)
+            val initialLoupe = CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.42f,
+                magnification = 2.5f
+            )
+            surface.setLoupeStateForTest(initialLoupe)
+
+            val t0 = SystemClock.uptimeMillis()
+            val down0 = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 420f, 840f, 0)
+            val down1 = obtainTwoPointerEvent(
+                t0,
+                t0 + 10L,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                420f,
+                840f,
+                580f,
+                840f
+            )
+            surface.onTouchEvent(down0)
+            surface.onTouchEvent(down1)
+            down0.recycle()
+            down1.recycle()
+
+            assertTrue("Overlapping ruler must take two-finger priority over loupe", surface.isTwoFingerRulerTransformingForTest())
+            assertFalse("Loupe must not hijack two-finger gesture hitting ruler", surface.isPinchingLoupeForTest())
+
+            val move = obtainTwoPointerEvent(
+                t0,
+                t0 + 26L,
+                MotionEvent.ACTION_MOVE,
+                440f,
+                790f,
+                560f,
+                890f
+            )
+            val up1 = obtainTwoPointerEvent(
+                t0,
+                t0 + 42L,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                440f,
+                790f,
+                560f,
+                890f
+            )
+            val up0 = MotionEvent.obtain(t0, t0 + 56L, MotionEvent.ACTION_UP, 440f, 790f, 0)
+            surface.onTouchEvent(move)
+            surface.onTouchEvent(up1)
+            surface.onTouchEvent(up0)
+            move.recycle()
+            up1.recycle()
+            up0.recycle()
+
+            val rulerAfter = surface.getRulerStateForTest()
+            assertTrue("Ruler angle must rotate when two fingers twist on ruler", abs(rulerAfter.angleDeg - initialRuler.angleDeg) > 15f)
+            val loupeAfter = surface.getLoupeStateForTest()
+            assertTrue("Loupe must stay active", loupeAfter.active)
+            assertEquals("Loupe magnification must remain unchanged", initialLoupe.magnification, loupeAfter.magnification, 0.001f)
+            assertEquals("Loupe centerX must remain unchanged", initialLoupe.centerXNorm, loupeAfter.centerXNorm, 0.001f)
+            assertEquals("Loupe centerY must remain unchanged", initialLoupe.centerYNorm, loupeAfter.centerYNorm, 0.001f)
+        } finally {
+            CanvasRulerSelection.setActive(false)
+        }
+    }
+
+    @Test
+    fun drawingSurfaceView_loupeBezelDragUpgradedToTwoFingers_immediatelyLocksLoupePinch() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.5f, centerYNorm = 0.4f, magnification = 2.5f)
+        )
+        val density = surface.resources.displayMetrics.density.coerceAtLeast(1f)
+        val radius = CanvasZoomMath.computeLoupeRadiusPx(1000f, 2000f, density)
+        val cx = 500f
+        val cy = 800f
+        val t0 = SystemClock.uptimeMillis()
+
+        // Finger 0 grabs the bezel -> starts single-finger loupe drag
+        val down0 = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, cx + radius, cy, 0)
+        surface.onTouchEvent(down0)
+        down0.recycle()
+
+        // Finger 1 lands -> upgrades directly to isPinchingLoupe without waiting for arbitration
+        val down1 = obtainTwoPointerEvent(
+            t0,
+            t0 + 12L,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            cx + radius,
+            cy,
+            cx - radius * 0.5f,
+            cy
+        )
+        surface.onTouchEvent(down1)
+        down1.recycle()
+
+        assertTrue("Bezel drag upgraded with second finger must immediately lock isPinchingLoupe", surface.isPinchingLoupeForTest())
+
+        val up1 = obtainTwoPointerEvent(
+            t0,
+            t0 + 28L,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            cx + radius,
+            cy,
+            cx - radius * 0.5f,
+            cy
+        )
+        val up0 = MotionEvent.obtain(t0, t0 + 44L, MotionEvent.ACTION_UP, cx + radius, cy, 0)
+        surface.onTouchEvent(up1)
+        surface.onTouchEvent(up0)
+        up1.recycle()
+        up0.recycle()
+        assertFalse(surface.isPinchingLoupeForTest())
     }
 
     @Test

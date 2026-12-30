@@ -428,7 +428,7 @@ class CanvasCrossToolConflictTest {
     }
 
     @Test
-    fun rulerWithCircularLoupe_twoFingerPinchPrioritizesLoupeOverOverlappingRulerAndAllowsOutsideRulerTransform() {
+    fun rulerWithCircularLoupe_twoFingerPinchPrioritizesOverlappingRulerAndAllowsLoupePinchAwayFromRuler() {
         val view = createMeasuredView(width = 800, height = 1000, tool = BrushTool.FOUNTAIN_PEN)
         CanvasRulerSelection.setActive(true)
         val initialRuler = CanvasRulerState(
@@ -440,41 +440,97 @@ class CanvasCrossToolConflictTest {
             halfThicknessPx = 50f
         )
         view.setRulerStateForTest(initialRuler)
-        view.setLoupeStateForTest(
-            CanvasZoomMath.LoupeState(
-                active = true,
-                centerXNorm = 0.5f,
-                centerYNorm = 0.5f,
-                magnification = 2.5f
-            )
+        val initialLoupe = CanvasZoomMath.LoupeState(
+            active = true,
+            centerXNorm = 0.5f,
+            centerYNorm = 0.5f,
+            magnification = 2.5f
         )
+        view.setLoupeStateForTest(initialLoupe)
 
-        // 1. Two-finger pinch directly inside the overlapping loupe must control the loupe, NOT the ruler behind it
+        // 1. Two-finger gesture landing on overlapping physical ruler must prioritize ruler rotation/translation over loupe
         val t0 = SystemClock.uptimeMillis()
-        val p0Down = multiPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(340f to 500f))
-        val p1Down = multiPointerEvent(
+        val r0Down = multiPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(340f to 500f))
+        val r1Down = multiPointerEvent(
             t0, t0 + 8,
             MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
             listOf(340f to 500f, 460f to 500f)
         )
-        // Spread fingers outward to increase loupe magnification and slightly rotate (which would rotate ruler if hijacked)
-        val pMove = multiPointerEvent(
+        val rMove = multiPointerEvent(
             t0, t0 + 24,
             MotionEvent.ACTION_MOVE,
-            listOf(300f to 470f, 500f to 530f)
+            listOf(360f to 460f, 480f to 560f)
         )
-        val p1Up = multiPointerEvent(
+        val r1Up = multiPointerEvent(
             t0, t0 + 40,
             MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-            listOf(300f to 470f, 500f to 530f)
+            listOf(360f to 460f, 480f to 560f)
         )
-        val p0Up = multiPointerEvent(t0, t0 + 48, MotionEvent.ACTION_UP, listOf(300f to 470f))
+        val r0Up = multiPointerEvent(t0, t0 + 48, MotionEvent.ACTION_UP, listOf(360f to 460f))
+
+        view.onTouchEvent(r0Down)
+        view.onTouchEvent(r1Down)
+        assertTrue("Overlapping two-finger gesture on ruler must be owned by physical ruler", view.isTwoFingerRulerTransformingForTest())
+        assertFalse("Loupe must NOT hijack two-finger gesture hitting physical ruler", view.isPinchingLoupeForTest())
+        view.onTouchEvent(rMove)
+        view.onTouchEvent(r1Up)
+        view.onTouchEvent(r0Up)
+        listOf(r0Down, r1Down, rMove, r1Up, r0Up).forEach { it.recycle() }
+
+        val rulerAfterTransform = view.getRulerStateForTest()
+        assertTrue("Ruler should rotate when manipulated while overlapping loupe", rulerAfterTransform.angleDeg > 10f)
+        assertTrue("Ruler should translate when manipulated while overlapping loupe", abs(rulerAfterTransform.centerX - initialRuler.centerX) > 10f)
+        assertEquals("Loupe magnification must remain unchanged during ruler transform", initialLoupe.magnification, view.getLoupeStateForTest().magnification, 0.001f)
+        assertEquals(
+            "Loupe-projected ruler angle must stay immediately synchronized with updated ruler",
+            rulerAfterTransform.angleDeg,
+            view.getLoupeScreenRulerStateForTest()!!.angleDeg,
+            0.01f
+        )
+
+        // 2. Move ruler away from loupe and perform two-finger outward pinch inside loupe -> controls loupe without moving ruler
+        val rulerAway = CanvasRulerState(
+            active = true,
+            centerX = 480f,
+            centerY = 820f,
+            angleDeg = 0f,
+            halfLengthPx = 300f,
+            halfThicknessPx = 50f
+        )
+        view.setRulerStateForTest(rulerAway)
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.30f,
+                magnification = 2.5f
+            )
+        )
+
+        val t1 = t0 + 200
+        val p0Down = multiPointerEvent(t1, t1, MotionEvent.ACTION_DOWN, listOf(340f to 300f))
+        val p1Down = multiPointerEvent(
+            t1, t1 + 8,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(340f to 300f, 460f to 300f)
+        )
+        val pMove = multiPointerEvent(
+            t1, t1 + 24,
+            MotionEvent.ACTION_MOVE,
+            listOf(290f to 300f, 510f to 300f)
+        )
+        val p1Up = multiPointerEvent(
+            t1, t1 + 40,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(290f to 300f, 510f to 300f)
+        )
+        val p0Up = multiPointerEvent(t1, t1 + 48, MotionEvent.ACTION_UP, listOf(290f to 300f))
 
         view.onTouchEvent(p0Down)
         view.onTouchEvent(p1Down)
-        assertTrue("Overlapping two-finger pinch must be owned by top-most loupe", view.isPinchingLoupeForTest())
-        assertFalse("Behind ruler must NOT hijack two-finger pinch over loupe", view.isTwoFingerRulerTransformingForTest())
+        assertFalse("Ruler away from loupe must NOT hijack loupe pinch", view.isTwoFingerRulerTransformingForTest())
         view.onTouchEvent(pMove)
+        assertTrue("Radial pinch inside loupe must lock isPinchingLoupe after arbitration", view.isPinchingLoupeForTest())
         view.onTouchEvent(p1Up)
         view.onTouchEvent(p0Up)
         listOf(p0Down, p1Down, pMove, p1Up, p0Up).forEach { it.recycle() }
@@ -484,68 +540,9 @@ class CanvasCrossToolConflictTest {
             view.getLoupeStateForTest().magnification > 2.8f
         )
         val rulerAfterLoupePinch = view.getRulerStateForTest()
-        assertEquals("Ruler centerX must remain unchanged during loupe pinch", initialRuler.centerX, rulerAfterLoupePinch.centerX, 0.01f)
-        assertEquals("Ruler centerY must remain unchanged during loupe pinch", initialRuler.centerY, rulerAfterLoupePinch.centerY, 0.01f)
-        assertEquals("Ruler angle must remain unchanged during loupe pinch", initialRuler.angleDeg, rulerAfterLoupePinch.angleDeg, 0.01f)
-
-        // 2. Move loupe to top-left corner and perform two-finger rotate+translate on the exposed ruler outside the loupe
-        view.setLoupeStateForTest(
-            CanvasZoomMath.LoupeState(
-                active = true,
-                centerXNorm = 0.20f,
-                centerYNorm = 0.20f,
-                magnification = 2.5f
-            )
-        )
-        val rulerOutside = CanvasRulerState(
-            active = true,
-            centerX = 480f,
-            centerY = 720f,
-            angleDeg = 0f,
-            halfLengthPx = 300f,
-            halfThicknessPx = 50f
-        )
-        view.setRulerStateForTest(rulerOutside)
-        val loupeBeforeOutsideGesture = view.getLoupeStateForTest()
-
-        val t1 = t0 + 200
-        val r0Down = multiPointerEvent(t1, t1, MotionEvent.ACTION_DOWN, listOf(400f to 720f))
-        val r1Down = multiPointerEvent(
-            t1, t1 + 8,
-            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-            listOf(400f to 720f, 560f to 720f)
-        )
-        val rMove = multiPointerEvent(
-            t1, t1 + 24,
-            MotionEvent.ACTION_MOVE,
-            listOf(420f to 680f, 580f to 780f)
-        )
-        val r1Up = multiPointerEvent(
-            t1, t1 + 40,
-            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-            listOf(420f to 680f, 580f to 780f)
-        )
-        val r0Up = multiPointerEvent(t1, t1 + 48, MotionEvent.ACTION_UP, listOf(420f to 680f))
-
-        view.onTouchEvent(r0Down)
-        view.onTouchEvent(r1Down)
-        assertTrue("Two-finger gesture on ruler outside loupe must transform ruler", view.isTwoFingerRulerTransformingForTest())
-        assertFalse("Loupe must not capture two-finger gesture outside loupe", view.isPinchingLoupeForTest())
-        view.onTouchEvent(rMove)
-        view.onTouchEvent(r1Up)
-        view.onTouchEvent(r0Up)
-        listOf(r0Down, r1Down, rMove, r1Up, r0Up).forEach { it.recycle() }
-
-        val rulerAfterTransform = view.getRulerStateForTest()
-        assertTrue("Ruler should rotate when manipulated outside loupe", rulerAfterTransform.angleDeg > 10f)
-        assertTrue("Ruler should translate when manipulated outside loupe", abs(rulerAfterTransform.centerX - rulerOutside.centerX) > 10f)
-        assertEquals("Loupe magnification must remain unchanged", loupeBeforeOutsideGesture.magnification, view.getLoupeStateForTest().magnification, 0.001f)
-        assertEquals(
-            "Loupe-projected ruler angle must stay immediately synchronized with updated ruler",
-            rulerAfterTransform.angleDeg,
-            view.getLoupeScreenRulerStateForTest()!!.angleDeg,
-            0.01f
-        )
+        assertEquals("Ruler centerX must remain unchanged during loupe pinch", rulerAway.centerX, rulerAfterLoupePinch.centerX, 0.01f)
+        assertEquals("Ruler centerY must remain unchanged during loupe pinch", rulerAway.centerY, rulerAfterLoupePinch.centerY, 0.01f)
+        assertEquals("Ruler angle must remain unchanged during loupe pinch", rulerAway.angleDeg, rulerAfterLoupePinch.angleDeg, 0.01f)
     }
 
     @Test

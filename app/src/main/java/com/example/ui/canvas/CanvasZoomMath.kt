@@ -55,7 +55,7 @@ object CanvasZoomMath {
     const val LOUPE_PINCH_CLOSE_THRESHOLD = 1.15f
     const val LOUPE_PINCH_CLOSE_HYSTERESIS = 1.22f
     const val MIN_LOUPE_PINCH_MAGNIFICATION = 0.90f
-    const val LOUPE_TWO_FINGER_HIT_TOLERANCE_DP = 36f
+    const val LOUPE_TWO_FINGER_HIT_TOLERANCE_DP = 12f
     const val LOUPE_HD_VECTOR_MIN_EFFECTIVE_SCALE = 1.5f
 
     data class CanvasBounds(
@@ -274,8 +274,8 @@ object CanvasZoomMath {
 
     /**
      * Returns true if a two-finger gesture should target the active circular loupe rather than the
-     * full-page viewport: either pointer OR their midpoint lies inside the loupe lens plus an outer
-     * ergonomic tolerance band ([LOUPE_TWO_FINGER_HIT_TOLERANCE_DP]).
+     * full-page viewport: the two-finger midpoint lies inside the loupe lens plus a compact bezel
+     * tolerance band ([LOUPE_TWO_FINGER_HIT_TOLERANCE_DP]).
      */
     fun isTwoFingerGestureHittingLoupe(
         x0: Float,
@@ -291,9 +291,7 @@ object CanvasZoomMath {
         val hitRadius = loupeRadius.coerceAtLeast(0f) + LOUPE_TWO_FINGER_HIT_TOLERANCE_DP * safeDensity
         val midX = (x0 + x1) * 0.5f
         val midY = (y0 + y1) * 0.5f
-        return hypot(midX - loupeCx, midY - loupeCy) <= hitRadius ||
-            hypot(x0 - loupeCx, y0 - loupeCy) <= hitRadius ||
-            hypot(x1 - loupeCx, y1 - loupeCy) <= hitRadius
+        return hypot(midX - loupeCx, midY - loupeCy) <= hitRadius
     }
 
     /**
