@@ -1297,4 +1297,81 @@ class LodTextureManagerTest {
             (fakeGl.deletedIds.size - systemTextureCount)
         assertEquals("Zero GPU handle leaks after releaseOnGlThread", 0, liveNonSystem)
     }
+
+    @Test
+    fun `processPendingUploadsOnGlThread returns true until all queued covers and L1+L0 bitmaps drain and recycle`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val createdCoverBitmaps = mutableListOf<Bitmap>()
+        val createdPageBitmaps = mutableListOf<Bitmap>()
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap().also { createdCoverBitmaps.add(it) } },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap().also { createdPageBitmaps.add(it) } }
+        )
+        manager.initSystemTextures()
+        assertFalse("Empty queue must report hasPendingUploads() == false", manager.hasPendingUploads())
+        assertFalse("Draining empty queue must return false", manager.processPendingUploadsOnGlThread(maxPerFrame = 2))
+
+        // 1. Enqueue 5 cover bitmaps (> maxPerFrame = 2)
+        val journals = (0 until 5).map { sampleJournal("j-drain-$it") }
+        journals.forEach { manager.getCoverTexture(it) }
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(5, createdCoverBitmaps.size)
+        assertTrue(manager.hasPendingUploads())
+        assertEquals(5, manager.pendingUploadCount)
+
+        // Frame 1: uploads 2 -> 3 remaining -> returns true
+        assertTrue(manager.processPendingUploadsOnGlThread(maxPerFrame = 2))
+        assertTrue(manager.hasPendingUploads())
+        assertEquals(3, manager.pendingUploadCount)
+
+        // Frame 2: non-positive maxPerFrame must coerceAtLeast(1) and upload 1 -> 2 remaining -> returns true
+        assertTrue(manager.processPendingUploadsOnGlThread(maxPerFrame = 0))
+        assertTrue(manager.hasPendingUploads())
+        assertEquals(2, manager.pendingUploadCount)
+
+        // Frame 3: uploads final 2 -> 0 remaining -> returns false
+        assertFalse(manager.processPendingUploadsOnGlThread(maxPerFrame = 2))
+        assertFalse(manager.hasPendingUploads())
+        assertEquals(0, manager.pendingUploadCount)
+        assertEquals(0, manager.inFlightKeyCount)
+        assertTrue("All 5 cover bitmaps must be recycled after drain", createdCoverBitmaps.all { it.isRecycled })
+        journals.forEach { j ->
+            assertNotEquals("Cover ${j.id} must be uploaded", manager.whiteFallbackTex, manager.getCoverTexture(j))
+        }
+
+        // 2. Enqueue 3 high-res 4:3 L1 pages (each enqueues L1 + derived L0 = 6 pending uploads total)
+        val pages = (0 until 3).map { samplePage("p-drain-$it", updatedAt = 200L + it) }
+        pages.forEach { manager.getPageTexture(it, requestHighRes = true, matchViewportAspect = false) }
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertTrue(manager.hasPendingUploads())
+        assertEquals(6, manager.pendingUploadCount)
+
+        var drainFrames = 0
+        while (true) {
+            drainFrames++
+            val hasMore = manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+            assertEquals(hasMore, manager.hasPendingUploads())
+            if (!hasMore) break
+            assertTrue("Drain loop must terminate in bounded frames", drainFrames <= 10)
+        }
+
+        assertEquals("6 queued uploads at maxPerFrame=2 must drain in 3 frames", 3, drainFrames)
+        assertFalse(manager.hasPendingUploads())
+        assertEquals(0, manager.pendingUploadCount)
+        assertEquals(0, manager.inFlightKeyCount)
+        assertTrue("All rendered L1 page bitmaps must be recycled", createdPageBitmaps.all { it.isRecycled })
+        pages.forEach { p ->
+            assertNotEquals(manager.whiteFallbackTex, manager.getPageTexture(p, requestHighRes = false))
+            assertNotEquals(manager.whiteFallbackTex, manager.getPageTexture(p, requestHighRes = true))
+        }
+    }
 }

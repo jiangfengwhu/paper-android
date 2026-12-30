@@ -1,14 +1,20 @@
 package com.example.engine3d
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.os.Handler
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.JournalEntity
 import com.example.data.model.PageContent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -16,6 +22,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
@@ -53,6 +60,7 @@ class Paper3DTextureViewLifecycleAndEglRecoveryTest {
         @Volatile var eglErrorCode: Int = EGL14.EGL_SUCCESS
         @Volatile var onInitEglBarrier: (() -> Unit)? = null
         @Volatile var onReleaseBarrier: (() -> Unit)? = null
+        @Volatile var onRenderScene: ((Long) -> Boolean)? = null
 
         private fun record(event: String) {
             threadIds.add(Thread.currentThread().id)
@@ -80,7 +88,7 @@ class Paper3DTextureViewLifecycleAndEglRecoveryTest {
         override fun renderScene(nowNanos: Long): Boolean {
             record("render")
             renderCount.incrementAndGet()
-            return false
+            return onRenderScene?.invoke(nowNanos) ?: false
         }
 
         override fun swapBuffers(): Boolean {
@@ -367,5 +375,105 @@ class Paper3DTextureViewLifecycleAndEglRecoveryTest {
         assertFalse("leftPivotQuad must be removed", "leftPivotQuad" in fieldNames)
         assertFalse("boxMesh must be removed", "boxMesh" in fieldNames)
         assertFalse("drawBookBoxPart must be removed", "drawBookBoxPart" in methodNames)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `idle physics render loop continues scheduling frames until pendingUploads drains then stops`() {
+        val (view, backend) = createView()
+        val dispatcher = StandardTestDispatcher()
+        val createdBitmaps = mutableListOf<Bitmap>()
+        val fakeGlOps = object : GlTextureOps {
+            private var nextId = 500
+            override fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int {
+                if (recycle && !bitmap.isRecycled) bitmap.recycle()
+                return nextId++
+            }
+
+            override fun deleteTextures(textureIds: IntArray) = Unit
+        }
+        val testLodManager = LodTextureManager(
+            context = ApplicationProvider.getApplicationContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = { view.requestRender() },
+            glOps = fakeGlOps,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ ->
+                Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).also { createdBitmaps.add(it) }
+            },
+            pageRenderer = { _, _, _, _, _, _ ->
+                Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+            }
+        )
+        testLodManager.initSystemTextures()
+        view.lodTextures = testLodManager
+
+        // Settle physics so controller.stepPhysicsAndCaptureSnapshot returns needsMoreFrames == false
+        view.controller.setViewport(1080, 1920)
+        repeat(60) {
+            val (active, _) = view.controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            if (!active) return@repeat
+        }
+        val (physicsActiveBefore, _) = view.controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        assertFalse("Physics must be completely settled before texture drain test", physicsActiveBefore)
+
+        backend.onRenderScene = { nowNanos ->
+            view.drawSceneFrameOnGlThreadForTest(nowNanos)
+        }
+
+        val surface = SurfaceTexture(60)
+        view.onSurfaceTextureAvailable(surface, 1080, 1920)
+        drainGlQueue(view)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        drainGlQueue(view)
+        val baselineRenders = backend.renderCount.get()
+
+        // Enqueue 5 covers (> maxPerFrame = 2); onTextureReady coalesces into a single requestRender()
+        val journals = (0 until 5).map { idx ->
+            JournalEntity(
+                id = "j-idle-$idx",
+                title = "Idle $idx",
+                coverType = "BUILTIN",
+                coverValue = "emerald",
+                defaultTemplate = "PURE_WHITE",
+                sortOrder = idx,
+                createdAt = 1L,
+                updatedAt = 1L
+            )
+        }
+        journals.forEach { testLodManager.getCoverTexture(it) }
+        dispatcher.scheduler.advanceUntilIdle()
+        assertEquals("All 5 cover bitmaps should be waiting in pendingUploads", 5, testLodManager.pendingUploadCount)
+
+        // Pump main looper (Choreographer) + GL queue until drained (max 10 iterations)
+        var pumps = 0
+        while (pumps < 10) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            drainGlQueue(view)
+            pumps++
+            if (!testLodManager.hasPendingUploads()) {
+                // One extra pump to verify no stray frame is scheduled after drain
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                drainGlQueue(view)
+                break
+            }
+        }
+
+        assertFalse("pendingUploads must be completely drained while physics is idle", testLodManager.hasPendingUploads())
+        assertEquals(0, testLodManager.pendingUploadCount)
+        assertEquals(0, testLodManager.inFlightKeyCount)
+        assertTrue("All queued cover bitmaps must be recycled", createdBitmaps.all { it.isRecycled })
+        journals.forEach { j ->
+            assertNotEquals(testLodManager.whiteFallbackTex, testLodManager.getCoverTexture(j))
+        }
+
+        val framesUsedToDrain = backend.renderCount.get() - baselineRenders
+        assertEquals("5 pending uploads at maxPerFrame=2 must drain in exactly 3 frames", 3, framesUsedToDrain)
+
+        // Verify render loop stays completely idle after draining
+        val settledRenderCount = backend.renderCount.get()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        drainGlQueue(view)
+        assertEquals("Render loop must stop scheduling frames once pendingUploads is empty", settledRenderCount, backend.renderCount.get())
     }
 }
