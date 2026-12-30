@@ -189,9 +189,10 @@ class WebDavAndRestoreViewModelTest {
         assertEquals(1, pending!!.staged.summary.journalCount)
         assertTrue(pending.staged.stagingDir.exists())
 
-        // Cancel pending restore -> staging dir deleted and remote journal not applied
+        // Cancel pending restore -> staging dir deleted asynchronously and remote journal not applied
         vm.cancelPendingRestore()
         assertNull(vm.pendingRestore.value)
+        pumpUntil { !pending.staged.stagingDir.exists() }
         assertFalse(pending.staged.stagingDir.exists())
         assertNull(vm.repository.activeJournals.first().firstOrNull { it.id == "remote_j1" })
     }

@@ -882,4 +882,145 @@ class BatchPageTransactionAndMigrationTest {
             dao.getPagesForJournalOnce(journalId).associate { it.id to it.paperTemplate }
         )
     }
+
+    @Test
+    fun batchSqlScaling_100And300Pages_chunkedStatementsAndZeroContentJsonRewrites() = runBlocking {
+        installForbidContentJsonUpdateTrigger(db)
+
+        fun drainAndClearSql() {
+            queryExecutor.submit {}.get()
+            executedSql.clear()
+        }
+
+        fun snapshotSql(): List<String> {
+            queryExecutor.submit {}.get()
+            return executedSql.toList()
+        }
+
+        fun countPageUpdates(sqlList: List<String>): Int =
+            sqlList.count { it.trim().startsWith("UPDATE pages", ignoreCase = true) }
+
+        for (pageCount in listOf(100, 300)) {
+            val expectedIndexChunks = (pageCount + InkPaperRepository.SQLITE_BATCH_CASE_UPDATE_CHUNK_SIZE - 1) /
+                InkPaperRepository.SQLITE_BATCH_CASE_UPDATE_CHUNK_SIZE
+            val srcId = "j_scale_src_$pageCount"
+            val dstId = "j_scale_dst_$pageCount"
+            val pages = seedJournalWithPages(db, srcId, "规模测试本_$pageCount", pageCount, realisticPayload = false)
+            seedJournalWithPages(db, dstId, "目标规模本_$pageCount", 2, realisticPayload = false)
+
+            // 1. Batch lightweight projection read (getPageJournalProjectionsByIds)
+            drainAndClearSql()
+            val projections = repo.getPageJournalProjectionsByIds(pages.map { it.id })
+            val projSql = snapshotSql()
+            assertEquals(pageCount, projections.size)
+            assertEquals(pages.map { it.id }, projections.map { it.id })
+            val pageSelects = projSql.filter {
+                val upper = it.trim().uppercase()
+                upper.startsWith("SELECT") && (upper.contains("FROM PAGES") || upper.contains("FROM `PAGES`"))
+            }
+            assertEquals("Expected single chunked IN query for $pageCount pages", 1, pageSelects.size)
+            assertTrue(
+                "Projection query must not select * or contentJson: $pageSelects",
+                pageSelects.none { it.contains("*") || it.contains("contentJson", ignoreCase = true) }
+            )
+
+            // 2. reorderPages (reverse entire journal -> all pageCount indices change)
+            drainAndClearSql()
+            val reversedIds = pages.map { it.id }.reversed()
+            val reorderStartNs = System.nanoTime()
+            repo.reorderPages(srcId, reversedIds)
+            val reorderMs = (System.nanoTime() - reorderStartNs) / 1_000_000.0
+            val reorderUpdates = countPageUpdates(snapshotSql())
+            assertTrue(
+                "reorderPages($pageCount) should use <= $expectedIndexChunks UPDATEs, got $reorderUpdates",
+                reorderUpdates in 1..expectedIndexChunks
+            )
+            assertEquals(reversedIds, dao.getPageIdsForJournalOnce(srcId))
+
+            // 3. createPage near front (insertAfterIndex = 0 -> shifts pageCount - 1 pages)
+            drainAndClearSql()
+            val created = repo.createPage(srcId, insertAfterIndex = 0)
+            val createUpdates = countPageUpdates(snapshotSql())
+            assertTrue(
+                "createPage($pageCount) should use <= $expectedIndexChunks UPDATEs, got $createUpdates",
+                createUpdates in 1..expectedIndexChunks
+            )
+            assertEquals(1, dao.getPageById(created.id)?.pageIndex)
+
+            // 4. duplicatePages (duplicate first 10 pages -> shifts tail)
+            val currentBeforeDup = dao.getPagesForJournalOnce(srcId)
+            drainAndClearSql()
+            val duplicated = repo.duplicatePages(currentBeforeDup.take(10))
+            val dupUpdates = countPageUpdates(snapshotSql())
+            assertEquals(10, duplicated.size)
+            assertTrue(
+                "duplicatePages($pageCount) should use <= ${expectedIndexChunks + 1} UPDATEs, got $dupUpdates",
+                dupUpdates in 1..(expectedIndexChunks + 1)
+            )
+            val afterDup = dao.getPagesForJournalOnce(srcId)
+            assertEquals((0 until afterDup.size).toList(), afterDup.map { it.pageIndex })
+
+            // 5. deletePagesWithSnapshot (delete first 10 pages -> shifts remaining)
+            drainAndClearSql()
+            val deletedSnapshot = repo.deletePagesWithSnapshot(afterDup.take(10))
+            val deleteUpdates = countPageUpdates(snapshotSql())
+            assertEquals(10, deletedSnapshot.deletedPages.size)
+            assertTrue(
+                "deletePagesWithSnapshot($pageCount) should use <= ${expectedIndexChunks + 1} UPDATEs, got $deleteUpdates",
+                deleteUpdates in 1..(expectedIndexChunks + 1)
+            )
+
+            // 6. restoreDeletedPages (restore those 10 pages at front -> shifts remaining)
+            drainAndClearSql()
+            repo.restoreDeletedPages(deletedSnapshot)
+            val restoreUpdates = countPageUpdates(snapshotSql())
+            assertTrue(
+                "restoreDeletedPages($pageCount) should use <= ${expectedIndexChunks + 1} UPDATEs, got $restoreUpdates",
+                restoreUpdates in 1..(expectedIndexChunks + 1)
+            )
+            val afterRestore = dao.getPagesForJournalOnce(srcId)
+            assertEquals((0 until afterRestore.size).toList(), afterRestore.map { it.pageIndex })
+
+            // 7. movePageProjectionsToJournalInternal (move 40 pages from front to dst)
+            val toMove = afterRestore.take(40).map { PageJournalProjection(it.id, it.journalId) }
+            drainAndClearSql()
+            val moveStartNs = System.nanoTime()
+            val moveResult = repo.movePageProjectionsToJournalInternal(toMove, dstId)
+            val moveMs = (System.nanoTime() - moveStartNs) / 1_000_000.0
+            val moveSql = snapshotSql()
+            val moveUpdates = countPageUpdates(moveSql)
+            assertEquals(40, moveResult?.movedPageIds?.size)
+            assertTrue(
+                "movePages($pageCount) should use <= ${expectedIndexChunks + 1} UPDATEs, got $moveUpdates",
+                moveUpdates in 1..(expectedIndexChunks + 1)
+            )
+
+            // 8. restoreJournalTemplateSnapshot (3 distinct templates across remaining pages)
+            val remainingIds = dao.getPageIdsForJournalOnce(srcId)
+            val templates = listOf(PaperTemplate.DOT_GRID, PaperTemplate.RULED_LINES, PaperTemplate.SQUARE_GRID)
+            val templateSnapshot = JournalTemplateSnapshot(
+                journalId = srcId,
+                defaultTemplate = PaperTemplate.CREAM_JOURNAL,
+                pageTemplates = remainingIds.mapIndexed { idx, id -> id to templates[idx % templates.size] }.toMap()
+            )
+            drainAndClearSql()
+            repo.restoreJournalTemplateSnapshot(templateSnapshot)
+            val templateUpdates = countPageUpdates(snapshotSql())
+            assertEquals(
+                "restoreJournalTemplateSnapshot($pageCount) should batch by template (3 UPDATEs)",
+                3,
+                templateUpdates
+            )
+            val templatesAfter = dao.getPageTemplatesForJournalOnce(srcId).associate { it.id to it.paperTemplate }
+            remainingIds.forEachIndexed { idx, id ->
+                assertEquals(templates[idx % templates.size].name, templatesAfter[id])
+            }
+
+            println(
+                "BatchSQL[$pageCount pages]: projSelects=${pageSelects.size}, reorderUpdates=$reorderUpdates (${String.format("%.2f", reorderMs)}ms), " +
+                    "createUpdates=$createUpdates, dupUpdates=$dupUpdates, delUpdates=$deleteUpdates, " +
+                    "restoreUpdates=$restoreUpdates, moveUpdates=$moveUpdates (${String.format("%.2f", moveMs)}ms), templateUpdates=$templateUpdates"
+            )
+        }
+    }
 }

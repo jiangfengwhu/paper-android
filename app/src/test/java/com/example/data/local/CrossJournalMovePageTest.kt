@@ -1,8 +1,15 @@
 package com.example.data.local
 
 import android.app.Application
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.Flow
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.PageContent
@@ -306,5 +313,73 @@ class CrossJournalMovePageTest {
         assertTrue(snackbars.last().message.contains("已在《唯一画册》中"))
 
         collectJob.cancel()
+    }
+
+    @Test
+    fun movePagesFromMultipleSources_mergesAllPreferenceUpdatesIntoSingleDataStoreEdit() = runBlocking {
+        val tempFile = File(app.cacheDir, "cross_move_prefs_${UUID.randomUUID()}.preferences_pb")
+        val delegate = PreferenceDataStoreFactory.create(produceFile = { tempFile })
+        val updateCount = AtomicInteger(0)
+        val countingDataStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> get() = delegate.data
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                updateCount.incrementAndGet()
+                return delegate.updateData(transform)
+            }
+        }
+        val isolatedPrefs = PreferencesRepository(app).apply {
+            dataStoreOverrideForTest = countingDataStore
+        }
+        val isolatedRepo = InkPaperRepository(
+            context = app,
+            dao = dao,
+            preferences = isolatedPrefs,
+            database = db,
+            clock = { fakeClockMs }
+        )
+
+        try {
+            seedJournal("j_src_1", "源画册 1")
+            seedJournal("j_src_2", "源画册 2")
+            seedJournal("j_src_3", "源画册 3")
+            seedJournal("j_dst", "目标画册")
+            val s1 = seedPages("j_src_1", listOf(0, 1, 2))
+            val s2 = seedPages("j_src_2", listOf(0, 1, 2))
+            val s3 = seedPages("j_src_3", listOf(0, 1))
+            seedPages("j_dst", listOf(0, 1))
+
+            isolatedPrefs.saveJournalLastPageIndex("j_src_1", 2)
+            isolatedPrefs.saveJournalLastPageIndex("j_src_2", 2)
+            isolatedPrefs.saveJournalLastPageIndex("j_src_3", 1)
+            isolatedPrefs.saveLastLocation("j_src_2", s2[1].id)
+
+            updateCount.set(0)
+            val pagesToMove = listOf(
+                PageJournalProjection(s1[0].id, "j_src_1"),
+                PageJournalProjection(s1[2].id, "j_src_1"),
+                PageJournalProjection(s2[1].id, "j_src_2"),
+                PageJournalProjection(s2[2].id, "j_src_2"),
+                PageJournalProjection(s3[0].id, "j_src_3"),
+                PageJournalProjection(s3[1].id, "j_src_3")
+            )
+            val moveResult = isolatedRepo.movePageProjectionsToJournalInternal(pagesToMove, "j_dst")
+            assertNotNull(moveResult)
+            assertEquals(6, moveResult!!.movedPageIds.size)
+
+            assertEquals(
+                "Cross-journal move across 3 sources must perform at most 1 DataStore edit",
+                1,
+                updateCount.get()
+            )
+
+            val remembered = isolatedPrefs.getJournalLastPageIndices()
+            assertEquals(0, remembered["j_src_1"])
+            assertEquals(0, remembered["j_src_2"])
+            assertEquals(0, remembered["j_src_3"])
+            assertEquals(2, remembered["j_dst"])
+            assertEquals("j_dst" to s2[1].id, isolatedPrefs.getLastLocation())
+        } finally {
+            tempFile.delete()
+        }
     }
 }

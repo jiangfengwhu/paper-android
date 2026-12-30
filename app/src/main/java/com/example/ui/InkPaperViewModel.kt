@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.CUSTOM_PALETTE_SLOTS_PER_PAGE
 import com.example.data.local.CustomPaletteWriteResult
 import com.example.data.local.DeletedPagesSnapshot
+import com.example.data.local.PagePhotoPathExtractor
 import com.example.data.local.InkPaperDatabase
 import com.example.data.local.InkPaperRepository
 import com.example.data.local.JournalEntity
@@ -207,7 +208,7 @@ class InkPaperViewModel internal constructor(
     application: Application,
     autoSeed: Boolean,
     httpClient: OkHttpClient = InkPaperRepository.defaultHttpClient(),
-    parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
 ) : AndroidViewModel(application) {
 
@@ -822,7 +823,11 @@ class InkPaperViewModel internal constructor(
         activeHttpCall.getAndSet(null)?.cancel()
         activeSyncJob?.cancel()
         activeExportJob?.cancel()
-        _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
+        val pendingRestoreToDiscard = _pendingRestore.value
+        _pendingRestore.value = null
+        if (pendingRestoreToDiscard != null) {
+            discardStagedBackupOnFallbackScope(pendingRestoreToDiscard.staged)
+        }
         super.onCleared()
     }
 
@@ -1098,6 +1103,30 @@ class InkPaperViewModel internal constructor(
                     runCatching { pageContentSaver(pageId, content) }
                 }
             }
+        }
+    }
+
+    internal var stagedBackupDiscarder: suspend (StagedBackupRestore) -> Unit = { staged ->
+        repository.discardStagedBackupAsync(staged)
+    }
+
+    private fun discardStagedBackupOnFallbackScope(staged: StagedBackupRestore) {
+        CoroutineScope(SupervisorJob() + flushFallbackDispatcher).launch {
+            withContext(NonCancellable) {
+                runCatching { stagedBackupDiscarder(staged) }
+            }
+        }
+    }
+
+    private fun launchDiscardStagedBackup(staged: StagedBackupRestore) {
+        if (viewModelScope.isActive) {
+            viewModelScope.launch(Dispatchers.IO) {
+                withContext(NonCancellable) {
+                    runCatching { stagedBackupDiscarder(staged) }
+                }
+            }
+        } else {
+            discardStagedBackupOnFallbackScope(staged)
         }
     }
 
@@ -1827,16 +1856,40 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    internal fun protectedUndoMediaPaths(): Set<String> {
+    private data class ProtectedMediaSnapshot(
+        val deletedPageJsonList: List<String>,
+        val liveContent: PageContent,
+        val pendingContents: List<PageContent>,
+        val inFlightContents: List<PageContent>,
+        val undoContents: List<PageContent>,
+        val redoContents: List<PageContent>,
+        val clipboardPhotos: List<CollagePhotoItem>
+    )
+
+    private fun captureProtectedMediaSnapshot(): ProtectedMediaSnapshot {
         val (pendingContents, inFlightContents) = synchronized(pendingSaveLock) {
             pendingPageSaves.values.toList() to inFlightPageSaves.values.map { it.content }
         }
-        val protectedDeletedSnapshots = synchronized(deletedPagesSnapshotLock) {
+        val deletedPageJsonList = synchronized(deletedPagesSnapshotLock) {
             buildList {
-                lastDeletedPagesSnapshot?.let(::add)
-                addAll(restoringDeletedPagesSnapshots)
+                lastDeletedPagesSnapshot?.deletedPages?.forEach { add(it.contentJson) }
+                restoringDeletedPagesSnapshots.forEach { snapshot ->
+                    snapshot.deletedPages.forEach { add(it.contentJson) }
+                }
             }
         }
+        return ProtectedMediaSnapshot(
+            deletedPageJsonList = deletedPageJsonList,
+            liveContent = _livePageContent.value,
+            pendingContents = pendingContents,
+            inFlightContents = inFlightContents,
+            undoContents = _undoStack.value.map { it.content },
+            redoContents = _redoStack.value.map { it.content },
+            clipboardPhotos = _lassoClipboardPhotos.value
+        )
+    }
+
+    private fun extractProtectedMediaPaths(snapshot: ProtectedMediaSnapshot): Set<String> {
         return buildSet {
             fun addPhotoPaths(content: PageContent) {
                 content.photos.forEach { photo ->
@@ -1847,22 +1900,36 @@ class InkPaperViewModel internal constructor(
                 }
             }
 
-            protectedDeletedSnapshots.forEach { snapshot ->
-                snapshot.deletedPages.forEach { page ->
-                    addPhotoPaths(repository.parsePageContent(page.contentJson))
+            snapshot.deletedPageJsonList.forEach { contentJson ->
+                PagePhotoPathExtractor.extractPhotoFilePaths(contentJson).forEach { rawPath ->
+                    val path = rawPath.trim()
+                    if (path.isNotEmpty()) {
+                        add(path)
+                    }
                 }
             }
-            addPhotoPaths(_livePageContent.value)
-            pendingContents.forEach(::addPhotoPaths)
-            inFlightContents.forEach(::addPhotoPaths)
-            _undoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
-            _redoStack.value.forEach { snapshot -> addPhotoPaths(snapshot.content) }
-            _lassoClipboardPhotos.value.forEach { photo ->
+            addPhotoPaths(snapshot.liveContent)
+            snapshot.pendingContents.forEach(::addPhotoPaths)
+            snapshot.inFlightContents.forEach(::addPhotoPaths)
+            snapshot.undoContents.forEach(::addPhotoPaths)
+            snapshot.redoContents.forEach(::addPhotoPaths)
+            snapshot.clipboardPhotos.forEach { photo ->
                 val path = photo.filePath.trim()
                 if (path.isNotEmpty()) {
                     add(path)
                 }
             }
+        }
+    }
+
+    internal fun protectedUndoMediaPaths(): Set<String> {
+        return extractProtectedMediaPaths(captureProtectedMediaSnapshot())
+    }
+
+    internal suspend fun protectedUndoMediaPathsAsync(): Set<String> {
+        val snapshot = captureProtectedMediaSnapshot()
+        return withContext(parseDispatcher) {
+            extractProtectedMediaPaths(snapshot)
         }
     }
 
@@ -1975,7 +2042,7 @@ class InkPaperViewModel internal constructor(
                 showSnackbar("移动画页失败：目标画册不存在")
                 return@launch
             }
-            val resolvedPages = distinctIds.mapNotNull { id -> repository.getPageOnce(id) }
+            val resolvedPages = repository.getPageJournalProjectionsByIds(distinctIds)
             if (resolvedPages.isEmpty()) {
                 showSnackbar("移动画页失败：未找到对应画页")
                 return@launch
@@ -1984,7 +2051,7 @@ class InkPaperViewModel internal constructor(
                 showSnackbar("画页已在《${targetJournal.title}》中")
                 return@launch
             }
-            val movedResult = repository.movePagesToJournalInternal(resolvedPages, targetJournalId)
+            val movedResult = repository.movePageProjectionsToJournalInternal(resolvedPages, targetJournalId)
             if (movedResult == null || movedResult.movedPageIds.isEmpty()) {
                 showSnackbar("移动画页失败，请重试")
                 return@launch
@@ -3534,8 +3601,13 @@ class InkPaperViewModel internal constructor(
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在预检备份")
                 val res = repository.stageBackupForRestore(inputStream, sourceLabel = "本地备份")
                 res.onSuccess { staged ->
-                    _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
+                    val previous = _pendingRestore.value
                     _pendingRestore.value = PendingRestoreConfirmation(staged = staged)
+                    if (previous != null) {
+                        withContext(NonCancellable) {
+                            runCatching { stagedBackupDiscarder(previous.staged) }
+                        }
+                    }
                 }.onFailure {
                     showSnackbar("备份预检失败：${InkPaperRepository.sanitizeSensitiveText(it.message)}")
                 }
@@ -3552,18 +3624,19 @@ class InkPaperViewModel internal constructor(
         val pending = _pendingRestore.value ?: return
         _pendingRestore.value = null
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
-            repository.discardStagedBackup(pending.staged)
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
+            launchDiscardStagedBackup(pending.staged)
             return
         }
         activeSyncJob = viewModelScope.launch {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在恢复数据", cancellable = false)
                 flushPendingPageSaveAndAwait()
+                val protectedMediaPaths = protectedUndoMediaPathsAsync()
                 val res = repository.applyStagedBackup(
                     staged = pending.staged,
                     strategy = strategy,
-                    protectedMediaPaths = protectedUndoMediaPaths()
+                    protectedMediaPaths = protectedMediaPaths
                 )
                 res.onSuccess { applyResult ->
                     if (!pending.staged.remoteTargetUrl.isNullOrBlank()) {
@@ -3680,13 +3753,13 @@ class InkPaperViewModel internal constructor(
     fun cancelPendingRestore() {
         val pending = _pendingRestore.value ?: return
         _pendingRestore.value = null
-        repository.discardStagedBackup(pending.staged)
         showSnackbar("已取消恢复")
+        launchDiscardStagedBackup(pending.staged)
     }
 
-    private fun shouldBlockForFailedWebDavCredential(pass: String): Boolean {
+    private suspend fun shouldBlockForFailedWebDavCredential(pass: String): Boolean {
         if (pass.isNotEmpty()) return false
-        if (preferencesRepository.credentialStore.readPasswordState() is WebDavPasswordReadResult.DecryptionFailed) {
+        if (preferencesRepository.credentialStore.readPasswordStateAsync() is WebDavPasswordReadResult.DecryptionFailed) {
             showSnackbar("已保存密码解密失败，请重新输入并测试连接")
             return true
         }
@@ -3694,13 +3767,13 @@ class InkPaperViewModel internal constructor(
     }
 
     fun testWebDavConnection(url: String, user: String, pass: String) {
-        if (shouldBlockForFailedWebDavCredential(pass)) return
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
         activeSyncJob = viewModelScope.launch {
             try {
+                if (shouldBlockForFailedWebDavCredential(pass)) return@launch
                 updateSyncOperation(SyncOperationType.WEBDAV_TEST, "正在测试连接")
                 val res = repository.testWebDavConnection(
                     url = url,
@@ -3736,13 +3809,13 @@ class InkPaperViewModel internal constructor(
         pass: String,
         forceOverwrite: Boolean = false
     ) {
-        if (shouldBlockForFailedWebDavCredential(pass)) return
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
         activeSyncJob = viewModelScope.launch {
             try {
+                if (shouldBlockForFailedWebDavCredential(pass)) return@launch
                 updateSyncOperation(
                     SyncOperationType.WEBDAV_UPLOAD,
                     if (forceOverwrite) "正在打包" else "正在检查远端状态"
@@ -3818,13 +3891,13 @@ class InkPaperViewModel internal constructor(
     }
 
     fun syncDownloadWebDav(url: String, user: String, pass: String) {
-        if (shouldBlockForFailedWebDavCredential(pass)) return
         if (activeSyncJob?.isActive == true || activeExportJob?.isActive == true) {
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
         activeSyncJob = viewModelScope.launch {
             try {
+                if (shouldBlockForFailedWebDavCredential(pass)) return@launch
                 updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, "正在下载")
                 val res = repository.downloadBackupFromWebDavForStaging(
                     url = url,
@@ -3850,13 +3923,18 @@ class InkPaperViewModel internal constructor(
                             saveRes.exceptionOrNull()?.message ?: PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR
                         )
                     }
-                    _pendingRestore.value?.let { repository.discardStagedBackup(it.staged) }
+                    val previous = _pendingRestore.value
                     _pendingRestore.value = PendingRestoreConfirmation(
                         staged = staged,
                         webDavUrl = url,
                         webDavUser = user,
                         webDavPass = pass
                     )
+                    if (previous != null) {
+                        withContext(NonCancellable) {
+                            runCatching { stagedBackupDiscarder(previous.staged) }
+                        }
+                    }
                 }.onFailure { err ->
                     val safeMsg = InkPaperRepository.sanitizeSensitiveText(err.message, pass)
                     showSnackbar(safeMsg.ifBlank { "WebDAV 下载失败" })

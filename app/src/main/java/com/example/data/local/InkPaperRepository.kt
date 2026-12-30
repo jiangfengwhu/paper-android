@@ -188,6 +188,7 @@ class InkPaperRepository(
 
     companion object {
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
+        internal const val SQLITE_BATCH_CASE_UPDATE_CHUNK_SIZE = 250
         internal const val ORPHAN_MEDIA_PAGE_QUERY_CHUNK_SIZE = 50
         internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
         internal const val WEBDAV_DOWNLOAD_TEMP_PREFIX = "inkpaper_webdav_download_"
@@ -298,20 +299,131 @@ class InkPaperRepository(
         }
     }
 
-    private suspend fun reindexChangedPages(orderedPages: List<PageEntity>) {
-        orderedPages.forEachIndexed { idx, page ->
-            if (page.pageIndex != idx) {
-                dao.updatePageIndex(page.id, idx)
+    private suspend fun updatePageIndicesBatch(updates: List<Pair<String, Int>>) {
+        if (updates.isEmpty()) return
+        if (updates.size == 1) {
+            val (id, idx) = updates[0]
+            dao.updatePageIndex(id, idx)
+            return
+        }
+        val db = database
+        if (db == null) {
+            updates.forEach { (id, idx) -> dao.updatePageIndex(id, idx) }
+            return
+        }
+        val writableDb = db.openHelper.writableDatabase
+        updates.chunked(SQLITE_BATCH_CASE_UPDATE_CHUNK_SIZE).forEach { chunk ->
+            if (chunk.size == 1) {
+                val (id, idx) = chunk[0]
+                dao.updatePageIndex(id, idx)
+            } else {
+                val sql = buildString {
+                    append("UPDATE pages SET pageIndex = CASE id")
+                    repeat(chunk.size) { append(" WHEN ? THEN ?") }
+                    append(" END WHERE id IN (")
+                    repeat(chunk.size) { idx ->
+                        if (idx > 0) append(',')
+                        append('?')
+                    }
+                    append(')')
+                }
+                val bindArgs = Array<Any>(chunk.size * 3) { "" }
+                var argIdx = 0
+                chunk.forEach { (id, pageIndex) ->
+                    bindArgs[argIdx++] = id
+                    bindArgs[argIdx++] = pageIndex
+                }
+                chunk.forEach { (id, _) ->
+                    bindArgs[argIdx++] = id
+                }
+                writableDb.execSQL(sql, bindArgs)
             }
         }
     }
 
-    private suspend fun reindexChangedPageProjections(orderedPages: List<PageIndexProjection>) {
-        orderedPages.forEachIndexed { idx, page ->
-            if (page.pageIndex != idx) {
-                dao.updatePageIndex(page.id, idx)
+    private suspend fun movePageColumnsBatch(
+        moves: List<Pair<String, Int>>,
+        targetJournalId: String,
+        updatedAt: Long
+    ) {
+        if (moves.isEmpty()) return
+        if (moves.size == 1) {
+            val (id, idx) = moves[0]
+            dao.movePageColumns(
+                pageId = id,
+                targetJournalId = targetJournalId,
+                pageIndex = idx,
+                updatedAt = updatedAt
+            )
+            return
+        }
+        val db = database
+        if (db == null) {
+            moves.forEach { (id, idx) ->
+                dao.movePageColumns(
+                    pageId = id,
+                    targetJournalId = targetJournalId,
+                    pageIndex = idx,
+                    updatedAt = updatedAt
+                )
+            }
+            return
+        }
+        val writableDb = db.openHelper.writableDatabase
+        moves.chunked(SQLITE_BATCH_CASE_UPDATE_CHUNK_SIZE).forEach { chunk ->
+            if (chunk.size == 1) {
+                val (id, idx) = chunk[0]
+                dao.movePageColumns(
+                    pageId = id,
+                    targetJournalId = targetJournalId,
+                    pageIndex = idx,
+                    updatedAt = updatedAt
+                )
+            } else {
+                val sql = buildString {
+                    append("UPDATE pages SET journalId = ?, pageIndex = CASE id")
+                    repeat(chunk.size) { append(" WHEN ? THEN ?") }
+                    append(" END, updatedAt = ? WHERE id IN (")
+                    repeat(chunk.size) { idx ->
+                        if (idx > 0) append(',')
+                        append('?')
+                    }
+                    append(')')
+                }
+                val bindArgs = Array<Any>(chunk.size * 3 + 2) { "" }
+                var argIdx = 0
+                bindArgs[argIdx++] = targetJournalId
+                chunk.forEach { (id, pageIndex) ->
+                    bindArgs[argIdx++] = id
+                    bindArgs[argIdx++] = pageIndex
+                }
+                bindArgs[argIdx++] = updatedAt
+                chunk.forEach { (id, _) ->
+                    bindArgs[argIdx++] = id
+                }
+                writableDb.execSQL(sql, bindArgs)
             }
         }
+    }
+
+    private suspend fun reindexChangedPages(orderedPages: List<PageEntity>) {
+        val updates = ArrayList<Pair<String, Int>>()
+        orderedPages.forEachIndexed { idx, page ->
+            if (page.pageIndex != idx) {
+                updates.add(page.id to idx)
+            }
+        }
+        updatePageIndicesBatch(updates)
+    }
+
+    private suspend fun reindexChangedPageProjections(orderedPages: List<PageIndexProjection>) {
+        val updates = ArrayList<Pair<String, Int>>()
+        orderedPages.forEachIndexed { idx, page ->
+            if (page.pageIndex != idx) {
+                updates.add(page.id to idx)
+            }
+        }
+        updatePageIndicesBatch(updates)
     }
 
     private suspend fun deletePageIdsChunked(pageIds: List<String>) {
@@ -470,6 +582,19 @@ class InkPaperRepository(
     suspend fun getPageOnce(pageId: String): PageEntity? = withContext(Dispatchers.IO) {
         dao.getPageById(pageId)
     }
+
+    suspend fun getPageJournalProjectionsByIds(pageIds: List<String>): List<PageJournalProjection> =
+        withContext(Dispatchers.IO) {
+            if (pageIds.isEmpty()) return@withContext emptyList()
+            val distinctIds = pageIds.filter { it.isNotBlank() }.distinct()
+            if (distinctIds.isEmpty()) return@withContext emptyList()
+            val fetched = ArrayList<PageJournalProjection>(distinctIds.size)
+            distinctIds.chunked(SQLITE_DELETE_CHUNK_SIZE).forEach { chunk ->
+                fetched.addAll(dao.getPageJournalProjectionsByIds(chunk))
+            }
+            val byId = fetched.associateBy { it.id }
+            distinctIds.mapNotNull { byId[it] }
+        }
 
     suspend fun createJournal(
         title: String,
@@ -654,9 +779,7 @@ class InkPaperRepository(
                 if (createdInJournal.isNotEmpty()) {
                     dao.insertPages(createdInJournal)
                 }
-                indexUpdates.forEach { (id, newIndex) ->
-                    dao.updatePageIndex(id, newIndex)
-                }
+                updatePageIndicesBatch(indexUpdates)
                 allCreated.addAll(createdInJournal)
             }
 
@@ -754,9 +877,7 @@ class InkPaperRepository(
             if (toInsert.isNotEmpty()) {
                 dao.insertPages(toInsert)
             }
-            indexUpdates.forEach { (id, newIndex) ->
-                dao.updatePageIndex(id, newIndex)
-            }
+            updatePageIndicesBatch(indexUpdates)
             dao.updateJournal(journal.copy(updatedAt = System.currentTimeMillis()))
         }
     }
@@ -778,8 +899,11 @@ class InkPaperRepository(
     )
 
     suspend fun movePageToJournal(pageId: String, targetJournalId: String): Boolean = withContext(Dispatchers.IO) {
-        val page = dao.getPageById(pageId) ?: return@withContext false
-        movePagesToJournalInternal(listOf(page), targetJournalId) != null
+        val journalId = dao.getPageJournalId(pageId) ?: return@withContext false
+        movePageProjectionsToJournalInternal(
+            listOf(PageJournalProjection(id = pageId, journalId = journalId)),
+            targetJournalId
+        ) != null
     }
 
     suspend fun movePageToJournal(page: PageEntity, targetJournalId: String) {
@@ -794,6 +918,16 @@ class InkPaperRepository(
 
     internal suspend fun movePagesToJournalInternal(
         pages: List<PageEntity>,
+        targetJournalId: String
+    ): PageMoveResult? {
+        return movePageProjectionsToJournalInternal(
+            pages.map { PageJournalProjection(id = it.id, journalId = it.journalId) },
+            targetJournalId
+        )
+    }
+
+    internal suspend fun movePageProjectionsToJournalInternal(
+        pages: List<PageJournalProjection>,
         targetJournalId: String
     ): PageMoveResult? {
         val candidates = pages.filter { it.journalId != targetJournalId }
@@ -823,14 +957,12 @@ class InkPaperRepository(
             var nextTargetIndex = firstTargetIndex
             val now = clock()
 
-            orderedToMove.forEach { page ->
-                dao.movePageColumns(
-                    pageId = page.id,
-                    targetJournalId = targetJournalId,
-                    pageIndex = nextTargetIndex++,
-                    updatedAt = now
-                )
-            }
+            val columnMoves = orderedToMove.map { page -> page.id to nextTargetIndex++ }
+            movePageColumnsBatch(
+                moves = columnMoves,
+                targetJournalId = targetJournalId,
+                updatedAt = now
+            )
 
             val sourceRemainingCounts = linkedMapOf<String, Int>()
             remainingBySource.forEach { (sourceJournalId, remaining) ->
@@ -856,21 +988,12 @@ class InkPaperRepository(
             )
         } ?: return null
 
-        val rememberedIndices = preferences.getJournalLastPageIndices()
-        result.sourceRemainingCounts.forEach { (sourceJournalId, remainingCount) ->
-            val prevIdx = rememberedIndices[sourceJournalId]
-            if (prevIdx != null) {
-                val clamped = prevIdx.coerceIn(0, (remainingCount - 1).coerceAtLeast(0))
-                if (clamped != prevIdx) {
-                    preferences.saveJournalLastPageIndex(sourceJournalId, clamped)
-                }
-            }
-        }
-        preferences.saveJournalLastPageIndex(result.targetJournalId, result.firstTargetPageIndex)
-        val (_, lastPageId) = preferences.getLastLocation()
-        if (lastPageId in result.movedPageIds) {
-            preferences.saveLastLocation(result.targetJournalId, lastPageId)
-        }
+        preferences.applyPageMovePreferenceUpdates(
+            sourceRemainingCounts = result.sourceRemainingCounts,
+            targetJournalId = result.targetJournalId,
+            targetPageIndex = result.firstTargetPageIndex,
+            movedPageIds = result.movedPageIds.toSet()
+        )
         return result
     }
 
@@ -942,9 +1065,15 @@ class InkPaperRepository(
             inTransaction {
                 val existingPageIds = dao.getPageIdsForJournalOnce(snapshot.journalId)
                     .toHashSet()
+                val groupedByTemplate = linkedMapOf<PaperTemplate, MutableList<String>>()
                 snapshot.pageTemplates.forEach { (pageId, template) ->
                     if (pageId in existingPageIds) {
-                        dao.updatePageTemplate(pageId, template.name, now)
+                        groupedByTemplate.getOrPut(template) { mutableListOf() }.add(pageId)
+                    }
+                }
+                groupedByTemplate.forEach { (template, pageIds) ->
+                    pageIds.chunked(SQLITE_DELETE_CHUNK_SIZE).forEach { chunk ->
+                        dao.updatePagesTemplateByIds(chunk, template.name, now)
                     }
                 }
                 dao.getJournalById(snapshot.journalId)?.let { journal ->
@@ -1626,6 +1755,15 @@ class InkPaperRepository(
      */
     fun discardStagedBackup(staged: StagedBackupRestore) {
         staged.stagingDir.deleteRecursively()
+    }
+
+    /**
+     * Asynchronously discards a staged restore on [Dispatchers.IO] without blocking the caller thread.
+     */
+    suspend fun discardStagedBackupAsync(staged: StagedBackupRestore) {
+        withContext(Dispatchers.IO) {
+            runCatching { staged.stagingDir.deleteRecursively() }
+        }
     }
 
     /**
