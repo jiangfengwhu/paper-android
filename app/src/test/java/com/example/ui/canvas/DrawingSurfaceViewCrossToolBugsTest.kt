@@ -461,6 +461,17 @@ class DrawingSurfaceViewCrossToolBugsTest {
                 "Expected dragged ink to be rasterized inside downsampled smudgeSourceBitmap near (1577, 768), found $nonTransparentPixels pixels",
                 nonTransparentPixels > 20
             )
+            assertEquals("Expected smudge source bitmap to be prepared once", 1, view.totalLassoSmudgeSourcePreparesForTest)
+            assertEquals("Expected lifted lasso snapshot to be baked once", 1, view.totalLassoSnapshotBakesForTest)
+
+            // Subsequent drag frame must reuse snapshot without re-preparing smudgeSourceBitmap
+            dispatchAndRecycle(
+                view,
+                buildPointerEvent(t0, t0 + 40L, MotionEvent.ACTION_MOVE, listOf(3195f to 1536f), listOf(0))
+            )
+            view.draw(Canvas(scratchTarget))
+            assertEquals("Subsequent drag frame must not re-prepare smudgeSourceBitmap", 1, view.totalLassoSmudgeSourcePreparesForTest)
+            assertEquals("Subsequent drag frame must not re-bake lasso snapshot", 1, view.totalLassoSnapshotBakesForTest)
         } finally {
             scratchTarget.recycle()
         }

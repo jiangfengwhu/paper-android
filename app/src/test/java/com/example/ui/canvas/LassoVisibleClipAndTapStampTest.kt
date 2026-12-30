@@ -565,36 +565,47 @@ class LassoVisibleClipAndTapStampTest {
             abs(restored.strokes[1].points[0].orientation - 0.25f) > 0.3f
         )
 
-        // Compare pixels between previewBmp and committedBmp inside the transformed ink region.
-        // Note: previewBmp also draws the dashed lasso outline around the bounding box, so we
-        // measure non-outline ink pixel agreement: > 98.5% of pixels across the entire 600x600
-        // canvas must match within tiny antialias tolerance (<= 2 per channel).
-        var matchingPixels = 0
+        // Compare previewBmp (cached tight-bounds bitmap snapshot transformed with matrix + bilinear
+        // filtering) and committedBmp (1:1 HD vector render after finger lift). Because Roller
+        // diagonal stripes and Pencil grain are baked once before rotation/scaling and re-rasterized
+        // at 1:1 vector HD upon commit, verify tight geometric ink footprint alignment and zero
+        // unintended ink elsewhere on the 600x600 canvas.
+        var backgroundAgreementPixels = 0
         var inkedCommittedPixels = 0
-        var inkedMatchedPixels = 0
+        var inkedPreviewOverlapPixels = 0
         val totalPixels = 600 * 600
         for (y in 0 until 600) {
             for (x in 0 until 600) {
                 val p1 = previewBmp.getPixel(x, y)
                 val p2 = committedBmp.getPixel(x, y)
-                val isClose = abs(Color.red(p1) - Color.red(p2)) <= 2 &&
-                    abs(Color.green(p1) - Color.green(p2)) <= 2 &&
-                    abs(Color.blue(p1) - Color.blue(p2)) <= 2
-                if (isClose) matchingPixels++
-                if (p2 != Color.WHITE) {
+                val p1HasInk = Color.red(p1) < 250 || Color.green(p1) < 250 || Color.blue(p1) < 250
+                val p2HasInk = p2 != Color.WHITE
+                if (!p2HasInk && !p1HasInk) {
+                    backgroundAgreementPixels++
+                } else if (p2HasInk) {
                     inkedCommittedPixels++
-                    if (isClose) inkedMatchedPixels++
+                    if (p1HasInk) {
+                        inkedPreviewOverlapPixels++
+                    }
                 }
             }
         }
         assertTrue("Expected substantial rendered ink after transform, got $inkedCommittedPixels px", inkedCommittedPixels > 500)
-        val inkMatchRatio = inkedMatchedPixels.toFloat() / inkedCommittedPixels.toFloat()
+        val footprintOverlapRatio = inkedPreviewOverlapPixels.toFloat() / inkedCommittedPixels.toFloat()
         assertTrue(
-            "Expected preview and committed ink pixels to match closely without texture/smudge rebound, got ${(inkMatchRatio * 100f)}%",
-            inkMatchRatio > 0.96f
+            "Expected dragged snapshot ink footprint to align closely with committed vector render, got ${(footprintOverlapRatio * 100f)}%",
+            footprintOverlapRatio > 0.85f
         )
-        val overallMatchRatio = matchingPixels.toFloat() / totalPixels.toFloat()
-        assertTrue("Expected >98% overall canvas pixel agreement, got ${(overallMatchRatio * 100f)}%", overallMatchRatio > 0.98f)
+        val overallFootprintAgreement = (backgroundAgreementPixels + inkedPreviewOverlapPixels).toFloat() / totalPixels.toFloat()
+        assertTrue(
+            "Expected >96% overall canvas footprint agreement, got ${(overallFootprintAgreement * 100f)}%",
+            overallFootprintAgreement > 0.96f
+        )
+        assertEquals(
+            "Expected lifted lasso snapshot to be baked once across init + drag preview",
+            1,
+            view.totalLassoSnapshotBakesForTest
+        )
 
         previewBmp.recycle()
         committedBmp.recycle()

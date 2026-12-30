@@ -170,13 +170,41 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val segmentSnapshots: List<DryInkSegmentSnapshot> = emptyList()
     )
 
+    private data class LassoLiftedSnapshotKey(
+        val strokesVersion: Int,
+        val selectedLassoIds: Set<String>,
+        val selectedLassoPolygon: List<NormalizedPoint>,
+        val viewWidthPx: Int,
+        val viewHeightPx: Int,
+        val paperGrainEnabled: Boolean,
+        val paperBaseColorArgb: Int,
+        val smudgeDryInkVersion: Int
+    )
+
     private var dryInkBitmap: Bitmap? = null
     private var dryInkCanvas: Canvas? = null
     private var dryInkDirty: Boolean = true
+    private var dryInkContentVersion: Int = 0
     private val dryInkBlendSegments = ArrayList<DryInkBlendSegment>()
     private val dryInkWatercolorCompositePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private var lassoSmudgeSourceBitmap: Bitmap? = null
     private var lassoSmudgeSourceCanvas: Canvas? = null
+    private var lassoLiftedSnapshotBitmap: Bitmap? = null
+    private var lassoLiftedSnapshotCanvas: Canvas? = null
+    private var lassoLiftedSnapshotKey: LassoLiftedSnapshotKey? = null
+    private val lassoLiftedSnapshotDestRect = RectF()
+    private var lassoLiftedSnapshotBakeScale: Float = 1f
+    private var lassoLiftedSnapshotHasInk: Boolean = false
+    private var lassoLiftedSnapshotHasSmudge: Boolean = false
+    private val lassoSnapshotBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    internal var totalLassoSnapshotBakesForTest: Int = 0
+        private set
+    internal var totalLassoSnapshotStrokesRenderedForTest: Int = 0
+        private set
+    internal var totalLassoSmudgeSourcePreparesForTest: Int = 0
+        private set
+    internal var totalLassoTransformStrokeCallsInDrawForTest: Int = 0
+        private set
 
     // Offscreen Paper background cache bitmap
     private var paperBitmap: Bitmap? = null
@@ -1070,6 +1098,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 dryInkDirty = true
             }
             resetLassoTransformState()
+            invalidateLassoLiftedSnapshot(recycleBitmap = true)
+            releaseLassoSmudgeSourceBitmap()
         } else if (lassoIdsChanged) {
             dryInkDirty = true
         }
@@ -1172,6 +1202,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         clearDryInkCheckpoints()
         clearDryInkBlendSegments()
         clearLoupeHdDryInkCache()
+        invalidateLassoLiftedSnapshot(recycleBitmap = true)
+        releaseLassoSmudgeSourceBitmap()
+        dryInkContentVersion++
         dryInkBitmap?.recycle()
         wetInkBitmap?.recycle()
         paperBitmap?.recycle()
@@ -1245,9 +1278,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
-        lassoSmudgeSourceBitmap?.recycle()
-        lassoSmudgeSourceBitmap = null
-        lassoSmudgeSourceCanvas = null
+        invalidateLassoLiftedSnapshot(recycleBitmap = true)
+        releaseLassoSmudgeSourceBitmap()
         wetInkBitmap?.recycle()
         wetInkBitmap = null
         wetInkCanvas = null
@@ -1265,6 +1297,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getActiveStrokeIdForTest(): String? = activeStrokeId
 
     internal fun getLassoSmudgeSourceBitmapForTest(): Bitmap? = lassoSmudgeSourceBitmap
+    internal fun getLassoLiftedSnapshotBitmapForTest(): Bitmap? = lassoLiftedSnapshotBitmap
+    internal fun getLassoLiftedSnapshotBakeScaleForTest(): Float = lassoLiftedSnapshotBakeScale
+    internal fun getLassoLiftedSnapshotDestRectForTest(): RectF = RectF(lassoLiftedSnapshotDestRect)
+    internal fun isLassoLiftedSnapshotValidForTest(): Boolean = lassoLiftedSnapshotKey != null
     internal fun hasSavedLassoPolygonForTest(): Boolean = selectedLassoPolygon.size >= 3
     internal fun getSavedLassoPolygonCountForTest(): Int = selectedLassoPolygon.size
     internal fun isLassoPaperLiftedForTest(): Boolean = hasLassoSelection
@@ -1827,6 +1863,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
             return
         }
 
+        val isOnlyLassoHiddenToggle = !renderStyleChanged &&
+            renderedStrokes === strokes &&
+            renderedHiddenLassoIds != desiredHiddenLassoIds
+
         val wF = bmp.width.toFloat()
         val hF = bmp.height.toFloat()
         val commonPrefix = if (!renderStyleChanged) {
@@ -1935,6 +1975,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             }
         }
 
+        if (!isOnlyLassoHiddenToggle) {
+            dryInkContentVersion++
+        }
         renderedStrokes = strokes
         renderedHiddenLassoIds = if (desiredHiddenLassoIds.isEmpty()) emptySet() else desiredHiddenLassoIds.toSet()
         renderedPaperGrainEnabled = paperGrainEnabled
@@ -2541,12 +2584,211 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return true
     }
 
+    private fun invalidateLassoLiftedSnapshot(recycleBitmap: Boolean = false) {
+        lassoLiftedSnapshotKey = null
+        lassoLiftedSnapshotHasInk = false
+        lassoLiftedSnapshotHasSmudge = false
+        lassoLiftedSnapshotBakeScale = 1f
+        lassoLiftedSnapshotDestRect.setEmpty()
+        if (recycleBitmap) {
+            lassoLiftedSnapshotBitmap?.let { if (!it.isRecycled) it.recycle() }
+            lassoLiftedSnapshotBitmap = null
+            lassoLiftedSnapshotCanvas = null
+        }
+    }
+
+    private fun releaseLassoSmudgeSourceBitmap() {
+        lassoSmudgeSourceBitmap?.let { if (!it.isRecycled) it.recycle() }
+        lassoSmudgeSourceBitmap = null
+        lassoSmudgeSourceCanvas = null
+    }
+
+    private fun ensureLassoLiftedSnapshot(wF: Float, hF: Float, currentPaperBaseColor: Int) {
+        if (selectedLassoIds.isEmpty() || wF <= 0f || hF <= 0f) {
+            lassoLiftedSnapshotHasInk = false
+            return
+        }
+        val viewWInt = wF.roundToInt()
+        val viewHInt = hF.roundToInt()
+        val cachedKey = lassoLiftedSnapshotKey
+        val expectedSmudgeVersion = if (lassoLiftedSnapshotHasSmudge) dryInkContentVersion else 0
+        if (cachedKey != null &&
+            cachedKey.strokesVersion == strokesVersion &&
+            cachedKey.viewWidthPx == viewWInt &&
+            cachedKey.viewHeightPx == viewHInt &&
+            cachedKey.paperGrainEnabled == paperGrainEnabled &&
+            cachedKey.paperBaseColorArgb == currentPaperBaseColor &&
+            cachedKey.smudgeDryInkVersion == expectedSmudgeVersion &&
+            cachedKey.selectedLassoIds == selectedLassoIds &&
+            cachedKey.selectedLassoPolygon == selectedLassoPolygon &&
+            (!lassoLiftedSnapshotHasInk ||
+                (lassoLiftedSnapshotBitmap != null && !lassoLiftedSnapshotBitmap!!.isRecycled))
+        ) {
+            return
+        }
+
+        val liftedStrokes = strokes.filter {
+            it.id in selectedLassoIds && it.tool != BrushTool.SPOTLIGHT.name
+        }
+        if (liftedStrokes.isEmpty()) {
+            lassoLiftedSnapshotBitmap?.let { if (!it.isRecycled) it.recycle() }
+            lassoLiftedSnapshotBitmap = null
+            lassoLiftedSnapshotCanvas = null
+            releaseLassoSmudgeSourceBitmap()
+            lassoLiftedSnapshotHasInk = false
+            lassoLiftedSnapshotHasSmudge = false
+            lassoLiftedSnapshotBakeScale = 1f
+            lassoLiftedSnapshotDestRect.setEmpty()
+            lassoLiftedSnapshotKey = LassoLiftedSnapshotKey(
+                strokesVersion = strokesVersion,
+                selectedLassoIds = selectedLassoIds.toSet(),
+                selectedLassoPolygon = selectedLassoPolygon.toList(),
+                viewWidthPx = viewWInt,
+                viewHeightPx = viewHInt,
+                paperGrainEnabled = paperGrainEnabled,
+                paperBaseColorArgb = currentPaperBaseColor,
+                smudgeDryInkVersion = 0
+            )
+            return
+        }
+
+        var minPxX = Float.MAX_VALUE
+        var minPxY = Float.MAX_VALUE
+        var maxPxX = -Float.MAX_VALUE
+        var maxPxY = -Float.MAX_VALUE
+        if (selectedLassoPolygon.size >= 3) {
+            for (pt in selectedLassoPolygon) {
+                if (pt.x.isFinite() && pt.y.isFinite()) {
+                    val px = pt.x * wF
+                    val py = pt.y * hF
+                    if (px < minPxX) minPxX = px
+                    if (py < minPxY) minPxY = py
+                    if (px > maxPxX) maxPxX = px
+                    if (py > maxPxY) maxPxY = py
+                }
+            }
+        }
+        val strokeScale = (wF / 1000f).coerceAtLeast(0.001f)
+        var maxStrokeRadiusPx = 0f
+        var hasSmudge = false
+        for (stroke in liftedStrokes) {
+            if (stroke.tool == BrushTool.SMUDGE.name) {
+                hasSmudge = true
+            }
+            val approxRadius = stroke.baseSize * strokeScale * 1.5f
+            if (approxRadius > maxStrokeRadiusPx) {
+                maxStrokeRadiusPx = approxRadius
+            }
+            for (pt in stroke.points) {
+                if (pt.x.isFinite() && pt.y.isFinite()) {
+                    val px = pt.x * wF
+                    val py = pt.y * hF
+                    if (px < minPxX) minPxX = px
+                    if (py < minPxY) minPxY = py
+                    if (px > maxPxX) maxPxX = px
+                    if (py > maxPxY) maxPxY = py
+                }
+            }
+        }
+        if (minPxX > maxPxX || minPxY > maxPxY) {
+            lassoLiftedSnapshotHasInk = false
+            return
+        }
+
+        val padPx = maxOf(24f, maxStrokeRadiusPx + 8f)
+        val rawLeft = if (minPxX >= 0f) maxOf(0f, minPxX - padPx) else (minPxX - padPx)
+        val rawTop = if (minPxY >= 0f) maxOf(0f, minPxY - padPx) else (minPxY - padPx)
+        val rawRight = if (maxPxX <= wF) minOf(wF, maxPxX + padPx) else (maxPxX + padPx)
+        val rawBottom = if (maxPxY <= hF) minOf(hF, maxPxY + padPx) else (maxPxY + padPx)
+        val rawW = (rawRight - rawLeft).coerceAtLeast(1f)
+        val rawH = (rawBottom - rawTop).coerceAtLeast(1f)
+        val maxSide = maxOf(rawW, rawH)
+        val bakeScale = if (maxSide > LASSO_SNAPSHOT_MAX_DIM.toFloat()) {
+            LASSO_SNAPSHOT_MAX_DIM.toFloat() / maxSide
+        } else {
+            1f
+        }
+        val bmpW = ceil((rawW * bakeScale).toDouble()).toInt().coerceIn(1, LASSO_SNAPSHOT_MAX_DIM)
+        val bmpH = ceil((rawH * bakeScale).toDouble()).toInt().coerceIn(1, LASSO_SNAPSHOT_MAX_DIM)
+
+        val existing = lassoLiftedSnapshotBitmap
+        val snapshotBmp = if (existing != null && !existing.isRecycled && existing.width == bmpW && existing.height == bmpH) {
+            existing
+        } else {
+            existing?.let { if (!it.isRecycled) it.recycle() }
+            val created = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            lassoLiftedSnapshotBitmap = created
+            lassoLiftedSnapshotCanvas = Canvas(created)
+            created
+        }
+        val snapshotCvs = lassoLiftedSnapshotCanvas ?: Canvas(snapshotBmp).also { lassoLiftedSnapshotCanvas = it }
+        snapshotCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+
+        val smudgeSourceBmp = if (hasSmudge) {
+            prepareLassoSmudgeSourceBitmap(dryInkBitmap)
+        } else {
+            releaseLassoSmudgeSourceBitmap()
+            null
+        }
+        val smudgeSourceCvs = if (smudgeSourceBmp != null) lassoSmudgeSourceCanvas else null
+
+        val saveCount = snapshotCvs.save()
+        snapshotCvs.scale(bakeScale, bakeScale)
+        snapshotCvs.translate(-rawLeft, -rawTop)
+        for (stroke in liftedStrokes) {
+            val sourceForStroke = smudgeSourceBmp ?: dryInkBitmap
+            StrokeRenderer.renderStroke(
+                canvas = snapshotCvs,
+                stroke = stroke,
+                width = wF,
+                height = hF,
+                sourceInkBitmap = sourceForStroke,
+                paperGrainEnabled = paperGrainEnabled,
+                paperBaseColorArgb = currentPaperBaseColor
+            )
+            totalLassoSnapshotStrokesRenderedForTest++
+            if (smudgeSourceCvs != null && smudgeSourceBmp != null) {
+                StrokeRenderer.renderStroke(
+                    canvas = smudgeSourceCvs,
+                    stroke = stroke,
+                    width = smudgeSourceBmp.width.toFloat(),
+                    height = smudgeSourceBmp.height.toFloat(),
+                    sourceInkBitmap = smudgeSourceBmp,
+                    paperGrainEnabled = paperGrainEnabled,
+                    paperBaseColorArgb = currentPaperBaseColor
+                )
+            }
+        }
+        snapshotCvs.restoreToCount(saveCount)
+
+        lassoLiftedSnapshotDestRect.set(
+            rawLeft,
+            rawTop,
+            rawLeft + bmpW.toFloat() / bakeScale,
+            rawTop + bmpH.toFloat() / bakeScale
+        )
+        lassoLiftedSnapshotBakeScale = bakeScale
+        lassoLiftedSnapshotHasInk = true
+        lassoLiftedSnapshotHasSmudge = hasSmudge
+        lassoLiftedSnapshotKey = LassoLiftedSnapshotKey(
+            strokesVersion = strokesVersion,
+            selectedLassoIds = selectedLassoIds.toSet(),
+            selectedLassoPolygon = selectedLassoPolygon.toList(),
+            viewWidthPx = viewWInt,
+            viewHeightPx = viewHInt,
+            paperGrainEnabled = paperGrainEnabled,
+            paperBaseColorArgb = currentPaperBaseColor,
+            smudgeDryInkVersion = if (hasSmudge) dryInkContentVersion else 0
+        )
+        totalLassoSnapshotBakesForTest++
+    }
+
     private fun drawLiftedLassoCutoutLayer(canvas: Canvas, wF: Float, hF: Float) {
         if (!hasLassoSelection) return
         if (!buildLassoCutoutPath(wF, hF)) return
 
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val bounds = computeSelectedLassoBounds()
+        val bounds = if (isDraggingLasso) null else computeSelectedLassoBounds()
         val aspect = (wF / hF.coerceAtLeast(1f)).coerceAtLeast(0.01f)
         val pivotNormX = if (isDraggingLasso) {
             lassoPivotX
@@ -2597,18 +2839,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lassoPaperFillPaint.color = currentPaperBaseColor
         canvas.drawPath(lassoSelectionClipPath, lassoPaperFillPaint)
 
-        // 3. Clip to the lifted polygon silhouette, then restore to canvas coordinates so
-        // lifted collage photos and ink strokes render via exact LassoStrokeGeometry transforms
-        // (guarantees 1:1 pixel parity for Roller patterns, tilted Pencil orientation, and Smudge).
+        // 3. Clip to the lifted polygon silhouette; draw lifted collage photos first, then composite
+        // the cached tight-bounds ink snapshot directly under the lifted paper transform matrix.
         val clipSave = canvas.save()
         canvas.clipPath(lassoSelectionClipPath)
-        // Undo the cutout matrix back to exact canvas space while keeping the clip region active
-        canvas.translate(pivotPxX, pivotPxY)
-        canvas.scale(1f / effectiveScale, 1f / effectiveScale)
-        canvas.rotate(-rotDeg)
-        canvas.translate(-(pivotPxX + dxPx), -(pivotPxY + dyPx))
 
         if (selectedLassoPhotoIds.isNotEmpty()) {
+            val photoSave = canvas.save()
+            canvas.translate(pivotPxX, pivotPxY)
+            canvas.scale(1f / effectiveScale, 1f / effectiveScale)
+            canvas.rotate(-rotDeg)
+            canvas.translate(-(pivotPxX + dxPx), -(pivotPxY + dyPx))
             val liftedPhotos = photos.mapNotNull { photo ->
                 if (photo.id !in selectedLassoPhotoIds) return@mapNotNull null
                 if (isDraggingLasso) {
@@ -2629,61 +2870,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
             if (liftedPhotos.isNotEmpty()) {
                 drawPhotosLayer(canvas, wF, hF, liftedPhotos, drawShadow = false)
             }
+            canvas.restoreToCount(photoSave)
         }
 
         if (selectedLassoIds.isNotEmpty()) {
-            val liftedStrokes = strokes.filter {
-                it.id in selectedLassoIds && it.tool != BrushTool.SPOTLIGHT.name
-            }
-            if (liftedStrokes.isNotEmpty()) {
-                val hasSmudge = liftedStrokes.any { it.tool == BrushTool.SMUDGE.name }
-                val smudgeSourceBmp = if (hasSmudge) {
-                    prepareLassoSmudgeSourceBitmap(dryInkBitmap)
-                } else {
-                    null
+            ensureLassoLiftedSnapshot(wF, hF, currentPaperBaseColor)
+            val snapshotBmp = lassoLiftedSnapshotBitmap
+            if (lassoLiftedSnapshotHasInk && snapshotBmp != null && !snapshotBmp.isRecycled) {
+                val inkSave = canvas.save()
+                if (abs(liftScale - 1f) > 1e-4f) {
+                    canvas.translate(pivotPxX, pivotPxY)
+                    canvas.scale(1f / liftScale, 1f / liftScale)
+                    canvas.translate(-pivotPxX, -pivotPxY)
                 }
-                val smudgeSourceCvs = if (smudgeSourceBmp != null) lassoSmudgeSourceCanvas else null
-                // Render strokes into a clean transparent layer scoped to the active clip bounds
-                // so Roller/Pencil/Smudge alpha & blend modes match dryInkBitmap pixel-for-pixel.
-                val inkLayerSave = canvas.saveLayer(null, null)
-                for (stroke in liftedStrokes) {
-                    val renderStroke = if (isDraggingLasso) {
-                        LassoStrokeGeometry.transformStroke(
-                            stroke = stroke,
-                            dxNorm = dxNorm,
-                            dyNorm = dyNorm,
-                            scaleFactor = baseScale,
-                            rotationRad = rotRad,
-                            pivotX = pivotNormX,
-                            pivotY = pivotNormY,
-                            aspectRatio = aspect
-                        )
-                    } else {
-                        stroke
-                    }
-                    val sourceForStroke = smudgeSourceBmp ?: dryInkBitmap
-                    StrokeRenderer.renderStroke(
-                        canvas = canvas,
-                        stroke = renderStroke,
-                        width = wF,
-                        height = hF,
-                        sourceInkBitmap = sourceForStroke,
-                        paperGrainEnabled = paperGrainEnabled,
-                        paperBaseColorArgb = currentPaperBaseColor
-                    )
-                    if (smudgeSourceCvs != null && smudgeSourceBmp != null) {
-                        StrokeRenderer.renderStroke(
-                            canvas = smudgeSourceCvs,
-                            stroke = renderStroke,
-                            width = smudgeSourceBmp.width.toFloat(),
-                            height = smudgeSourceBmp.height.toFloat(),
-                            sourceInkBitmap = smudgeSourceBmp,
-                            paperGrainEnabled = paperGrainEnabled,
-                            paperBaseColorArgb = currentPaperBaseColor
-                        )
-                    }
-                }
-                canvas.restoreToCount(inkLayerSave)
+                canvas.drawBitmap(snapshotBmp, null, lassoLiftedSnapshotDestRect, lassoSnapshotBitmapPaint)
+                canvas.restoreToCount(inkSave)
             }
         }
         canvas.restoreToCount(clipSave)
@@ -2701,6 +2902,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (baseDryInk == null || baseDryInk.isRecycled || baseDryInk.width <= 0 || baseDryInk.height <= 0) {
             return null
         }
+        totalLassoSmudgeSourcePreparesForTest++
         val targetW = baseDryInk.width
         val targetH = baseDryInk.height
         val existing = lassoSmudgeSourceBitmap
@@ -5889,6 +6091,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                 abs(scale - 1f) > 0.005f ||
                                 abs(rot) > 0.005f
                             if (hasTransform) {
+                                invalidateLassoLiftedSnapshot(recycleBitmap = false)
                                 val aspectRatio = if (height > 0) width.toFloat() / height.toFloat() else 1f
                                 onLassoTransformCommitted?.invoke(
                                     selectedLassoIds,
@@ -7010,6 +7213,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lassoDragDy = 0f
         lassoScale = 1f
         lassoRotationRad = 0f
+        if (!hasLassoSelection) {
+            invalidateLassoLiftedSnapshot(recycleBitmap = true)
+            releaseLassoSmudgeSourceBitmap()
+        }
     }
 
     private fun computeSelectedLassoBounds(): RectF? {
@@ -7106,6 +7313,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val MAX_DRY_INK_BLEND_SEGMENT_BYTES = 32L * 1024L * 1024L
         internal const val LASSO_LIFT_SCALE_SELECTED = 1.022f
         internal const val LASSO_LIFT_SCALE_DRAGGING = 1.038f
+        internal const val LASSO_SNAPSHOT_MAX_DIM = 2048
         internal const val CHECKPOINT_INTERVAL = 20
         internal const val MAX_CHECKPOINT_COUNT = 4
         internal const val MAX_CHECKPOINT_BYTES = 32L * 1024L * 1024L
