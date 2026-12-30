@@ -174,6 +174,12 @@ internal data class PaletteDrawerPage(
     val customPageIndex: Int = -1
 )
 
+private data class PendingCustomPaletteDeleteConfirmation(
+    val customPageIndex: Int,
+    val pageTitle: String,
+    val isClearOnly: Boolean
+)
+
 internal val SWATCH_DRAG_DELETE_VERTICAL_THRESHOLD_DP = 44.dp
 internal val SWATCH_DRAG_EDGE_PAGING_ZONE_DP = 28.dp
 internal const val SWATCH_DRAG_EDGE_PAGING_DELAY_MS = 350L
@@ -483,6 +489,9 @@ fun PhysicalToolTray(
     var customTintSat by remember { mutableFloatStateOf(initialHsl[1].coerceIn(0.28f, 0.82f)) }
     var customTintLight by remember { mutableFloatStateOf(initialHsl[2].coerceIn(0.18f, 0.94f)) }
     var showClearCanvasConfirmDialog by remember { mutableStateOf(false) }
+    var pendingCustomPaletteDelete by remember {
+        mutableStateOf<PendingCustomPaletteDeleteConfirmation?>(null)
+    }
     var whisperLabel by remember { mutableStateOf<String?>(null) }
     var drawerFeedbackLabel by remember { mutableStateOf<String?>(null) }
     var drawerFeedbackIsWarning by remember { mutableStateOf(false) }
@@ -1256,69 +1265,98 @@ fun PhysicalToolTray(
                                                 val selected = displayedPageIndex == idx
                                                 Box(
                                                     modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                         .clip(RoundedCornerShape(12.dp))
-                                                        .background(if (selected) Color.White else Color(0xFF3A3A40))
                                                         .clickable {
                                                             onSelectPaletteIndex(idx)
                                                             pagerCoroutineScope.launch {
                                                                 palettePagerState.animateScrollToPage(idx)
                                                             }
                                                         }
-                                                        .testTag("palette_group_pill_$idx")
-                                                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                                                        .testTag("palette_group_pill_$idx"),
+                                                    contentAlignment = Alignment.Center
                                                 ) {
-                                                    Text(
-                                                        text = page.title,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                        color = if (selected) Color(0xFF1D1D20) else Color.White.copy(alpha = 0.85f)
-                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(if (selected) Color.White else Color(0xFF3A3A40))
+                                                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = page.title,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                            color = if (selected) Color(0xFF1D1D20) else Color.White.copy(alpha = 0.85f)
+                                                        )
+                                                    }
                                                 }
                                             }
                                             // Create new custom palette page
                                             Box(
                                                 modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                     .clip(RoundedCornerShape(12.dp))
-                                                    .background(TemplatePlusBlue.copy(alpha = 0.24f))
-                                                    .border(0.8.dp, TemplatePlusBlue.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
                                                     .clickable {
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         onCreateCustomPalettePage()
                                                     }
-                                                    .testTag("palette_add_custom_page_button")
-                                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                                    .testTag("palette_add_custom_page_button"),
+                                                contentAlignment = Alignment.Center
                                             ) {
-                                                Text(
-                                                    text = stringResource(R.string.tray_palette_new_page),
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = Color(0xFF9AC5FF)
-                                                )
-                                            }
-                                            // Delete or clear active custom palette page
-                                            if (displayedPage.isCustom && (customPagesCount > 1 || displayedPage.colors.isNotEmpty())) {
                                                 Box(
                                                     modifier = Modifier
                                                         .clip(RoundedCornerShape(12.dp))
-                                                        .background(Color(0x33D9534F))
-                                                        .border(0.8.dp, Color(0x99D9534F), RoundedCornerShape(12.dp))
-                                                        .clickable {
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            onDeleteCustomPalettePage(displayedPage.customPageIndex)
-                                                        }
-                                                        .testTag("palette_delete_custom_page_button")
+                                                        .background(TemplatePlusBlue.copy(alpha = 0.24f))
+                                                        .border(0.8.dp, TemplatePlusBlue.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
                                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                                 ) {
                                                     Text(
-                                                        text = if (customPagesCount > 1) {
-                                                            stringResource(R.string.tray_palette_delete_page)
-                                                        } else {
-                                                            stringResource(R.string.tray_palette_clear_page)
-                                                        },
+                                                        text = stringResource(R.string.tray_palette_new_page),
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.Medium,
-                                                        color = Color(0xFFFFA5A2)
+                                                        color = Color(0xFF9AC5FF)
                                                     )
+                                                }
+                                            }
+                                            // Delete or clear active custom palette page
+                                            if (displayedPage.isCustom && (customPagesCount > 1 || displayedPage.colors.isNotEmpty())) {
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Box(
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .clickable {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            pendingCustomPaletteDelete = PendingCustomPaletteDeleteConfirmation(
+                                                                customPageIndex = displayedPage.customPageIndex,
+                                                                pageTitle = displayedPage.title,
+                                                                isClearOnly = customPagesCount <= 1
+                                                            )
+                                                        }
+                                                        .testTag("palette_delete_custom_page_button"),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(Color(0x33D9534F))
+                                                            .border(0.8.dp, Color(0x99D9534F), RoundedCornerShape(12.dp))
+                                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (customPagesCount > 1) {
+                                                                stringResource(R.string.tray_palette_delete_page)
+                                                            } else {
+                                                                stringResource(R.string.tray_palette_clear_page)
+                                                            },
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = Color(0xFFFFA5A2)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -3290,6 +3328,45 @@ fun PhysicalToolTray(
                 TextButton(
                     onClick = { showClearCanvasConfirmDialog = false },
                     modifier = Modifier.testTag("cancel_clear_canvas_button")
+                ) { Text(stringResource(R.string.common_cancel)) }
+            }
+        )
+    }
+
+    pendingCustomPaletteDelete?.let { pendingDelete ->
+        val dialogTitle = if (pendingDelete.isClearOnly) {
+            stringResource(R.string.tray_clear_custom_palette_title)
+        } else {
+            stringResource(R.string.tray_delete_custom_palette_title)
+        }
+        val dialogMessage = if (pendingDelete.isClearOnly) {
+            stringResource(R.string.tray_clear_custom_palette_message, pendingDelete.pageTitle)
+        } else {
+            stringResource(R.string.tray_delete_custom_palette_message, pendingDelete.pageTitle)
+        }
+        val confirmLabel = if (pendingDelete.isClearOnly) {
+            stringResource(R.string.tray_clear_custom_palette_confirm)
+        } else {
+            stringResource(R.string.tray_delete_custom_palette_confirm)
+        }
+        AlertDialog(
+            onDismissRequest = { pendingCustomPaletteDelete = null },
+            modifier = Modifier.testTag("confirm_delete_custom_palette_dialog"),
+            title = { Text(dialogTitle) },
+            text = { Text(dialogMessage) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingCustomPaletteDelete = null
+                        onDeleteCustomPalettePage(pendingDelete.customPageIndex)
+                    },
+                    modifier = Modifier.testTag("confirm_delete_custom_palette_button")
+                ) { Text(confirmLabel, color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingCustomPaletteDelete = null },
+                    modifier = Modifier.testTag("cancel_delete_custom_palette_button")
                 ) { Text(stringResource(R.string.common_cancel)) }
             }
         )
