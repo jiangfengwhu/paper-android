@@ -48,6 +48,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -781,6 +782,36 @@ class InkPaperViewModel internal constructor(
     private fun clearExportProgress() {
         _exportProgress.value = null
         refreshBusyFlag()
+    }
+
+    private fun launchExportJob(block: suspend CoroutineScope.() -> Unit) {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY, block = block)
+        activeExportJob = job
+        if (!job.start() && activeExportJob === job) {
+            activeExportJob = null
+        }
+    }
+
+    private fun finishExportJobIfCurrent(job: Job?) {
+        if (job != null && activeExportJob === job) {
+            clearExportProgress()
+            activeExportJob = null
+        }
+    }
+
+    private fun launchSyncJob(block: suspend CoroutineScope.() -> Unit) {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY, block = block)
+        activeSyncJob = job
+        if (!job.start() && activeSyncJob === job) {
+            activeSyncJob = null
+        }
+    }
+
+    private fun finishSyncJobIfCurrent(job: Job?) {
+        if (job != null && activeSyncJob === job) {
+            clearSyncOperation()
+            activeSyncJob = null
+        }
     }
 
     fun cancelActiveExport() {
@@ -3613,7 +3644,7 @@ class InkPaperViewModel internal constructor(
         val template = PaperTemplate.entries.firstOrNull { it.name == metadata.paperTemplate }
             ?: PaperTemplate.PURE_WHITE
         val label = if (asPng) "高清 PNG" else "高清 JPG"
-        activeExportJob = viewModelScope.launch {
+        launchExportJob {
             try {
                 updateExportProgress(
                     stageMessage = "正在生成$label…",
@@ -3650,8 +3681,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearExportProgress()
-                activeExportJob = null
+                finishExportJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -3661,7 +3691,7 @@ class InkPaperViewModel internal constructor(
             showSnackbar("当前已有任务正在进行，请稍候")
             return
         }
-        activeExportJob = viewModelScope.launch {
+        launchExportJob {
             try {
                 updateExportProgress(
                     stageMessage = "正在准备导出 PDF…",
@@ -3671,7 +3701,7 @@ class InkPaperViewModel internal constructor(
                 val rawPages = journalPagesLoader(journal.id)
                 if (rawPages.isEmpty()) {
                     showSnackbar("当前笔记本暂无可导出的画页")
-                    return@launch
+                    return@launchExportJob
                 }
                 val pages = repository.parsePagesContentAsync(rawPages)
                 updateExportProgress(
@@ -3710,8 +3740,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearExportProgress()
-                activeExportJob = null
+                finishExportJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -3760,7 +3789,7 @@ class InkPaperViewModel internal constructor(
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
-        activeSyncJob = viewModelScope.launch {
+        launchSyncJob {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_EXPORT, "正在打包备份")
                 flushPendingPageSaveAndAwait()
@@ -3773,8 +3802,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearSyncOperation()
-                activeSyncJob = null
+                finishSyncJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -3785,7 +3813,7 @@ class InkPaperViewModel internal constructor(
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
-        activeSyncJob = viewModelScope.launch {
+        launchSyncJob {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在预检备份")
                 val res = repository.stageBackupForRestore(inputStream, sourceLabel = "本地备份")
@@ -3803,8 +3831,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearSyncOperation()
-                activeSyncJob = null
+                finishSyncJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -3817,7 +3844,7 @@ class InkPaperViewModel internal constructor(
             launchDiscardStagedBackup(pending.staged)
             return
         }
-        activeSyncJob = viewModelScope.launch {
+        launchSyncJob {
             try {
                 updateSyncOperation(SyncOperationType.BACKUP_IMPORT, "正在恢复数据", cancellable = false)
                 flushPendingPageSaveAndAwait()
@@ -3844,8 +3871,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearSyncOperation()
-                activeSyncJob = null
+                finishSyncJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -3960,9 +3986,9 @@ class InkPaperViewModel internal constructor(
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
-        activeSyncJob = viewModelScope.launch {
+        launchSyncJob {
             try {
-                if (shouldBlockForFailedWebDavCredential(pass)) return@launch
+                if (shouldBlockForFailedWebDavCredential(pass)) return@launchSyncJob
                 updateSyncOperation(SyncOperationType.WEBDAV_TEST, "正在测试连接")
                 val res = repository.testWebDavConnection(
                     url = url,
@@ -3986,8 +4012,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearSyncOperation()
-                activeSyncJob = null
+                finishSyncJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -4002,9 +4027,9 @@ class InkPaperViewModel internal constructor(
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
-        activeSyncJob = viewModelScope.launch {
+        launchSyncJob {
             try {
-                if (shouldBlockForFailedWebDavCredential(pass)) return@launch
+                if (shouldBlockForFailedWebDavCredential(pass)) return@launchSyncJob
                 updateSyncOperation(
                     SyncOperationType.WEBDAV_UPLOAD,
                     if (forceOverwrite) "正在打包" else "正在检查远端状态"
@@ -4060,8 +4085,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearSyncOperation()
-                activeSyncJob = null
+                finishSyncJobIfCurrent(coroutineContext[Job])
             }
         }
     }
@@ -4084,9 +4108,9 @@ class InkPaperViewModel internal constructor(
             showSnackbar(BUSY_SYNC_OR_EXPORT_MESSAGE)
             return
         }
-        activeSyncJob = viewModelScope.launch {
+        launchSyncJob {
             try {
-                if (shouldBlockForFailedWebDavCredential(pass)) return@launch
+                if (shouldBlockForFailedWebDavCredential(pass)) return@launchSyncJob
                 updateSyncOperation(SyncOperationType.WEBDAV_DOWNLOAD, "正在下载")
                 val res = repository.downloadBackupFromWebDavForStaging(
                     url = url,
@@ -4131,8 +4155,7 @@ class InkPaperViewModel internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                clearSyncOperation()
-                activeSyncJob = null
+                finishSyncJobIfCurrent(coroutineContext[Job])
             }
         }
     }

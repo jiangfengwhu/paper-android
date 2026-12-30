@@ -28,11 +28,13 @@ import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -49,6 +51,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
+import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -568,5 +574,271 @@ class ExportWorkflowViewModelAndUiTest {
 
         val result = saveExportImageToGallery(application, event, sdkInt = 28)
         assertTrue("Expected API < 29 to return failure so caller falls back to SAF", result.isFailure)
+    }
+
+    @Test
+    fun exportInkPaperBackup_whenCancelled_doesNotEmitBackupExportFailureSnackbar() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val coversDir = File(application.filesDir, "covers").apply { mkdirs() }
+        val coverFile = File(coversDir, "backup_cancel_test_cover.bin").apply {
+            val bytes = ByteArray(128 * 1024)
+            Random(7L).nextBytes(bytes)
+            writeBytes(bytes)
+        }
+        val journal = vm.repository.createJournal(
+            title = "取消备份导出测试",
+            coverType = "CUSTOM_PHOTO",
+            coverValue = coverFile.absolutePath,
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val snackJob = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        val writeStarted = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val streamClosed = CountDownLatch(1)
+        val blockingOutput = object : OutputStream() {
+            override fun write(b: Int) {
+                writeStarted.countDown()
+                releaseWrite.await(5, TimeUnit.SECONDS)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writeStarted.countDown()
+                releaseWrite.await(5, TimeUnit.SECONDS)
+            }
+
+            override fun close() {
+                streamClosed.countDown()
+            }
+        }
+
+        try {
+            vm.exportInkPaperBackup(blockingOutput)
+            pumpUntil { writeStarted.count == 0L }
+
+            vm.cancelActiveSyncOperation()
+            testDispatcher.scheduler.runCurrent()
+
+            releaseWrite.countDown()
+            assertTrue("Expected cancelled backup stream to close", streamClosed.await(5, TimeUnit.SECONDS))
+            // Drain any pending main-thread continuations from the cancelled coroutine
+            repeat(5) {
+                testDispatcher.scheduler.runCurrent()
+                Thread.sleep(10)
+            }
+
+            assertNull(vm.syncOperationState.value)
+            assertFalse(vm.isBusy.value)
+            assertTrue(
+                "Expected cancel snackbar, got ${snackbars.map { it.message }}",
+                snackbars.any { it.message.contains("已取消当前操作") }
+            )
+            assertFalse(
+                "Cancelled backup export must NOT emit failure snackbar, got ${snackbars.map { it.message }}",
+                snackbars.any { it.message.contains("备份导出失败") }
+            )
+        } finally {
+            releaseWrite.countDown()
+            snackJob.cancel()
+            vm.repository.permanentlyDeleteJournal(journal.id)
+            coverFile.delete()
+        }
+    }
+
+    @Test
+    fun cancelActiveExport_thenImmediatelyStartNewExport_oldFinallyDoesNotClearNewProgressOrLock() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val firstStarted = CompletableDeferred<Unit>()
+        val firstGate = CompletableDeferred<Unit>()
+        val oldFinallyReached = CompletableDeferred<Unit>()
+        val releaseOldFinally = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val secondGate = CompletableDeferred<Unit>()
+        val exporterCalls = AtomicInteger(0)
+
+        vm.journalPagesLoader = { listOf(samplePage("p1", 0), samplePage("p2", 1)) }
+        vm.journalPdfExporter = { _, pages, _, onProgress ->
+            val callNum = exporterCalls.incrementAndGet()
+            if (callNum == 1) {
+                onProgress?.invoke(1, pages.size)
+                firstStarted.complete(Unit)
+                try {
+                    firstGate.await()
+                } finally {
+                    withContext(NonCancellable) {
+                        oldFinallyReached.complete(Unit)
+                        releaseOldFinally.await()
+                    }
+                }
+            } else {
+                onProgress?.invoke(1, pages.size)
+                secondStarted.complete(Unit)
+                secondGate.await()
+            }
+            val out = File.createTempFile("vm_pdf_race_", ".pdf").apply { deleteOnExit() }
+            Result.success(ExportEngine.ExportFileResult(file = out))
+        }
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val snackJob = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        try {
+            val journal = sampleJournal()
+            vm.exportJournalPdf(journal, twoPageSpread = false)
+            pumpUntil { firstStarted.isCompleted }
+
+            // Cancel first export; its unwinding pauses inside exporter's NonCancellable finally
+            vm.cancelActiveExport()
+            pumpUntil { oldFinallyReached.isCompleted }
+
+            // Immediately launch second export while first coroutine hasn't run VM's finally yet
+            vm.exportJournalPdf(journal, twoPageSpread = true)
+            pumpUntil { secondStarted.isCompleted }
+
+            // Now let first coroutine unwind and execute its VM finally block
+            releaseOldFinally.complete(Unit)
+            repeat(5) {
+                testDispatcher.scheduler.runCurrent()
+                Thread.sleep(10)
+            }
+
+            // Second export's progress overlay and concurrency lock must remain intact
+            assertNotNull("Old export finally must not clear new export progress", vm.exportProgress.value)
+            assertTrue("isBusy must remain true for active second export", vm.isBusy.value)
+
+            // Third concurrent export must still be rejected by activeExportJob mutex
+            vm.exportJournalPdf(journal, twoPageSpread = false)
+            testDispatcher.scheduler.runCurrent()
+            assertEquals("Third concurrent export must be blocked while second is active", 2, exporterCalls.get())
+            assertTrue(snackbars.any { it.message.contains("正在进行") })
+
+            // Completing second export cleans up normally
+            secondGate.complete(Unit)
+            pumpUntil { vm.exportProgress.value == null && !vm.isBusy.value }
+        } finally {
+            firstGate.complete(Unit)
+            releaseOldFinally.complete(Unit)
+            secondGate.complete(Unit)
+            snackJob.cancel()
+        }
+    }
+
+    @Test
+    fun cancelActiveSyncOperation_thenImmediatelyStartNewBackupExport_oldFinallyDoesNotClearNewProgressOrLock() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val coversDir = File(application.filesDir, "covers").apply { mkdirs() }
+        val coverFile = File(coversDir, "sync_race_test_cover.bin").apply {
+            val bytes = ByteArray(128 * 1024)
+            Random(13L).nextBytes(bytes)
+            writeBytes(bytes)
+        }
+        val journal = vm.repository.createJournal(
+            title = "同步取消重入测试",
+            coverType = "CUSTOM_PHOTO",
+            coverValue = coverFile.absolutePath,
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+
+        val snackbars = mutableListOf<SnackbarEvent>()
+        val snackJob = launch(Dispatchers.Unconfined) {
+            vm.snackbarEvent.collect { snackbars += it }
+        }
+
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val firstClosed = CountDownLatch(1)
+        val firstStream = object : OutputStream() {
+            override fun write(b: Int) {
+                firstStarted.countDown()
+                releaseFirst.await(5, TimeUnit.SECONDS)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                firstStarted.countDown()
+                releaseFirst.await(5, TimeUnit.SECONDS)
+            }
+
+            override fun close() {
+                firstClosed.countDown()
+            }
+        }
+
+        val secondStarted = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val secondStream = object : OutputStream() {
+            override fun write(b: Int) {
+                secondStarted.countDown()
+                releaseSecond.await(5, TimeUnit.SECONDS)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                secondStarted.countDown()
+                releaseSecond.await(5, TimeUnit.SECONDS)
+            }
+        }
+
+        try {
+            vm.exportInkPaperBackup(firstStream)
+            pumpUntil { firstStarted.count == 0L }
+
+            // Cancel first backup export and immediately start second while first is still unwinding
+            vm.cancelActiveSyncOperation()
+            testDispatcher.scheduler.runCurrent()
+
+            vm.exportInkPaperBackup(secondStream)
+            pumpUntil { secondStarted.count == 0L }
+
+            // Release first stream so old coroutine exits and runs its finally block
+            releaseFirst.countDown()
+            assertTrue("Expected first backup stream to close", firstClosed.await(5, TimeUnit.SECONDS))
+            repeat(5) {
+                testDispatcher.scheduler.runCurrent()
+                Thread.sleep(10)
+            }
+
+            // Second sync operation's progress overlay and concurrency lock must remain intact
+            assertNotNull("Old sync finally must not clear new sync progress", vm.syncOperationState.value)
+            assertEquals(SyncOperationType.BACKUP_EXPORT, vm.syncOperationState.value?.type)
+            assertTrue("isBusy must remain true for active second sync task", vm.isBusy.value)
+            assertFalse(
+                "Cancelled first backup export must not emit failure snackbar",
+                snackbars.any { it.message.contains("备份导出失败") }
+            )
+
+            // Third concurrent sync call must still be blocked by activeSyncJob mutex
+            val thirdStreamClosed = CountDownLatch(1)
+            vm.exportInkPaperBackup(object : OutputStream() {
+                override fun write(b: Int) {}
+                override fun close() {
+                    thirdStreamClosed.countDown()
+                }
+            })
+            testDispatcher.scheduler.runCurrent()
+            assertTrue("Blocked third backup stream should be closed immediately", thirdStreamClosed.await(2, TimeUnit.SECONDS))
+            assertTrue(
+                "Expected busy guard snackbar, got ${snackbars.map { it.message }}",
+                snackbars.any { it.message == InkPaperViewModel.BUSY_SYNC_OR_EXPORT_MESSAGE }
+            )
+
+            // Release second backup export and verify clean completion
+            releaseSecond.countDown()
+            pumpUntil { vm.syncOperationState.value == null && !vm.isBusy.value }
+            assertTrue(
+                "Expected second backup export success snackbar, got ${snackbars.map { it.message }}",
+                snackbars.any { it.message.contains("已导出 .inkpaper 整库备份") }
+            )
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
+            snackJob.cancel()
+            vm.repository.permanentlyDeleteJournal(journal.id)
+            coverFile.delete()
+        }
     }
 }
