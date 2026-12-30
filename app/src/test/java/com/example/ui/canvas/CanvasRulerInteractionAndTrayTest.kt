@@ -1016,4 +1016,276 @@ class CanvasRulerInteractionAndTrayTest {
             assertEquals("FILL boundary points must project onto ruler edge y=0.54", 0.54f, pt.y, 0.002f)
         }
     }
+
+    @Test
+    fun twoFingerGestureInsideLoupeOnProjectedRuler_rotatesAndTranslatesAtMagnifiedScaleWithoutLoupePinch() {
+        val view = createMeasuredView(800, 1000)
+        var viewportChangedCount = 0
+        view.onViewportChanged = { _, _, _ -> viewportChangedCount++ }
+
+        // Main-viewport ruler sits at y=550 (halfThickness=20 -> y in [530, 570]).
+        // Under a 3x loupe centered at (400, 500), the optically projected ruler sits at
+        // y = 500 + (550 - 500) * 3 = 650 with halfThickness = 60 (y in [590, 710]).
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 550f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 20f
+            )
+        )
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.5f,
+                magnification = 3.0f
+            )
+        )
+
+        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val paddingPx = CanvasRulerMath.TWO_FINGER_HIT_PADDING_DP * density
+        // Touch points at y=680 are strictly inside the loupe-projected ruler ([590, 710])
+        // and inside the loupe radius, but outside the unmagnified main-viewport ruler hit band.
+        assertFalse(
+            "Main-viewport ruler must not hit at y=680 so test proves loupe optical projection is used",
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(
+                320f, 680f, 480f, 680f,
+                state = view.getScreenRulerStateForTest(),
+                paddingPx = paddingPx
+            )
+        )
+        assertTrue(
+            "Loupe-projected ruler must hit at y=680",
+            CanvasRulerMath.isTwoFingerGestureHittingRuler(
+                320f, 680f, 480f, 680f,
+                state = view.getLoupeScreenRulerStateForTest()!!,
+                paddingPx = paddingPx
+            )
+        )
+
+        val t0 = SystemClock.uptimeMillis()
+        val down0 = buildPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(320f to 680f))
+        val down1 = buildPointerEvent(
+            t0,
+            t0 + 10,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(320f to 680f, 480f to 680f)
+        )
+        // Translate focus from (400, 680) by (+30, -60) to (430, 620) and rotate +45°
+        // Half-vector of length 80 at 45° is (~56.57, ~56.57)
+        val move = buildPointerEvent(
+            t0,
+            t0 + 30,
+            MotionEvent.ACTION_MOVE,
+            listOf(373.43f to 563.43f, 486.57f to 676.57f)
+        )
+        val up1 = buildPointerEvent(
+            t0,
+            t0 + 50,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(373.43f to 563.43f, 486.57f to 676.57f)
+        )
+        val up0 = buildPointerEvent(t0, t0 + 60, MotionEvent.ACTION_UP, listOf(373.43f to 563.43f))
+
+        view.onTouchEvent(down0)
+        view.onTouchEvent(down1)
+        assertTrue("Loupe projected ruler should claim two-finger gesture", view.isTwoFingerRulerTransformingForTest())
+        assertTrue("Two-finger ruler transform should record loupe context", view.isTwoFingerRulerStartedInLoupeForTest())
+        assertFalse("Loupe pinch must not hijack ruler rotation", view.isPinchingLoupeForTest())
+
+        view.onTouchEvent(move)
+        view.onTouchEvent(up1)
+        assertFalse(view.isTwoFingerRulerTransformingForTest())
+        assertFalse(view.isTwoFingerRulerStartedInLoupeForTest())
+        view.onTouchEvent(up0)
+
+        down0.recycle(); down1.recycle(); move.recycle(); up1.recycle(); up0.recycle()
+
+        val updated = view.getRulerStateForTest()
+        assertEquals("centerX should shift by +30 / (1.0 * 3.0) = +10", 410f, updated.centerX, 0.5f)
+        assertEquals("centerY should shift by -60 / (1.0 * 3.0) = -20", 530f, updated.centerY, 0.5f)
+        assertEquals("Angle should rotate and snap to 45°", 45f, updated.angleDeg, 0.01f)
+        assertEquals("Loupe magnification must stay unchanged", 3.0f, view.getLoupeStateForTest().magnification, 0.001f)
+        assertEquals("Viewport must not zoom or pan", 0, viewportChangedCount)
+    }
+
+    @Test
+    fun singleFingerLoupeRulerDrag_transitionsToTwoFingerTransformPreservingLoupeScale() {
+        val view = createMeasuredView(800, 1000)
+        // Viewport scale = 2.0, offset = (-400, -500) -> world (400, 500) maps to screen (400, 500)
+        view.setViewportForTest(scale = 2.0f, ox = -400f, oy = -500f)
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 500f,
+                angleDeg = 0f,
+                halfLengthPx = 150f,
+                halfThicknessPx = 20f
+            )
+        )
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.5f,
+                magnification = 2.5f
+            )
+        )
+
+        // Effective translation scale inside loupe = viewScale (2.0) * magnification (2.5) = 5.0
+        val t0 = SystemClock.uptimeMillis()
+        val down0 = buildPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(360f to 500f))
+        val drag0 = buildPointerEvent(t0, t0 + 16, MotionEvent.ACTION_MOVE, listOf(385f to 550f))
+        val down1 = buildPointerEvent(
+            t0,
+            t0 + 24,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(385f to 550f, 485f to 550f)
+        )
+        // Two-finger pure translation by (+50, -25) -> world delta (+10, -5)
+        val move2 = buildPointerEvent(
+            t0,
+            t0 + 44,
+            MotionEvent.ACTION_MOVE,
+            listOf(435f to 525f, 535f to 525f)
+        )
+        val up1 = buildPointerEvent(
+            t0,
+            t0 + 60,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(435f to 525f, 535f to 525f)
+        )
+        val up0 = buildPointerEvent(t0, t0 + 70, MotionEvent.ACTION_UP, listOf(435f to 525f))
+
+        view.onTouchEvent(down0)
+        assertTrue("Single finger inside loupe ruler body should start drag", view.isSingleFingerRulerDraggingForTest())
+        view.onTouchEvent(drag0)
+        assertEquals(405f, view.getRulerStateForTest().centerX, 0.25f)
+        assertEquals(510f, view.getRulerStateForTest().centerY, 0.25f)
+
+        view.onTouchEvent(down1)
+        assertFalse(view.isSingleFingerRulerDraggingForTest())
+        assertTrue(view.isTwoFingerRulerTransformingForTest())
+        assertTrue("Loupe context must be preserved across single-to-two-finger handoff", view.isTwoFingerRulerStartedInLoupeForTest())
+        assertFalse(view.isPinchingLoupeForTest())
+
+        view.onTouchEvent(move2)
+        val afterTwoFingerMove = view.getRulerStateForTest()
+        assertEquals("centerX must divide focusDx by viewScale * magnification (5.0)", 415f, afterTwoFingerMove.centerX, 0.25f)
+        assertEquals("centerY must divide focusDy by viewScale * magnification (5.0)", 505f, afterTwoFingerMove.centerY, 0.25f)
+
+        view.onTouchEvent(up1)
+        assertFalse(view.isTwoFingerRulerTransformingForTest())
+        assertFalse(view.isTwoFingerRulerStartedInLoupeForTest())
+        view.onTouchEvent(up0)
+
+        down0.recycle(); drag0.recycle(); down1.recycle(); move2.recycle(); up1.recycle(); up0.recycle()
+        assertEquals(2.5f, view.getLoupeStateForTest().magnification, 0.001f)
+    }
+
+    @Test
+    fun loupeEmptyAreaPinchAndMainViewportRulerRotate_remainUnaffectedByLoupeRulerArbitration() {
+        val view = createMeasuredView(800, 1000)
+        view.setRulerStateForTest(
+            CanvasRulerState(
+                active = true,
+                centerX = 400f,
+                centerY = 820f,
+                angleDeg = 0f,
+                halfLengthPx = 300f,
+                halfThicknessPx = 30f
+            )
+        )
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.25f,
+                magnification = 2.5f
+            )
+        )
+
+        // 1. Two-finger pinch in empty area inside loupe (y=250) must zoom loupe without moving ruler
+        val t0 = SystemClock.uptimeMillis()
+        val pDown0 = buildPointerEvent(t0, t0, MotionEvent.ACTION_DOWN, listOf(340f to 250f))
+        val pDown1 = buildPointerEvent(
+            t0,
+            t0 + 10,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(340f to 250f, 460f to 250f)
+        )
+        val pMove = buildPointerEvent(
+            t0,
+            t0 + 30,
+            MotionEvent.ACTION_MOVE,
+            listOf(280f to 250f, 520f to 250f)
+        )
+        val pUp1 = buildPointerEvent(
+            t0,
+            t0 + 50,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(280f to 250f, 520f to 250f)
+        )
+        val pUp0 = buildPointerEvent(t0, t0 + 60, MotionEvent.ACTION_UP, listOf(280f to 250f))
+
+        view.onTouchEvent(pDown0)
+        view.onTouchEvent(pDown1)
+        assertFalse("Empty loupe area must not trigger ruler transform", view.isTwoFingerRulerTransformingForTest())
+        assertFalse(view.isTwoFingerRulerStartedInLoupeForTest())
+        view.onTouchEvent(pMove)
+        assertTrue("Pinch in empty loupe area should enter loupe pinch", view.isPinchingLoupeForTest())
+        view.onTouchEvent(pUp1)
+        view.onTouchEvent(pUp0)
+        pDown0.recycle(); pDown1.recycle(); pMove.recycle(); pUp1.recycle(); pUp0.recycle()
+
+        assertTrue(
+            "Loupe magnification should increase on empty-area pinch out",
+            view.getLoupeStateForTest().magnification > 2.8f
+        )
+        assertEquals(400f, view.getRulerStateForTest().centerX, 0.01f)
+        assertEquals(820f, view.getRulerStateForTest().centerY, 0.01f)
+        assertEquals(0f, view.getRulerStateForTest().angleDeg, 0.01f)
+
+        // 2. Two-finger rotate & translate on main-viewport ruler outside loupe (y=820) must use 1x viewport scale
+        val t1 = t0 + 200
+        val rDown0 = buildPointerEvent(t1, t1, MotionEvent.ACTION_DOWN, listOf(300f to 820f))
+        val rDown1 = buildPointerEvent(
+            t1,
+            t1 + 10,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(300f to 820f, 500f to 820f)
+        )
+        // Translate focus from (400, 820) by (+40, -20) to (440, 800) and rotate +45°
+        val rMove = buildPointerEvent(
+            t1,
+            t1 + 30,
+            MotionEvent.ACTION_MOVE,
+            listOf(369.29f to 729.29f, 510.71f to 870.71f)
+        )
+        val rUp1 = buildPointerEvent(
+            t1,
+            t1 + 50,
+            MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            listOf(369.29f to 729.29f, 510.71f to 870.71f)
+        )
+        val rUp0 = buildPointerEvent(t1, t1 + 60, MotionEvent.ACTION_UP, listOf(369.29f to 729.29f))
+
+        view.onTouchEvent(rDown0)
+        view.onTouchEvent(rDown1)
+        assertTrue("Main-viewport ruler should claim two-finger gesture", view.isTwoFingerRulerTransformingForTest())
+        assertFalse("Main-viewport ruler gesture must not set loupe context", view.isTwoFingerRulerStartedInLoupeForTest())
+        view.onTouchEvent(rMove)
+        view.onTouchEvent(rUp1)
+        view.onTouchEvent(rUp0)
+        rDown0.recycle(); rDown1.recycle(); rMove.recycle(); rUp1.recycle(); rUp0.recycle()
+
+        val rulerAfterMain = view.getRulerStateForTest()
+        assertEquals("Main-viewport ruler centerX should shift at 1x scale", 440f, rulerAfterMain.centerX, 0.5f)
+        assertEquals("Main-viewport ruler centerY should shift at 1x scale", 800f, rulerAfterMain.centerY, 0.5f)
+        assertEquals("Main-viewport ruler should rotate and snap to 45°", 45f, rulerAfterMain.angleDeg, 0.01f)
+    }
 }
