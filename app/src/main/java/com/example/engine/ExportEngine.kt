@@ -425,13 +425,10 @@ object ExportEngine {
         val wF = width.toFloat()
         val hF = height.toFloat()
         val lastEraserIndex = strokes.indexOfLast { it.tool == BrushTool.ERASER.name }
-        val hasSmudge = strokes.any { it.tool == BrushTool.SMUDGE.name }
 
         var segmentBitmap: Bitmap? = null
         var segmentCanvas: Canvas? = null
         var cleanBackdropBitmap: Bitmap? = null
-        var smudgeSourceBitmap: Bitmap? = null
-        var smudgeSourceCanvas: Canvas? = null
         var currentSegmentIsOpticalMultiply = false
         var segmentHasContent = false
         var hasCompositedAnyInk = false
@@ -499,11 +496,6 @@ object ExportEngine {
                 Canvas(backdrop).drawBitmap(targetBitmap, 0f, 0f, null)
                 cleanBackdropBitmap = backdrop
             }
-            if (hasSmudge) {
-                val smudgeBmp = trackAllocatedBitmap(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888))
-                smudgeSourceBitmap = smudgeBmp
-                smudgeSourceCanvas = Canvas(smudgeBmp)
-            }
 
             for (i in strokes.indices) {
                 val stroke = strokes[i]
@@ -511,14 +503,8 @@ object ExportEngine {
                 if (tool == BrushTool.SPOTLIGHT || tool == BrushTool.CUT_LASSO) continue
 
                 if (tool == BrushTool.ERASER) {
-                    flushReusableSegment()
-                    val backdrop = cleanBackdropBitmap
-                    if (backdrop != null && !backdrop.isRecycled && hasCompositedAnyInk) {
+                    if (!hasCompositedAnyInk && segmentHasContent) {
                         val (segBmp, segCvs) = ensureSegmentBuffer()
-                        // Reuse the single segment buffer as an exact hard/soft eraser restore mask:
-                        // 1. Fill opaque (Da = 1), 2. CLEAR with eraser stroke (Da = 1 - e),
-                        // 3. SRC_OUT clean backdrop -> (C_bg * e, e), 4. SRC_OVER onto targetCanvas.
-                        segCvs.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
                         StrokeRenderer.renderStroke(
                             canvas = segCvs,
                             stroke = stroke,
@@ -528,26 +514,70 @@ object ExportEngine {
                             paperGrainEnabled = grainEnabled,
                             paperBaseColorArgb = paperBaseColorArgb
                         )
-                        segCvs.drawBitmap(backdrop, 0f, 0f, eraserRestoreSrcOutPaint)
-                        targetCanvas.drawBitmap(segBmp, 0f, 0f, null)
-                        segCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                    }
-                    val smudgeCvs = smudgeSourceCanvas
-                    val smudgeBmp = smudgeSourceBitmap
-                    if (smudgeCvs != null && smudgeBmp != null) {
-                        StrokeRenderer.renderStroke(
-                            canvas = smudgeCvs,
-                            stroke = stroke,
-                            width = wF,
-                            height = hF,
-                            sourceInkBitmap = smudgeBmp,
-                            paperGrainEnabled = grainEnabled,
-                            paperBaseColorArgb = paperBaseColorArgb
-                        )
+                    } else {
+                        flushReusableSegment()
+                        val backdrop = cleanBackdropBitmap
+                        if (backdrop != null && !backdrop.isRecycled && hasCompositedAnyInk) {
+                            val (segBmp, segCvs) = ensureSegmentBuffer()
+                            // Reuse the single segment buffer as an exact hard/soft eraser restore mask:
+                            // 1. Fill opaque (Da = 1), 2. CLEAR with eraser stroke (Da = 1 - e),
+                            // 3. SRC_OUT clean backdrop -> (C_bg * e, e), 4. SRC_OVER onto targetCanvas.
+                            segCvs.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
+                            StrokeRenderer.renderStroke(
+                                canvas = segCvs,
+                                stroke = stroke,
+                                width = wF,
+                                height = hF,
+                                sourceInkBitmap = segBmp,
+                                paperGrainEnabled = grainEnabled,
+                                paperBaseColorArgb = paperBaseColorArgb
+                            )
+                            segCvs.drawBitmap(backdrop, 0f, 0f, eraserRestoreSrcOutPaint)
+                            targetCanvas.drawBitmap(segBmp, 0f, 0f, null)
+                            segCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                        }
                     }
                     if (i == lastEraserIndex) {
                         recycleTrackedBitmap(cleanBackdropBitmap)
                         cleanBackdropBitmap = null
+                    }
+                    continue
+                }
+
+                if (tool == BrushTool.SMUDGE) {
+                    when (
+                        StrokeRenderer.resolveSegmentedSmudgeTargetMode(
+                            hasCommittedSegments = hasCompositedAnyInk,
+                            activeSegmentHasContent = segmentHasContent,
+                            activeSegmentIsOpticalMultiply = currentSegmentIsOpticalMultiply
+                        )
+                    ) {
+                        StrokeRenderer.SmudgeTargetMode.ACTIVE_OPTICAL_MULTIPLY_SEGMENT -> {
+                            val (segBmp, segCvs) = ensureSegmentBuffer()
+                            StrokeRenderer.renderStroke(
+                                canvas = segCvs,
+                                stroke = stroke,
+                                width = wF,
+                                height = hF,
+                                sourceInkBitmap = segBmp,
+                                paperGrainEnabled = grainEnabled,
+                                paperBaseColorArgb = paperBaseColorArgb
+                            )
+                            segmentHasContent = true
+                        }
+                        StrokeRenderer.SmudgeTargetMode.FLUSH_AND_SMUDGE_FLATTENED_COMPOSITE -> {
+                            flushReusableSegment()
+                            StrokeRenderer.renderStroke(
+                                canvas = targetCanvas,
+                                stroke = stroke,
+                                width = wF,
+                                height = hF,
+                                sourceInkBitmap = targetBitmap,
+                                paperGrainEnabled = grainEnabled,
+                                paperBaseColorArgb = paperBaseColorArgb
+                            )
+                            hasCompositedAnyInk = true
+                        }
                     }
                     continue
                 }
@@ -559,31 +589,16 @@ object ExportEngine {
                 currentSegmentIsOpticalMultiply = isOpticalMultiply
 
                 val (segBmp, segCvs) = ensureSegmentBuffer()
-                val sourceForStroke = smudgeSourceBitmap ?: segBmp
                 StrokeRenderer.renderStroke(
                     canvas = segCvs,
                     stroke = stroke,
                     width = wF,
                     height = hF,
-                    sourceInkBitmap = sourceForStroke,
+                    sourceInkBitmap = segBmp,
                     paperGrainEnabled = grainEnabled,
                     paperBaseColorArgb = paperBaseColorArgb
                 )
                 segmentHasContent = true
-
-                val smudgeCvs = smudgeSourceCanvas
-                val smudgeBmp = smudgeSourceBitmap
-                if (smudgeCvs != null && smudgeBmp != null) {
-                    StrokeRenderer.renderStroke(
-                        canvas = smudgeCvs,
-                        stroke = stroke,
-                        width = wF,
-                        height = hF,
-                        sourceInkBitmap = smudgeBmp,
-                        paperGrainEnabled = grainEnabled,
-                        paperBaseColorArgb = paperBaseColorArgb
-                    )
-                }
             }
 
             flushReusableSegment()
@@ -595,9 +610,6 @@ object ExportEngine {
             segmentCanvas = null
             recycleTrackedBitmap(cleanBackdropBitmap)
             cleanBackdropBitmap = null
-            recycleTrackedBitmap(smudgeSourceBitmap)
-            smudgeSourceBitmap = null
-            smudgeSourceCanvas = null
         }
     }
 

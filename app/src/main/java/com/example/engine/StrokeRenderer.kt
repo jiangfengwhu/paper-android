@@ -195,6 +195,44 @@ object StrokeRenderer {
     }
 
     /**
+     * Target buffer mode for executing [BrushTool.SMUDGE] inside the double-buffered optical
+     * multiply pipeline shared by [com.example.ui.canvas.DrawingSurfaceView] and [ExportEngine].
+     */
+    internal enum class SmudgeTargetMode {
+        /**
+         * Active segment is an optical-multiply segment (Watercolor/Marker) and no prior segments
+         * have been committed to the flattened backdrop yet: smudge in-place inside the active
+         * optical-multiply segment so pushed pigment stays translucent and optically multiplied
+         * over paper without introducing an opaque SRC_OVER mask.
+         */
+        ACTIVE_OPTICAL_MULTIPLY_SEGMENT,
+
+        /**
+         * Ink spans multiple committed/mixed segments (or active segment is non-optical):
+         * flush the active segment into the flattened composite first, then execute smudge
+         * in-place on the flattened composite bitmap so pigment blends seamlessly across layers
+         * and writes back in-place without an opaque overlay or original-pigment ghosting.
+         */
+        FLUSH_AND_SMUDGE_FLATTENED_COMPOSITE
+    }
+
+    /**
+     * Resolves how [BrushTool.SMUDGE] should be routed inside the segmented optical-multiply
+     * pipeline so canvas rendering and export share identical flush and in-place smudge semantics.
+     */
+    internal fun resolveSegmentedSmudgeTargetMode(
+        hasCommittedSegments: Boolean,
+        activeSegmentHasContent: Boolean,
+        activeSegmentIsOpticalMultiply: Boolean
+    ): SmudgeTargetMode {
+        return if (!hasCommittedSegments && activeSegmentHasContent && activeSegmentIsOpticalMultiply) {
+            SmudgeTargetMode.ACTIVE_OPTICAL_MULTIPLY_SEGMENT
+        } else {
+            SmudgeTargetMode.FLUSH_AND_SMUDGE_FLATTENED_COMPOSITE
+        }
+    }
+
+    /**
      * Configures [paint] with the unified optical multiply compositing strategy shared by
      * Watercolor and Marker dry-ink segments and export pipelines.
      */
