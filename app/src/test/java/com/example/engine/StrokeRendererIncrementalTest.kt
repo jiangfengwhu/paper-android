@@ -339,7 +339,7 @@ class StrokeRendererIncrementalTest {
             assertTrue("Expected dry pixels for $tool", countVisible(dryBmp) > 50)
         }
 
-        // Fountain pen non-linear velocity curve: slow stroke should cover more ink area than fast stroke
+        // Fountain pen non-linear velocity S-curve: fast expressive sweep should cover more ink area than slow fine stroke
         val slowPoints = List(24) { i ->
             StrokePoint(0.15f + i * 0.03f, 0.5f, pressure = 0.7f, timestamp = 1000L + i * 45L)
         }
@@ -364,8 +364,8 @@ class StrokeRendererIncrementalTest {
         )
         val fastInkPixels = countVisible(dryBmp)
         assertTrue(
-            "Expected slow fountain pen stroke ($slowInkPixels px) to be wider than fast stroke ($fastInkPixels px)",
-            slowInkPixels > fastInkPixels
+            "Expected fast fountain pen stroke ($fastInkPixels px) to be wider than slow stroke ($slowInkPixels px)",
+            fastInkPixels > slowInkPixels
         )
 
         wetBmp.recycle()

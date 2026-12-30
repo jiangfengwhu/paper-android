@@ -1089,4 +1089,230 @@ class StrokeRendererExpressiveParityTest {
         wetBmp.recycle()
         liveBmp.recycle()
     }
+
+    @Test
+    fun fountainPenSpeedCurve_isMonotonicallyIncreasingSCurveWithSafeBounds() {
+        val baseRadius = 10f
+        val pressure = 0.5f
+        val taper = 1.0f
+        val speeds = listOf(0f, 0.25f, 0.5f, 1.0f, 1.5f, 2.5f, 4.0f, 6.0f)
+        val radii = speeds.map { s ->
+            StrokeRenderer.computeFountainPenTargetRadius(baseRadius, s, pressure, taper)
+        }
+
+        // Strictly monotonically increasing across [0, 6]
+        for (i in 0 until radii.size - 1) {
+            assertTrue(
+                "Expected radius at speed=${speeds[i + 1]} (${radii[i + 1]}) > radius at speed=${speeds[i]} (${radii[i]})",
+                radii[i + 1] > radii[i]
+            )
+        }
+
+        // Verify low-speed (~0.42x) and high-speed (approaching ~1.45x) ratios under pressureFactor == 1.0
+        val neutralPressure = 0.45f // 0.48 + 0.45^0.85 * 1.08 ~= 1.028
+        val pressureFactor = 0.48f + Math.pow(neutralPressure.toDouble(), 0.85).toFloat() * 1.08f
+        val rSlow = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 0f, neutralPressure, 1f)
+        val rFast = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 6f, neutralPressure, 1f)
+        val rExtreme = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 100f, neutralPressure, 1f)
+        assertEquals(baseRadius * 0.42f * pressureFactor, rSlow, 0.05f)
+        assertTrue("High-speed factor should climb near 1.45x (rFast=$rFast)", rFast / (baseRadius * pressureFactor) in 1.35f..1.46f)
+        assertEquals("Extreme speed must clamp safely at upper bound", rFast, rExtreme, 1e-4f)
+        assertTrue("Radius must stay within [0.55, baseRadius * 2.25]", rSlow >= 0.55f && rExtreme <= baseRadius * 2.25f)
+
+        // Pressure and taper modulation remain active
+        val rLowP = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 1.5f, 0.15f, 1.0f)
+        val rHighP = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 1.5f, 0.95f, 1.0f)
+        assertTrue("Higher pressure ($rHighP) must remain wider than low pressure ($rLowP)", rHighP > rLowP)
+        val rTapered = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 1.5f, 0.7f, 0.35f)
+        val rFullTaper = StrokeRenderer.computeFountainPenTargetRadius(baseRadius, 1.5f, 0.7f, 1.0f)
+        assertTrue("Tapered tip ($rTapered) must remain narrower than full body ($rFullTaper)", rTapered < rFullTaper)
+    }
+
+    @Test
+    fun midpointQuadraticBezierSubdivider_smoothlyBendsAndClampsStepCount() {
+        val samples = ArrayList<Triple<Float, Float, Float>>()
+        StrokeRenderer.subdivideMidpointQuadraticBezier(
+            prevX = 0f, prevY = 0f,
+            currX = 100f, currY = 0f,
+            nextX = 100f, nextY = 100f,
+            r0 = 2f, r1 = 6f,
+            steps = 4
+        ) { x, y, r, _ ->
+            samples.add(Triple(x, y, r))
+        }
+        assertEquals(5, samples.size)
+        // Starts at m0 = (50, 0), ends at m1 = (100, 50)
+        assertEquals(50f, samples.first().first, 1e-4f)
+        assertEquals(0f, samples.first().second, 1e-4f)
+        assertEquals(2f, samples.first().third, 1e-4f)
+        assertEquals(100f, samples.last().first, 1e-4f)
+        assertEquals(50f, samples.last().second, 1e-4f)
+        assertEquals(6f, samples.last().third, 1e-4f)
+        // Midpoint B(0.5) = 0.25*(50,0) + 0.5*(100,0) + 0.25*(100,50) = (87.5, 12.5), cleanly curved away from corner (100,0) and chord mid (75,25)
+        assertEquals(87.5f, samples[2].first, 1e-4f)
+        assertEquals(12.5f, samples[2].second, 1e-4f)
+        assertEquals(4f, samples[2].third, 1e-4f)
+
+        // Extreme steps clamped safely to maxSteps
+        var clampedCount = 0
+        StrokeRenderer.subdivideMidpointQuadraticBezier(
+            prevX = 0f, prevY = 0f,
+            currX = 1000f, currY = 0f,
+            nextX = 1000f, nextY = 1000f,
+            r0 = 2f, r1 = 2f,
+            steps = 100_000,
+            maxSteps = 64
+        ) { _, _, _, _ -> clampedCount++ }
+        assertEquals(65, clampedCount)
+    }
+
+    @Test
+    fun fountainPenAndPencil_highSpeedArc_smoothBezierMatchesDryAndWetAndSmartShapeKeepsSharpCorner() {
+        val w = 320
+        val h = 320
+
+        fun countDifferingPixels(a: Bitmap, b: Bitmap): Int {
+            val pa = IntArray(w * h)
+            val pb = IntArray(w * h)
+            a.getPixels(pa, 0, w, 0, 0, w, h)
+            b.getPixels(pb, 0, w, 0, 0, w, h)
+            var diff = 0
+            for (i in pa.indices) if (pa[i] != pb[i]) diff++
+            return diff
+        }
+
+        // Wide-spaced 90-degree fast arc (large inter-sample spacing that would look polygonal with straight chords)
+        val fastArcPts = listOf(
+            StrokePoint(0.15f, 0.25f, pressure = 0.65f, tilt = 0f, timestamp = 1000L),
+            StrokePoint(0.75f, 0.25f, pressure = 0.65f, tilt = 0f, timestamp = 1012L),
+            StrokePoint(0.75f, 0.85f, pressure = 0.65f, tilt = 0f, timestamp = 1024L)
+        )
+        // Smoothed interior point is 0.2*p0 + 0.6*p1 + 0.2*p2 = (0.63, 0.37) -> px (201.6, 118.4)
+        // Midpoints: m0 = (124.8, 99.2), m1 = (220.8, 195.2)
+        // B(0.5) = 0.25*m0 + 0.5*ctrl + 0.25*m1 = (187.2, 132.8)
+        val bezierMidX = 187
+        val bezierMidY = 133
+        val cornerPxX = 202
+        val cornerPxY = 118
+
+        // 1. Fountain pen dry vs wet on fast arc: pixel-for-pixel identical and smoothly curved through B(0.5)
+        val fpDry = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val fpWet = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val fpStroke = CanvasStroke("fp_fast_arc", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 8f, points = fastArcPts)
+        StrokeRenderer.renderStroke(Canvas(fpDry), fpStroke, w.toFloat(), h.toFloat())
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(BrushTool.FOUNTAIN_PEN, 0xFF1F1C19L, 8f, 1f, false, w.toFloat(), h.toFloat())
+        val active = ArrayList<StrokePoint>()
+        for (i in fastArcPts.indices) {
+            active.add(fastArcPts[i])
+            session.appendPoints(Canvas(fpWet), active, includeTail = (i == fastArcPts.lastIndex))
+        }
+        assertEquals("Fountain pen fast arc wet and dry must match pixel-for-pixel", 0, countDifferingPixels(fpDry, fpWet))
+        assertTrue(
+            "Fountain pen curve must pass smoothly through Bézier midpoint ($bezierMidX,$bezierMidY)",
+            Color.alpha(fpDry.getPixel(bezierMidX, bezierMidY)) > 128
+        )
+        assertEquals(
+            "Fountain pen Bézier curve should round away from sharp control corner ($cornerPxX,$cornerPxY)",
+            0,
+            Color.alpha(fpDry.getPixel(cornerPxX, cornerPxY))
+        )
+
+        // 2. Pencil dry vs wet on fast arc (grain ON, grain OFF, and tilted side-shading): pixel-for-pixel identical
+        val tiltedArcPts = fastArcPts.map { it.copy(tilt = 1.05f, orientation = 0.4f) }
+        for ((grainOn, pts) in listOf(true to fastArcPts, false to fastArcPts, true to tiltedArcPts)) {
+            val pDry = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val pWet = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val strokeId = "pencil_arc_${grainOn}_${pts[0].tilt}"
+            val pStroke = CanvasStroke(strokeId, BrushTool.PENCIL.name, 0xFF1F1C19L, 8f, points = pts)
+            StrokeRenderer.renderStroke(Canvas(pDry), pStroke, w.toFloat(), h.toFloat(), paperGrainEnabled = grainOn)
+            session.begin(
+                BrushTool.PENCIL, 0xFF1F1C19L, 8f, 1f, false, w.toFloat(), h.toFloat(),
+                strokeSeed = strokeId.hashCode(),
+                paperGrainEnabled = grainOn
+            )
+            val pActive = ArrayList<StrokePoint>()
+            for (i in pts.indices) {
+                pActive.add(pts[i])
+                session.appendPoints(Canvas(pWet), pActive, includeTail = (i == pts.lastIndex))
+            }
+            assertEquals(
+                "Pencil fast arc wet and dry must match pixel-for-pixel (grain=$grainOn, tilt=${pts[0].tilt})",
+                0,
+                countDifferingPixels(pDry, pWet)
+            )
+            assertTrue(
+                "Pencil arc must stamp through Bézier midpoint ($bezierMidX,$bezierMidY) (grain=$grainOn)",
+                Color.alpha(pDry.getPixel(bezierMidX, bezierMidY)) > 0
+            )
+            pDry.recycle()
+            pWet.recycle()
+        }
+
+        // 3. SmartShape (isSmartShape = true) keeps sharp corner for both Fountain Pen and Pencil
+        for (tool in listOf(BrushTool.FOUNTAIN_PEN, BrushTool.PENCIL)) {
+            val smartBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val smartStroke = CanvasStroke(
+                id = "smart_${tool.name}",
+                tool = tool.name,
+                colorArgb = 0xFF1F1C19L,
+                baseSize = 8f,
+                isSmartShape = true,
+                points = fastArcPts
+            )
+            StrokeRenderer.renderStroke(Canvas(smartBmp), smartStroke, w.toFloat(), h.toFloat(), paperGrainEnabled = false)
+            assertTrue(
+                "SmartShape $tool must keep sharp vertex inked at ($cornerPxX,$cornerPxY)",
+                Color.alpha(smartBmp.getPixel(cornerPxX, cornerPxY)) > 0
+            )
+            assertEquals(
+                "SmartShape $tool must NOT round into interior Bézier shortcut ($bezierMidX,$bezierMidY)",
+                0,
+                Color.alpha(smartBmp.getPixel(bezierMidX, bezierMidY))
+            )
+            smartBmp.recycle()
+        }
+
+        // Optional visual preview sheet for PR verification when PAPER_GENERATE_PREVIEW=true
+        if (System.getenv("PAPER_GENERATE_PREVIEW") == "true") {
+            val sheet = Bitmap.createBitmap(640, 440, Bitmap.Config.ARGB_8888)
+            sheet.eraseColor(Color.rgb(248, 246, 241))
+            val c = Canvas(sheet)
+            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(60, 60, 65)
+                textSize = 18f
+            }
+            c.drawText("1. Fountain Pen: Slow (top, fine) vs Fast (bottom, expressive)", 20f, 28f, labelPaint)
+            val slowLine = List(20) { i -> StrokePoint(0.06f + i * 0.045f, 0.14f, 0.65f, timestamp = 1000L + i * 50L) }
+            val fastLine = List(20) { i -> StrokePoint(0.06f + i * 0.045f, 0.25f, 0.65f, timestamp = 1000L + i * 4L) }
+            StrokeRenderer.renderStroke(c, CanvasStroke("prev_slow", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 12f, points = slowLine), 640f, 440f)
+            StrokeRenderer.renderStroke(c, CanvasStroke("prev_fast", BrushTool.FOUNTAIN_PEN.name, 0xFF1F1C19L, 12f, points = fastLine), 640f, 440f)
+
+            c.drawText("2. Fast Arc: Pen (left) | Pencil (mid) | SmartShape Sharp Corner (right)", 20f, 165f, labelPaint)
+            val arcPen = listOf(
+                StrokePoint(0.06f, 0.85f, 0.7f, timestamp = 1000L),
+                StrokePoint(0.10f, 0.45f, 0.7f, timestamp = 1012L),
+                StrokePoint(0.28f, 0.45f, 0.7f, timestamp = 1024L),
+                StrokePoint(0.30f, 0.85f, 0.7f, timestamp = 1036L)
+            )
+            val arcPencil = arcPen.map { it.copy(x = it.x + 0.33f, tilt = 0.7f, orientation = 0.5f) }
+            val sharpCorner = listOf(
+                StrokePoint(0.70f, 0.85f, 0.7f, timestamp = 1000L),
+                StrokePoint(0.70f, 0.48f, 0.7f, timestamp = 1020L),
+                StrokePoint(0.94f, 0.48f, 0.7f, timestamp = 1040L),
+                StrokePoint(0.94f, 0.85f, 0.7f, timestamp = 1060L)
+            )
+            StrokeRenderer.renderStroke(c, CanvasStroke("prev_arc_pen", BrushTool.FOUNTAIN_PEN.name, 0xFF1F4E79L, 10f, points = arcPen), 640f, 440f)
+            StrokeRenderer.renderStroke(c, CanvasStroke("prev_arc_pencil", BrushTool.PENCIL.name, 0xFF2B2B2BL, 10f, points = arcPencil), 640f, 440f, paperGrainEnabled = true)
+            StrokeRenderer.renderStroke(c, CanvasStroke("prev_smart", BrushTool.FOUNTAIN_PEN.name, 0xFF8B2635L, 10f, isSmartShape = true, points = sharpCorner), 640f, 440f)
+
+            java.io.FileOutputStream("/tmp/fountain_pen_bezier_verification.png").use { fos ->
+                sheet.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+            sheet.recycle()
+        }
+
+        fpDry.recycle()
+        fpWet.recycle()
+    }
 }
