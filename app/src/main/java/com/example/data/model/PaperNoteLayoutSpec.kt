@@ -48,6 +48,10 @@ object PaperNoteLayoutSpec {
     const val BOX_CORNER_RADIUS_UNITS = 10f
     const val CHECKED_TEXT_COLOR_ARGB = 0xFF8E8A84.toInt()
     const val CHECKED_TEXT_COLOR_DARK_SURFACE_ARGB = 0xFFD6D2CA.toInt()
+    const val READABLE_INK_LUMA_DIFF_THRESHOLD = 0.38f
+    const val HIGH_CONTRAST_LIGHT_INK_ARGB = 0xFFFFFFFFL
+    const val HIGH_CONTRAST_CHARCOAL_INK_ARGB = 0xFF1E1E22L
+    private const val DARK_SURFACE_INK_FALLBACK_LUMA_THRESHOLD = 0.55f
     private const val CHECKED_TEXT_COLOR_SOFT_IVORY_ARGB = 0xFFF2EFEA.toInt()
     private const val CHECKED_TEXT_COLOR_SOFT_CHARCOAL_ARGB = 0xFF2B2825.toInt()
     private const val LIGHT_SURFACE_LUMA_THRESHOLD = 0.62f
@@ -430,11 +434,37 @@ object PaperNoteLayoutSpec {
     }
 
     /**
+     * Resolves a readable render-time ink color for [inkColorArgb] against the effective
+     * composited [surfaceBgArgb] without mutating the persisted note ink color:
+     * - Preserves [inkColorArgb] when perceived luma contrast meets
+     *   [READABLE_INK_LUMA_DIFF_THRESHOLD] (`0.38f`).
+     * - Otherwise falls back to [HIGH_CONTRAST_LIGHT_INK_ARGB] on dark surfaces or
+     *   [HIGH_CONTRAST_CHARCOAL_INK_ARGB] on light surfaces.
+     */
+    fun resolveReadableNoteInkColorArgb(
+        inkColorArgb: Long,
+        surfaceBgArgb: Int
+    ): Long {
+        val opaqueSurface = surfaceBgArgb or (0xFF shl 24)
+        val opaqueInk = inkColorArgb.toInt() or (0xFF shl 24)
+        val surfaceLuma = perceivedLuma(opaqueSurface)
+        val inkLuma = perceivedLuma(opaqueInk)
+        if (kotlin.math.abs(inkLuma - surfaceLuma) >= READABLE_INK_LUMA_DIFF_THRESHOLD) {
+            return inkColorArgb
+        }
+        return if (surfaceLuma < DARK_SURFACE_INK_FALLBACK_LUMA_THRESHOLD) {
+            HIGH_CONTRAST_LIGHT_INK_ARGB
+        } else {
+            HIGH_CONTRAST_CHARCOAL_INK_ARGB
+        }
+    }
+
+    /**
      * Resolves an accessible checked checklist text color for the given [inkColorArgb]
      * and effective [surfaceBgArgb]:
      * - On light paper/cards, preserves the classic soft warm gray [CHECKED_TEXT_COLOR_ARGB].
      * - On medium-to-dark paper, selects a softened high-contrast light color harmonized with
-     *   [inkColorArgb] and guaranteed to stay legible against [surfaceBgArgb].
+     *   the readable ink color and guaranteed to stay legible against [surfaceBgArgb].
      */
     fun resolveCheckedNoteTextColorArgb(
         inkColorArgb: Long,
@@ -445,7 +475,7 @@ object PaperNoteLayoutSpec {
             return CHECKED_TEXT_COLOR_ARGB
         }
 
-        val opaqueInk = inkColorArgb.toInt() or (0xFF shl 24)
+        val opaqueInk = resolveReadableNoteInkColorArgb(inkColorArgb, opaqueSurface).toInt() or (0xFF shl 24)
         if (perceivedLuma(opaqueInk) >= 0.65f) {
             val harmonized = blendOpaqueColors(opaqueInk, opaqueSurface, firstWeight = 0.78f)
             if (computeContrastRatio(harmonized, opaqueSurface) >= MIN_DARK_SURFACE_CHECKED_CONTRAST) {

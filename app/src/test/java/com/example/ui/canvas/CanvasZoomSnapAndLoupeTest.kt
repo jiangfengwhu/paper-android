@@ -1001,6 +1001,102 @@ class CanvasZoomSnapAndLoupeTest {
         renderBmp.recycle()
     }
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun loupeNoteLayer_switchesDarkAndLightPaper_invalidatesCacheAndRendersReadableAdaptiveInk() {
+        val activity = composeRule.activity
+        val surface = DrawingSurfaceView(activity)
+        surface.measure(
+            View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY)
+        )
+        surface.layout(0, 0, 1000, 2000)
+
+        val charcoalInk = 0xFF1F1C19L
+        val obsidianPaper = 0xFF18181BL
+        val note = CanvasTextNote(
+            id = "n_loupe_contrast",
+            x = 0.36f,
+            y = 0.38f,
+            text = "# MMMM标题\n• MMMM要点\n- [ ] MMMM未勾选",
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.BODY.name,
+            fontSizeSp = 24f,
+            colorArgb = charcoalInk,
+            backgroundTintArgb = 0x00000000L
+        )
+
+        fun pushState(bgArgb: Long?) {
+            surface.updateState(
+                strokes = emptyList(),
+                notes = listOf(note),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = bgArgb,
+                tool = BrushTool.FOUNTAIN_PEN,
+                colorArgb = charcoalInk,
+                eraserSoftness = EraserSoftness.HARD,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false,
+                loupeActive = true,
+                loupeMagnification = 2.0f
+            )
+        }
+
+        surface.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(active = true, centerXNorm = 0.50f, centerYNorm = 0.44f, magnification = 2.0f)
+        )
+
+        val renderBmp = Bitmap.createBitmap(1000, 2000, Bitmap.Config.ARGB_8888)
+        val renderCanvas = Canvas(renderBmp)
+
+        // 1. Draw on light paper
+        pushState(bgArgb = null)
+        surface.draw(renderCanvas)
+        assertEquals(1, surface.lastLoupeRenderedNoteCountForTest)
+        assertEquals(1, surface.totalLoupeNoteLayoutBuildsForTest)
+
+        // 2. Switch to dark obsidian paper -> cache key must invalidate immediately and rebuild
+        pushState(bgArgb = obsidianPaper)
+        renderBmp.eraseColor(Color.TRANSPARENT)
+        surface.draw(renderCanvas)
+        assertEquals(1, surface.lastLoupeRenderedNoteCountForTest)
+        assertEquals(
+            "Switching paper background to dark must invalidate loupe note layout cache",
+            2,
+            surface.totalLoupeNoteLayoutBuildsForTest
+        )
+
+        // Verify high-contrast light pixels exist inside the loupe lens on dark paper
+        var brightPixelsInsideLoupe = 0
+        for (y in 700..1080) {
+            for (x in 320..680) {
+                val px = renderBmp.getPixel(x, y)
+                if (Color.red(px) >= 220 && Color.green(px) >= 220 && Color.blue(px) >= 220) {
+                    brightPixelsInsideLoupe++
+                }
+            }
+        }
+        assertTrue(
+            "Loupe on dark paper must render adaptive bright ink pixels, found $brightPixelsInsideLoupe",
+            brightPixelsInsideLoupe > 50
+        )
+
+        // 3. Switch back to light paper -> cache hits or rebuilds cleanly without mutating note.colorArgb
+        pushState(bgArgb = null)
+        surface.draw(renderCanvas)
+        assertEquals(1, surface.lastLoupeRenderedNoteCountForTest)
+        assertEquals(charcoalInk, note.colorArgb)
+
+        renderBmp.recycle()
+    }
+
     // -------------------------------------------------------------------------
     // 4. CanvasScreen Compose UI Tests: Zoom Reset Pill & Circular Loupe Controls
     // -------------------------------------------------------------------------

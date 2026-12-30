@@ -493,4 +493,104 @@ class ExportEngineCheckedNoteContrastTest {
             darkCardBmp.recycle()
         }
     }
+
+    @Test
+    fun renderPageToBitmapWithReport_darkPaperAdaptsBodyHeadingBulletAndUncheckedChecklistWithoutMutatingColor() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val obsidianPaper = 0xFF18181BL
+        val charcoalInk = 0xFF1F1C19L
+        val note = CanvasTextNote(
+            id = "nt_dark_all_styles",
+            text = "# MMMM标题\nMMMM正文\n• MMMM要点\n- [ ] MMMM未勾选",
+            x = 0.10f,
+            y = 0.16f,
+            colorArgb = charcoalInk,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 26f,
+            backgroundTintArgb = 0x00000000L,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+
+        val darkBmp = ExportEngine.renderPageToBitmapWithReport(
+            context = context,
+            content = PageContent(notes = listOf(note), pageBackgroundArgb = obsidianPaper),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = 780,
+            height = 1040
+        ).bitmap
+        try {
+            val whiteMatches = countMatchingTextPixels(
+                bitmap = darkBmp,
+                targetArgb = PaperNoteLayoutSpec.HIGH_CONTRAST_LIGHT_INK_ARGB.toInt(),
+                left = 60,
+                top = 140,
+                right = 720,
+                bottom = 600
+            )
+            assertTrue(
+                "Dark paper export should render dark-ink note with high-contrast white ink, found $whiteMatches pixels",
+                whiteMatches > 100
+            )
+            assertEquals("Persisted note.colorArgb must remain untouched", charcoalInk, note.colorArgb)
+        } finally {
+            darkBmp.recycle()
+        }
+
+        // Switching back to light paper restores original charcoal ink pixels
+        val lightBmp = ExportEngine.renderPageToBitmapWithReport(
+            context = context,
+            content = PageContent(notes = listOf(note), pageBackgroundArgb = null),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = 780,
+            height = 1040
+        ).bitmap
+        try {
+            val charcoalMatches = countMatchingTextPixels(
+                bitmap = lightBmp,
+                targetArgb = charcoalInk.toInt(),
+                left = 60,
+                top = 140,
+                right = 720,
+                bottom = 600
+            )
+            assertTrue(
+                "Switching back to light paper must restore original charcoal ink, found $charcoalMatches pixels",
+                charcoalMatches > 100
+            )
+        } finally {
+            lightBmp.recycle()
+        }
+
+        // Light sticky card over dark paper must NOT invert dark charcoal ink
+        val stickyNote = note.copy(id = "nt_dark_sticky_keep_ink", backgroundTintArgb = 0xDDFBF3D5L)
+        val stickyBmp = ExportEngine.renderPageToBitmapWithReport(
+            context = context,
+            content = PageContent(notes = listOf(stickyNote), pageBackgroundArgb = obsidianPaper),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = 780,
+            height = 1040
+        ).bitmap
+        try {
+            val charcoalOnSticky = countMatchingTextPixels(
+                bitmap = stickyBmp,
+                targetArgb = charcoalInk.toInt(),
+                left = 60,
+                top = 140,
+                right = 720,
+                bottom = 600
+            )
+            assertTrue(
+                "Light sticky card on dark paper must keep original charcoal ink, found $charcoalOnSticky pixels",
+                charcoalOnSticky > 100
+            )
+        } finally {
+            stickyBmp.recycle()
+        }
+    }
 }

@@ -394,6 +394,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val fontSizeSpBits: Int,
         val anchorNormXBits: Int,
         val colorArgb: Long,
+        val resolvedInkColorArgb: Long,
         val backgroundTintArgb: Long,
         val paperBaseColorArgb: Int,
         val canvasWidthQuantized: Int,
@@ -412,11 +413,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private sealed class CachedLoupeNoteLayout {
         abstract val contentWidth: Float
         abstract val totalHeight: Float
+        abstract val resolvedInkColorInt: Int
 
         class Lines(
             val lines: List<CachedLoupeLineItem>,
             override val contentWidth: Float,
-            override val totalHeight: Float
+            override val totalHeight: Float,
+            override val resolvedInkColorInt: Int
         ) : CachedLoupeNoteLayout()
     }
 
@@ -5018,6 +5021,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         canvasWidthQuantized: Int,
         renderScaleQuantized: Int
     ): CachedLoupeNoteLayout? {
+        val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
+            paperBaseColorArgb = paperBaseColorArgb,
+            noteBackgroundTintArgb = note.backgroundTintArgb
+        )
+        val readableInkColorArgb = PaperNoteLayoutSpec.resolveReadableNoteInkColorArgb(
+            inkColorArgb = note.colorArgb,
+            surfaceBgArgb = effectiveSurfaceBgArgb
+        )
+        val readableInkColorInt = readableInkColorArgb.toInt()
         val key = LoupeNoteLayoutKey(
             noteId = note.id,
             text = note.text,
@@ -5026,6 +5038,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             fontSizeSpBits = note.fontSizeSp.toRawBits(),
             anchorNormXBits = note.x.toRawBits(),
             colorArgb = note.colorArgb,
+            resolvedInkColorArgb = readableInkColorArgb,
             backgroundTintArgb = note.backgroundTintArgb,
             paperBaseColorArgb = paperBaseColorArgb,
             canvasWidthQuantized = canvasWidthQuantized,
@@ -5039,12 +5052,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         )
         if (parsedLines.isEmpty()) return null
 
-        val effectiveSurfaceBgArgb = PaperNoteLayoutSpec.compositeNoteSurfaceColorArgb(
-            paperBaseColorArgb = paperBaseColorArgb,
-            noteBackgroundTintArgb = note.backgroundTintArgb
-        )
         val checkedTextColorArgb = PaperNoteLayoutSpec.resolveCheckedNoteTextColorArgb(
-            inkColorArgb = note.colorArgb,
+            inkColorArgb = readableInkColorArgb,
             surfaceBgArgb = effectiveSurfaceBgArgb
         )
         val scale = PaperNoteLayoutSpec.computeCanvasScale(scaledCanvasWidthPx)
@@ -5086,7 +5095,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val isBold = PaperNoteFormatter.isBold(line.style)
                 val isChecked = line.style == NoteBlockStyle.CHECKLIST && line.checked
                 val textPaint = getOrCreateLoupeNoteTextPaint(
-                    color = if (isChecked) checkedTextColorArgb else note.colorArgb.toInt(),
+                    color = if (isChecked) checkedTextColorArgb else readableInkColorInt,
                     textSizePx = lineMetrics.effectiveFontSizePx,
                     fontStyle = noteFontStyle,
                     isBold = isBold,
@@ -5122,7 +5131,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } ?: 0f
         val totalH = items.sumOf { (it.heightPx + it.spacingAfterPx).toDouble() }.toFloat()
 
-        val built = CachedLoupeNoteLayout.Lines(items, contentW, totalH)
+        val built = CachedLoupeNoteLayout.Lines(items, contentW, totalH, readableInkColorInt)
         loupeNoteLayoutCache.put(key, built)
         totalLoupeNoteLayoutBuildsForTest++
         return built
@@ -5224,18 +5233,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.translate(padX, padY)
             when (cachedLayout) {
                 is CachedLoupeNoteLayout.Lines -> {
+                    val resolvedInkInt = cachedLayout.resolvedInkColorInt
                     loupeNoteUncheckedRingPaint.color = Color.argb(
                         170,
-                        Color.red(note.colorArgb.toInt()),
-                        Color.green(note.colorArgb.toInt()),
-                        Color.blue(note.colorArgb.toInt())
+                        Color.red(resolvedInkInt),
+                        Color.green(resolvedInkInt),
+                        Color.blue(resolvedInkInt)
                     )
                     loupeNoteCheckMarkPaint.strokeWidth = (1.7f * scale).coerceAtLeast(1.3f)
                     loupeNoteBulletDotPaint.color = Color.argb(
-                        (Color.alpha(note.colorArgb.toInt()) * 0.88f).roundToInt().coerceIn(0, 255),
-                        Color.red(note.colorArgb.toInt()),
-                        Color.green(note.colorArgb.toInt()),
-                        Color.blue(note.colorArgb.toInt())
+                        (Color.alpha(resolvedInkInt) * 0.88f).roundToInt().coerceIn(0, 255),
+                        Color.red(resolvedInkInt),
+                        Color.green(resolvedInkInt),
+                        Color.blue(resolvedInkInt)
                     )
 
                     var cursorY = 0f
