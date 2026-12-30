@@ -352,6 +352,9 @@ class InkPaperViewModel internal constructor(
     private val _isSearchLoadingMore = MutableStateFlow(false)
     val isSearchLoadingMore: StateFlow<Boolean> = _isSearchLoadingMore.asStateFlow()
 
+    private val _searchError = MutableStateFlow(false)
+    val searchError: StateFlow<Boolean> = _searchError.asStateFlow()
+
     private var activeSearchTrimmedQuery: String = ""
     private var searchGeneration: Long = 0L
     private var searchDebounceJob: Job? = null
@@ -373,12 +376,26 @@ class InkPaperViewModel internal constructor(
         if (trimmed == activeSearchTrimmedQuery) {
             return
         }
+        executeSearch(trimmed = trimmed, useDebounce = true)
+    }
+
+    fun retrySearch() {
+        val trimmed = activeSearchTrimmedQuery
+        if (trimmed.isEmpty()) {
+            _searchError.value = false
+            return
+        }
+        executeSearch(trimmed = trimmed, useDebounce = false)
+    }
+
+    private fun executeSearch(trimmed: String, useDebounce: Boolean) {
         activeSearchTrimmedQuery = trimmed
         searchGeneration += 1L
         val generation = searchGeneration
         searchDebounceJob?.cancel()
         searchLoadMoreJob?.cancel()
         _isSearchLoadingMore.value = false
+        _searchError.value = false
 
         if (trimmed.isEmpty()) {
             _searchResults.value = emptyList()
@@ -391,7 +408,7 @@ class InkPaperViewModel internal constructor(
         _isSearching.value = true
         searchDebounceJob = viewModelScope.launch {
             try {
-                if (searchDebounceMillis > 0L) {
+                if (useDebounce && searchDebounceMillis > 0L) {
                     delay(searchDebounceMillis)
                 }
                 val firstPage = pageSearcher(trimmed, DEFAULT_SEARCH_PAGE_BATCH_SIZE, 0)
@@ -399,6 +416,7 @@ class InkPaperViewModel internal constructor(
                     _searchResults.value = firstPage.items
                     _searchTotalCount.value = maxOf(firstPage.totalCount, firstPage.items.size)
                     _resolvedSearchQuery.value = trimmed
+                    _searchError.value = false
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -407,6 +425,7 @@ class InkPaperViewModel internal constructor(
                     _searchResults.value = emptyList()
                     _searchTotalCount.value = 0
                     _resolvedSearchQuery.value = trimmed
+                    _searchError.value = true
                 }
             } finally {
                 if (generation == searchGeneration) {
@@ -431,6 +450,7 @@ class InkPaperViewModel internal constructor(
         }
         val generation = searchGeneration
         val offset = currentItems.size
+        _searchError.value = false
         _isSearchLoadingMore.value = true
         searchLoadMoreJob?.cancel()
         searchLoadMoreJob = viewModelScope.launch {
@@ -452,11 +472,15 @@ class InkPaperViewModel internal constructor(
                     } else {
                         maxOf(nextPage.totalCount, merged.size)
                     }
+                    _searchError.value = false
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // Keep already loaded results; loading state is reset in finally.
+                // Keep already loaded results; expose error state so UI can prompt retry.
+                if (generation == searchGeneration && activeSearchTrimmedQuery == trimmed) {
+                    _searchError.value = true
+                }
             } finally {
                 if (generation == searchGeneration) {
                     _isSearchLoadingMore.value = false

@@ -94,8 +94,10 @@ internal fun GlobalSearchDialog(
     isSearching: Boolean = false,
     resolvedSearchQuery: String? = null,
     isSearchLoadingMore: Boolean = false,
+    searchError: Boolean = false,
     onSearchQueryChanged: (String) -> Unit,
     onLoadMoreSearchResults: () -> Unit = {},
+    onRetrySearch: () -> Unit = {},
     onDismiss: () -> Unit,
     onSelectJournal: (String) -> Unit,
     onSelectPage: (journalId: String, pageId: String) -> Unit
@@ -120,8 +122,9 @@ internal fun GlobalSearchDialog(
         else journals.filter { it.title.contains(trimmed, ignoreCase = true) }
     }
     val isPageSearchPending = trimmed.isNotEmpty() && (
-        isSearching || (resolvedSearchQuery != null && resolvedSearchQuery != trimmed)
+        isSearching || (!searchError && resolvedSearchQuery != null && resolvedSearchQuery != trimmed)
     )
+    val showPageSearchError = trimmed.isNotEmpty() && searchError && !isPageSearchPending && !isSearchLoadingMore
     val matchingPages = remember(searchResults, trimmed, isPageSearchPending) {
         if (trimmed.isEmpty() || isPageSearchPending) emptyList() else searchResults
     }
@@ -302,7 +305,39 @@ internal fun GlobalSearchDialog(
                         }
                     }
 
-                    if (!isPageSearchPending && matchingJournals.isEmpty() && matchingPages.isEmpty()) {
+                    if (showPageSearchError) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("global_search_error_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.search_failed_message),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = onRetrySearch,
+                                    modifier = Modifier.testTag("global_search_retry_button")
+                                ) {
+                                    Text(text = stringResource(R.string.common_retry))
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isPageSearchPending && !showPageSearchError && matchingJournals.isEmpty() && matchingPages.isEmpty()) {
                         Text(
                             text = if (trimmed.isEmpty()) {
                                 stringResource(R.string.search_empty_journals)

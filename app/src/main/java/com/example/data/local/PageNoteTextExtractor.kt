@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import com.example.data.model.CanvasTextNote
+import com.example.data.model.PaperNoteFormatter
 import com.squareup.moshi.JsonReader
 import okio.Buffer
 
@@ -17,12 +18,14 @@ object PageNoteTextExtractor {
 
     /**
      * Normalizes a single note text into a single-line string suitable for both index storage
-     * and snippet rendering.
+     * and snippet rendering, stripping inline heading/bullet/checklist prefixes line-by-line.
      */
     internal fun normalizeNoteText(raw: String): String {
         return raw
-            .replace('\r', ' ')
-            .replace('\n', ' ')
+            .lineSequence()
+            .map { line -> PaperNoteFormatter.stripPrefix(line).trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
             .replace(WHITESPACE_REGEX, " ")
             .trim()
     }
