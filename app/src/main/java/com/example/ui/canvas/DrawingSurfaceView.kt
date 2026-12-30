@@ -86,6 +86,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     // Callbacks wired from Compose
     var onStrokeCompleted: ((CanvasStroke) -> Unit)? = null
+    var onSmartShapeStrokeCompleted: ((rawStroke: CanvasStroke, snappedStroke: CanvasStroke) -> Unit)? = null
     var onUndoRequested: (() -> Boolean)? = null
     var onRedoRequested: (() -> Boolean)? = null
     var onPinchExitRequested: (() -> Unit)? = null
@@ -8018,7 +8019,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     null
                 }
             )
-            onStrokeCompleted?.invoke(committed)
+            val smartShapeCallback = onSmartShapeStrokeCompleted
+            if (smartShapeApplied && smartShapePoints != null && activePoints.isNotEmpty() && smartShapeCallback != null) {
+                val rawStroke = committed.copy(
+                    id = "${committedId}_raw",
+                    isSmartShape = false,
+                    points = activePoints.toList()
+                )
+                smartShapeCallback.invoke(rawStroke, committed)
+            } else {
+                onStrokeCompleted?.invoke(committed)
+            }
         }
     }
 

@@ -2236,7 +2236,12 @@ class InkPaperViewModel internal constructor(
     // region Canvas Tools, Undo/Redo, Collage, Text & Instant Async Persistence (Tier 3)
 
     private fun pushPageHistorySnapshot(snapshot: PageHistorySnapshot) {
-        _undoStack.value = (_undoStack.value + snapshot).takeLast(maxHistorySteps)
+        pushPageHistorySnapshots(listOf(snapshot))
+    }
+
+    private fun pushPageHistorySnapshots(snapshots: List<PageHistorySnapshot>) {
+        if (snapshots.isEmpty()) return
+        _undoStack.value = (_undoStack.value + snapshots).takeLast(maxHistorySteps)
         _redoStack.value = emptyList()
         updateUndoRedoFlags()
     }
@@ -2259,7 +2264,10 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    private fun commitContentMutation(newContent: PageContent): Boolean {
+    private fun commitContentMutation(
+        newContent: PageContent,
+        intermediateContent: PageContent? = null
+    ): Boolean {
         val pageId = _loadedPageId.value
         if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
 
@@ -2279,7 +2287,28 @@ class InkPaperViewModel internal constructor(
             paperTemplate = currentPageTemplate,
             paperGrainEnabled = currentPageGrainEnabled
         )
-        pushPageHistorySnapshot(previous)
+        val snapshotsToPush = if (intermediateContent != null) {
+            val resolvedIntermediateAspectRatio = resolveCanvasAspectRatioForMutation(
+                previous = current,
+                mutated = intermediateContent
+            )
+            val intermediateToCommit = if (intermediateContent.canvasAspectRatio == resolvedIntermediateAspectRatio) {
+                intermediateContent
+            } else {
+                intermediateContent.copy(canvasAspectRatio = resolvedIntermediateAspectRatio)
+            }
+            listOf(
+                previous,
+                PageHistorySnapshot(
+                    content = intermediateToCommit,
+                    paperTemplate = currentPageTemplate,
+                    paperGrainEnabled = currentPageGrainEnabled
+                )
+            )
+        } else {
+            listOf(previous)
+        }
+        pushPageHistorySnapshots(snapshotsToPush)
         _livePageContent.value = contentToCommit
         if (contentToCommit.hasVisualContent || contentToCommit.pageBackgroundArgb != current.pageBackgroundArgb) {
             clearPendingQuickNoteIfMatches(pageId)
@@ -2289,9 +2318,15 @@ class InkPaperViewModel internal constructor(
         return true
     }
 
-    fun addStroke(stroke: CanvasStroke) {
+    fun addStroke(stroke: CanvasStroke, preSnapRawStroke: CanvasStroke? = null) {
         val current = _livePageContent.value
-        commitContentMutation(current.copy(strokes = current.strokes + stroke))
+        val intermediateContent = preSnapRawStroke?.let { raw ->
+            current.copy(strokes = current.strokes + raw)
+        }
+        commitContentMutation(
+            newContent = current.copy(strokes = current.strokes + stroke),
+            intermediateContent = intermediateContent
+        )
     }
 
     fun transformSelectedStrokes(
