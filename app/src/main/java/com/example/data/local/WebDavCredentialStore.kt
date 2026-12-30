@@ -211,6 +211,10 @@ class WebDavCredentialStore(
     private val _passwordVersion = MutableStateFlow(0L)
     internal val passwordVersion: StateFlow<Long> = _passwordVersion.asStateFlow()
 
+    private val cacheLock = Any()
+    private var cachedCiphertext: String? = null
+    private var cachedState: WebDavPasswordReadResult? = null
+
     fun savePassword(password: String): Boolean {
         if (password.isEmpty()) {
             clearPassword()
@@ -220,22 +224,45 @@ class WebDavCredentialStore(
         if (encrypted.isNullOrBlank()) {
             return false
         }
-        prefs.edit().putString(KEY_WEBDAV_PASS_ENC, encrypted).apply()
-        _passwordVersion.value = _passwordVersion.value + 1
+        synchronized(cacheLock) {
+            prefs.edit().putString(KEY_WEBDAV_PASS_ENC, encrypted).apply()
+            cachedCiphertext = encrypted
+            cachedState = WebDavPasswordReadResult.Decrypted(password)
+            _passwordVersion.value = _passwordVersion.value + 1
+        }
         return true
     }
 
     fun readPasswordState(): WebDavPasswordReadResult {
         val raw = prefs.getString(KEY_WEBDAV_PASS_ENC, null)
         if (raw.isNullOrBlank()) {
+            synchronized(cacheLock) {
+                if (prefs.getString(KEY_WEBDAV_PASS_ENC, null).isNullOrBlank()) {
+                    cachedCiphertext = null
+                    cachedState = WebDavPasswordReadResult.NotSet
+                }
+            }
             return WebDavPasswordReadResult.NotSet
         }
+        synchronized(cacheLock) {
+            val cached = cachedState
+            if (cached != null && cachedCiphertext == raw) {
+                return cached
+            }
+        }
         val decrypted = runCatching { cipher.decrypt(raw) }.getOrNull()
-        return if (decrypted != null) {
+        val result = if (decrypted != null) {
             WebDavPasswordReadResult.Decrypted(decrypted)
         } else {
             WebDavPasswordReadResult.DecryptionFailed
         }
+        synchronized(cacheLock) {
+            if (prefs.getString(KEY_WEBDAV_PASS_ENC, null) == raw) {
+                cachedCiphertext = raw
+                cachedState = result
+            }
+        }
+        return result
     }
 
     fun readPassword(): String {
@@ -251,8 +278,19 @@ class WebDavCredentialStore(
     }
 
     fun clearPassword() {
-        prefs.edit().remove(KEY_WEBDAV_PASS_ENC).apply()
-        _passwordVersion.value = _passwordVersion.value + 1
+        synchronized(cacheLock) {
+            prefs.edit().remove(KEY_WEBDAV_PASS_ENC).apply()
+            cachedCiphertext = null
+            cachedState = WebDavPasswordReadResult.NotSet
+            _passwordVersion.value = _passwordVersion.value + 1
+        }
+    }
+
+    internal fun invalidateCacheForTest() {
+        synchronized(cacheLock) {
+            cachedCiphertext = null
+            cachedState = null
+        }
     }
 
     internal fun rawStoredCiphertext(): String? {

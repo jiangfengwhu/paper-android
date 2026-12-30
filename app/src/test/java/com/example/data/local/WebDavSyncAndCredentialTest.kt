@@ -718,8 +718,9 @@ class WebDavSyncAndCredentialTest {
         assertFalse(savedSettings.webDavCredentialDecryptionFailed)
         assertEquals("my-pass-1", savedSettings.webDavPass)
 
-        // 3. Simulate Keystore decryption failure -> explicit DecryptionFailed state & corrupted ciphertext retained
+        // 3. Simulate Keystore decryption failure (cold read after key invalidation) -> explicit DecryptionFailed state & corrupted ciphertext retained
         failDecrypt = true
+        store.invalidateCacheForTest()
         assertEquals(WebDavPasswordReadResult.DecryptionFailed, store.readPasswordState())
         assertTrue("Corrupted ciphertext should remain observable until re-saved or cleared", store.hasEncryptedPassword())
         val failedSettings = customPrefs.settingsFlow.first()
