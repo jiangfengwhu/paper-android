@@ -2126,6 +2126,128 @@ private fun CanvasGestureHintOverlay(
     }
 }
 
+@Composable
+internal fun SinglePageExportControls(
+    canvasAspectRatio: Float? = null,
+    onExportImage: (asPng: Boolean, transparentBackground: Boolean, action: ExportAction) -> Unit,
+    pngButtonLabelRes: Int = R.string.canvas_export_png,
+    jpgButtonLabelRes: Int = R.string.canvas_export_jpg,
+    modifier: Modifier = Modifier
+) {
+    var transparentBg by remember { mutableStateOf(false) }
+    val (exportWidth, exportHeight) = remember(canvasAspectRatio) {
+        ExportEngine.computeSinglePageExportSize(canvasAspectRatio)
+    }
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = stringResource(R.string.canvas_export_resolution, exportWidth, exportHeight),
+            style = MaterialTheme.typography.bodyMedium,
+            color = InkMuted,
+            modifier = Modifier.testTag("canvas_export_resolution_text")
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(10.dp))
+                .toggleable(
+                    value = transparentBg,
+                    role = Role.Switch,
+                    onValueChange = { transparentBg = it }
+                )
+                .padding(vertical = 4.dp)
+                .testTag("canvas_export_transparent_bg_row"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp)
+            ) {
+                Text(stringResource(R.string.canvas_export_transparent_bg_title), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.canvas_export_transparent_bg_subtitle), style = MaterialTheme.typography.labelMedium, color = InkMuted)
+            }
+            Switch(checked = transparentBg, onCheckedChange = null)
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { onExportImage(true, transparentBg, ExportAction.SHARE) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("canvas_export_png_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
+            ) {
+                Text(stringResource(pngButtonLabelRes))
+            }
+            OutlinedButton(
+                onClick = { onExportImage(false, false, ExportAction.SHARE) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("canvas_export_jpg_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text(stringResource(jpgButtonLabelRes))
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            FilledTonalButton(
+                onClick = { onExportImage(true, transparentBg, ExportAction.SAVE_TO_GALLERY) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("canvas_export_save_gallery_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = InkCharcoal.copy(alpha = 0.08f),
+                    contentColor = InkCharcoal
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.canvas_export_save_to_gallery), maxLines = 1)
+            }
+            FilledTonalButton(
+                onClick = { onExportImage(true, transparentBg, ExportAction.COPY_TO_CLIPBOARD) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("canvas_export_copy_image_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = InkCharcoal.copy(alpha = 0.08f),
+                    contentColor = InkCharcoal
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.canvas_export_copy_image), maxLines = 1)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CanvasExportSheet(
@@ -2134,10 +2256,6 @@ internal fun CanvasExportSheet(
     canvasAspectRatio: Float? = null,
     onExportImageWithAction: ((asPng: Boolean, transparentBackground: Boolean, action: ExportAction) -> Unit)? = null
 ) {
-    var transparentBg by remember { mutableStateOf(false) }
-    val (exportWidth, exportHeight) = remember(canvasAspectRatio) {
-        ExportEngine.computeSinglePageExportSize(canvasAspectRatio)
-    }
     fun dispatchExport(asPng: Boolean, transparentBackground: Boolean, action: ExportAction) {
         if (onExportImageWithAction != null) {
             onExportImageWithAction(asPng, transparentBackground, action)
@@ -2160,112 +2278,10 @@ internal fun CanvasExportSheet(
                 .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
             Text(stringResource(R.string.canvas_export_sheet_title), style = MaterialTheme.typography.headlineMedium, color = InkCharcoal)
-            Text(
-                text = stringResource(R.string.canvas_export_resolution, exportWidth, exportHeight),
-                style = MaterialTheme.typography.bodyMedium,
-                color = InkMuted,
-                modifier = Modifier.testTag("canvas_export_resolution_text")
+            SinglePageExportControls(
+                canvasAspectRatio = canvasAspectRatio,
+                onExportImage = ::dispatchExport
             )
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(10.dp))
-                    .toggleable(
-                        value = transparentBg,
-                        role = Role.Switch,
-                        onValueChange = { transparentBg = it }
-                    )
-                    .padding(vertical = 4.dp)
-                    .testTag("canvas_export_transparent_bg_row"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp)
-                ) {
-                    Text(stringResource(R.string.canvas_export_transparent_bg_title), style = MaterialTheme.typography.titleSmall)
-                    Text(stringResource(R.string.canvas_export_transparent_bg_subtitle), style = MaterialTheme.typography.labelMedium, color = InkMuted)
-                }
-                Switch(checked = transparentBg, onCheckedChange = null)
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Button(
-                    onClick = { dispatchExport(true, transparentBg, ExportAction.SHARE) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("canvas_export_png_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
-                ) {
-                    Text(stringResource(R.string.canvas_export_png))
-                }
-                OutlinedButton(
-                    onClick = { dispatchExport(false, false, ExportAction.SHARE) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("canvas_export_jpg_button"),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text(stringResource(R.string.canvas_export_jpg))
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = { dispatchExport(true, transparentBg, ExportAction.SAVE_TO_GALLERY) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("canvas_export_save_gallery_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = InkCharcoal.copy(alpha = 0.08f),
-                        contentColor = InkCharcoal
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhotoLibrary,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.canvas_export_save_to_gallery), maxLines = 1)
-                }
-                FilledTonalButton(
-                    onClick = { dispatchExport(true, transparentBg, ExportAction.COPY_TO_CLIPBOARD) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("canvas_export_copy_image_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = InkCharcoal.copy(alpha = 0.08f),
-                        contentColor = InkCharcoal
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.canvas_export_copy_image), maxLines = 1)
-                }
-            }
             Spacer(modifier = Modifier.height(24.dp))
         }
     }
