@@ -19,6 +19,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,6 +31,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -72,6 +74,8 @@ class ExportEngineRobustnessTest {
 
     private val defaultPdfSessionFactory = ExportEngine.pdfSessionFactory
     private val defaultPdfPageRenderer = ExportEngine.pdfPageRenderer
+    private val defaultSinglePageBitmapRenderer = ExportEngine.singlePageBitmapRenderer
+    private val defaultSinglePageBitmapCompressor = ExportEngine.singlePageBitmapCompressor
     private val createdPdfSessions = mutableListOf<FakePdfDocumentSession>()
 
     @Before
@@ -81,12 +85,16 @@ class ExportEngineRobustnessTest {
             FakePdfDocumentSession().also { createdPdfSessions += it }
         }
         ExportEngine.pdfPageRenderer = defaultPdfPageRenderer
+        ExportEngine.singlePageBitmapRenderer = defaultSinglePageBitmapRenderer
+        ExportEngine.singlePageBitmapCompressor = defaultSinglePageBitmapCompressor
     }
 
     @After
     fun tearDownPdfSessionFactory() {
         ExportEngine.pdfSessionFactory = defaultPdfSessionFactory
         ExportEngine.pdfPageRenderer = defaultPdfPageRenderer
+        ExportEngine.singlePageBitmapRenderer = defaultSinglePageBitmapRenderer
+        ExportEngine.singlePageBitmapCompressor = defaultSinglePageBitmapCompressor
     }
 
     private fun writeSolidPng(color: Int, width: Int = 240, height: Int = 180): File {
@@ -851,5 +859,150 @@ class ExportEngineRobustnessTest {
         assertTrue("Normal-path close() failure must still be surfaced", res.isFailure)
         assertEquals(closeError, res.exceptionOrNull())
         assertFalse("Output file must be cleaned up if close() fails", outFile.exists())
+    }
+
+    @Test
+    fun exportSinglePageImage_cancelledBeforeWrite_preservesExistingTargetAndCleansTempFile() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val fileName = "single_cancel_preserve_${System.nanoTime()}"
+        val outFile = File(exportDir, "$fileName.png")
+        val existingBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 42)
+        outFile.writeBytes(existingBytes)
+
+        var renderedBitmap: Bitmap? = null
+        var compressCalled = false
+        val expectedCancel = CancellationException("cancel-before-single-page-write")
+        lateinit var exportJob: kotlinx.coroutines.Deferred<Result<ExportEngine.ExportFileResult>>
+
+        ExportEngine.singlePageBitmapRenderer = { ctx, content, template, grain, transparent, width, height ->
+            val rendered = defaultSinglePageBitmapRenderer(ctx, content, template, grain, transparent, width, height)
+            renderedBitmap = rendered.bitmap
+            exportJob.cancel(expectedCancel)
+            rendered
+        }
+        ExportEngine.singlePageBitmapCompressor = { bitmap, format, quality, out ->
+            compressCalled = true
+            defaultSinglePageBitmapCompressor(bitmap, format, quality, out)
+        }
+
+        exportJob = async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            ExportEngine.exportSinglePageImageWithReport(
+                context = context,
+                fileName = fileName,
+                content = PageContent(),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                asPng = true,
+                transparentBackground = false
+            )
+        }
+        exportJob.start()
+
+        var thrown: Throwable? = null
+        try {
+            exportJob.await()
+        } catch (t: Throwable) {
+            thrown = t
+        }
+
+        assertTrue("CancellationException must be rethrown", thrown is CancellationException)
+        assertEquals("cancel-before-single-page-write", thrown?.message)
+        assertFalse("Compressor must not run after pre-write cancellation", compressCalled)
+        assertTrue("Rendered bitmap must be recycled on cancellation", renderedBitmap?.isRecycled == true)
+        assertTrue("Existing target file must remain intact after cancellation", outFile.exists())
+        assertArrayEquals("Existing target file bytes must be untouched", existingBytes, outFile.readBytes())
+        val leftoverTemps = exportDir.listFiles()?.filter { it.name.startsWith(".tmp_") && it.name.contains(fileName) }.orEmpty()
+        assertTrue("No temp files may remain after cancellation: $leftoverTemps", leftoverTemps.isEmpty())
+    }
+
+    @Test
+    fun exportSinglePageImage_writeFailure_preservesExistingTargetAndCleansTempFile() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val fileName = "single_write_fail_${System.nanoTime()}"
+        val outFile = File(exportDir, "$fileName.png")
+        val existingBytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        outFile.writeBytes(existingBytes)
+
+        // Case 1: Compressor throws IOException after writing partial bytes into tempFile
+        val writeFailure = IOException("simulated disk full")
+        ExportEngine.singlePageBitmapCompressor = { _, _, _, out ->
+            out.write(byteArrayOf(9, 9, 9))
+            throw writeFailure
+        }
+
+        val ioFailRes = ExportEngine.exportSinglePageImageWithReport(
+            context = context,
+            fileName = fileName,
+            content = PageContent(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            asPng = true,
+            transparentBackground = false
+        )
+        assertTrue("Export must fail when compression throws", ioFailRes.isFailure)
+        assertEquals(writeFailure, ioFailRes.exceptionOrNull())
+        assertTrue("Existing target file must remain intact on IOException", outFile.exists())
+        assertArrayEquals("Existing target file bytes must remain intact", existingBytes, outFile.readBytes())
+        assertTrue(
+            "No temp files may remain after IOException",
+            exportDir.listFiles()?.none { it.name.startsWith(".tmp_") && it.name.contains(fileName) } ?: true
+        )
+
+        // Case 2: Compressor returns false
+        ExportEngine.singlePageBitmapCompressor = { _, _, _, out ->
+            out.write(byteArrayOf(7, 7))
+            false
+        }
+        val falseFailRes = ExportEngine.exportSinglePageImageWithReport(
+            context = context,
+            fileName = fileName,
+            content = PageContent(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            asPng = true,
+            transparentBackground = false
+        )
+        assertTrue("Export must fail when compress returns false", falseFailRes.isFailure)
+        assertTrue("Existing target file must remain intact when compress returns false", outFile.exists())
+        assertArrayEquals("Existing target file bytes must remain intact", existingBytes, outFile.readBytes())
+        assertTrue(
+            "No temp files may remain when compress returns false",
+            exportDir.listFiles()?.none { it.name.startsWith(".tmp_") && it.name.contains(fileName) } ?: true
+        )
+    }
+
+    @Test
+    fun exportSinglePageImage_overwriteExistingTarget_replacesAtomicallyWithoutLeftoverTempFiles() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val fileName = "single_overwrite_ok_${System.nanoTime()}"
+        val outFile = File(exportDir, "$fileName.png")
+        val legacyBytes = "legacy-outdated-content".toByteArray()
+        outFile.writeBytes(legacyBytes)
+
+        val result = ExportEngine.exportSinglePageImageWithReport(
+            context = context,
+            fileName = fileName,
+            content = PageContent(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            asPng = true,
+            transparentBackground = false
+        )
+
+        assertTrue("Overwrite export must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+        val exportedFile = result.getOrThrow().file
+        assertEquals(outFile.absolutePath, exportedFile.absolutePath)
+        assertTrue(exportedFile.exists())
+        val newBytes = exportedFile.readBytes()
+        assertFalse("Target file must be replaced with new image bytes", newBytes.contentEquals(legacyBytes))
+        // PNG magic header: 89 50 4E 47
+        assertTrue("Replaced file should be a valid PNG", newBytes.size > 8 && newBytes[0] == 0x89.toByte() && newBytes[1] == 0x50.toByte())
+        val leftoverTemps = exportDir.listFiles()?.filter {
+            (it.name.startsWith(".tmp_") || it.name.startsWith(".bak_")) && it.name.contains(fileName)
+        }.orEmpty()
+        assertTrue("No temp or backup files may remain after atomic replace: $leftoverTemps", leftoverTemps.isEmpty())
     }
 }

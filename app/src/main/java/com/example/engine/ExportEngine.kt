@@ -978,6 +978,35 @@ object ExportEngine {
         transparentBackground = transparentBackground
     ).map { it.file }
 
+    internal var singlePageBitmapRenderer: (
+        context: Context,
+        content: PageContent,
+        template: PaperTemplate,
+        grainEnabled: Boolean,
+        transparentBackground: Boolean,
+        width: Int,
+        height: Int
+    ) -> RenderedPageBitmap = { context, content, template, grainEnabled, transparentBackground, width, height ->
+        renderPageToBitmapWithReport(
+            context = context,
+            content = content,
+            template = template,
+            grainEnabled = grainEnabled,
+            transparentBackground = transparentBackground,
+            width = width,
+            height = height
+        )
+    }
+
+    internal var singlePageBitmapCompressor: (
+        bitmap: Bitmap,
+        format: Bitmap.CompressFormat,
+        quality: Int,
+        out: FileOutputStream
+    ) -> Boolean = { bitmap, format, quality, out ->
+        bitmap.compress(format, quality, out)
+    }
+
     suspend fun exportSinglePageImageWithReport(
         context: Context,
         fileName: String,
@@ -1002,32 +1031,26 @@ object ExportEngine {
             currentCoroutineContext().ensureActive()
 
             val (targetWidth, targetHeight) = computeSinglePageExportSize(content.canvasAspectRatio)
-            val rendered = renderPageToBitmapWithReport(
-                context = context,
-                content = content,
-                template = template,
-                grainEnabled = grainEnabled,
-                transparentBackground = asPng && transparentBackground,
-                width = targetWidth,
-                height = targetHeight
+            val rendered = singlePageBitmapRenderer(
+                context,
+                content,
+                template,
+                grainEnabled,
+                asPng && transparentBackground,
+                targetWidth,
+                targetHeight
             )
             try {
                 currentCoroutineContext().ensureActive()
                 val compressed = FileOutputStream(tempFile).use { fos ->
                     val format = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                    rendered.bitmap.compress(format, 95, fos)
+                    singlePageBitmapCompressor(rendered.bitmap, format, 95, fos)
                 }
                 if (!compressed) {
                     throw IOException("图片压缩写入失败")
                 }
                 currentCoroutineContext().ensureActive()
-                if (outFile.exists()) {
-                    outFile.delete()
-                }
-                if (!tempFile.renameTo(outFile)) {
-                    tempFile.copyTo(outFile, overwrite = true)
-                    tempFile.delete()
-                }
+                replaceFileAtomically(tempFile = tempFile, targetFile = outFile)
             } finally {
                 if (!rendered.bitmap.isRecycled) {
                     rendered.bitmap.recycle()
@@ -1043,11 +1066,9 @@ object ExportEngine {
             )
         } catch (ce: CancellationException) {
             tempFile.delete()
-            outFile.delete()
             throw ce
         } catch (t: Throwable) {
             tempFile.delete()
-            outFile.delete()
             Result.failure(t)
         } finally {
             if (tempFile.exists()) {

@@ -22,8 +22,12 @@ import com.example.copyExportImageToClipboard
 import com.example.saveExportImageToGallery
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.local.StudioSettings
+import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.engine.ExportEngine
+import com.example.engine3d.SceneHudSnapshot
+import com.example.engine3d.SceneMode
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -840,5 +844,141 @@ class ExportWorkflowViewModelAndUiTest {
             vm.repository.permanentlyDeleteJournal(journal.id)
             coverFile.delete()
         }
+    }
+
+    @Test
+    fun pagesHudOverlay_exportSheetDisplaysSharedSinglePageControlsAndPdfSectionAndForwardsActions() {
+        val journal = sampleJournal("j_pages_export")
+        val landscapeRatio = 16f / 9f
+        val (expectedW, expectedH) = ExportEngine.computeSinglePageExportSize(landscapeRatio)
+        val focusedPage = samplePage("p_focused", 0).copy(
+            journalId = journal.id,
+            title = "风景速写",
+            contentJson = """{"canvasAspectRatio":$landscapeRatio}"""
+        )
+        data class ExportCall(
+            val pageId: String,
+            val asPng: Boolean,
+            val transparentBg: Boolean,
+            val action: ExportAction
+        )
+        val imageExports = mutableListOf<ExportCall>()
+        val pdfExports = mutableListOf<Pair<String, Boolean>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PagesHudOverlay(
+                    hud = SceneHudSnapshot(
+                        mode = SceneMode.FAN_SPREAD,
+                        focusedJournalIndex = 0,
+                        focusedJournalId = journal.id,
+                        currentPageIndex = 0,
+                        openProgress = 1f,
+                        gridFanBlend = 0f,
+                        canvasZoomProgress = 0f
+                    ),
+                    journal = journal,
+                    pages = listOf(focusedPage),
+                    allJournals = listOf(journal),
+                    settings = StudioSettings(),
+                    parsePageContent = { PageContent(canvasAspectRatio = landscapeRatio) },
+                    onBackToShelf = {},
+                    onToggleGridAndFan = {},
+                    onSetMultiSelect = {},
+                    onScrollToFanPage = {},
+                    onOpenJournal = {},
+                    onOpenPageDirect = { _, _ -> },
+                    onCreatePageAfter = { _, _ -> },
+                    onCreatePageWithPhoto = {},
+                    onCreatePageWithNote = { _, _ -> },
+                    onDuplicatePage = {},
+                    onDuplicatePages = {},
+                    onDeletePage = {},
+                    onDeletePages = {},
+                    onReorderPage = { _, _ -> },
+                    onMovePageToJournal = { _, _ -> },
+                    onMovePagesToJournal = { _, _ -> },
+                    onApplyTemplate = { _, _, _ -> },
+                    onToggleGrain = { _, _ -> },
+                    onSetPageTint = { _, _ -> },
+                    onExportPageImage = { _, _, _ -> },
+                    onExportPageImageWithAction = { page, asPng, transparentBg, action ->
+                        imageExports += ExportCall(page.id, asPng, transparentBg, action)
+                    },
+                    onExportPdf = { j, spread -> pdfExports += j.id to spread },
+                    onReportSafeAreaRatios = { _, _ -> },
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> }
+                )
+            }
+        }
+
+        // Open export sheet and verify dynamic resolution preview, shared single-page actions, and PDF section
+        composeRule.onNodeWithTag("pages_export_pdf_button").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("canvas_export_resolution_text")
+            .assertIsDisplayed()
+            .assertTextEquals("$expectedW × $expectedH 高清分辨率输出")
+        composeRule.onNodeWithTag("canvas_export_transparent_bg_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_export_png_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_export_jpg_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_export_save_gallery_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("canvas_export_copy_image_button").assertIsDisplayed()
+        composeRule.onNodeWithText("整本高清 PDF").assertIsDisplayed()
+        composeRule.onNodeWithText("单页排版 PDF").assertIsDisplayed()
+        composeRule.onNodeWithText("双页装订 PDF").assertIsDisplayed()
+
+        // Toggle transparent background ON -> Share PNG forwards transparentBg = true, SHARE
+        composeRule.onNodeWithTag("canvas_export_transparent_bg_row").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_png_button").performClick()
+        composeRule.waitForIdle()
+
+        // Re-open -> Toggle transparent background ON -> Share JPG forces transparentBg = false
+        composeRule.onNodeWithTag("pages_export_pdf_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_transparent_bg_row").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_jpg_button").performClick()
+        composeRule.waitForIdle()
+
+        // Re-open -> Toggle transparent background ON -> Save to Gallery forwards SAVE_TO_GALLERY + transparentBg = true
+        composeRule.onNodeWithTag("pages_export_pdf_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_transparent_bg_row").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_save_gallery_button").performClick()
+        composeRule.waitForIdle()
+
+        // Re-open -> Copy Image with default transparentBg = false forwards COPY_TO_CLIPBOARD
+        composeRule.onNodeWithTag("pages_export_pdf_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_copy_image_button").performClick()
+        composeRule.waitForIdle()
+
+        // Re-open -> Full journal PDF export remains wired
+        composeRule.onNodeWithTag("pages_export_pdf_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("双页装订 PDF").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(
+            listOf(
+                ExportCall(focusedPage.id, asPng = true, transparentBg = true, action = ExportAction.SHARE),
+                ExportCall(focusedPage.id, asPng = false, transparentBg = false, action = ExportAction.SHARE),
+                ExportCall(focusedPage.id, asPng = true, transparentBg = true, action = ExportAction.SAVE_TO_GALLERY),
+                ExportCall(focusedPage.id, asPng = true, transparentBg = false, action = ExportAction.COPY_TO_CLIPBOARD)
+            ),
+            imageExports
+        )
+        assertEquals(listOf(journal.id to true), pdfExports)
     }
 }

@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.compose.ui.res.stringResource
 import com.example.InkPaperApplication
 import com.example.R
+import com.example.ui.canvas.SinglePageExportControls
 
 import android.net.Uri
 import android.widget.Toast
@@ -1317,7 +1318,8 @@ fun PagesHudOverlay(
     onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null,
     onQuickCreateTextPage: (() -> Unit)? = null,
     onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
-    onShowUserMessage: ((String) -> Unit)? = null
+    onShowUserMessage: ((String) -> Unit)? = null,
+    onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     PagesHudOverlay(
@@ -1373,7 +1375,8 @@ fun PagesHudOverlay(
         onSetPageAsJournalCover = onSetPageAsJournalCover,
         onQuickCreateTextPage = onQuickCreateTextPage,
         onCreatePageWithCameraPhoto = onCreatePageWithCameraPhoto,
-        onShowUserMessage = onShowUserMessage
+        onShowUserMessage = onShowUserMessage,
+        onExportPageImageWithAction = onExportPageImageWithAction
     )
 }
 
@@ -1432,7 +1435,8 @@ fun PagesHudOverlay(
     onSetPageAsJournalCover: ((JournalEntity, PageEntity) -> Unit)? = null,
     onQuickCreateTextPage: (() -> Unit)? = null,
     onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
-    onShowUserMessage: ((String) -> Unit)? = null
+    onShowUserMessage: ((String) -> Unit)? = null,
+    onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("PagesHudOverlay")
 
@@ -2477,28 +2481,27 @@ fun PagesHudOverlay(
             Text(stringResource(R.string.export_sheet_journal_summary, journal.title, pages.size), style = MaterialTheme.typography.bodyMedium, color = InkMuted)
 
             if (focusedPage != null) {
-                Text(stringResource(R.string.export_sheet_current_page_image, focusedPage.title), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                val focusedPageContent by produceState<PageContent?>(
+                    initialValue = null,
+                    key1 = focusedPage.id,
+                    key2 = focusedPage.contentJson
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            showExportSheet = false
-                            onExportPageImage(focusedPage, true, false)
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text(stringResource(R.string.export_png_short)) }
-                    OutlinedButton(
-                        onClick = {
-                            showExportSheet = false
-                            onExportPageImage(focusedPage, false, false)
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text(stringResource(R.string.export_jpg_short)) }
+                    value = parsePageContent(focusedPage.contentJson)
                 }
+                Text(stringResource(R.string.export_sheet_current_page_image, focusedPage.title), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)
+                SinglePageExportControls(
+                    canvasAspectRatio = focusedPageContent?.canvasAspectRatio,
+                    pngButtonLabelRes = R.string.export_png_short,
+                    jpgButtonLabelRes = R.string.export_jpg_short,
+                    onExportImage = { asPng, transparentBg, action ->
+                        showExportSheet = false
+                        if (onExportPageImageWithAction != null) {
+                            onExportPageImageWithAction(focusedPage, asPng, transparentBg, action)
+                        } else {
+                            onExportPageImage(focusedPage, asPng, transparentBg)
+                        }
+                    }
+                )
             }
 
             Text(stringResource(R.string.export_sheet_full_pdf), style = MaterialTheme.typography.titleSmall, color = InkCharcoal)

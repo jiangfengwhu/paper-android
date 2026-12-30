@@ -1225,6 +1225,9 @@ internal fun PagesHudHost(
             paper3DView.lodTextures.invalidatePage(pageId)
         },
         onExportPageImage = { pg, asPng, trans -> viewModel.exportPageEntity(pg, asPng, trans) },
+        onExportPageImageWithAction = { pg, asPng, trans, action ->
+            viewModel.exportPageEntity(pg, asPng, trans, action)
+        },
         onExportPdf = { j, spread -> viewModel.exportJournalPdf(j, spread) },
         onReportSafeAreaRatios = { topR, botR ->
             sceneController.setPagesSafeAreaRatios(topR, botR)
