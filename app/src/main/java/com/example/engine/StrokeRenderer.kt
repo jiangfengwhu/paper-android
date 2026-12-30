@@ -13,6 +13,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.Shader
 import android.os.Build
 import com.example.data.model.BrushTool
@@ -747,6 +748,48 @@ object StrokeRenderer {
         canvas: Canvas,
         sdkInt: Int = Build.VERSION.SDK_INT
     ): Boolean = sdkInt >= Build.VERSION_CODES.P || !canvas.isHardwareAccelerated
+
+    /**
+     * Excludes [path] from [canvas]'s current clip region in a way compatible with `minSdk = 24`.
+     * Uses [Canvas.clipOutPath] on API 26+ and falls back to `clipPath(path, Region.Op.DIFFERENCE)`
+     * on API 24–25 so watercolor hollow rings and live-tail seam masks execute in Skia/GPU clipping
+     * instead of CPU planar path boolean subtraction.
+     */
+    internal fun clipOutPathCompat(
+        canvas: Canvas,
+        path: Path,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean {
+        if (path.isEmpty) return true
+        return if (sdkInt >= Build.VERSION_CODES.O) {
+            canvas.clipOutPath(path)
+        } else {
+            @Suppress("DEPRECATION")
+            canvas.clipPath(path, Region.Op.DIFFERENCE)
+        }
+    }
+
+    private inline fun withClipOutPaths(
+        canvas: Canvas,
+        clipOutA: Path? = null,
+        clipOutB: Path? = null,
+        block: () -> Unit
+    ) {
+        val hasA = clipOutA != null && !clipOutA.isEmpty
+        val hasB = clipOutB != null && !clipOutB.isEmpty
+        if (!hasA && !hasB) {
+            block()
+            return
+        }
+        val saveCount = canvas.save()
+        try {
+            if (hasA) clipOutPathCompat(canvas, clipOutA)
+            if (hasB) clipOutPathCompat(canvas, clipOutB)
+            block()
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
+    }
 
     internal fun computeMarkerCompositeAlpha(opacity: Float): Int {
         return (0.46f * opacity.coerceIn(0f, 1f) * 255f).toInt().coerceIn(34, 180)
@@ -1828,7 +1871,7 @@ object StrokeRenderer {
         paint.maskFilter = origMaskFilter
     }
 
-    private fun drawWatercolorLayeredPaths(
+    internal fun drawWatercolorLayeredPaths(
         canvas: Canvas,
         haloPath: Path,
         edgePath: Path,
@@ -1847,15 +1890,13 @@ object StrokeRenderer {
         includeGrainPass: Boolean = true,
         paperBaseColorArgb: Int? = null,
         compositeLayerPaint: Paint? = null,
-        scratchEdgeRingPath: Path? = null
+        haloClipOutPath: Path? = null,
+        edgeClipOutPath: Path? = null,
+        coreClipOutPath: Path? = null,
+        grainClipOutPath: Path? = null,
+        allowBlurOverride: Boolean? = null
     ) {
-        val allowBlur = isBlurMaskFilterSupported(canvas)
-        val edgeRingPath = (scratchEdgeRingPath ?: Path()).apply {
-            set(edgePath)
-            if (!corePath.isEmpty) {
-                op(corePath, Path.Op.DIFFERENCE)
-            }
-        }
+        val allowBlur = allowBlurOverride ?: isBlurMaskFilterSupported(canvas)
         val saveCount = if (washAlpha != null && bounds != null) {
             val layerPaint = configureWatercolorCompositePaint(
                 paint = compositeLayerPaint ?: Paint(),
@@ -1871,41 +1912,55 @@ object StrokeRenderer {
                 haloPaint.maskFilter = haloBlur
                 corePaint.maskFilter = coreBlur
                 edgePaint.maskFilter = edgeBlur
-                canvas.drawPath(haloPath, haloPaint)
-                canvas.drawPath(corePath, corePaint)
-                if (!edgeRingPath.isEmpty) {
-                    canvas.drawPath(edgeRingPath, edgePaint)
+                withClipOutPaths(canvas, haloClipOutPath) {
+                    canvas.drawPath(haloPath, haloPaint)
+                }
+                withClipOutPaths(canvas, coreClipOutPath) {
+                    canvas.drawPath(corePath, corePaint)
+                }
+                if (!edgePath.isEmpty) {
+                    withClipOutPaths(canvas, corePath, edgeClipOutPath) {
+                        canvas.drawPath(edgePath, edgePaint)
+                    }
                 }
             } else {
-                drawWatercolorSoftFallbackPass(
-                    canvas,
-                    haloPath,
-                    haloPaint,
-                    featherWidthPx = max(2.4f, blurBaseWidthPx * 0.44f),
-                    fillAlphaRatio = 0.56f,
-                    strokeLayers = 3
-                )
-                drawWatercolorSoftFallbackPass(
-                    canvas,
-                    corePath,
-                    corePaint,
-                    featherWidthPx = max(1.8f, blurBaseWidthPx * 0.22f),
-                    fillAlphaRatio = 0.78f,
-                    strokeLayers = 2
-                )
-                if (!edgeRingPath.isEmpty) {
+                withClipOutPaths(canvas, haloClipOutPath) {
                     drawWatercolorSoftFallbackPass(
                         canvas,
-                        edgeRingPath,
-                        edgePaint,
-                        featherWidthPx = max(1.4f, blurBaseWidthPx * 0.12f),
-                        fillAlphaRatio = 0.84f,
+                        haloPath,
+                        haloPaint,
+                        featherWidthPx = max(2.4f, blurBaseWidthPx * 0.44f),
+                        fillAlphaRatio = 0.56f,
+                        strokeLayers = 3
+                    )
+                }
+                withClipOutPaths(canvas, coreClipOutPath) {
+                    drawWatercolorSoftFallbackPass(
+                        canvas,
+                        corePath,
+                        corePaint,
+                        featherWidthPx = max(1.8f, blurBaseWidthPx * 0.22f),
+                        fillAlphaRatio = 0.78f,
                         strokeLayers = 2
                     )
                 }
+                if (!edgePath.isEmpty) {
+                    withClipOutPaths(canvas, corePath, edgeClipOutPath) {
+                        drawWatercolorSoftFallbackPass(
+                            canvas,
+                            edgePath,
+                            edgePaint,
+                            featherWidthPx = max(1.4f, blurBaseWidthPx * 0.12f),
+                            fillAlphaRatio = 0.84f,
+                            strokeLayers = 2
+                        )
+                    }
+                }
             }
             if (includeGrainPass) {
-                canvas.drawPath(grainPath, grainPaint)
+                withClipOutPaths(canvas, grainClipOutPath) {
+                    canvas.drawPath(grainPath, grainPaint)
+                }
             }
         } finally {
             if (saveCount >= 0) {
@@ -2740,8 +2795,9 @@ object StrokeRenderer {
         private val wcTailEdgePath = Path()
         private val wcTailCorePath = Path()
         private val wcTailGrainPath = Path()
-        private val wcTailCapClipPath = Path()
-        private val wcEdgeRingScratchPath = Path()
+        private val wcTailHaloCapClipPath = Path()
+        private val wcTailEdgeCapClipPath = Path()
+        private val wcTailGrainCapClipPath = Path()
         private val wcStrokeBounds = RectF()
         private val wcPrevDirtyRect = RectF()
         private var wcHasBounds: Boolean = false
@@ -3844,16 +3900,26 @@ object StrokeRenderer {
                     val includeStartCap = !initialDotDrawn
                     buildWatercolorTailPassPath(wcTailHaloPath, bx0, by0, r0 * WC_HALO_RADIUS_RATIO, bx1, by1, r1 * WC_HALO_RADIUS_RATIO, includeStartCap)
                     buildWatercolorTailPassPath(wcTailEdgePath, bx0, by0, r0 * WC_EDGE_RADIUS_RATIO, bx1, by1, r1 * WC_EDGE_RADIUS_RATIO, includeStartCap)
-                    // Clip tail core at committed edge boundary r0 * WC_EDGE_RADIUS_RATIO so it never
-                    // double-blends over the committed wet-ink endcap capillary ring at p0.
-                    buildWatercolorTailPassPath(
-                        wcTailCorePath,
-                        bx0, by0, r0 * WC_CORE_RADIUS_RATIO,
-                        bx1, by1, r1 * WC_CORE_RADIUS_RATIO,
-                        includeStartCap,
-                        capClipRadius = r0 * WC_EDGE_RADIUS_RATIO
-                    )
+                    buildWatercolorTailPassPath(wcTailCorePath, bx0, by0, r0 * WC_CORE_RADIUS_RATIO, bx1, by1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap)
                     buildWatercolorTailPassPath(wcTailGrainPath, bx0, by0, r0 * WC_GRAIN_RADIUS_RATIO, bx1, by1, r1 * WC_GRAIN_RADIUS_RATIO, includeStartCap)
+
+                    val haloClipOut: Path?
+                    val edgeAndCoreClipOut: Path?
+                    val grainClipOut: Path?
+                    if (!includeStartCap) {
+                        buildWatercolorTailCapClipPath(wcTailHaloCapClipPath, bx0, by0, r0 * WC_HALO_RADIUS_RATIO)
+                        // Clip both edge and core at committed edge boundary r0 * WC_EDGE_RADIUS_RATIO so the tail
+                        // never double-blends over the committed wet-ink endcap capillary ring at p0.
+                        buildWatercolorTailCapClipPath(wcTailEdgeCapClipPath, bx0, by0, r0 * WC_EDGE_RADIUS_RATIO)
+                        buildWatercolorTailCapClipPath(wcTailGrainCapClipPath, bx0, by0, r0 * WC_GRAIN_RADIUS_RATIO)
+                        haloClipOut = wcTailHaloCapClipPath
+                        edgeAndCoreClipOut = wcTailEdgeCapClipPath
+                        grainClipOut = wcTailGrainCapClipPath
+                    } else {
+                        haloClipOut = null
+                        edgeAndCoreClipOut = null
+                        grainClipOut = null
+                    }
 
                     val pad = max(w0, w1) * 2.4f
                     dirtyRect.set(
@@ -3883,7 +3949,10 @@ object StrokeRenderer {
                         includeGrainPass = paperGrainEnabled,
                         paperBaseColorArgb = paperBaseColorArgb,
                         compositeLayerPaint = wcCompositeLayerPaint,
-                        scratchEdgeRingPath = wcEdgeRingScratchPath
+                        haloClipOutPath = haloClipOut,
+                        edgeClipOutPath = edgeAndCoreClipOut,
+                        coreClipOutPath = edgeAndCoreClipOut,
+                        grainClipOutPath = grainClipOut
                     )
                     canvas.restore()
                 }
@@ -4738,17 +4807,21 @@ object StrokeRenderer {
             x1: Float,
             y1: Float,
             r1: Float,
-            includeStartCap: Boolean,
-            capClipRadius: Float = r0
+            includeStartCap: Boolean
         ) {
             outPath.reset()
             appendVariableWidthCapsule(outPath, x0, y0, r0, x1, y1, r1, includeStartCap = includeStartCap)
-            if (!includeStartCap) {
-                val safeClipR = if (capClipRadius.isFinite()) capClipRadius.coerceAtLeast(0.5f) else 1f
-                wcTailCapClipPath.reset()
-                wcTailCapClipPath.addCircle(x0, y0, safeClipR, Path.Direction.CW)
-                outPath.op(wcTailCapClipPath, Path.Op.DIFFERENCE)
-            }
+        }
+
+        private fun buildWatercolorTailCapClipPath(
+            outClipPath: Path,
+            x0: Float,
+            y0: Float,
+            capClipRadius: Float
+        ) {
+            val safeClipR = if (capClipRadius.isFinite()) capClipRadius.coerceAtLeast(0.5f) else 1f
+            outClipPath.reset()
+            outClipPath.addCircle(x0, y0, safeClipR, Path.Direction.CW)
         }
 
         private fun queueWatercolorGeometry() {
@@ -4918,8 +4991,7 @@ object StrokeRenderer {
                 edgeBlur = wcEdgeBlur,
                 coreBlur = wcCoreBlur,
                 includeGrainPass = paperGrainEnabled,
-                paperBaseColorArgb = paperBaseColorArgb,
-                scratchEdgeRingPath = wcEdgeRingScratchPath
+                paperBaseColorArgb = paperBaseColorArgb
             )
             canvas.restoreToCount(drawSave)
             if (wcPrevDirtyRect.isEmpty) {
