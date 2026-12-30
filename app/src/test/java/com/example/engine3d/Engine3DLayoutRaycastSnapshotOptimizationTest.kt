@@ -1,10 +1,17 @@
 package com.example.engine3d
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.opengl.Matrix
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -14,6 +21,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -411,5 +419,193 @@ class Engine3DLayoutRaycastSnapshotOptimizationTest {
             controller.debugFanLayoutComputeCount
         )
         assertEquals("Wing tap must flip to next spread", (startIdx + 1).toFloat(), controller.fanPageSpring.target, 1e-4f)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun transitionMorphCandidatesRemainBoundedBelowL0CapacityAndPreserveRequiredCardsOn200Pages() {
+        val controller = createController()
+        val pageCount = 200
+        val pages = samplePages("j-0", pageCount)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = pages,
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to pageCount, "j-1" to 4)
+        )
+        controller.openJournal("j-0", preferGrid = true)
+        settlePhysics(controller)
+
+        // Scenario 1: Shelf -> Grid transition (openP = 0.7f, gridFan = 1.0f)
+        // Scenario 2: Grid -> Fan transition (openP = 1.0f, gridFan = 0.5f)
+        val scenarios = listOf(
+            Triple("Shelf->Grid", 0.7f, 1.0f),
+            Triple("Grid->Fan", 1.0f, 0.5f)
+        )
+
+        for ((w, h) in listOf(1080 to 1920, 1920 to 1080)) {
+            controller.setViewport(w, h)
+            val (visW, visH) = controller.visibleWorldSizeAtZ0()
+            val maxScroll = controller.computeMaxGridScroll()
+
+            for ((label, openP, gridFan) in scenarios) {
+                // Disjoint grid scroll (near bottom) and fan focus (near page 40) to test worst-case union
+                val scroll = maxScroll * 0.9f
+                val focusIdx = 40
+                controller.bookOpenSpring.snapTo(openP)
+                controller.gridFanSpring.snapTo(gridFan)
+                controller.gridScrollSpring.snapTo(scroll)
+                controller.fanPageSpring.snapTo(focusIdx.toFloat())
+                val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(0f)
+
+                assertFalse("$label must be non-settled grid mode", Paper3DTextureView.isSettledGridRenderMode(snap.openP, snap.gridFan))
+
+                val offscreenZoomIdx = 110
+                val offscreenDragIdx = 111
+                val zoomId = pages[offscreenZoomIdx].id
+                val dragRankMap = mapOf(pages[offscreenDragIdx].id to 0)
+
+                controller.resetDebugPerfCounters()
+                val visitedOrder = mutableListOf<Int>()
+                var enqueuedCount = 0
+
+                Paper3DTextureView.forEachMorphCandidateIndex(
+                    controller = controller,
+                    snap = snap,
+                    isSettledGrid = false,
+                    dragStackRankById = dragRankMap,
+                    zoomId = zoomId
+                ) { idx ->
+                    visitedOrder.add(idx)
+                    val slot = controller.computeGridCardSlot(idx)
+                    val delta = idx - snap.fanPage.roundToInt().coerceIn(0, pages.lastIndex)
+                    val isFanWindow = delta in -6..6
+                    val isProtected = idx == offscreenZoomIdx || idx == offscreenDragIdx || isFanWindow
+                    if (isProtected || !Paper3DTextureView.isMorphCardOutsideViewport(slot.cx, slot.cy, slot.w, slot.h, visW, visH)) {
+                        enqueuedCount++
+                    }
+                }
+
+                val visitedSet = visitedOrder.toSet()
+                assertEquals("$label (${w}x${h}) must not emit duplicate candidate indices", visitedSet.size, visitedOrder.size)
+                assertTrue(
+                    "$label (${w}x${h}) candidate traversal (${visitedOrder.size}) must be far below 64 L0 cap",
+                    visitedOrder.size < LodTextureManager.DEFAULT_MAX_L0_CAPACITY
+                )
+                assertTrue(
+                    "$label (${w}x${h}) enqueued card count ($enqueuedCount) must be far below 64 L0 cap",
+                    enqueuedCount < LodTextureManager.DEFAULT_MAX_L0_CAPACITY
+                )
+                assertTrue(
+                    "$label (${w}x${h}) grid slot computations (${controller.debugGridCardSlotComputeCount}) must stay below 64",
+                    controller.debugGridCardSlotComputeCount < LodTextureManager.DEFAULT_MAX_L0_CAPACITY
+                )
+
+                // Verify all onscreen grid cards are included
+                val visibleGridRange = controller.computeVisibleGridIndexRange(pageCount = pages.size, gridScroll = snap.gridScroll)
+                for (i in visibleGridRange) {
+                    assertTrue("$label must include visible grid index $i", i in visitedSet)
+                }
+                // Verify all fan focusIdx ± 6 wing pages are included
+                for (i in (focusIdx - 6)..(focusIdx + 6)) {
+                    assertTrue("$label must include fan wing index $i", i in visitedSet)
+                }
+                // Verify index 0 is included during Shelf->Grid (openP < 0.98f)
+                if (openP < 0.98f) {
+                    assertTrue("$label (openP=$openP) must include index 0 for cover handoff", 0 in visitedSet)
+                }
+                // Verify offscreen zoom target and drag stack card are included
+                assertTrue("$label must include offscreen zoomId", offscreenZoomIdx in visitedSet)
+                assertTrue("$label must include offscreen dragStackRankById", offscreenDragIdx in visitedSet)
+
+                // Verify LodTextureManager L0 page pool triggers ZERO LRU evictions across the transition frame
+                val dispatcher = StandardTestDispatcher()
+                val fakeGl = object : GlTextureOps {
+                    private var nextId = 100
+                    override fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int {
+                        if (recycle && !bitmap.isRecycled) bitmap.recycle()
+                        return nextId++
+                    }
+
+                    override fun deleteTextures(textureIds: IntArray) = Unit
+                }
+                val lodManager = LodTextureManager(
+                    context = ApplicationProvider.getApplicationContext<Context>(),
+                    parsePageContent = { PageContent() },
+                    onTextureReady = {},
+                    glOps = fakeGl,
+                    coroutineDispatcher = dispatcher,
+                    coverRenderer = { _, _ -> Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888) },
+                    pageRenderer = { _, _, _, _, _, _ -> Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888) }
+                )
+                lodManager.initSystemTextures()
+                visitedOrder.forEach { idx ->
+                    lodManager.getPageTexture(pages[idx], requestHighRes = false)
+                }
+                dispatcher.scheduler.advanceUntilIdle()
+                while (lodManager.processPendingUploadsOnGlThread(maxPerFrame = 8)) {
+                    // drain all candidate uploads
+                }
+                assertEquals(
+                    "$label (${w}x${h}) transition frame must cause 0 L0 page LRU evictions",
+                    0,
+                    lodManager.l0PageEvictionCount
+                )
+            }
+        }
+    }
+
+    @Test
+    fun transitionMorphCandidateEdgeCasesAndViewportFrustumCullWorkCorrectly() {
+        val controller = createController()
+        controller.setViewport(1080, 1920)
+        val (visW, visH) = controller.visibleWorldSizeAtZ0()
+
+        // Frustum cull check: onscreen card passes, far offscreen X/Y cards are culled
+        assertFalse(Paper3DTextureView.isMorphCardOutsideViewport(0f, 0f, 0.8f, 0.6f, visW, visH))
+        assertTrue(Paper3DTextureView.isMorphCardOutsideViewport(visW * 1.5f, 0f, 0.8f, 0.6f, visW, visH))
+        assertTrue(Paper3DTextureView.isMorphCardOutsideViewport(0f, -visH * 1.5f, 0.8f, 0.6f, visW, visH))
+
+        // Small journal (< 13 pages) must clamp bounds without out-of-bounds or duplicates
+        val smallPages = samplePages("j-small", 5)
+        controller.updateData(
+            newJournals = sampleJournals(1),
+            newPages = smallPages,
+            currentJournalId = "j-small",
+            pageCounts = mapOf("j-small" to 5)
+        )
+        controller.bookOpenSpring.snapTo(0.65f)
+        controller.gridFanSpring.snapTo(0.5f)
+        controller.fanPageSpring.snapTo(2f)
+        val (_, smallSnap) = controller.stepPhysicsAndCaptureSnapshot(0f)
+
+        val visitedSmall = mutableListOf<Int>()
+        Paper3DTextureView.forEachMorphCandidateIndex(
+            controller = controller,
+            snap = smallSnap,
+            isSettledGrid = false,
+            dragStackRankById = emptyMap(),
+            zoomId = null
+        ) { visitedSmall.add(it) }
+        assertEquals(5, visitedSmall.size)
+        assertEquals((0 until 5).toSet(), visitedSmall.toSet())
+
+        // Empty pages must visit 0 indices safely
+        controller.updateData(
+            newJournals = sampleJournals(1),
+            newPages = emptyList(),
+            currentJournalId = "j-empty",
+            pageCounts = mapOf("j-empty" to 0)
+        )
+        val (_, emptySnap) = controller.stepPhysicsAndCaptureSnapshot(0f)
+        var emptyCount = 0
+        Paper3DTextureView.forEachMorphCandidateIndex(
+            controller = controller,
+            snap = emptySnap,
+            isSettledGrid = false,
+            dragStackRankById = emptyMap(),
+            zoomId = null
+        ) { emptyCount++ }
+        assertEquals(0, emptyCount)
     }
 }

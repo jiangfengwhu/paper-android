@@ -93,11 +93,12 @@ class Paper3DTextureView(
         aspectRatio = BOOK_MESH_ASPECT_RATIO
     )
 
-    val lodTextures = LodTextureManager(
+    var lodTextures = LodTextureManager(
         context = context.applicationContext,
         parsePageContent = parsePageContent,
         onTextureReady = { requestRender() }
     )
+        internal set
 
     @Volatile private var isPaused = false
     @Volatile private var isSurfaceReady = false
@@ -137,6 +138,9 @@ class Paper3DTextureView(
         }
     }
 
+    internal fun drawSceneFrameOnGlThreadForTest(nowNanos: Long = System.nanoTime()): Boolean =
+        drawSceneFrameOnGlThread(nowNanos)
+
     // Reusable matrices on GL thread (zero per-frame allocations)
     private val modelMatrix = FloatArray(16)
     private val invModelMatrix = FloatArray(16)
@@ -144,6 +148,52 @@ class Paper3DTextureView(
     private val mvpMatrix = FloatArray(16)
     private val bookRootMatrix = FloatArray(16)
     private val localMatrix = FloatArray(16)
+
+    // Reusable GL-thread morph buffers (cleared per frame to avoid GC churn during 60/120fps transitions)
+    private class MorphCardItem(
+        val index: Int,
+        val page: com.example.data.local.PageEntity,
+        val isDragCard: Boolean,
+        val dragStackRank: Int,
+        val isZoomTarget: Boolean,
+        val deltaFromFocus: Int,
+        val cx: Float,
+        val cy: Float,
+        val cz: Float,
+        val cw: Float,
+        val ch: Float,
+        val rotXDeg: Float,
+        val rotYDeg: Float,
+        val rotZDeg: Float,
+        val finalAlpha: Float,
+        val gfEase: Float,
+        val uvRect: FloatArray,
+        val cardLeftRound: Float,
+        val withinHighResBand: Boolean,
+        val gridAbsCenterY: Float,
+        val resolvedTexId: Int?,
+        val overlayTexId: Int?,
+        val overlayUvRect: FloatArray?,
+        val overlayAlpha: Float,
+        val sortKey: Float
+    )
+
+    private val reusableMorphItems = ArrayList<MorphCardItem>(48)
+    private val reusableHighResCandidates = ArrayList<GridHighResCandidate>(48)
+    private val reusableMorphUvRects = ArrayList<FloatArray>(32)
+
+    private fun obtainMorphUvRect(cursor: Int, u0: Float, v0: Float, u1: Float, v1: Float): FloatArray {
+        val uv = if (cursor < reusableMorphUvRects.size) {
+            reusableMorphUvRects[cursor]
+        } else {
+            FloatArray(4).also { reusableMorphUvRects.add(it) }
+        }
+        uv[0] = u0
+        uv[1] = v0
+        uv[2] = u1
+        uv[3] = v1
+        return uv
+    }
 
     // Unified touch gesture detectors
     internal val touchSlopPx: Float = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -735,7 +785,7 @@ class Paper3DTextureView(
         lastFrameNanos = nowNanos
 
         val (needsMoreFrames, snap) = controller.stepPhysicsAndCaptureSnapshot(dtSec)
-        lodTextures.processPendingUploadsOnGlThread(maxPerFrame = 2)
+        val hasMoreTextureUploads = lodTextures.processPendingUploadsOnGlThread(maxPerFrame = 2)
 
         // Pre-warm both viewport-aspect and 4:3 L1 textures for the zooming page OR resting focused Fan page
         // so entering/exiting 2D Canvas is instantaneously pixel-aligned without L0->L1 mid-zoom pop or exit stretch!
@@ -811,7 +861,7 @@ class Paper3DTextureView(
             drawFloatingCrossJournalStack(snap)
         }
 
-        return needsMoreFrames
+        return needsMoreFrames || hasMoreTextureUploads || lodTextures.hasPendingUploads()
     }
 
     private fun drawBackdrop(openP: Float) {
@@ -1310,7 +1360,7 @@ class Paper3DTextureView(
 
         val fm = controller.computeFanSpreadMetrics()
         val selectedIds = snap.selectedPageIds
-        val (_, visH) = controller.visibleWorldSizeAtZ0()
+        val (visW, visH) = controller.visibleWorldSizeAtZ0()
         val (fullVisW, fullVisH) = controller.visibleWorldSizeAtZ(0.48f)
         val zoomId = snap.zoomingPageId
         val dragId = snap.draggingPageId ?: snap.settlingDragPageId
@@ -1356,40 +1406,9 @@ class Paper3DTextureView(
         val fanLayout = resolveMorphFanLayout(controller, snap, isSettledGrid)
         val fanCenterX = fanLayout?.fanCenterX ?: 0f
 
-        class MorphCardItem(
-            val index: Int,
-            val page: com.example.data.local.PageEntity,
-            val isDragCard: Boolean,
-            val dragStackRank: Int,
-            val isZoomTarget: Boolean,
-            val deltaFromFocus: Int,
-            val cx: Float,
-            val cy: Float,
-            val cz: Float,
-            val cw: Float,
-            val ch: Float,
-            val rotXDeg: Float,
-            val rotYDeg: Float,
-            val rotZDeg: Float,
-            val finalAlpha: Float,
-            val gfEase: Float,
-            val uvRect: FloatArray,
-            val cardLeftRound: Float,
-            val withinHighResBand: Boolean,
-            val gridAbsCenterY: Float,
-            val resolvedTexId: Int?,
-            val overlayTexId: Int?,
-            val overlayUvRect: FloatArray?,
-            val overlayAlpha: Float,
-            val sortKey: Float
-        )
-
-        val initialCapacity = if (isSettledGrid) {
-            min(pages.size, 32 + dragStackIds.size)
-        } else {
-            pages.size
-        }
-        val items = ArrayList<MorphCardItem>(initialCapacity)
+        val items = reusableMorphItems
+        items.clear()
+        var morphUvRectCursor = 0
 
         forEachMorphCandidateIndex(
             controller = controller,
@@ -1402,9 +1421,17 @@ class Paper3DTextureView(
             val gridSlot = controller.computeGridCardSlot(i)
             val dragStackRank = dragStackRankById[page.id] ?: -1
             val isDragCard = dragStackRank >= 0
+            val deltaFromFocus = i - focusIdx
+            val isFanWindowCard = deltaFromFocus in -6..6
+            val isZoomCard = page.id == zoomId
 
-            // Frustum cull far offscreen grid cards only when settled in pure Grid
-            if (!isDragCard && isSettledGrid && abs(gridSlot.cy) > visH * 0.85f && page.id != zoomId) return@forEachMorphCandidateIndex
+            // Frustum cull far offscreen grid cards in settled Grid or non-fan-window cards during Grid<->Fan transitions
+            if (!isDragCard && !isZoomCard) {
+                if (isSettledGrid && abs(gridSlot.cy) > visH * 0.85f) return@forEachMorphCandidateIndex
+                if (!isSettledGrid && !isFanWindowCard && openP >= 0.98f && abs(gridSlot.cy) > visH * 0.85f) {
+                    return@forEachMorphCandidateIndex
+                }
+            }
 
             // Apply smooth spring glide offsets captured atomically in RenderSnapshot (zero per-card lock contention!)
             val reorderOx = if (!isDragCard) (snap.gridReorderOffsetX[page.id] ?: 0f) else 0f
@@ -1413,7 +1440,6 @@ class Paper3DTextureView(
             val slotCy = gridSlot.cy + reorderOy
 
             // --- A. Compute exact 3D Moving-Spine Accordion Fan target pose for spread `i` (skipped in settled Grid!) ---
-            val deltaFromFocus = i - focusIdx
             val fanTargetX: Float
             val fanTargetY: Float
             val fanTargetZ: Float
@@ -1607,15 +1633,21 @@ class Paper3DTextureView(
             }
 
             if (finalAlpha <= 0.01f) return@forEachMorphCandidateIndex
+            if (!isSettledGrid && !isDragCard && !isZoomTarget && !isFanWindowCard &&
+                isMorphCardOutsideViewport(cx, cy, cw, ch, visW, visH)
+            ) {
+                return@forEachMorphCandidateIndex
+            }
 
             val withinHighResBand = abs(gridSlot.cy) < visH * 0.45f
             val uvRect = zoomUvRect ?: if (gfEase < 0.35f && fanUvRect !== FULL_UV) {
                 val uBlend = Math3D.smoothStep(0.0f, 0.35f, gfEase)
-                floatArrayOf(
-                    Math3D.lerp(fanUvRect[0], 0f, uBlend),
-                    0f,
-                    Math3D.lerp(fanUvRect[2], 1f, uBlend),
-                    1f
+                obtainMorphUvRect(
+                    cursor = morphUvRectCursor++,
+                    u0 = Math3D.lerp(fanUvRect[0], 0f, uBlend),
+                    v0 = 0f,
+                    u1 = Math3D.lerp(fanUvRect[2], 1f, uBlend),
+                    v1 = 1f
                 )
             } else FULL_UV
             val cardLeftRound = Math3D.lerp(fanLeftRound, 1.0f, Math3D.smoothStep(0.05f, 0.45f, gfEase))
@@ -1675,12 +1707,17 @@ class Paper3DTextureView(
 
         // Align L1 pool capacity with visible grid working set (capped at MAX_L1_CAPACITY_CAP) and enforce a hard
         // per-frame cap so requestHighRes cards never exceed currentMaxL1Capacity (eliminates idle LRU thrashing).
-        val highResCandidates = items.map { item ->
-            GridHighResCandidate(
-                index = item.index,
-                isPriority = item.isZoomTarget || item.isDragCard || item.deltaFromFocus == 0,
-                absCenterY = item.gridAbsCenterY,
-                withinHighResBand = item.withinHighResBand
+        val highResCandidates = reusableHighResCandidates
+        highResCandidates.clear()
+        for (idx in 0 until items.size) {
+            val item = items[idx]
+            highResCandidates.add(
+                GridHighResCandidate(
+                    index = item.index,
+                    isPriority = item.isZoomTarget || item.isDragCard || item.deltaFromFocus == 0,
+                    absCenterY = item.gridAbsCenterY,
+                    withinHighResBand = item.withinHighResBand
+                )
             )
         }
         val desiredHighResCount = highResCandidates.count { it.isPriority || it.withinHighResBand }
@@ -1841,6 +1878,8 @@ class Paper3DTextureView(
             }
         } finally {
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+            items.clear()
+            highResCandidates.clear()
         }
     }
 
@@ -2810,6 +2849,19 @@ class Paper3DTextureView(
             return controller.computeVisibleSteppedFanLayout(snap.fanPage, pageCount = snap.pages.size)
         }
 
+        internal fun isMorphCardOutsideViewport(
+            cx: Float,
+            cy: Float,
+            cw: Float,
+            ch: Float,
+            visW: Float,
+            visH: Float
+        ): Boolean {
+            val halfCullW = visW * 0.65f + cw * 0.5f
+            val halfCullH = visH * 0.65f + ch * 0.5f
+            return abs(cx) > halfCullW || abs(cy) > halfCullH
+        }
+
         internal inline fun forEachMorphCandidateIndex(
             controller: Unified3DSceneController,
             snap: Unified3DSceneController.RenderSnapshot,
@@ -2820,22 +2872,45 @@ class Paper3DTextureView(
         ) {
             val pages = snap.pages
             if (pages.isEmpty()) return
-            if (!isSettledGrid) {
-                for (i in pages.indices) {
-                    action(i)
-                }
-                return
-            }
+
             val visibleRange = controller.computeVisibleGridIndexRange(
                 pageCount = pages.size,
                 gridScroll = snap.gridScroll
             )
+            if (isSettledGrid) {
+                for (i in visibleRange) {
+                    action(i)
+                }
+                if (dragStackRankById.isNotEmpty() || zoomId != null) {
+                    for (i in pages.indices) {
+                        if (i in visibleRange) continue
+                        val id = pages[i].id
+                        if (id == zoomId || id in dragStackRankById) {
+                            action(i)
+                        }
+                    }
+                }
+                return
+            }
+
+            val focusIdx = snap.fanPage.roundToInt().coerceIn(0, pages.lastIndex)
+            val fanRange = (focusIdx - 6).coerceAtLeast(0)..(focusIdx + 6).coerceAtMost(pages.lastIndex)
+            val includeFirstPage = snap.openP < 0.98f
+
+            if (includeFirstPage && 0 !in visibleRange && 0 !in fanRange) {
+                action(0)
+            }
             for (i in visibleRange) {
                 action(i)
             }
+            for (i in fanRange) {
+                if (i !in visibleRange) {
+                    action(i)
+                }
+            }
             if (dragStackRankById.isNotEmpty() || zoomId != null) {
                 for (i in pages.indices) {
-                    if (i in visibleRange) continue
+                    if (i in visibleRange || i in fanRange || (includeFirstPage && i == 0)) continue
                     val id = pages[i].id
                     if (id == zoomId || id in dragStackRankById) {
                         action(i)

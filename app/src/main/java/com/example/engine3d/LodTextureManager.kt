@@ -271,6 +271,14 @@ class LodTextureManager internal constructor(
     internal val pendingDeleteCount: Int
         get() = pendingTextureDeletes.size
 
+    internal val pendingUploadCount: Int
+        get() = pendingUploads.size
+
+    internal val inFlightKeyCount: Int
+        get() = inFlightKeys.size
+
+    fun hasPendingUploads(): Boolean = pendingUploads.isNotEmpty()
+
     internal val isScopeActive: Boolean
         get() = synchronized(scopeLock) { isAttached && scope.isActive }
 
@@ -359,13 +367,16 @@ class LodTextureManager internal constructor(
      * Must be called once per frame on the EGL Render Thread before drawing.
      * Drains invalidated pages and queued GL deletions, then uploads at most [maxPerFrame] pending Bitmaps
      * so 120fps frame pacing never hitches!
+     *
+     * @return `true` if [pendingUploads] still has remaining bitmaps to upload on subsequent frames.
      */
-    fun processPendingUploadsOnGlThread(maxPerFrame: Int = 2) {
+    fun processPendingUploadsOnGlThread(maxPerFrame: Int = 2): Boolean {
         drainInvalidatedPagesOnGlThread()
         drainInvalidatedCoversOnGlThread()
 
+        val uploadLimit = maxPerFrame.coerceAtLeast(1)
         var uploaded = 0
-        while (uploaded < maxPerFrame) {
+        while (uploaded < uploadLimit) {
             val item = pendingUploads.poll() ?: break
             inFlightKeys.remove(item.inFlightKey)
             if (item.bitmap.isRecycled) continue
@@ -408,6 +419,7 @@ class LodTextureManager internal constructor(
             evictExcessL1()
         }
         drainPendingTextureDeletesOnGlThread()
+        return pendingUploads.isNotEmpty()
     }
 
     private fun isStaleUpload(item: PendingUpload): Boolean {
