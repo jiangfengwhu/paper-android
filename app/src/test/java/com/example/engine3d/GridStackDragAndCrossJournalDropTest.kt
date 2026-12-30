@@ -780,4 +780,173 @@ class GridStackDragAndCrossJournalDropTest {
         assertEquals(SceneMode.SHELF, controller.mode)
         assertEquals(listOf(Triple("j-0", listOf("j-0-p-1"), "j-1")), droppedCalls)
     }
+
+    @Test
+    fun fanSpreadDragEndPreservesSettlingStateUntilDragLiftDecaysBelowThreshold() {
+        val reorderCalls = mutableListOf<Triple<String, String, Int>>()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onGridPageReordered = { jId, pId, idx -> reorderCalls.add(Triple(jId, pId, idx)) }
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(2),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0"
+        )
+        controller.openJournal("j-0", preferGrid = false)
+        settlePhysics(controller)
+        controller.scrollToFanPage(1)
+        settlePhysics(controller)
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+
+        // Long press focused page in FAN_SPREAD -> enters GRID drag reorder
+        controller.onLongPress(540f, 960f)
+        assertEquals(SceneMode.GRID, controller.mode)
+        assertEquals("j-0-p-1", controller.draggingPageId)
+
+        // Advance physics so dragLiftSpring lifts well above DRAG_SETTLE_CLEAR_THRESHOLD and reorder to slot 0
+        repeat(25) { controller.stepPhysics(1f / 60f) }
+        assertTrue(controller.dragLiftSpring.value > 0.5f)
+        val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+        controller.onReorderDragMove(p0x, p0y)
+        assertEquals("j-0-p-1", controller.pages.first().id)
+
+        // Release -> switches back to FAN_SPREAD while retaining settling state
+        controller.onReorderDragEnd()
+        assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+        assertEquals(0f, controller.gridFanSpring.target, 1e-4f)
+        assertNull(controller.draggingPageId)
+        assertEquals("j-0-p-1", controller.settlingDragPageId)
+        assertEquals(listOf("j-0-p-1"), controller.settlingDragPageIds)
+        assertEquals(listOf(Triple("j-0", "j-0-p-1", 0)), reorderCalls)
+
+        // First physics step in FAN_SPREAD MUST keep settlingDragPageId & settlingDragPageIds intact
+        val (firstActive, firstSnap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+        assertTrue("Animation must remain active while settling back into FAN_SPREAD", firstActive)
+        assertTrue(
+            "dragLift must still be above threshold on first frame",
+            controller.dragLiftSpring.value >= Unified3DSceneController.DRAG_SETTLE_CLEAR_THRESHOLD
+        )
+        assertEquals("j-0-p-1", controller.settlingDragPageId)
+        assertEquals(listOf("j-0-p-1"), controller.settlingDragPageIds)
+        assertEquals("j-0-p-1", firstSnap.settlingDragPageId)
+        assertEquals(listOf("j-0-p-1"), firstSnap.settlingDragPageIds)
+        assertTrue(firstSnap.dragLift >= Unified3DSceneController.DRAG_SETTLE_CLEAR_THRESHOLD)
+
+        // Step continuously until dragLiftSpring decays below DRAG_SETTLE_CLEAR_THRESHOLD -> auto-clears
+        var cleared = false
+        var lastSnap = firstSnap
+        for (step in 0 until 180) {
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            lastSnap = snap
+            if (controller.dragLiftSpring.value < Unified3DSceneController.DRAG_SETTLE_CLEAR_THRESHOLD) {
+                assertNull("settlingDragPageId must auto-clear below threshold", controller.settlingDragPageId)
+                assertTrue("settlingDragPageIds must auto-clear below threshold", controller.settlingDragPageIds.isEmpty())
+                assertNull(snap.settlingDragPageId)
+                assertTrue(snap.settlingDragPageIds.isEmpty())
+                cleared = true
+                break
+            } else {
+                assertEquals("j-0-p-1", controller.settlingDragPageId)
+                assertEquals(listOf("j-0-p-1"), controller.settlingDragPageIds)
+            }
+        }
+        assertTrue("dragLiftSpring should decay below threshold within 180 frames (last lift=${lastSnap.dragLift})", cleared)
+    }
+
+    @Test
+    fun fanSpreadSettlingStateClearsImmediatelyOnCancelBackToShelfCanvasEntryAndPinch() {
+        fun startFanDragAndLift(): Unified3DSceneController {
+            val controller = Unified3DSceneController(
+                onHudSnapshotChanged = {},
+                onJournalOpened = {},
+                onReturnedToShelf = {},
+                onCanvasAligned = { _, _ -> },
+                onHapticTick = {},
+                onRequestFrame = {}
+            )
+            controller.setViewport(1080, 1920)
+            controller.updateData(
+                newJournals = sampleJournals(2),
+                newPages = samplePages("j-0", 4),
+                currentJournalId = "j-0"
+            )
+            controller.openJournal("j-0", preferGrid = false)
+            settlePhysics(controller)
+            controller.scrollToFanPage(1)
+            settlePhysics(controller)
+            controller.onLongPress(540f, 960f)
+            repeat(25) { controller.stepPhysics(1f / 60f) }
+            val (p0x, p0y) = screenPointOfGridSlot(controller, 0)
+            controller.onReorderDragMove(p0x, p0y)
+            return controller
+        }
+
+        // 1. Cancel drag from FAN_SPREAD -> immediately clears settling state and restores order
+        run {
+            val controller = startFanDragAndLift()
+            controller.onReorderDragEnd(cancelled = true)
+            assertEquals(SceneMode.FAN_SPREAD, controller.mode)
+            assertNull(controller.draggingPageId)
+            assertNull(controller.settlingDragPageId)
+            assertTrue(controller.settlingDragPageIds.isEmpty())
+            assertEquals(listOf("j-0-p-0", "j-0-p-1", "j-0-p-2", "j-0-p-3"), controller.pages.map { it.id })
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertNull(snap.settlingDragPageId)
+            assertTrue(snap.settlingDragPageIds.isEmpty())
+        }
+
+        // 2. Return to SHELF mid-settle -> immediately clears settling state
+        run {
+            val controller = startFanDragAndLift()
+            controller.onReorderDragEnd()
+            controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertEquals("j-0-p-1", controller.settlingDragPageId)
+
+            controller.backToShelf()
+            assertEquals(SceneMode.SHELF, controller.mode)
+            assertNull(controller.settlingDragPageId)
+            assertTrue(controller.settlingDragPageIds.isEmpty())
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertNull(snap.settlingDragPageId)
+            assertTrue(snap.settlingDragPageIds.isEmpty())
+        }
+
+        // 3. Enter CANVAS_HANDOFF mid-settle -> immediately clears settling state
+        run {
+            val controller = startFanDragAndLift()
+            controller.onReorderDragEnd()
+            controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertEquals("j-0-p-1", controller.settlingDragPageId)
+
+            controller.zoomIntoPage("j-0-p-1")
+            assertEquals(SceneMode.CANVAS_HANDOFF, controller.mode)
+            assertNull(controller.settlingDragPageId)
+            assertTrue(controller.settlingDragPageIds.isEmpty())
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertNull(snap.settlingDragPageId)
+            assertTrue(snap.settlingDragPageIds.isEmpty())
+        }
+
+        // 4. Start two-finger pinch mid-settle in FAN_SPREAD -> immediately clears settling state
+        run {
+            val controller = startFanDragAndLift()
+            controller.onReorderDragEnd()
+            controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertEquals("j-0-p-1", controller.settlingDragPageId)
+
+            controller.onPinchBegin(540f, 960f)
+            assertNull(controller.settlingDragPageId)
+            assertTrue(controller.settlingDragPageIds.isEmpty())
+            val (_, snap) = controller.stepPhysicsAndCaptureSnapshot(1f / 60f)
+            assertNull(snap.settlingDragPageId)
+            assertTrue(snap.settlingDragPageIds.isEmpty())
+        }
+    }
 }

@@ -804,6 +804,8 @@ class Unified3DSceneController(
         activeJournalId = journalId
         isMultiSelectMode = false
         selectedPageIds = emptySet()
+        settlingDragPageId = null
+        settlingDragPageIds = emptyList()
         zoomingPageId = pageId
         canvasAlignedNotified = false
         isLiveCanvasPinchExiting = false
@@ -929,6 +931,8 @@ class Unified3DSceneController(
             selectedPageIds = emptySet()
             pendingAutoZoomJournalId = null
             pendingAutoZoomPageId = null
+            settlingDragPageId = null
+            settlingDragPageIds = emptyList()
             zoomingPageId = pageId
             canvasAlignedNotified = false
             isLiveCanvasPinchExiting = false
@@ -960,6 +964,8 @@ class Unified3DSceneController(
             selectedPageIds = emptySet()
             pendingAutoZoomJournalId = null
             pendingAutoZoomPageId = null
+            settlingDragPageId = null
+            settlingDragPageIds = emptyList()
             zoomingPageId = pageId
             canvasAlignedNotified = false
             isLiveCanvasPinchExiting = false
@@ -997,6 +1003,8 @@ class Unified3DSceneController(
                 didInitialFocus = true
             }
             zoomingPageId = pageId
+            settlingDragPageId = null
+            settlingDragPageIds = emptyList()
             pendingAutoZoomJournalId = null
             pendingAutoZoomPageId = null
             canvasAlignedNotified = true
@@ -1282,7 +1290,7 @@ class Unified3DSceneController(
                 activeJournalId = null
             }
             if (mode != SceneMode.SHELF) settlingDragJournalId = null
-            if (mode != SceneMode.GRID) {
+            if (mode != SceneMode.GRID && mode != SceneMode.FAN_SPREAD) {
                 settlingDragPageId = null
                 settlingDragPageIds = emptyList()
             }
@@ -3643,6 +3651,9 @@ class Unified3DSceneController(
                 pinchTargetPageId = null
                 return
             }
+            settlingDragPageId = null
+            settlingDragPageIds = emptyList()
+            settlingDragJournalId = null
             isPinching = true
             isDragging = false
             isDraggingFan = false
