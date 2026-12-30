@@ -369,4 +369,70 @@ class PageNoteTextExtractorAndSearchTest {
         assertTrue("Expected seeded note '手冲咖啡' to be searchable", hits.totalCount >= 1)
         assertTrue(hits.items.any { it.matchedNoteSnippet?.contains("手冲咖啡") == true })
     }
+
+    @Test
+    fun normalizeAndSearch_stripsLineFormattingPrefixesAndIgnoresPrefixOnlyLines() = runBlocking {
+        val rawMultiline = listOf(
+            "# 季度复盘标题",
+            " - [ ]  ",
+            "#   ",
+            "- [ ] 整理会议纪要",
+            "- [x] 完成架构设计",
+            "• 同步版本计划"
+        ).joinToString("\n")
+
+        val normalizedIndex = PageNoteTextExtractor.buildSearchTextFromTexts(listOf(rawMultiline))
+        assertEquals("季度复盘标题 整理会议纪要 完成架构设计 同步版本计划", normalizedIndex)
+
+        // Prefix-only lines produce empty search text and null snippet
+        val prefixOnly = " - [ ]  \n#   \n•   \n- [x]   "
+        assertEquals("", PageNoteTextExtractor.buildSearchTextFromTexts(listOf(prefixOnly)))
+        assertNull(PageNoteTextExtractor.buildSnippet(listOf(prefixOnly), "["))
+
+        // Persist formatted note and verify search index and snippets have no raw markup tokens
+        val journal = JournalEntity(
+            id = "j-fmt",
+            title = "格式剥离测试",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE.name,
+            sortOrder = 0,
+            createdAt = 1000L,
+            updatedAt = 2000L
+        )
+        dao.upsertJournal(journal)
+        val page = repo.createPage(journal.id)
+        repo.savePageContent(
+            page.id,
+            PageContent(
+                notes = listOf(
+                    CanvasTextNote(id = "n-fmt-1", text = rawMultiline, x = 0.1f, y = 0.1f),
+                    CanvasTextNote(id = "n-fmt-empty", text = prefixOnly, x = 0.2f, y = 0.2f)
+                )
+            )
+        )
+
+        for (markupToken in listOf("#", "x", "- [ ]", "- [x]", "•")) {
+            val falseHits = repo.searchPages(markupToken, limit = 50)
+            assertTrue(
+                "Expected 0 hits for formatting token '$markupToken', got ${falseHits.map { it.id }}",
+                falseHits.isEmpty()
+            )
+        }
+
+        val headingHits = repo.searchPages("季度复盘标题", limit = 50)
+        assertEquals(listOf(page.id), headingHits.map { it.id })
+        val headingSnippet = headingHits.single().matchedNoteSnippet!!
+        assertTrue(headingSnippet.contains("季度复盘标题"))
+        assertTrue(!headingSnippet.contains("#"))
+        assertTrue(!headingSnippet.contains("- [ ]"))
+        assertTrue(!headingSnippet.contains("- [x]"))
+        assertTrue(!headingSnippet.contains("•"))
+
+        val checklistHits = repo.searchPages("完成架构设计", limit = 50)
+        assertEquals(listOf(page.id), checklistHits.map { it.id })
+        val checklistSnippet = checklistHits.single().matchedNoteSnippet!!
+        assertTrue(checklistSnippet.contains("完成架构设计"))
+        assertTrue(!checklistSnippet.contains("[x]"))
+    }
 }

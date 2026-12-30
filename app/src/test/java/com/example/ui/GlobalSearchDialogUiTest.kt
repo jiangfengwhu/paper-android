@@ -286,4 +286,88 @@ class GlobalSearchDialogUiTest {
         composeRule.waitForIdle()
         assertEquals(1, loadMoreInvocations)
     }
+
+    @Test
+    fun globalSearchDialog_showsErrorAndRetryButtonOnSearchFailureAndRecoversOnRetry() {
+        val journal = JournalEntity(
+            id = "j-1",
+            title = "日常速写",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE.name,
+            sortOrder = 0,
+            createdAt = 1000L,
+            updatedAt = 2000L
+        )
+        val recoveredPage = PageSearchResult(
+            id = "p-recovered",
+            journalId = journal.id,
+            pageIndex = 1,
+            title = "架构复盘记录",
+            matchedNoteSnippet = "完成架构复盘与任务拆解"
+        )
+        var results by mutableStateOf<List<PageSearchResult>>(emptyList())
+        var totalCount by mutableStateOf(0)
+        var isSearching by mutableStateOf(false)
+        var resolvedQuery by mutableStateOf("")
+        var searchError by mutableStateOf(false)
+        var retryClicks = 0
+
+        composeRule.setContent {
+            InkPaperTheme {
+                GlobalSearchDialog(
+                    journals = listOf(journal),
+                    searchResults = results,
+                    searchTotalCount = totalCount,
+                    isSearching = isSearching,
+                    resolvedSearchQuery = resolvedQuery,
+                    searchError = searchError,
+                    onSearchQueryChanged = { q ->
+                        if (q.isEmpty()) {
+                            results = emptyList()
+                            totalCount = 0
+                            resolvedQuery = ""
+                            isSearching = false
+                            searchError = false
+                        } else {
+                            results = emptyList()
+                            totalCount = 0
+                            resolvedQuery = q
+                            isSearching = false
+                            searchError = true
+                        }
+                    },
+                    onRetrySearch = {
+                        retryClicks += 1
+                        searchError = false
+                        isSearching = false
+                        results = listOf(recoveredPage)
+                        totalCount = 1
+                    },
+                    onDismiss = {},
+                    onSelectJournal = {},
+                    onSelectPage = { _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("global_search_input").performTextInput("架构复盘")
+        composeRule.waitForIdle()
+
+        // Shows error message and retry button instead of empty no-matches copy
+        composeRule.onNodeWithTag("global_search_error_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("搜索失败，请稍后重试").assertIsDisplayed()
+        composeRule.onNodeWithTag("global_search_retry_button").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertIsDisplayed()
+        composeRule.onNodeWithText("未找到与「架构复盘」匹配的内容").assertDoesNotExist()
+
+        // Clicking retry triggers callback and renders recovered results
+        composeRule.onNodeWithTag("global_search_retry_button").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, retryClicks)
+        composeRule.onNodeWithTag("global_search_error_banner").assertDoesNotExist()
+        composeRule.onNodeWithText("架构复盘记录").assertIsDisplayed()
+        composeRule.onNodeWithTag("global_search_snippet_p-recovered", useUnmergedTree = true).assertIsDisplayed()
+    }
 }

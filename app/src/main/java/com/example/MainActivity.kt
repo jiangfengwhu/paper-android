@@ -990,6 +990,7 @@ internal fun SpaceHudHost(
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
     val resolvedSearchQuery by viewModel.resolvedSearchQuery.collectAsStateWithLifecycle()
     val isSearchLoadingMore by viewModel.isSearchLoadingMore.collectAsStateWithLifecycle()
+    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     var editingJournalPages by remember { mutableStateOf<List<PageEntity>>(emptyList()) }
     val editingJournalPagesCoordinator = remember { EditingJournalPagesRequestCoordinator() }
@@ -1006,8 +1007,10 @@ internal fun SpaceHudHost(
         isSearching = isSearching,
         resolvedSearchQuery = resolvedSearchQuery,
         isSearchLoadingMore = isSearchLoadingMore,
+        searchError = searchError,
         onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
         onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
+        onRetrySearch = { viewModel.retrySearch() },
         settings = settings,
         onSelectJournalFromSearch = { jId ->
             sceneController.openJournal(jId, preferGrid = false)
@@ -1115,6 +1118,7 @@ internal fun PagesHudHost(
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
     val resolvedSearchQuery by viewModel.resolvedSearchQuery.collectAsStateWithLifecycle()
     val isSearchLoadingMore by viewModel.isSearchLoadingMore.collectAsStateWithLifecycle()
+    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
 
     PagesHudOverlay(
@@ -1127,8 +1131,10 @@ internal fun PagesHudHost(
         isSearching = isSearching,
         resolvedSearchQuery = resolvedSearchQuery,
         isSearchLoadingMore = isSearchLoadingMore,
+        searchError = searchError,
         onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
         onLoadMoreSearchResults = { viewModel.loadMoreSearchResults() },
+        onRetrySearch = { viewModel.retrySearch() },
         settings = settings,
         parsePageContent = viewModel.repository::parsePageContentAsync,
         onBackToShelf = { sceneController.backToShelf() },

@@ -468,4 +468,118 @@ class ScopedPagesAndSearchViewModelTest {
         assertFalse(vm.isSearchLoadingMore.value)
         assertEquals(15, vm.searchResults.value.size)
     }
+
+    @Test
+    fun searchError_setsOnFailureResetsOnCancellationAndRecoversOnRetry() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 50L
+        var mode = "FAIL"
+        val invokedQueries = mutableListOf<Triple<String, Int, Int>>()
+
+        vm.pageSearcher = { query, limit, offset ->
+            invokedQueries += Triple(query, limit, offset)
+            when (mode) {
+                "FAIL" -> throw IllegalStateException("database read error")
+                "CANCEL" -> throw CancellationException("cancelled")
+                else -> PageSearchPage(
+                    items = listOf(
+                        PageSearchResult(
+                            id = "p_recovered",
+                            journalId = "j_1",
+                            pageIndex = 0,
+                            title = "恢复后的画页"
+                        )
+                    ),
+                    totalCount = 1
+                )
+            }
+        }
+
+        assertFalse(vm.searchError.value)
+
+        // Initial query fails -> searchError becomes true, isSearching becomes false
+        vm.updateSearchQuery("架构复盘")
+        assertFalse(vm.searchError.value)
+        advanceTimeBy(50)
+        advanceUntilIdle()
+
+        assertFalse(vm.isSearching.value)
+        assertTrue(vm.searchError.value)
+        assertTrue(vm.searchResults.value.isEmpty())
+        assertEquals(1, invokedQueries.size)
+
+        // retrySearch() resets searchError and recovers results for activeSearchTrimmedQuery
+        mode = "SUCCESS"
+        vm.retrySearch()
+        assertFalse(vm.searchError.value)
+        advanceUntilIdle()
+
+        assertFalse(vm.isSearching.value)
+        assertFalse(vm.searchError.value)
+        assertEquals(listOf("p_recovered"), vm.searchResults.value.map { it.id })
+        assertEquals(1, vm.searchTotalCount.value)
+        assertEquals(2, invokedQueries.size)
+        assertEquals("架构复盘", invokedQueries.last().first)
+
+        // CancellationException must not set searchError
+        mode = "CANCEL"
+        vm.updateSearchQuery("取消检索")
+        advanceTimeBy(50)
+        advanceUntilIdle()
+        assertFalse(vm.searchError.value)
+
+        // Clearing query clears searchError
+        mode = "FAIL"
+        vm.updateSearchQuery("再次失败")
+        advanceTimeBy(50)
+        advanceUntilIdle()
+        assertTrue(vm.searchError.value)
+
+        vm.clearSearchQuery()
+        assertFalse(vm.searchError.value)
+    }
+
+    @Test
+    fun loadMoreSearchResults_setsSearchErrorOnFailureAndClearsOnRetry() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 20L
+        val firstBatch = (1..12).map { idx ->
+            PageSearchResult(id = "p_$idx", journalId = "j_1", pageIndex = idx - 1, title = "复盘 #$idx")
+        }
+        val secondBatch = (13..14).map { idx ->
+            PageSearchResult(id = "p_$idx", journalId = "j_1", pageIndex = idx - 1, title = "复盘 #$idx")
+        }
+        var failLoadMore = true
+
+        vm.pageSearcher = { _, _, offset ->
+            if (offset == 0) {
+                PageSearchPage(items = firstBatch, totalCount = 14)
+            } else if (failLoadMore) {
+                throw IllegalStateException("load more failed")
+            } else {
+                PageSearchPage(items = secondBatch, totalCount = 14)
+            }
+        }
+
+        vm.updateSearchQuery("复盘")
+        advanceTimeBy(20)
+        advanceUntilIdle()
+        assertFalse(vm.searchError.value)
+        assertEquals(12, vm.searchResults.value.size)
+
+        // loadMore fails -> searchError becomes true, existing items preserved
+        vm.loadMoreSearchResults()
+        advanceUntilIdle()
+        assertTrue(vm.searchError.value)
+        assertFalse(vm.isSearchLoadingMore.value)
+        assertEquals(12, vm.searchResults.value.size)
+
+        // Retrying loadMore clears searchError and appends remaining items
+        failLoadMore = false
+        vm.loadMoreSearchResults()
+        assertFalse(vm.searchError.value)
+        advanceUntilIdle()
+        assertFalse(vm.searchError.value)
+        assertEquals(14, vm.searchResults.value.size)
+    }
 }
