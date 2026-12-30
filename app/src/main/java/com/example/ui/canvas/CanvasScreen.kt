@@ -129,6 +129,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -148,6 +149,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -409,14 +411,81 @@ internal class CanvasLoupeOverlayState(
     }
 }
 
+internal class FloatingNotesLayerClipPathBuffer {
+    val resultPath: Path = Path()
+    val outerPath: Path = Path()
+    val holePath: Path = Path()
+}
+
 /**
- * Builds the clip [Path] for [floating_text_notes_layer]:
+ * Fills [buffer.resultPath] in-place for [floating_text_notes_layer]:
  * - During pinch-out exit (< 0.995x), clips to the shrinking rounded paper sheet.
  * - When the circular loupe is active and no inline note editor is open, applies a reverse
  *   circular cutout ([PathOperation.Difference]) strictly synchronized with the loupe center
  *   and radius so unmagnified Compose notes never bleed over the loupe glass while the magnified
  *   vector notes render seamlessly inside [DrawingSurfaceView].
- * - Otherwise returns null so the caller uses [RectangleShape] with zero extra path overhead.
+ * - Otherwise returns false with [buffer.resultPath] reset so the caller skips path clipping.
+ */
+internal fun fillFloatingNotesLayerClipPath(
+    size: Size,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float,
+    density: Float,
+    loupeCutoutActive: Boolean,
+    loupeCenterXNorm: Float,
+    loupeCenterYNorm: Float,
+    loupeRadiusPx: Float,
+    buffer: FloatingNotesLayerClipPathBuffer
+): Boolean {
+    buffer.resultPath.reset()
+    if (size.width <= 0f || size.height <= 0f) return false
+    val safeDensity = density.coerceAtLeast(1f)
+    if (viewScale < 0.995f) {
+        val pinchProgress = ((1f - viewScale) / 0.38f).coerceIn(0f, 1f)
+        val cornerRadiusPx = 18f * safeDensity * pinchProgress * viewScale
+        val left = viewOffsetX
+        val top = viewOffsetY
+        val right = left + size.width * viewScale
+        val bottom = top + size.height * viewScale
+        buffer.resultPath.addRoundRect(
+            RoundRect(
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+            )
+        )
+        return true
+    }
+    if (!loupeCutoutActive) return false
+    val baseRadius = if (loupeRadiusPx > 0f) {
+        loupeRadiusPx
+    } else {
+        CanvasZoomMath.computeLoupeRadiusPx(size.width, size.height, safeDensity)
+    }
+    val cutoutRadius = baseRadius + LOUPE_CUTOUT_RIM_PAD_DP * safeDensity
+    val cx = loupeCenterXNorm * size.width
+    val cy = loupeCenterYNorm * size.height
+    buffer.outerPath.reset()
+    buffer.outerPath.addRect(Rect(0f, 0f, size.width, size.height))
+    buffer.holePath.reset()
+    buffer.holePath.addOval(
+        Rect(
+            left = cx - cutoutRadius,
+            top = cy - cutoutRadius,
+            right = cx + cutoutRadius,
+            bottom = cy + cutoutRadius
+        )
+    )
+    buffer.resultPath.op(buffer.outerPath, buffer.holePath, PathOperation.Difference)
+    return true
+}
+
+/**
+ * Builds the clip [Path] for [floating_text_notes_layer] by delegating to
+ * [fillFloatingNotesLayerClipPath] for callers/tests expecting a standalone [Path?].
  */
 internal fun buildFloatingNotesLayerClipPath(
     size: Size,
@@ -429,51 +498,24 @@ internal fun buildFloatingNotesLayerClipPath(
     loupeCenterYNorm: Float,
     loupeRadiusPx: Float
 ): Path? {
-    if (size.width <= 0f || size.height <= 0f) return null
-    val safeDensity = density.coerceAtLeast(1f)
-    if (viewScale < 0.995f) {
-        val pinchProgress = ((1f - viewScale) / 0.38f).coerceIn(0f, 1f)
-        val cornerRadiusPx = 18f * safeDensity * pinchProgress * viewScale
-        val left = viewOffsetX
-        val top = viewOffsetY
-        val right = left + size.width * viewScale
-        val bottom = top + size.height * viewScale
-        return Path().apply {
-            addRoundRect(
-                RoundRect(
-                    left = left,
-                    top = top,
-                    right = right,
-                    bottom = bottom,
-                    cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                )
-            )
-        }
-    }
-    if (!loupeCutoutActive) return null
-    val baseRadius = if (loupeRadiusPx > 0f) {
-        loupeRadiusPx
-    } else {
-        CanvasZoomMath.computeLoupeRadiusPx(size.width, size.height, safeDensity)
-    }
-    val cutoutRadius = baseRadius + LOUPE_CUTOUT_RIM_PAD_DP * safeDensity
-    val cx = loupeCenterXNorm * size.width
-    val cy = loupeCenterYNorm * size.height
-    val outerPath = Path().apply {
-        addRect(Rect(0f, 0f, size.width, size.height))
-    }
-    val holePath = Path().apply {
-        addOval(
-            Rect(
-                left = cx - cutoutRadius,
-                top = cy - cutoutRadius,
-                right = cx + cutoutRadius,
-                bottom = cy + cutoutRadius
-            )
+    val buffer = FloatingNotesLayerClipPathBuffer()
+    return if (
+        fillFloatingNotesLayerClipPath(
+            size = size,
+            viewScale = viewScale,
+            viewOffsetX = viewOffsetX,
+            viewOffsetY = viewOffsetY,
+            density = density,
+            loupeCutoutActive = loupeCutoutActive,
+            loupeCenterXNorm = loupeCenterXNorm,
+            loupeCenterYNorm = loupeCenterYNorm,
+            loupeRadiusPx = loupeRadiusPx,
+            buffer = buffer
         )
-    }
-    return Path().apply {
-        op(outerPath, holePath, PathOperation.Difference)
+    ) {
+        buffer.resultPath
+    } else {
+        null
     }
 }
 
@@ -1236,7 +1278,7 @@ fun CanvasScreen(
                         isSelected = selectedPhotoId == photo.id,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
-                        viewportState = viewportState,
+                        viewportStateProvider = { viewportState },
                         onSelect = { selectedPhotoId = photo.id },
                         onPreviewChange = { preview -> previewPhotoOverride = preview },
                         onUpdate = { updated ->
@@ -1278,7 +1320,7 @@ fun CanvasScreen(
                         item = selectedDisplayPhoto,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
-                        viewportState = viewportState,
+                        viewportStateProvider = { viewportState },
                         topOccupiedPx = effectiveTopOccupiedPx,
                         bottomOccupiedPx = effectiveBottomOccupiedPx,
                         showLayerOrderControls = showLayerOrderControls,
@@ -2695,14 +2737,12 @@ private fun PhotoEditSelectionOverlay(
     isSelected: Boolean,
     containerWidthPx: Float,
     containerHeightPx: Float,
-    viewportState: CanvasViewportState,
+    viewportStateProvider: () -> CanvasViewportState,
     onSelect: () -> Unit,
     onPreviewChange: (CollagePhotoItem?) -> Unit,
     onUpdate: (CollagePhotoItem) -> Unit
 ) {
-    val viewScale = viewportState.scale
-    val viewOffsetX = viewportState.offsetX
-    val viewOffsetY = viewportState.offsetY
+    LocalHudRecompositionTracker.current?.invoke("PhotoEditSelectionOverlay")
     var localCx by remember(item.id, item.centerX) { mutableFloatStateOf(item.centerX) }
     var localCy by remember(item.id, item.centerY) { mutableFloatStateOf(item.centerY) }
     var localWidth by remember(item.id, item.widthNorm) { mutableFloatStateOf(item.widthNorm) }
@@ -2712,7 +2752,7 @@ private fun PhotoEditSelectionOverlay(
     val latestIsSelected by rememberUpdatedState(isSelected)
     val latestContainerWidthPx by rememberUpdatedState(containerWidthPx)
     val latestContainerHeightPx by rememberUpdatedState(containerHeightPx)
-    val latestViewScale by rememberUpdatedState(viewScale)
+    val latestViewportStateProvider by rememberUpdatedState(viewportStateProvider)
     val latestOnSelect by rememberUpdatedState(onSelect)
     val latestOnPreviewChange by rememberUpdatedState(onPreviewChange)
     val latestOnUpdate by rememberUpdatedState(onUpdate)
@@ -2724,18 +2764,18 @@ private fun PhotoEditSelectionOverlay(
         widthNorm = localWidth,
         rotationDeg = localRot
     )
-    val transform = CollagePhotoRenderer.computeScreenTransform(
+    val baseTransform = CollagePhotoRenderer.computeScreenTransform(
         item = previewItem,
         containerWidth = containerWidthPx,
         containerHeight = containerHeightPx,
-        viewScale = viewScale,
-        viewOffsetX = viewOffsetX,
-        viewOffsetY = viewOffsetY
+        viewScale = 1f,
+        viewOffsetX = 0f,
+        viewOffsetY = 0f
     )
 
     val shape = when {
         CollagePhotoRenderer.hasValidFreehandPolygon(previewItem) -> GenericShape { size, _ ->
-            val borderPx = transform.borderPx
+            val borderPx = baseTransform.borderPx
             val innerW = (size.width - borderPx * 2f).coerceAtLeast(1f)
             val innerH = (size.height - borderPx * 2f).coerceAtLeast(1f)
             val outlinePath = android.graphics.Path()
@@ -2755,8 +2795,8 @@ private fun PhotoEditSelectionOverlay(
         previewItem.cropShape == "FREEHAND_OVAL" -> GenericShape { size, _ ->
             addOval(Rect(0f, 0f, size.width, size.height))
         }
-        previewItem.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
-        else -> RoundedCornerShape(with(density) { transform.cornerRadiusPx.toDp() })
+        previewItem.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { baseTransform.cornerRadiusPx.toDp() })
+        else -> RoundedCornerShape(with(density) { baseTransform.cornerRadiusPx.toDp() })
     }
 
     val collagePhotoLabel = stringResource(R.string.cd_collage_photo)
@@ -2767,14 +2807,20 @@ private fun PhotoEditSelectionOverlay(
                 contentDescription = collagePhotoLabel
             }
             .graphicsLayer {
-                translationX = transform.leftPx
-                translationY = transform.topPx
-                rotationZ = transform.rotationDeg
-                transformOrigin = TransformOrigin(transform.pivotFractionX, transform.pivotFractionY)
+                val viewport = latestViewportStateProvider()
+                val viewScale = viewport.scale
+                translationX = baseTransform.leftPx * viewScale + viewport.offsetX +
+                    baseTransform.widthPx * baseTransform.pivotFractionX * (viewScale - 1f)
+                translationY = baseTransform.topPx * viewScale + viewport.offsetY +
+                    baseTransform.heightPx * baseTransform.pivotFractionY * (viewScale - 1f)
+                scaleX = viewScale
+                scaleY = viewScale
+                rotationZ = baseTransform.rotationDeg
+                transformOrigin = TransformOrigin(baseTransform.pivotFractionX, baseTransform.pivotFractionY)
             }
             .size(
-                width = with(density) { transform.widthPx.toDp() },
-                height = with(density) { transform.heightPx.toDp() }
+                width = with(density) { baseTransform.widthPx.toDp() },
+                height = with(density) { baseTransform.heightPx.toDp() }
             )
             .clip(shape)
             .background(if (isSelected) TerracottaPrimary.copy(alpha = 0.06f) else Color.Transparent)
@@ -2812,16 +2858,17 @@ private fun PhotoEditSelectionOverlay(
                             val zoomChange = event.calculateZoom()
                             val rotationChange = event.calculateRotation()
                             val panChange = event.calculatePan()
+                            val activeViewScale = latestViewportStateProvider().scale.coerceAtLeast(0.1f)
 
                             if (!pastTouchSlop) {
                                 zoom *= zoomChange
                                 rotation += rotationChange
                                 pan += panChange
 
-                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false) * activeViewScale
                                 val zoomMotion = abs(1f - zoom) * centroidSize
                                 val rotationMotion = abs(rotation * PI.toFloat() * centroidSize / 180f)
-                                val panMotion = pan.getDistance()
+                                val panMotion = pan.getDistance() * activeViewScale
 
                                 if (zoomMotion > touchSlop ||
                                     rotationMotion > touchSlop ||
@@ -2839,10 +2886,10 @@ private fun PhotoEditSelectionOverlay(
                                     val rad = Math.toRadians(currentRot.toDouble())
                                     val cosR = cos(rad).toFloat()
                                     val sinR = sin(rad).toFloat()
-                                    val screenDx = panChange.x * cosR - panChange.y * sinR
-                                    val screenDy = panChange.x * sinR + panChange.y * cosR
-                                    val denomW = (latestContainerWidthPx * latestViewScale).coerceAtLeast(1f)
-                                    val denomH = (latestContainerHeightPx * latestViewScale).coerceAtLeast(1f)
+                                    val screenDx = (panChange.x * cosR - panChange.y * sinR) * activeViewScale
+                                    val screenDy = (panChange.x * sinR + panChange.y * cosR) * activeViewScale
+                                    val denomW = (latestContainerWidthPx * activeViewScale).coerceAtLeast(1f)
+                                    val denomH = (latestContainerHeightPx * activeViewScale).coerceAtLeast(1f)
                                     val maxWidthNorm = CollagePhotoRenderer.computeMaxWidthNorm(
                                         photoAspectRatio = startItem.aspectRatio,
                                         canvasWidth = latestContainerWidthPx,
@@ -3082,7 +3129,7 @@ private fun PhotoEditFloatingCapsule(
     item: CollagePhotoItem,
     containerWidthPx: Float,
     containerHeightPx: Float,
-    viewportState: CanvasViewportState,
+    viewportStateProvider: () -> CanvasViewportState,
     topOccupiedPx: Float = 0f,
     bottomOccupiedPx: Float = 0f,
     showLayerOrderControls: Boolean,
@@ -3094,26 +3141,12 @@ private fun PhotoEditFloatingCapsule(
     onToggleBorderStyle: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val viewScale = viewportState.scale
-    val viewOffsetX = viewportState.offsetX
-    val viewOffsetY = viewportState.offsetY
+    LocalHudRecompositionTracker.current?.invoke("PhotoEditFloatingCapsule")
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 240.dp else 144.dp).toPx() }
     val fallbackCapsuleH = with(density) { 48.dp.toPx() }
     var capsuleSize by remember { mutableStateOf(IntSize.Zero) }
-
-    val capsuleW = if (capsuleSize.width > 0) capsuleSize.width.toFloat() else fallbackCapsuleW
-    val capsuleH = if (capsuleSize.height > 0) capsuleSize.height.toFloat() else fallbackCapsuleH
-
-    val bounds = CollagePhotoRenderer.computeScreenBounds(
-        item = item,
-        containerWidth = containerWidthPx,
-        containerHeight = containerHeightPx,
-        viewScale = viewScale,
-        viewOffsetX = viewOffsetX,
-        viewOffsetY = viewOffsetY
-    )
 
     val horizontalMarginPx = with(density) { 12.dp.toPx() }
     val gapPx = with(density) { 10.dp.toPx() }
@@ -3144,27 +3177,38 @@ private fun PhotoEditFloatingCapsule(
     val topSafePx = maxOf(systemTopInsetPx, topOccupiedPx) + topBreathingPx
     val bottomSafePx = maxOf(systemBottomInsetPx, bottomOccupiedPx) + bottomBreathingPx
 
-    val capsuleOffset = computePhotoEditFloatingCapsulePosition(
-        photoCenterXPx = bounds.centerX,
-        photoTopPx = bounds.topPx,
-        photoBottomPx = bounds.bottomPx,
-        capsuleWidthPx = capsuleW,
-        capsuleHeightPx = capsuleH,
-        containerWidthPx = containerWidthPx,
-        containerHeightPx = containerHeightPx,
-        leftSafePx = leftSafePx,
-        rightSafePx = rightSafePx,
-        topSafePx = topSafePx,
-        bottomSafePx = bottomSafePx,
-        gapPx = gapPx
-    )
-
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = InkCharcoal.copy(alpha = 0.88f),
         shadowElevation = 6.dp,
         modifier = Modifier
-            .offset { capsuleOffset }
+            .offset {
+                val viewport = viewportStateProvider()
+                val capsuleW = if (capsuleSize.width > 0) capsuleSize.width.toFloat() else fallbackCapsuleW
+                val capsuleH = if (capsuleSize.height > 0) capsuleSize.height.toFloat() else fallbackCapsuleH
+                val bounds = CollagePhotoRenderer.computeScreenBounds(
+                    item = item,
+                    containerWidth = containerWidthPx,
+                    containerHeight = containerHeightPx,
+                    viewScale = viewport.scale,
+                    viewOffsetX = viewport.offsetX,
+                    viewOffsetY = viewport.offsetY
+                )
+                computePhotoEditFloatingCapsulePosition(
+                    photoCenterXPx = bounds.centerX,
+                    photoTopPx = bounds.topPx,
+                    photoBottomPx = bounds.bottomPx,
+                    capsuleWidthPx = capsuleW,
+                    capsuleHeightPx = capsuleH,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    leftSafePx = leftSafePx,
+                    rightSafePx = rightSafePx,
+                    topSafePx = topSafePx,
+                    bottomSafePx = bottomSafePx,
+                    gapPx = gapPx
+                )
+            }
             .onSizeChanged { capsuleSize = it }
             .testTag("photo_edit_capsule_${item.id}")
     ) {
@@ -3360,6 +3404,51 @@ internal fun computeFloatingNoteClampedScale(viewScale: Float): Float {
     return viewScale.coerceIn(CanvasZoomMath.MIN_PINCH_EXIT_SCALE, CanvasZoomMath.MAX_ZOOM_SCALE)
 }
 
+private class NoteTopSafeOffsetCache {
+    val offsets: MutableMap<String, Float> = HashMap()
+    var lastSortedNotes: List<CanvasTextNote>? = null
+    var lastContainerHeightPx: Float = Float.NaN
+    var lastViewScale: Float = Float.NaN
+    var lastViewOffsetY: Float = Float.NaN
+    var lastTopSafeBottomPx: Float = Float.NaN
+    var lastBottomSafeLimitPx: Float = Float.NaN
+
+    fun resolveOffsetPx(
+        noteId: String,
+        sortedNotes: List<CanvasTextNote>,
+        containerHeightPx: Float,
+        viewScale: Float,
+        viewOffsetY: Float,
+        topBarSafeBottomPx: Float,
+        bottomSafeLimitPx: Float
+    ): Float {
+        if (lastSortedNotes !== sortedNotes ||
+            lastContainerHeightPx != containerHeightPx ||
+            lastViewScale != viewScale ||
+            lastViewOffsetY != viewOffsetY ||
+            lastTopSafeBottomPx != topBarSafeBottomPx ||
+            lastBottomSafeLimitPx != bottomSafeLimitPx
+        ) {
+            computeCanvasNoteTopSafeOffsetsPxInto(
+                sortedNotes = sortedNotes,
+                containerHeightPx = containerHeightPx,
+                viewScale = viewScale,
+                viewOffsetY = viewOffsetY,
+                topBarSafeBottomPx = topBarSafeBottomPx,
+                bottomSafeLimitPx = bottomSafeLimitPx,
+                outOffsets = offsets
+            )
+            lastSortedNotes = sortedNotes
+            lastContainerHeightPx = containerHeightPx
+            lastViewScale = viewScale
+            lastViewOffsetY = viewOffsetY
+            lastTopSafeBottomPx = topBarSafeBottomPx
+            lastBottomSafeLimitPx = bottomSafeLimitPx
+        }
+        return offsets[noteId] ?: 0f
+    }
+}
+
 @Composable
 internal fun FloatingTextNotesLayer(
     notes: List<CanvasTextNote>,
@@ -3388,22 +3477,13 @@ internal fun FloatingTextNotesLayer(
 ) {
     LocalHudRecompositionTracker.current?.invoke("FloatingTextNotesLayer")
     val noteLayerDensity = LocalDensity.current
-    val latestNotes by rememberUpdatedState(notes)
+    val sortedNotes = remember(notes) { notes.sortedBy { it.y } }
+    val latestSortedNotes by rememberUpdatedState(sortedNotes)
     val latestContainerHeightPx by rememberUpdatedState(containerHeightPx)
     val latestTopSafeBottomPx by rememberUpdatedState(noteTopSafeBottomPx)
     val latestBottomSafeLimitPx by rememberUpdatedState(noteBottomSafeLimitPx)
-    val noteTopSafeOffsetsPx by remember(viewportState) {
-        derivedStateOf {
-            computeCanvasNoteTopSafeOffsetsPx(
-                notes = latestNotes,
-                containerHeightPx = latestContainerHeightPx,
-                viewScale = viewportState.scale,
-                viewOffsetY = viewportState.offsetY,
-                topBarSafeBottomPx = latestTopSafeBottomPx,
-                bottomSafeLimitPx = latestBottomSafeLimitPx
-            )
-        }
-    }
+    val topSafeOffsetCache = remember { NoteTopSafeOffsetCache() }
+    val clipPathBuffer = remember { FloatingNotesLayerClipPathBuffer() }
     val allowFloatingNoteInteraction = shouldAllowFloatingNoteInteraction(
         isEyedropperActive = isEyedropperActive,
         isQuickEyedropperActive = isQuickEyedropperActive,
@@ -3419,13 +3499,16 @@ internal fun FloatingTextNotesLayer(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .clipToBounds()
             .graphicsLayer {
                 alpha = if (live3DPinchHandoffActive) {
                     ((viewportState.scale - 0.96f) / 0.04f).coerceIn(0f, 1f)
                 } else {
                     1f
                 }
-                val clipPath = buildFloatingNotesLayerClipPath(
+            }
+            .drawWithContent {
+                val hasClipPath = fillFloatingNotesLayerClipPath(
                     size = size,
                     viewScale = viewportState.scale,
                     viewOffsetX = viewportState.offsetX,
@@ -3434,13 +3517,15 @@ internal fun FloatingTextNotesLayer(
                     loupeCutoutActive = loupeCutoutActive,
                     loupeCenterXNorm = loupeOverlayState.centerXNorm,
                     loupeCenterYNorm = loupeOverlayState.centerYNorm,
-                    loupeRadiusPx = loupeOverlayState.radiusPx
+                    loupeRadiusPx = loupeOverlayState.radiusPx,
+                    buffer = clipPathBuffer
                 )
-                clip = true
-                shape = if (clipPath != null) {
-                    GenericShape { _, _ -> addPath(clipPath) }
+                if (hasClipPath) {
+                    clipPath(clipPathBuffer.resultPath) {
+                        this@drawWithContent.drawContent()
+                    }
                 } else {
-                    RectangleShape
+                    drawContent()
                 }
             }
             .testTag("floating_text_notes_layer")
@@ -3453,7 +3538,18 @@ internal fun FloatingTextNotesLayer(
                     containerHeightPx = containerHeightPx,
                     viewportState = viewportState,
                     paperBaseColorInt = basePaperInt,
-                    topSafeOffsetPx = noteTopSafeOffsetsPx[note.id] ?: 0f,
+                    topSafeOffsetPxProvider = {
+                        topSafeOffsetCache.resolveOffsetPx(
+                            noteId = note.id,
+                            sortedNotes = latestSortedNotes,
+                            containerHeightPx = latestContainerHeightPx,
+                            viewScale = viewportState.scale,
+                            viewOffsetY = viewportState.offsetY,
+                            topBarSafeBottomPx = latestTopSafeBottomPx,
+                            bottomSafeLimitPx = latestBottomSafeLimitPx
+                        )
+                    },
+                    viewportStateProvider = { viewportState },
                     interactive = allowFloatingNoteInteraction,
                     onEdit = { onEditNote(note) },
                     onMove = { nx, ny -> onMoveNote(note.id, nx, ny) },
@@ -3558,36 +3654,36 @@ internal fun FloatingTextNotesLayer(
  * within stacked top header groups (e.g., tag + title + subtitle) and leaving bottom notes and
  * zoomed/panned/exported coordinates completely untouched.
  */
-internal fun computeCanvasNoteTopSafeOffsetsPx(
-    notes: List<CanvasTextNote>,
+internal fun computeCanvasNoteTopSafeOffsetsPxInto(
+    sortedNotes: List<CanvasTextNote>,
     containerHeightPx: Float,
     viewScale: Float,
     viewOffsetY: Float,
     topBarSafeBottomPx: Float,
-    bottomSafeLimitPx: Float
+    bottomSafeLimitPx: Float,
+    outOffsets: MutableMap<String, Float>
 ): Map<String, Float> {
-    if (notes.isEmpty() || containerHeightPx <= 0f || topBarSafeBottomPx <= 0f) {
-        return emptyMap()
+    outOffsets.clear()
+    if (sortedNotes.isEmpty() || containerHeightPx <= 0f || topBarSafeBottomPx <= 0f) {
+        return outOffsets
     }
     val scaleFactor = (1f - abs(viewScale - 1f) / 0.08f).coerceIn(0f, 1f)
     val panFactor = (1f - abs(viewOffsetY) / 40f).coerceIn(0f, 1f)
     val displayModeFactor = scaleFactor * panFactor
     if (displayModeFactor <= 0.001f) {
-        return emptyMap()
+        return outOffsets
     }
 
-    val sorted = notes.sortedBy { it.y }
-    val firstRawY = sorted.first().y * containerHeightPx * viewScale + viewOffsetY
+    val firstRawY = sortedNotes.first().y * containerHeightPx * viewScale + viewOffsetY
     if (firstRawY >= topBarSafeBottomPx) {
-        return emptyMap()
+        return outOffsets
     }
 
     val clusterMaxGapPx = containerHeightPx * 0.25f
-    val result = HashMap<String, Float>(notes.size)
     var activeClusterShiftPx = 0f
     var prevRawY = Float.NEGATIVE_INFINITY
 
-    for (note in sorted) {
+    for (note in sortedNotes) {
         val rawY = note.y * containerHeightPx * viewScale + viewOffsetY
         val neededShiftPx = when {
             rawY < topBarSafeBottomPx -> maxOf(topBarSafeBottomPx - rawY, activeClusterShiftPx)
@@ -3601,13 +3697,37 @@ internal fun computeCanvasNoteTopSafeOffsetsPx(
             0f
         }
         if (clampedShiftPx > 0.5f) {
-            result[note.id] = clampedShiftPx
+            outOffsets[note.id] = clampedShiftPx
             activeClusterShiftPx = neededShiftPx
         } else {
             activeClusterShiftPx = 0f
         }
         prevRawY = rawY
     }
+    return outOffsets
+}
+
+internal fun computeCanvasNoteTopSafeOffsetsPx(
+    notes: List<CanvasTextNote>,
+    containerHeightPx: Float,
+    viewScale: Float,
+    viewOffsetY: Float,
+    topBarSafeBottomPx: Float,
+    bottomSafeLimitPx: Float
+): Map<String, Float> {
+    if (notes.isEmpty() || containerHeightPx <= 0f || topBarSafeBottomPx <= 0f) {
+        return emptyMap()
+    }
+    val result = HashMap<String, Float>(notes.size)
+    computeCanvasNoteTopSafeOffsetsPxInto(
+        sortedNotes = notes.sortedBy { it.y },
+        containerHeightPx = containerHeightPx,
+        viewScale = viewScale,
+        viewOffsetY = viewOffsetY,
+        topBarSafeBottomPx = topBarSafeBottomPx,
+        bottomSafeLimitPx = bottomSafeLimitPx,
+        outOffsets = result
+    )
     return result
 }
 
@@ -3768,11 +3888,11 @@ internal fun FloatingTextNoteItem(
     onToggleChecklistItem: (Int) -> Unit,
     onCycleBlockStyle: (Boolean) -> Unit = {},
     onCycleLineStyle: ((Int, Boolean) -> Unit)? = null,
-    onReorderListText: ((String) -> Unit)? = null
+    onReorderListText: ((String) -> Unit)? = null,
+    viewportStateProvider: () -> CanvasViewportState = { viewportState },
+    topSafeOffsetPxProvider: () -> Float = { topSafeOffsetPx }
 ) {
-    val viewScale = viewportState.scale
-    val viewOffsetX = viewportState.offsetX
-    val viewOffsetY = viewportState.offsetY
+    LocalHudRecompositionTracker.current?.invoke("FloatingTextNoteItem")
     var nx by remember(note.id) { mutableFloatStateOf(note.x) }
     var ny by remember(note.id) { mutableFloatStateOf(note.y) }
     LaunchedEffect(note.id, note.x, note.y) {
@@ -3789,7 +3909,8 @@ internal fun FloatingTextNoteItem(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 32.dp.toPx() }
-    val currentViewScale by rememberUpdatedState(viewScale)
+    val currentViewportStateProvider by rememberUpdatedState(viewportStateProvider)
+    val currentTopSafeOffsetPxProvider by rememberUpdatedState(topSafeOffsetPxProvider)
     val currentContainerWidthPx by rememberUpdatedState(containerWidthPx)
     val currentContainerHeightPx by rememberUpdatedState(containerHeightPx)
     val currentOnEdit by rememberUpdatedState(onEdit)
@@ -3832,17 +3953,15 @@ internal fun FloatingTextNoteItem(
         }
     }
 
-    val clampedScale = computeFloatingNoteClampedScale(viewScale)
     val referenceWidthPx = if (containerWidthPx > 0f) {
         containerWidthPx
     } else {
         PaperNoteLayoutSpec.REFERENCE_CANVAS_WIDTH * density.density
     }
-    val scaledCanvasWidthPx = referenceWidthPx * clampedScale
     val baseLayoutSpec = PaperNoteLayoutSpec.compute(
         blockStyle = blockStyle,
         baseFontSizeSp = note.fontSizeSp,
-        canvasWidthPx = scaledCanvasWidthPx,
+        canvasWidthPx = referenceWidthPx,
         anchorNormX = nx
     )
     val boxCornerRadius = with(density) { baseLayoutSpec.cornerRadiusPx.toDp() }
@@ -3852,13 +3971,11 @@ internal fun FloatingTextNoteItem(
     val rowSpacingPx = baseLayoutSpec.checklistRowSpacingPx.coerceAtLeast(baseLayoutSpec.bulletRowSpacingPx)
     val blankLineHeightPx = PaperNoteLayoutSpec.computeBlankLineHeightPx(
         baseFontSizeSp = note.fontSizeSp,
-        canvasWidthPx = scaledCanvasWidthPx
+        canvasWidthPx = referenceWidthPx
     )
     val blankLineHeightDp = with(density) { blankLineHeightPx.toDp() }
     val fallbackRowHeightPx = (baseLayoutSpec.effectiveFontSizePx * baseLayoutSpec.composeLineHeightMultiplier)
         .coerceAtLeast(24f)
-    val xPx = (nx * containerWidthPx * viewScale + viewOffsetX).roundToInt()
-    val yPx = (ny * containerHeightPx * viewScale + viewOffsetY + topSafeOffsetPx).roundToInt()
     val bgTint = Color(note.backgroundTintArgb)
     val inkColor = Color(note.colorArgb)
     val reorderSurfaceStyle = resolveNoteReorderSurfaceStyle(
@@ -3925,6 +4042,8 @@ internal fun FloatingTextNoteItem(
                 if (!isDragging) {
                     currentOnEdit()
                 } else {
+                    val activeViewportScale = currentViewportStateProvider().scale
+                    val activeClampedScale = computeFloatingNoteClampedScale(activeViewportScale)
                     val isHorizontalSwipe = abs(totalDx) >= swipeThresholdPx &&
                         abs(totalDx) > abs(totalDy) * 1.5f &&
                         elapsed <= 500L
@@ -3933,7 +4052,7 @@ internal fun FloatingTextNoteItem(
                         val cycleLine = currentOnCycleLineStyle
                         if (cycleLine != null) {
                             val targetLineIdx = resolveFloatingNoteLineIndexAtY(
-                                touchYPx = downPos.y,
+                                touchYPx = downPos.y / activeClampedScale,
                                 boxPadYPx = baseLayoutSpec.padYPx,
                                 rowSpacingPx = rowSpacingPx,
                                 rows = currentBaseRows,
@@ -3961,7 +4080,7 @@ internal fun FloatingTextNoteItem(
                             dragDyPx = totalDy,
                             containerWidthPx = currentContainerWidthPx,
                             containerHeightPx = currentContainerHeightPx,
-                            viewScale = currentViewScale
+                            viewScale = activeViewportScale
                         )
                         nx = nextNx
                         ny = nextNy
@@ -3982,18 +4101,43 @@ internal fun FloatingTextNoteItem(
 
     Box(
         modifier = Modifier
-            .offset { IntOffset(xPx, yPx) }
+            .offset {
+                val viewport = currentViewportStateProvider()
+                val xPx = (nx * containerWidthPx * viewport.scale + viewport.offsetX).roundToInt()
+                val yPx = (
+                    ny * containerHeightPx * viewport.scale +
+                        viewport.offsetY +
+                        currentTopSafeOffsetPxProvider()
+                    ).roundToInt()
+                IntOffset(xPx, yPx)
+            }
             .wrapContentSize(align = Alignment.TopStart, unbounded = true)
-            .widthIn(max = maxBoxWidthDp)
             .then(pointerModifier)
             .graphicsLayer {
                 translationX = if (interactive) dragPreviewDx else 0f
                 translationY = if (interactive) dragPreviewDy else 0f
             }
-            .background(bgTint, RoundedCornerShape(boxCornerRadius))
-            .padding(horizontal = boxPadX, vertical = boxPadY)
             .testTag("floating_text_note_${note.id}")
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val clampedScale = computeFloatingNoteClampedScale(currentViewportStateProvider().scale)
+                val scaledWidth = (placeable.width * clampedScale).roundToInt().coerceAtLeast(1)
+                val scaledHeight = (placeable.height * clampedScale).roundToInt().coerceAtLeast(1)
+                layout(scaledWidth, scaledHeight) {
+                    placeable.placeWithLayer(0, 0) {
+                        scaleX = clampedScale
+                        scaleY = clampedScale
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                }
+            }
     ) {
+        Box(
+            modifier = Modifier
+                .widthIn(max = maxBoxWidthDp)
+                .background(bgTint, RoundedCornerShape(boxCornerRadius))
+                .padding(horizontal = boxPadX, vertical = boxPadY)
+        ) {
         Column {
             displayedRows.forEachIndexed { rowIndex, row ->
                 key(row.id) {
@@ -4017,7 +4161,7 @@ internal fun FloatingTextNoteItem(
                     val lineLayoutSpec = PaperNoteLayoutSpec.compute(
                         blockStyle = row.style,
                         baseFontSizeSp = note.fontSizeSp,
-                        canvasWidthPx = scaledCanvasWidthPx,
+                        canvasWidthPx = referenceWidthPx,
                         anchorNormX = nx
                     )
                     val lineFontSize = with(density) { lineLayoutSpec.effectiveFontSizePx.toSp() }
@@ -4430,6 +4574,7 @@ internal fun FloatingTextNoteItem(
                     }
                 }
             }
+        }
         }
     }
 }

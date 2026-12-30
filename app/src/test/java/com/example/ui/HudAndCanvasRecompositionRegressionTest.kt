@@ -10,7 +10,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.CanvasLayerHost
 import com.example.GlobalOverlayHost
@@ -22,6 +25,7 @@ import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
+import com.example.data.model.CollagePhotoItem
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
@@ -481,17 +485,25 @@ class HudAndCanvasRecompositionRegressionTest {
         }
         composeRule.waitForIdle()
 
-        // First move out of 100% display mode band (scale > 1.08f)
+        val notesLayerBaseline = recompositionCounts["FloatingTextNotesLayer"] ?: 0
+        val noteItemBaseline = recompositionCounts["FloatingTextNoteItem"] ?: 0
+
+        // First move through 100% display mode band (scale in 1.00..1.08, offsetY in -40..40) and out
         for (frame in 1..10) {
-            val scale = 1.0f + frame * 0.02f
+            val scale = 1.0f + frame * 0.01f
             composeRule.runOnIdle {
                 surfaceView.onViewportChanged?.invoke(scale, frame * 4f, -frame * 3f)
             }
             composeRule.waitForIdle()
         }
+        val notesLayerDeltaInsideBand =
+            (recompositionCounts["FloatingTextNotesLayer"] ?: 0) - notesLayerBaseline
+        val noteItemDeltaInsideBand =
+            (recompositionCounts["FloatingTextNoteItem"] ?: 0) - noteItemBaseline
         val notesLayerAfterLeaving100Percent = recompositionCounts["FloatingTextNotesLayer"] ?: 0
+        val noteItemAfterLeaving100Percent = recompositionCounts["FloatingTextNoteItem"] ?: 0
 
-        // Remaining 50 frames well outside 100% display mode: derivedStateOf must suppress recomposition
+        // Remaining 50 frames well outside 100% display mode
         for (frame in 11..60) {
             val scale = 1.20f + (frame - 10) * 0.03f
             composeRule.runOnIdle {
@@ -501,6 +513,8 @@ class HudAndCanvasRecompositionRegressionTest {
         }
         val notesLayerDeltaOutsideBand =
             (recompositionCounts["FloatingTextNotesLayer"] ?: 0) - notesLayerAfterLeaving100Percent
+        val noteItemDeltaOutsideBand =
+            (recompositionCounts["FloatingTextNoteItem"] ?: 0) - noteItemAfterLeaving100Percent
 
         composeRule.runOnIdle {
             surfaceView.onViewportTransformingChanged?.invoke(false)
@@ -521,9 +535,243 @@ class HudAndCanvasRecompositionRegressionTest {
             updateStateDelta
         )
         assertEquals(
-            "derivedStateOf must suppress FloatingTextNotesLayer recompositions once outside 100% display band",
+            "Deferred top-safe-offset reads must suppress FloatingTextNotesLayer recompositions inside 100% display band",
+            0,
+            notesLayerDeltaInsideBand
+        )
+        assertEquals(
+            "Deferred viewport reads must suppress FloatingTextNoteItem recompositions inside 100% display band",
+            0,
+            noteItemDeltaInsideBand
+        )
+        assertEquals(
+            "Deferred reads must suppress FloatingTextNotesLayer recompositions outside 100% display band",
             0,
             notesLayerDeltaOutsideBand
+        )
+        assertEquals(
+            "Deferred viewport reads must suppress FloatingTextNoteItem recompositions outside 100% display band",
+            0,
+            noteItemDeltaOutsideBand
+        )
+    }
+
+    @Test
+    fun canvasScreen_withNotesAndPhotoEdit_60FramePanZoomAndLoupeDrag_causesZeroOverlayRecompositions() {
+        val pageMetadata = ActivePageMetadata(
+            id = "j-1-p-overlay",
+            journalId = "j-1",
+            title = "第 1 页",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            paperGrainEnabled = true
+        )
+        val photo1 = CollagePhotoItem(
+            id = "photo-1",
+            filePath = "/tmp/nonexistent-1.png",
+            centerX = 0.45f,
+            centerY = 0.45f,
+            widthNorm = 0.36f,
+            aspectRatio = 1.25f,
+            rotationDeg = 8f
+        )
+        val photo2 = CollagePhotoItem(
+            id = "photo-2",
+            filePath = "/tmp/nonexistent-2.png",
+            centerX = 0.62f,
+            centerY = 0.62f,
+            widthNorm = 0.32f,
+            aspectRatio = 0.9f,
+            rotationDeg = -6f
+        )
+        val content = PageContent(
+            photos = listOf(photo1, photo2),
+            notes = listOf(
+                CanvasTextNote(
+                    id = "note-top-1",
+                    text = "顶部标签",
+                    x = 0.10f,
+                    y = 0.03f
+                ),
+                CanvasTextNote(
+                    id = "note-top-2",
+                    text = "顶部标题便签",
+                    x = 0.10f,
+                    y = 0.09f
+                ),
+                CanvasTextNote(
+                    id = "note-mid-1",
+                    text = "正文便签",
+                    x = 0.25f,
+                    y = 0.38f
+                )
+            )
+        )
+        val recompositionCounts = LinkedHashMap<String, Int>()
+
+        composeRule.mainClock.autoAdvance = true
+        composeRule.setContent {
+            CompositionLocalProvider(
+                LocalHudRecompositionTracker provides { tag ->
+                    recompositionCounts[tag] = (recompositionCounts[tag] ?: 0) + 1
+                }
+            ) {
+                InkPaperTheme {
+                    CanvasScreen(
+                        pageMetadata = pageMetadata,
+                        pageIndexLabel = "1 / 4",
+                        content = content,
+                        toolState = CanvasToolState(),
+                        settings = StudioSettings(),
+                        canUndo = true,
+                        canRedo = false,
+                        onBackToPages = {},
+                        onFlipPage = {},
+                        onStrokeCompleted = {},
+                        onUndo = { true },
+                        onRedo = { true },
+                        onClearCanvas = {},
+                        onSelectTool = {},
+                        onToggleEraserSoftness = {},
+                        onSelectColor = {},
+                        onSelectPaletteIndex = {},
+                        onSetTrayExpanded = {},
+                        onToggleSpreadMode = {},
+                        onSetDrawingActive = {},
+                        onSetColorMixerVisible = {},
+                        onSaveFavoriteColor = {},
+                        onSmartShapeBanner = {},
+                        onRewindDelta = {},
+                        onLassoSelectionChanged = {},
+                        onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                        onDuplicateLasso = {},
+                        onDeleteLasso = {},
+                        onTogglePalmRejection = {},
+                        onApplyTemplate = { _, _ -> },
+                        onToggleGrain = {},
+                        onSetPageBackgroundTint = {},
+                        onAddCollagePhoto = {},
+                        onUpdateCollagePhoto = {},
+                        onDeleteCollagePhoto = {},
+                        onSaveTextNote = { _, _, _, _, _, _ -> },
+                        onMoveTextNote = { _, _, _ -> },
+                        onDeleteTextNote = {},
+                        onExportImage = { _, _ -> }
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        val surfaceView = findDrawingSurfaceView(composeRule.activity.window.decorView)
+        assertNotNull("Expected DrawingSurfaceView in CanvasScreen hierarchy", surfaceView)
+        surfaceView!!
+
+        // Phase 1: Activate loupe and drag across 60 frames
+        composeRule.onNodeWithTag("canvas_loupe_toggle_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            surfaceView.onLoupeGeometryChanged?.invoke(true, 0.40f, 0.40f, 240f)
+        }
+        composeRule.waitForIdle()
+
+        val notesLayerBeforeLoupeDrag = recompositionCounts["FloatingTextNotesLayer"] ?: 0
+        val noteItemBeforeLoupeDrag = recompositionCounts["FloatingTextNoteItem"] ?: 0
+
+        for (frame in 1..60) {
+            val cxNorm = 0.25f + (frame / 60f) * 0.50f
+            val cyNorm = 0.25f + (frame / 60f) * 0.45f
+            composeRule.runOnIdle {
+                surfaceView.onLoupeGeometryChanged?.invoke(true, cxNorm, cyNorm, 240f + (frame % 5))
+            }
+            composeRule.waitForIdle()
+        }
+
+        val notesLayerLoupeDelta =
+            (recompositionCounts["FloatingTextNotesLayer"] ?: 0) - notesLayerBeforeLoupeDrag
+        val noteItemLoupeDelta =
+            (recompositionCounts["FloatingTextNoteItem"] ?: 0) - noteItemBeforeLoupeDrag
+
+        assertEquals(
+            "60 frames of loupe dragging must trigger 0 FloatingTextNotesLayer recompositions",
+            0,
+            notesLayerLoupeDelta
+        )
+        assertEquals(
+            "60 frames of loupe dragging must trigger 0 FloatingTextNoteItem recompositions",
+            0,
+            noteItemLoupeDelta
+        )
+
+        // Exit loupe and enter photo edit mode
+        composeRule.runOnIdle {
+            surfaceView.onLoupeClosed?.invoke()
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("canvas_edit_photos_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("photo_edit_frame_${photo1.id}").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_frame_${photo2.id}").assertIsDisplayed()
+        composeRule.onNodeWithTag("photo_edit_capsule_${photo2.id}").assertIsDisplayed()
+
+        // Phase 2: 60 frames of pan/zoom in photo edit mode (covering inside & outside 100% safe-offset band)
+        composeRule.runOnIdle {
+            surfaceView.onViewportTransformingChanged?.invoke(true)
+        }
+        composeRule.waitForIdle()
+
+        val notesLayerBeforePhotoZoom = recompositionCounts["FloatingTextNotesLayer"] ?: 0
+        val noteItemBeforePhotoZoom = recompositionCounts["FloatingTextNoteItem"] ?: 0
+        val photoOverlayBeforeZoom = recompositionCounts["PhotoEditSelectionOverlay"] ?: 0
+        val photoCapsuleBeforeZoom = recompositionCounts["PhotoEditFloatingCapsule"] ?: 0
+
+        for (frame in 1..60) {
+            val scale = if (frame <= 15) {
+                1.0f + frame * 0.005f // inside 100% display band
+            } else {
+                1.10f + (frame - 15) * 0.03f // outside 100% display band
+            }
+            val offsetX = frame * 3.5f
+            val offsetY = if (frame <= 15) -frame * 2f else -frame * 4f
+            composeRule.runOnIdle {
+                surfaceView.onViewportChanged?.invoke(scale, offsetX, offsetY)
+            }
+            composeRule.waitForIdle()
+        }
+
+        val notesLayerPhotoZoomDelta =
+            (recompositionCounts["FloatingTextNotesLayer"] ?: 0) - notesLayerBeforePhotoZoom
+        val noteItemPhotoZoomDelta =
+            (recompositionCounts["FloatingTextNoteItem"] ?: 0) - noteItemBeforePhotoZoom
+        val photoOverlayZoomDelta =
+            (recompositionCounts["PhotoEditSelectionOverlay"] ?: 0) - photoOverlayBeforeZoom
+        val photoCapsuleZoomDelta =
+            (recompositionCounts["PhotoEditFloatingCapsule"] ?: 0) - photoCapsuleBeforeZoom
+
+        composeRule.runOnIdle {
+            surfaceView.onViewportTransformingChanged?.invoke(false)
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "60 pan/zoom frames in photo edit mode must trigger 0 FloatingTextNotesLayer recompositions",
+            0,
+            notesLayerPhotoZoomDelta
+        )
+        assertEquals(
+            "60 pan/zoom frames in photo edit mode must trigger 0 FloatingTextNoteItem recompositions",
+            0,
+            noteItemPhotoZoomDelta
+        )
+        assertEquals(
+            "60 pan/zoom frames in photo edit mode must trigger 0 PhotoEditSelectionOverlay recompositions",
+            0,
+            photoOverlayZoomDelta
+        )
+        assertEquals(
+            "60 pan/zoom frames in photo edit mode must trigger 0 PhotoEditFloatingCapsule recompositions",
+            0,
+            photoCapsuleZoomDelta
         )
     }
 
