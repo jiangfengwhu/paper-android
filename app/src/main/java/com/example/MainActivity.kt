@@ -1,10 +1,18 @@
 package com.example
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -90,12 +98,14 @@ import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.local.RestoreConflictStrategy
 import com.example.data.model.PaperTemplate
+import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
 import com.example.engine3d.Paper3DTextureView
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
 import com.example.engine3d.Unified3DSceneController
 import com.example.ui.AppTier
+import com.example.ui.ExportAction
 import com.example.ui.ExportProgressState
 import com.example.ui.ExportResultEvent
 import com.example.ui.InkPaperViewModel
@@ -115,6 +125,8 @@ import com.example.ui.theme.InkWarmSilver
 import com.example.ui.theme.PaperPagesBackdropBot
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -187,6 +199,67 @@ internal fun openExportSaveAsStreamOrNotify(
         .onFailure { err ->
             onError(ctx.getString(R.string.backup_save_local_open_failed, formatSafStreamError(err)))
         }
+}
+
+internal fun saveExportImageToGallery(
+    context: Context,
+    event: ExportResultEvent,
+    sdkInt: Int = Build.VERSION.SDK_INT
+): Result<Uri> = runCatching {
+    if (sdkInt < Build.VERSION_CODES.Q) {
+        throw UnsupportedOperationException("MediaStore scoped gallery write requires Android 10+")
+    }
+    if (!event.file.exists()) {
+        throw IOException("Exported file does not exist")
+    }
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, event.file.name)
+        put(MediaStore.Images.Media.MIME_TYPE, event.mimeType)
+        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/InkPaper")
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        ?: throw IOException("Failed to create MediaStore image entry")
+    try {
+        val output = resolver.openOutputStream(uri)
+            ?: throw IOException("Failed to open MediaStore output stream")
+        output.use { out ->
+            event.file.inputStream().use { input ->
+                input.copyTo(out)
+            }
+            out.flush()
+        }
+        val publishValues = ContentValues().apply {
+            put(MediaStore.Images.Media.IS_PENDING, 0)
+        }
+        resolver.update(uri, publishValues, null, null)
+        uri
+    } catch (t: Throwable) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw t
+    }
+}
+
+internal fun copyExportImageToClipboard(
+    context: Context,
+    event: ExportResultEvent
+): Result<Uri> = runCatching {
+    if (!event.file.exists()) {
+        throw IOException("Exported file does not exist")
+    }
+    val uri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        event.file
+    )
+    ExportEngine.protectClipboardExportFile(event.file)
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+        ?: (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+        ?: throw IllegalStateException("ClipboardManager service unavailable")
+    val clip = ClipData.newUri(context.contentResolver, event.label, uri)
+    clipboard.setPrimaryClip(clip)
+    uri
 }
 
 internal data class MainCanvasCustomPaletteBindings(
@@ -699,27 +772,77 @@ private fun InkPaperAppRoot(
         }
     }
 
+    var pendingSaveAsExport by remember { mutableStateOf<ExportResultEvent?>(null) }
+    val exportSaveAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val target = pendingSaveAsExport
+        pendingSaveAsExport = null
+        if (uri != null && target != null) {
+            openExportSaveAsStreamOrNotify(
+                openStream = { context.contentResolver.openOutputStream(uri) },
+                onStreamReady = { out -> viewModel.saveExportFileToStream(target, out) },
+                onError = { message -> viewModel.showUserMessage(message) }
+            )
+        }
+    }
+    val launchExportSaveAs = remember(exportSaveAsLauncher, viewModel, context) {
+        { event: ExportResultEvent ->
+            pendingSaveAsExport = event
+            runCatching {
+                exportSaveAsLauncher.launch(event.file.name)
+            }.onFailure {
+                pendingSaveAsExport = null
+                viewModel.showUserMessage(context.getString(R.string.export_save_fallback_launch_failed))
+            }
+            Unit
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.exportEvent.collect { event ->
-            runCatching {
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    event.file
-                )
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = event.mimeType
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            when (event.action) {
+                ExportAction.SHARE -> {
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            event.file
+                        )
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = event.mimeType
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(
+                            Intent.createChooser(
+                                shareIntent,
+                                context.getString(R.string.export_share_chooser_title, event.label)
+                            )
+                        )
+                    }.onFailure {
+                        viewModel.onExportShareFailed(event)
+                    }
                 }
-                context.startActivity(
-                    Intent.createChooser(
-                        shareIntent,
-                        context.getString(R.string.export_share_chooser_title, event.label)
-                    )
-                )
-            }.onFailure {
-                viewModel.onExportShareFailed(event)
+                ExportAction.SAVE_TO_GALLERY -> {
+                    val galleryResult = withContext(Dispatchers.IO) {
+                        saveExportImageToGallery(context, event)
+                    }
+                    galleryResult.onSuccess {
+                        viewModel.showUserMessage(context.getString(R.string.export_saved_to_gallery))
+                    }.onFailure {
+                        launchExportSaveAs(event)
+                    }
+                }
+                ExportAction.COPY_TO_CLIPBOARD -> {
+                    copyExportImageToClipboard(context, event)
+                        .onSuccess {
+                            viewModel.showUserMessage(context.getString(R.string.export_copied_to_clipboard))
+                        }
+                        .onFailure {
+                            viewModel.showUserMessage(context.getString(R.string.export_copy_failed))
+                        }
+                }
             }
         }
     }
@@ -821,7 +944,10 @@ private fun InkPaperAppRoot(
             )
         }
 
-        GlobalOverlayHost(viewModel = viewModel)
+        GlobalOverlayHost(
+            viewModel = viewModel,
+            onLaunchSaveAs = launchExportSaveAs
+        )
 
         SnackbarHost(
             hostState = snackbarHostState,
@@ -1268,13 +1394,17 @@ internal fun CanvasLayerHost(
         onDeleteTextNote = { id -> viewModel.deleteTextNote(id) },
         onExportImage = { asPng, transparent ->
             viewModel.exportCurrentPage(asPng, transparent)
+        },
+        onExportImageWithAction = { asPng, transparent, action ->
+            viewModel.exportCurrentPage(asPng, transparent, action)
         }
     )
 }
 
 @Composable
 internal fun GlobalOverlayHost(
-    viewModel: InkPaperViewModel
+    viewModel: InkPaperViewModel,
+    onLaunchSaveAs: ((ExportResultEvent) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("GlobalOverlayHost")
     val context = LocalContext.current
@@ -1324,8 +1454,12 @@ internal fun GlobalOverlayHost(
         ExportShareFallbackDialog(
             event = failedShare,
             onSaveToLocal = {
-                pendingSaveAsExport = failedShare
-                exportSaveAsLauncher.launch(failedShare.file.name)
+                if (onLaunchSaveAs != null) {
+                    onLaunchSaveAs(failedShare)
+                } else {
+                    pendingSaveAsExport = failedShare
+                    exportSaveAsLauncher.launch(failedShare.file.name)
+                }
             },
             onRetryShare = { viewModel.retryShareFailedExport() },
             onDismiss = { viewModel.dismissShareFailure() }

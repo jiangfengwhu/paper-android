@@ -802,6 +802,89 @@ class RollerAndSpotlightRendererTest {
         bmp.recycle()
     }
 
+    @Test
+    fun exportEngine_transparentPngSkipsSpotlightDimmingOverlayAndKeepsUncoveredAlphaZero() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val w = 300
+        val h = 300
+
+        val inkStroke = CanvasStroke(
+            id = "ink_visible",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFD63E2FL,
+            baseSize = 32f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.25f, 0.25f, 0.8f, 0f, 0f, 100L),
+                StrokePoint(0.75f, 0.25f, 0.8f, 0f, 0f, 200L)
+            )
+        )
+        val spotlightStroke = CanvasStroke(
+            id = "spot_center",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 90f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.30f, 0.70f, 0.6f, 0f, 0f, 300L),
+                StrokePoint(0.70f, 0.70f, 0.6f, 0f, 0f, 400L)
+            )
+        )
+        val content = PageContent(
+            strokes = listOf(inkStroke, spotlightStroke),
+            pageBackgroundArgb = 0xFFFFFFFFL
+        )
+
+        val transparentBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = content,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = true,
+            width = w,
+            height = h
+        )
+        val opaqueBmp = ExportEngine.renderPageToBitmap(
+            context = context,
+            content = content,
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            transparentBackground = false,
+            width = w,
+            height = h
+        )
+        try {
+            // Uncovered corner outside both ink and spotlight must have alpha == 0 on transparent PNG
+            val uncoveredCorner = transparentBmp.getPixel(16, 280)
+            assertEquals(
+                "Uncovered area on transparent PNG with spotlight must remain fully transparent (alpha == 0)",
+                0,
+                Color.alpha(uncoveredCorner)
+            )
+            // Inside spotlight region with no ink must also have alpha == 0 on transparent PNG
+            val uncoveredSpotlight = transparentBmp.getPixel(150, 210)
+            assertEquals(
+                "Empty spotlight area on transparent PNG must remain alpha == 0",
+                0,
+                Color.alpha(uncoveredSpotlight)
+            )
+            // Ink stroke remains visible and undimmed on transparent PNG
+            val inkPixel = transparentBmp.getPixel(150, 75)
+            assertTrue("Ink stroke must remain opaque on transparent PNG", Color.alpha(inkPixel) > 200)
+            assertTrue("Ink stroke must not be dimmed on transparent PNG, got R=${Color.red(inkPixel)}", Color.red(inkPixel) > 190)
+
+            // Non-transparent export must preserve existing 55% black spotlight dimming behavior
+            val opaqueCorner = opaqueBmp.getPixel(16, 280)
+            assertTrue(
+                "Non-transparent export must preserve 55% spotlight dimming (~115), got R=${Color.red(opaqueCorner)}",
+                Color.red(opaqueCorner) in 95..135
+            )
+        } finally {
+            transparentBmp.recycle()
+            opaqueBmp.recycle()
+        }
+    }
+
     private fun createMeasuredSurfaceView(
         context: Context,
         w: Int,

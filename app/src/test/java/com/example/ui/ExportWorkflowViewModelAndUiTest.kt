@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +18,8 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.example.ExportProgressOverlay
 import com.example.ExportShareFallbackDialog
+import com.example.copyExportImageToClipboard
+import com.example.saveExportImageToGallery
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.model.PaperTemplate
@@ -414,5 +418,155 @@ class ExportWorkflowViewModelAndUiTest {
         composeRule.onNodeWithTag("canvas_export_resolution_text")
             .assertIsDisplayed()
             .assertTextEquals("$defaultW × $defaultH 高清分辨率输出")
+    }
+
+    @Test
+    fun canvasExportSheet_saveToGalleryAndCopyImageButtonsDispatchActionsWithTransparentState() {
+        val dispatched = mutableListOf<Triple<Boolean, Boolean, ExportAction>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                com.example.ui.canvas.CanvasExportSheet(
+                    onDismiss = {},
+                    onExportImage = { _, _ -> },
+                    onExportImageWithAction = { asPng, transparentBg, action ->
+                        dispatched += Triple(asPng, transparentBg, action)
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("canvas_export_save_gallery_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("canvas_export_copy_image_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("canvas_export_png_button").performClick()
+        composeRule.onNodeWithTag("canvas_export_jpg_button").performClick()
+
+        // Toggle transparent background on and verify quick actions forward transparentBg = true
+        composeRule.onNodeWithTag("canvas_export_transparent_bg_row").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("canvas_export_save_gallery_button").performClick()
+        composeRule.onNodeWithTag("canvas_export_copy_image_button").performClick()
+
+        assertEquals(
+            listOf(
+                Triple(true, false, ExportAction.SAVE_TO_GALLERY),
+                Triple(true, false, ExportAction.COPY_TO_CLIPBOARD),
+                Triple(true, false, ExportAction.SHARE),
+                Triple(false, false, ExportAction.SHARE),
+                Triple(true, true, ExportAction.SAVE_TO_GALLERY),
+                Triple(true, true, ExportAction.COPY_TO_CLIPBOARD)
+            ),
+            dispatched
+        )
+    }
+
+    @Test
+    fun exportPageEntity_propagatesExportActionToExportResultEventAndDefaultsToShare() = runBlocking {
+        val vm = InkPaperViewModel(application, autoSeed = false)
+        val outFile = File.createTempFile("vm_action_test_", ".png").apply {
+            deleteOnExit()
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        vm.singlePageExporter = { _, _, _, _, _, _ ->
+            Result.success(ExportEngine.ExportFileResult(file = outFile))
+        }
+
+        val events = mutableListOf<ExportResultEvent>()
+        val exportJob = launch(Dispatchers.Unconfined) { vm.exportEvent.collect { events += it } }
+
+        vm.exportPageEntity(samplePage("p1", 0), asPng = true, transparentBackground = false)
+        pumpUntil { events.size == 1 && vm.exportProgress.value == null }
+
+        vm.exportPageEntity(
+            samplePage("p1", 0),
+            asPng = true,
+            transparentBackground = true,
+            action = ExportAction.SAVE_TO_GALLERY
+        )
+        pumpUntil { events.size == 2 && vm.exportProgress.value == null }
+
+        vm.exportPageEntity(
+            samplePage("p1", 0),
+            asPng = true,
+            transparentBackground = true,
+            action = ExportAction.COPY_TO_CLIPBOARD
+        )
+        pumpUntil { events.size == 3 && vm.exportProgress.value == null }
+
+        assertEquals(
+            listOf(ExportAction.SHARE, ExportAction.SAVE_TO_GALLERY, ExportAction.COPY_TO_CLIPBOARD),
+            events.map { it.action }
+        )
+        exportJob.cancel()
+    }
+
+    @Test
+    fun copyExportImageToClipboard_setsFileProviderUriAndProtectsFromImmediateCacheEviction() {
+        val exportDir = File(application.cacheDir, "exports").apply { mkdirs() }
+        val copiedFile = File(exportDir, "InkPaper_Clipboard_Test.png").apply {
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+            deleteOnExit()
+        }
+        val otherFile = File(exportDir, "InkPaper_Old_Test.png").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            deleteOnExit()
+        }
+        val event = ExportResultEvent(
+            file = copiedFile,
+            mimeType = "image/png",
+            label = "高清 PNG",
+            action = ExportAction.COPY_TO_CLIPBOARD
+        )
+
+        try {
+            val result = copyExportImageToClipboard(application, event)
+            assertTrue("Expected clipboard copy to succeed, got ${result.exceptionOrNull()}", result.isSuccess)
+
+            val clipboard = application.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            assertNotNull("Expected primary clip to be populated", clip)
+            assertEquals(1, clip!!.itemCount)
+            val clipUri = clip.getItemAt(0).uri
+            assertNotNull("Expected FileProvider content URI in ClipData", clipUri)
+            assertEquals("content", clipUri!!.scheme)
+            assertTrue(clipUri.authority!!.endsWith(".fileprovider"))
+
+            // Subsequent cache cleanup with maxRetainedFiles = 0 must NOT delete the active clipboard file
+            ExportEngine.cleanupExportCache(
+                exportDir = exportDir,
+                excludeFile = null,
+                maxRetainedFiles = 0,
+                maxAgeMillis = 0L,
+                nowMillis = System.currentTimeMillis() + 10_000L
+            )
+            assertTrue("Copied export file must be protected from immediate cache eviction", copiedFile.exists())
+            assertFalse("Unprotected stale export file should be cleaned up", otherFile.exists())
+        } finally {
+            ExportEngine.protectClipboardExportFile(null)
+            copiedFile.delete()
+            otherFile.delete()
+            runCatching {
+                val cacheField = androidx.core.content.FileProvider::class.java.getDeclaredField("sCache")
+                cacheField.isAccessible = true
+                (cacheField.get(null) as? MutableMap<*, *>)?.clear()
+            }
+        }
+    }
+
+    @Test
+    fun saveExportImageToGallery_belowAndroid10ReturnsFailureForSmoothSafFallback() {
+        val dummyFile = File.createTempFile("gallery_fallback_", ".png").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            deleteOnExit()
+        }
+        val event = ExportResultEvent(
+            file = dummyFile,
+            mimeType = "image/png",
+            label = "高清 PNG",
+            action = ExportAction.SAVE_TO_GALLERY
+        )
+
+        val result = saveExportImageToGallery(application, event, sdkInt = 28)
+        assertTrue("Expected API < 29 to return failure so caller falls back to SAF", result.isFailure)
     }
 }

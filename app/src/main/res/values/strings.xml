@@ -169,6 +169,10 @@
     <string name="backup_save_local_create_failed">无法创建本地保存文件，请重新选择保存位置</string>
     <string name="backup_save_local_open_failed">无法打开目标保存文件：%1$s</string>
     <string name="export_share_chooser_title">分享或保存 %1$s</string>
+    <string name="export_saved_to_gallery">已保存到系统相册</string>
+    <string name="export_copied_to_clipboard">已复制图片到剪贴板</string>
+    <string name="export_copy_failed">复制图片失败，请重试</string>
+    <string name="export_save_fallback_launch_failed">无法打开保存位置选择器，请重试</string>
     <string name="render_error_title">3D 视图加载失败</string>
     <string name="render_error_exit_app">退出应用</string>
     <string name="export_share_fallback_title">无法唤起系统分享</string>
@@ -207,6 +211,8 @@
     <string name="canvas_export_transparent_bg_subtitle">关闭则保留真实纸张底纹与肌理</string>
     <string name="canvas_export_png">导出高清 PNG</string>
     <string name="canvas_export_jpg">导出高清 JPG</string>
+    <string name="canvas_export_save_to_gallery">保存到相册</string>
+    <string name="canvas_export_copy_image">复制图片</string>
     <string name="canvas_edit_photos">编辑照片</string>
     <string name="canvas_paste">粘贴</string>
     <string name="canvas_insert_photo_title">插入照片</string>

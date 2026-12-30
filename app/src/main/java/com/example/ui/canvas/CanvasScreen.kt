@@ -93,6 +93,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -215,6 +216,7 @@ import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
 import com.example.ui.ActivePageMetadata
 import com.example.ui.CanvasToolState
+import com.example.ui.ExportAction
 import com.example.ui.LocalHudRecompositionTracker
 import com.example.ui.toActivePageMetadata
 import com.example.ui.theme.CaveatFont
@@ -586,7 +588,8 @@ fun CanvasScreen(
     autoOpenNewNote: Boolean = false,
     onConsumeAutoOpenNewNote: (() -> Unit)? = null,
     autoEditPhotoId: String? = null,
-    onConsumeAutoEditPhotoId: (() -> Unit)? = null
+    onConsumeAutoEditPhotoId: (() -> Unit)? = null,
+    onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null
 ) {
     CanvasScreen(
         pageMetadata = page?.toActivePageMetadata(),
@@ -628,6 +631,7 @@ fun CanvasScreen(
         onMoveTextNote = onMoveTextNote,
         onDeleteTextNote = onDeleteTextNote,
         onExportImage = onExportImage,
+        onExportImageWithAction = onExportImageWithAction,
         onAddColorToCustomPalettePage = onAddColorToCustomPalettePage,
         onReplaceCustomPaletteColor = onReplaceCustomPaletteColor,
         onRemoveCustomPaletteColor = onRemoveCustomPaletteColor,
@@ -726,7 +730,8 @@ fun CanvasScreen(
     autoOpenNewNote: Boolean = false,
     onConsumeAutoOpenNewNote: (() -> Unit)? = null,
     autoEditPhotoId: String? = null,
-    onConsumeAutoEditPhotoId: (() -> Unit)? = null
+    onConsumeAutoEditPhotoId: (() -> Unit)? = null,
+    onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null
 ) {
     val pageId = pageMetadata?.id
     val context = LocalContext.current
@@ -2026,6 +2031,14 @@ fun CanvasScreen(
             onExportImage = { asPng, transparentBg ->
                 showExportSheet = false
                 onExportImage(asPng, transparentBg)
+            },
+            onExportImageWithAction = { asPng, transparentBg, action ->
+                showExportSheet = false
+                if (onExportImageWithAction != null) {
+                    onExportImageWithAction(asPng, transparentBg, action)
+                } else {
+                    onExportImage(asPng, transparentBg)
+                }
             }
         )
     }
@@ -2094,11 +2107,19 @@ private fun CanvasGestureHintOverlay(
 internal fun CanvasExportSheet(
     onDismiss: () -> Unit,
     onExportImage: (asPng: Boolean, transparentBackground: Boolean) -> Unit,
-    canvasAspectRatio: Float? = null
+    canvasAspectRatio: Float? = null,
+    onExportImageWithAction: ((asPng: Boolean, transparentBackground: Boolean, action: ExportAction) -> Unit)? = null
 ) {
     var transparentBg by remember { mutableStateOf(false) }
     val (exportWidth, exportHeight) = remember(canvasAspectRatio) {
         ExportEngine.computeSinglePageExportSize(canvasAspectRatio)
+    }
+    fun dispatchExport(asPng: Boolean, transparentBackground: Boolean, action: ExportAction) {
+        if (onExportImageWithAction != null) {
+            onExportImageWithAction(asPng, transparentBackground, action)
+        } else {
+            onExportImage(asPng, transparentBackground)
+        }
     }
     val exportSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -2156,7 +2177,7 @@ internal fun CanvasExportSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Button(
-                    onClick = { onExportImage(true, transparentBg) },
+                    onClick = { dispatchExport(true, transparentBg, ExportAction.SHARE) },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("canvas_export_png_button"),
@@ -2166,13 +2187,59 @@ internal fun CanvasExportSheet(
                     Text(stringResource(R.string.canvas_export_png))
                 }
                 OutlinedButton(
-                    onClick = { onExportImage(false, false) },
+                    onClick = { dispatchExport(false, false, ExportAction.SHARE) },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("canvas_export_jpg_button"),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(stringResource(R.string.canvas_export_jpg))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { dispatchExport(true, transparentBg, ExportAction.SAVE_TO_GALLERY) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("canvas_export_save_gallery_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = InkCharcoal.copy(alpha = 0.08f),
+                        contentColor = InkCharcoal
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.canvas_export_save_to_gallery), maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = { dispatchExport(true, transparentBg, ExportAction.COPY_TO_CLIPBOARD) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("canvas_export_copy_image_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = InkCharcoal.copy(alpha = 0.08f),
+                        contentColor = InkCharcoal
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.canvas_export_copy_image), maxLines = 1)
                 }
             }
             Spacer(modifier = Modifier.height(24.dp))
