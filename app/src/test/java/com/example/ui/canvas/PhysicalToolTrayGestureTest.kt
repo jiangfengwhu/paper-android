@@ -3,9 +3,13 @@ package com.example.ui.canvas
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.SemanticsActions
@@ -17,6 +21,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
@@ -1378,5 +1383,582 @@ class PhysicalToolTrayGestureTest {
         composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
         composeRule.onNodeWithTag("show_tray_button").assertIsDisplayed()
         composeRule.mainClock.autoAdvance = true
+    }
+
+    @Test
+    fun customSwatchDrag_interruptedByTrayAutoHide_clearsOverlaysWithoutDeletingAndRestoresPagerAndCollapse() {
+        val red = 0xFFE63946L
+        val blue = 0xFF1D3557L
+        val green = 0xFF2A9D8FL
+        val initialPaletteIndex = PaletteCatalog.curatedGroups.size
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = red,
+                activePaletteIndex = initialPaletteIndex,
+                trayExpanded = true,
+                isDrawingActive = false
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(listOf(red, blue, green, null, null, null, null, null))
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    PhysicalToolTray(
+                        toolState = toolState,
+                        favoriteColors = slotPages.flatten().filterNotNull(),
+                        customPalettePages = slotPages.map { it.filterNotNull() },
+                        customPaletteSlotPages = slotPages,
+                        currentTemplate = PaperTemplate.PURE_WHITE,
+                        grainEnabled = true,
+                        pageBackgroundArgb = null,
+                        pageIndexLabel = "1/4",
+                        palmRejectionEnabled = false,
+                        isEyedropperActive = false,
+                        onToggleEyedropper = {},
+                        onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                        onToggleEraserSoftness = {},
+                        onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                        onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                        onOpenColorMixer = { toolState = toolState.copy(showColorMixer = true) },
+                        onCloseColorMixer = { toolState = toolState.copy(showColorMixer = false) },
+                        onAssignCustomPaletteSlot = { pageIdx, slotIdx, argb ->
+                            val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, slotIdx, argb)
+                            slotPages = updated
+                            result
+                        },
+                        onReorderCustomPaletteSlot = { pageIdx, fromIdx, toIdx ->
+                            val (updated, changed) = applyCustomPaletteSlotSwap(slotPages, pageIdx, fromIdx, toIdx)
+                            slotPages = updated
+                            changed
+                        },
+                        onRemoveCustomPaletteColor = { pageIdx, slotIdx ->
+                            val (updated, _) = applyCustomPaletteSlotRemove(slotPages, pageIdx, slotIdx)
+                            slotPages = updated
+                        },
+                        onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                        onPickPhoto = {},
+                        onAddTextNote = {},
+                        onOpenExport = {},
+                        onTogglePalmRejection = {},
+                        onToggleSpreadMode = {},
+                        onFlipPage = {},
+                        onClearCanvas = {},
+                        onApplyTemplate = { _, _ -> },
+                        onToggleGrain = {},
+                        onSetPageTint = {}
+                    )
+                }
+            }
+        }
+
+        // Open color drawer on custom palette page
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_palette_swatch_0_1").assertIsDisplayed()
+
+        // Long-press custom swatch and drag into delete zone without lifting finger
+        val dragUpPx = with(composeRule.density) { 88.dp.toPx() }
+        composeRule.onNodeWithTag("custom_palette_swatch_0_1").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(0f, -dragUpPx))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+        composeRule.onNodeWithTag("swatch_drag_delete_zone").assertIsDisplayed()
+
+        // Trigger tray auto-hide mid-drag (simulating touch/stylus hitting canvas)
+        composeRule.runOnUiThread {
+            toolState = toolState.copy(isDrawingActive = true)
+        }
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+
+        // Floating bead and delete prompt must vanish immediately; swatch must NOT be deleted
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        composeRule.onNodeWithTag("swatch_drag_delete_zone").assertDoesNotExist()
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { up() }
+        composeRule.waitForIdle()
+        assertEquals(blue, slotPages[0][1])
+
+        // Restore tray after drawing ends and reopen color drawer
+        composeRule.runOnUiThread {
+            toolState = toolState.copy(isDrawingActive = false)
+        }
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS + 300L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("physical_tool_tray_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        composeRule.onNodeWithTag("swatch_drag_delete_zone").assertDoesNotExist()
+
+        // HorizontalPager swiping must work normally
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        assertEquals(initialPaletteIndex - 1, toolState.activePaletteIndex)
+
+        // Color drawer downward swipe collapse must work normally
+        composeRule.onNodeWithTag("color_drawer_body")
+            .assertIsDisplayed()
+            .performTouchInput {
+                val start = Offset(centerX, centerY)
+                swipeDown(
+                    startY = start.y,
+                    endY = start.y + 92.dp.toPx(),
+                    durationMillis = 180
+                )
+            }
+        composeRule.waitForIdle()
+        assertFalse("Color drawer downward swipe must collapse tray after drag interrupt", toolState.trayExpanded)
+    }
+
+    @Test
+    fun customSwatchDrag_interruptedByActionCancel_clearsOverlaysWithoutDeletingAndKeepsPagerResponsive() {
+        val red = 0xFFE63946L
+        val blue = 0xFF1D3557L
+        val initialPaletteIndex = PaletteCatalog.curatedGroups.size
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = red,
+                activePaletteIndex = initialPaletteIndex,
+                trayExpanded = true
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(listOf(red, blue, null, null, null, null, null, null))
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    PhysicalToolTray(
+                        toolState = toolState,
+                        favoriteColors = slotPages.flatten().filterNotNull(),
+                        customPalettePages = slotPages.map { it.filterNotNull() },
+                        customPaletteSlotPages = slotPages,
+                        currentTemplate = PaperTemplate.PURE_WHITE,
+                        grainEnabled = true,
+                        pageBackgroundArgb = null,
+                        pageIndexLabel = "1/4",
+                        palmRejectionEnabled = false,
+                        isEyedropperActive = false,
+                        onToggleEyedropper = {},
+                        onSelectTool = {},
+                        onToggleEraserSoftness = {},
+                        onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                        onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                        onOpenColorMixer = {},
+                        onRemoveCustomPaletteColor = { pageIdx, slotIdx ->
+                            val (updated, _) = applyCustomPaletteSlotRemove(slotPages, pageIdx, slotIdx)
+                            slotPages = updated
+                        },
+                        onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                        onPickPhoto = {},
+                        onAddTextNote = {},
+                        onOpenExport = {},
+                        onTogglePalmRejection = {},
+                        onToggleSpreadMode = {},
+                        onFlipPage = {},
+                        onClearCanvas = {},
+                        onApplyTemplate = { _, _ -> },
+                        onToggleGrain = {},
+                        onSetPageTint = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        val dragUpPx = with(composeRule.density) { 88.dp.toPx() }
+        composeRule.onNodeWithTag("custom_palette_swatch_0_1").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(0f, -dragUpPx))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+        composeRule.onNodeWithTag("swatch_drag_delete_zone").assertIsDisplayed()
+
+        // Cancel pointer stream (ACTION_CANCEL)
+        composeRule.onNodeWithTag("custom_palette_swatch_0_1").performTouchInput {
+            cancel()
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        composeRule.onNodeWithTag("swatch_drag_delete_zone").assertDoesNotExist()
+        assertEquals("ACTION_CANCEL in delete zone must not delete custom swatch", blue, slotPages[0][1])
+
+        // HorizontalPager swipe and drawer collapse remain responsive
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        assertEquals(initialPaletteIndex - 1, toolState.activePaletteIndex)
+
+        composeRule.onNodeWithTag("color_drawer_body").performTouchInput {
+            val start = Offset(centerX, centerY)
+            swipeDown(
+                startY = start.y,
+                endY = start.y + 92.dp.toPx(),
+                durationMillis = 180
+            )
+        }
+        composeRule.waitForIdle()
+        assertFalse("Color drawer downward swipe must work after ACTION_CANCEL", toolState.trayExpanded)
+    }
+
+    @Test
+    fun presetSwatchDrag_interruptedByActionCancelAndTrayAutoHide_clearsOverlayWithoutSideEffects() {
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = 0xFF000000L,
+                activePaletteIndex = 0,
+                trayExpanded = true,
+                isDrawingActive = false
+            )
+        )
+        var droppedIntoMixer: Long? = null
+        val mixerBounds = Rect(left = 100f, top = 50f, right = 300f, bottom = 250f)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = emptyList(),
+                    customPalettePages = listOf(emptyList()),
+                    customPaletteSlotPages = listOf(List(8) { null }),
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = {},
+                    mixerBowlBoundsInRoot = mixerBounds,
+                    onDropColorIntoMixer = { droppedIntoMixer = it },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        // 1. ACTION_CANCEL while dragging preset swatch over mixer bowl must not drop pigment or leave bead
+        val swatchBounds = composeRule.onNodeWithTag("palette_swatch_0_1").getUnclippedBoundsInRoot()
+        val swatchCenterX = with(composeRule.density) { (swatchBounds.left + swatchBounds.width / 2).toPx() }
+        val swatchCenterY = with(composeRule.density) { (swatchBounds.top + swatchBounds.height / 2).toPx() }
+        composeRule.onNodeWithTag("palette_swatch_0_1").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(mixerBounds.center.x - swatchCenterX, mixerBounds.center.y - swatchCenterY))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("palette_swatch_0_1").performTouchInput {
+            cancel()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        assertEquals("ACTION_CANCEL must not drop preset swatch into mixer", null, droppedIntoMixer)
+
+        // 2. Tray auto-hide mid-drag must immediately hide bead and allow full recovery
+        composeRule.onNodeWithTag("palette_swatch_0_1").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(mixerBounds.center.x - swatchCenterX, mixerBounds.center.y - swatchCenterY))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = true) }
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { up() }
+        composeRule.waitForIdle()
+        assertEquals("Tray auto-hide must not drop preset swatch into mixer", null, droppedIntoMixer)
+
+        // Restore tray and reopen color drawer
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = false) }
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS + 300L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        // HorizontalPager swipeLeft works and drawer swipeDown collapses tray
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeLeft()
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, toolState.activePaletteIndex)
+
+        composeRule.onNodeWithTag("color_drawer_body").performTouchInput {
+            val start = Offset(centerX, centerY)
+            swipeDown(
+                startY = start.y,
+                endY = start.y + 92.dp.toPx(),
+                durationMillis = 180
+            )
+        }
+        composeRule.waitForIdle()
+        assertFalse(toolState.trayExpanded)
+    }
+
+    @Test
+    fun colorWellDrag_interruptedByActionCancelAndTrayAutoHide_clearsOverlayWithoutOverwritingSlot() {
+        val activeInk = 0xFFFF006EL
+        val initialPaletteIndex = PaletteCatalog.curatedGroups.size
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = activeInk,
+                activePaletteIndex = initialPaletteIndex,
+                trayExpanded = true,
+                isDrawingActive = false
+            )
+        )
+        var slotPages by mutableStateOf<List<List<Long?>>>(
+            listOf(listOf(0xFF1D3557L, null, null, null, null, null, null, null))
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = slotPages.flatten().filterNotNull(),
+                    customPalettePages = slotPages.map { it.filterNotNull() },
+                    customPaletteSlotPages = slotPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { toolState = toolState.copy(activePaletteIndex = it) },
+                    onOpenColorMixer = {},
+                    onAssignCustomPaletteSlot = { pageIdx, slotIdx, argb ->
+                        val (updated, result) = applyCustomPaletteSlotAssignment(slotPages, pageIdx, slotIdx, argb)
+                        slotPages = updated
+                        result
+                    },
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("custom_palette_empty_slot_0_3").assertIsDisplayed()
+
+        val wellBounds = composeRule.onNodeWithTag("color_mixer_button").getUnclippedBoundsInRoot()
+        val slot3Bounds = composeRule.onNodeWithTag("custom_palette_empty_slot_0_3").getUnclippedBoundsInRoot()
+        val dx = with(composeRule.density) {
+            (slot3Bounds.left + slot3Bounds.width / 2 - (wellBounds.left + wellBounds.width / 2)).toPx()
+        }
+        val dy = with(composeRule.density) {
+            (slot3Bounds.top + slot3Bounds.height / 2 - (wellBounds.top + wellBounds.height / 2)).toPx()
+        }
+
+        // 1. ACTION_CANCEL mid-drag from color well -> clears floating bead and does NOT assign slot 3
+        composeRule.onNodeWithTag("color_mixer_button").performTouchInput {
+            down(center)
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("color_mixer_button").performTouchInput {
+            cancel()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        assertEquals("ACTION_CANCEL must not assign color well swatch to slot", null, slotPages[0][3])
+
+        // 2. Tray auto-hide mid-drag from color well -> clears floating bead and does NOT assign slot 3
+        composeRule.onNodeWithTag("color_mixer_button").performTouchInput {
+            down(center)
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+            moveBy(Offset(dx * 0.5f, dy * 0.5f))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = true) }
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { up() }
+        composeRule.waitForIdle()
+        assertEquals("Tray auto-hide must not assign color well swatch to slot", null, slotPages[0][3])
+
+        // Restore tray, reopen color drawer, verify HorizontalPager and drawer collapse work
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = false) }
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(TRAY_DRAWING_AUTO_HIDE_RESTORE_DELAY_MS + 300L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("palette_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        assertEquals(initialPaletteIndex - 1, toolState.activePaletteIndex)
+
+        composeRule.onNodeWithTag("color_drawer_body").performTouchInput {
+            val start = Offset(centerX, centerY)
+            swipeDown(
+                startY = start.y,
+                endY = start.y + 92.dp.toPx(),
+                durationMillis = 180
+            )
+        }
+        composeRule.waitForIdle()
+        assertFalse(toolState.trayExpanded)
+    }
+
+    @Test
+    fun edgeAutoPagingDuringSwatchDrag_stopsImmediatelyWhenTrayAutoHides() {
+        val red = 0xFFE63946L
+        val initialPaletteIndex = PaletteCatalog.curatedGroups.size
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeColorArgb = red,
+                activePaletteIndex = initialPaletteIndex,
+                trayExpanded = true,
+                isDrawingActive = false
+            )
+        )
+        val slotPages = listOf(listOf<Long?>(red, null, null, null, null, null, null, null))
+        val pageSelections = mutableListOf<Int>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                PhysicalToolTray(
+                    toolState = toolState,
+                    favoriteColors = listOf(red),
+                    customPalettePages = listOf(listOf(red)),
+                    customPaletteSlotPages = slotPages,
+                    currentTemplate = PaperTemplate.PURE_WHITE,
+                    grainEnabled = true,
+                    pageBackgroundArgb = null,
+                    pageIndexLabel = "1/4",
+                    palmRejectionEnabled = false,
+                    isEyedropperActive = false,
+                    onToggleEyedropper = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = { toolState = toolState.copy(activeColorArgb = it) },
+                    onSelectPaletteIndex = { idx ->
+                        pageSelections.add(idx)
+                        toolState = toolState.copy(activePaletteIndex = idx)
+                    },
+                    onOpenColorMixer = {},
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onPickPhoto = {},
+                    onAddTextNote = {},
+                    onOpenExport = {},
+                    onTogglePalmRejection = {},
+                    onToggleSpreadMode = {},
+                    onFlipPage = {},
+                    onClearCanvas = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageTint = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("color_mixer_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        pageSelections.clear()
+
+        val pagerBounds = composeRule.onNodeWithTag("palette_horizontal_pager").getUnclippedBoundsInRoot()
+        val swatchBounds = composeRule.onNodeWithTag("custom_palette_swatch_0_0").getUnclippedBoundsInRoot()
+        val targetLeftEdgeX = with(composeRule.density) { (pagerBounds.left + 8.dp).toPx() }
+        val swatchCenterX = with(composeRule.density) { (swatchBounds.left + swatchBounds.width / 2).toPx() }
+
+        // Start dragging custom swatch and hover in left edge auto-paging zone
+        composeRule.onNodeWithTag("custom_palette_swatch_0_0").performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 60L)
+            moveBy(Offset(targetLeftEdgeX - swatchCenterX, 0f))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertIsDisplayed()
+
+        // Interrupt with tray auto-hide before edge auto-paging continues
+        composeRule.runOnUiThread { toolState = toolState.copy(isDrawingActive = true) }
+        composeRule.waitForIdle()
+        val selectionsAtInterrupt = pageSelections.size
+        val indexAtInterrupt = toolState.activePaletteIndex
+
+        // Advance clock well past multiple edge-paging intervals -> must NOT keep paging
+        composeRule.mainClock.advanceTimeBy(SWATCH_DRAG_EDGE_PAGING_DELAY_MS * 4)
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("tray_floating_drag_swatch").assertDoesNotExist()
+        assertEquals(
+            "Edge auto-paging coroutine must stop immediately when tray auto-hides",
+            indexAtInterrupt,
+            toolState.activePaletteIndex
+        )
+        assertEquals(
+            "No further auto-page callbacks should fire after tray auto-hide",
+            selectionsAtInterrupt,
+            pageSelections.size
+        )
     }
 }
