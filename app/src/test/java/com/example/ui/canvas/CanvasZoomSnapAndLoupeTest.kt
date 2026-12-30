@@ -1639,6 +1639,142 @@ class CanvasZoomSnapAndLoupeTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun fillFloatingNotesLayerClipPath_reusedBufferMatchesBuildClipPathAcrossPinchLoupeAndIdentity() {
+        val layerSize = Size(1000f, 2000f)
+        val density = 3f
+        val loupeRadius = 280f
+        val bounds = Region(0, 0, 1000, 2000)
+        val buffer = FloatingNotesLayerClipPathBuffer()
+
+        fun assertRegionMatches(
+            label: String,
+            expectedPath: androidx.compose.ui.graphics.Path?,
+            actualHasClip: Boolean,
+            samplePoints: List<Pair<Int, Int>>
+        ) {
+            if (expectedPath == null) {
+                assertFalse("$label: expected no clip path", actualHasClip)
+                assertTrue("$label: resultPath must be reset when inactive", buffer.resultPath.isEmpty)
+                return
+            }
+            assertTrue("$label: expected active clip path", actualHasClip)
+            val expectedRegion = Region().apply { setPath(expectedPath.asAndroidPath(), bounds) }
+            val actualRegion = Region().apply { setPath(buffer.resultPath.asAndroidPath(), bounds) }
+            for ((x, y) in samplePoints) {
+                assertEquals(
+                    "$label: point ($x, $y) containment mismatch",
+                    expectedRegion.contains(x, y),
+                    actualRegion.contains(x, y)
+                )
+            }
+        }
+
+        val samplePoints = listOf(
+            20 to 20,
+            150 to 250,
+            500 to 800,
+            720 to 800,
+            250 to 1440,
+            500 to 1600,
+            950 to 1950
+        )
+
+        // 1. Pinch-out rounded rect
+        val pinchExpected = buildFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 0.80f,
+            viewOffsetX = 100f,
+            viewOffsetY = 200f,
+            density = density,
+            loupeCutoutActive = false,
+            loupeCenterXNorm = 0.5f,
+            loupeCenterYNorm = 0.4f,
+            loupeRadiusPx = loupeRadius
+        )
+        val pinchHasClip = fillFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 0.80f,
+            viewOffsetX = 100f,
+            viewOffsetY = 200f,
+            density = density,
+            loupeCutoutActive = false,
+            loupeCenterXNorm = 0.5f,
+            loupeCenterYNorm = 0.4f,
+            loupeRadiusPx = loupeRadius,
+            buffer = buffer
+        )
+        assertRegionMatches("pinch-out", pinchExpected, pinchHasClip, samplePoints)
+
+        // 2. Active loupe at position 1 (reusing same buffer after pinch-out)
+        val loupe1Expected = buildFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 1.0f,
+            viewOffsetX = 0f,
+            viewOffsetY = 0f,
+            density = density,
+            loupeCutoutActive = true,
+            loupeCenterXNorm = 0.5f,
+            loupeCenterYNorm = 0.4f,
+            loupeRadiusPx = loupeRadius
+        )
+        val loupe1HasClip = fillFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 1.0f,
+            viewOffsetX = 0f,
+            viewOffsetY = 0f,
+            density = density,
+            loupeCutoutActive = true,
+            loupeCenterXNorm = 0.5f,
+            loupeCenterYNorm = 0.4f,
+            loupeRadiusPx = loupeRadius,
+            buffer = buffer
+        )
+        assertRegionMatches("loupe-pos-1", loupe1Expected, loupe1HasClip, samplePoints)
+
+        // 3. Active loupe moved to position 2 (verifies previous hole is fully reset)
+        val loupe2Expected = buildFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 1.0f,
+            viewOffsetX = 0f,
+            viewOffsetY = 0f,
+            density = density,
+            loupeCutoutActive = true,
+            loupeCenterXNorm = 0.25f,
+            loupeCenterYNorm = 0.72f,
+            loupeRadiusPx = loupeRadius
+        )
+        val loupe2HasClip = fillFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 1.0f,
+            viewOffsetX = 0f,
+            viewOffsetY = 0f,
+            density = density,
+            loupeCutoutActive = true,
+            loupeCenterXNorm = 0.25f,
+            loupeCenterYNorm = 0.72f,
+            loupeRadiusPx = loupeRadius,
+            buffer = buffer
+        )
+        assertRegionMatches("loupe-pos-2", loupe2Expected, loupe2HasClip, samplePoints)
+
+        // 4. Identity 1.0x with loupe inactive -> returns false and resets resultPath
+        val identityHasClip = fillFloatingNotesLayerClipPath(
+            size = layerSize,
+            viewScale = 1.0f,
+            viewOffsetX = 0f,
+            viewOffsetY = 0f,
+            density = density,
+            loupeCutoutActive = false,
+            loupeCenterXNorm = 0.25f,
+            loupeCenterYNorm = 0.72f,
+            loupeRadiusPx = loupeRadius,
+            buffer = buffer
+        )
+        assertRegionMatches("identity-inactive", null, identityHasClip, samplePoints)
+    }
+
+    @Test
     fun canvasScreen_loupePinchUpdatesTopBarBadgeInRealTime_andPinchCloseHidesControls() {
         val note = CanvasTextNote(
             id = "n_loupe_sync",
