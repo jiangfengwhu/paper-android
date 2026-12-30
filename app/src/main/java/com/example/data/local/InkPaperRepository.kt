@@ -306,6 +306,14 @@ class InkPaperRepository(
         }
     }
 
+    private suspend fun reindexChangedPageProjections(orderedPages: List<PageIndexProjection>) {
+        orderedPages.forEachIndexed { idx, page ->
+            if (page.pageIndex != idx) {
+                dao.updatePageIndex(page.id, idx)
+            }
+        }
+    }
+
     private suspend fun deletePageIdsChunked(pageIds: List<String>) {
         if (pageIds.isEmpty()) return
         pageIds.chunked(SQLITE_DELETE_CHUNK_SIZE).forEach { chunk ->
@@ -451,6 +459,10 @@ class InkPaperRepository(
         dao.getPagesForJournalOnce(journalId)
     }
 
+    suspend fun getPageIdsOnce(journalId: String): List<String> = withContext(Dispatchers.IO) {
+        dao.getPageIdsForJournalOnce(journalId)
+    }
+
     suspend fun getJournalOnce(journalId: String): JournalEntity? = withContext(Dispatchers.IO) {
         dao.getJournalById(journalId)
     }
@@ -557,7 +569,7 @@ class InkPaperRepository(
     ): PageEntity {
         val now = System.currentTimeMillis()
         val journal = dao.getJournalById(journalId)
-        val existingPages = dao.getPagesForJournalOnce(journalId)
+        val existingPages = dao.getPageIndexProjectionsForJournalOnce(journalId)
         val targetTemplate = template?.name ?: journal?.defaultTemplate ?: PaperTemplate.PURE_WHITE.name
         val insertIndex = if (insertAfterIndex != null && insertAfterIndex in 0 until existingPages.size) {
             insertAfterIndex + 1
@@ -576,8 +588,10 @@ class InkPaperRepository(
             updatedAt = now
         )
         dao.insertPage(newPage)
-        val ordered = existingPages.toMutableList().apply { add(insertIndex, newPage) }
-        reindexChangedPages(ordered)
+        val ordered = existingPages.toMutableList().apply {
+            add(insertIndex, PageIndexProjection(id = newPage.id, pageIndex = newPage.pageIndex))
+        }
+        reindexChangedPageProjections(ordered)
         journal?.let { dao.updateJournal(it.copy(updatedAt = now)) }
         return newPage
     }
@@ -749,9 +763,9 @@ class InkPaperRepository(
 
     suspend fun reorderPages(journalId: String, orderedPageIds: List<String>) = withContext(Dispatchers.IO) {
         inTransaction {
-            val existing = dao.getPagesForJournalOnce(journalId).associateBy { it.id }
+            val existing = dao.getPageIndexProjectionsForJournalOnce(journalId).associateBy { it.id }
             val orderedPages = orderedPageIds.mapNotNull { existing[it] }
-            reindexChangedPages(orderedPages)
+            reindexChangedPageProjections(orderedPages)
         }
     }
 
@@ -788,11 +802,11 @@ class InkPaperRepository(
             val targetJournal = dao.getJournalById(targetJournalId)?.takeIf { it.deletedAt == null }
                 ?: return@inTransaction null
             val groupedBySource = candidates.groupBy { it.journalId }
-            val orderedToMove = mutableListOf<PageEntity>()
-            val remainingBySource = linkedMapOf<String, List<PageEntity>>()
+            val orderedToMove = mutableListOf<PageIndexProjection>()
+            val remainingBySource = linkedMapOf<String, List<PageIndexProjection>>()
 
             groupedBySource.forEach { (sourceJournalId, sourceCandidates) ->
-                val sourcePages = dao.getPagesForJournalOnce(sourceJournalId)
+                val sourcePages = dao.getPageIndexProjectionsForJournalOnce(sourceJournalId)
                 val moveIds = sourceCandidates.map { it.id }.toSet()
                 val movingFromSource = sourcePages.filter { it.id in moveIds }
                 if (movingFromSource.isNotEmpty()) {
@@ -803,8 +817,8 @@ class InkPaperRepository(
 
             if (orderedToMove.isEmpty()) return@inTransaction null
 
-            val targetPages = dao.getPagesForJournalOnce(targetJournalId)
-            reindexChangedPages(targetPages)
+            val targetPages = dao.getPageIndexProjectionsForJournalOnce(targetJournalId)
+            reindexChangedPageProjections(targetPages)
             val firstTargetIndex = targetPages.size
             var nextTargetIndex = firstTargetIndex
             val now = clock()
@@ -824,7 +838,7 @@ class InkPaperRepository(
                     createPageInTx(sourceJournalId)
                     sourceRemainingCounts[sourceJournalId] = 1
                 } else {
-                    reindexChangedPages(remaining)
+                    reindexChangedPageProjections(remaining)
                     sourceRemainingCounts[sourceJournalId] = remaining.size
                     dao.getJournalById(sourceJournalId)?.let { srcJournal ->
                         dao.updateJournal(srcJournal.copy(updatedAt = now))
@@ -895,7 +909,7 @@ class InkPaperRepository(
                 val now = clock()
                 inTransaction {
                     dao.updatePageContent(pageId, json, noteSearchText, now)
-                    dao.getPageById(pageId)?.journalId?.let { jId ->
+                    dao.getPageJournalId(pageId)?.let { jId ->
                         dao.getJournalById(jId)?.let { journal ->
                             dao.updateJournal(journal.copy(updatedAt = now))
                         }
@@ -910,7 +924,7 @@ class InkPaperRepository(
             val journal = dao.getJournalById(journalId) ?: return@withContext null
             val defaultTemplate = PaperTemplate.entries.firstOrNull { it.name == journal.defaultTemplate }
                 ?: PaperTemplate.PURE_WHITE
-            val pageTemplates = dao.getPagesForJournalOnce(journalId).associate { page ->
+            val pageTemplates = dao.getPageTemplatesForJournalOnce(journalId).associate { page ->
                 val template = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate }
                     ?: PaperTemplate.PURE_WHITE
                 page.id to template
@@ -926,8 +940,8 @@ class InkPaperRepository(
         withContext(Dispatchers.IO) {
             val now = clock()
             inTransaction {
-                val existingPageIds = dao.getPagesForJournalOnce(snapshot.journalId)
-                    .mapTo(HashSet()) { it.id }
+                val existingPageIds = dao.getPageIdsForJournalOnce(snapshot.journalId)
+                    .toHashSet()
                 snapshot.pageTemplates.forEach { (pageId, template) ->
                     if (pageId in existingPageIds) {
                         dao.updatePageTemplate(pageId, template.name, now)
@@ -957,7 +971,7 @@ class InkPaperRepository(
             } else {
                 inTransaction {
                     dao.updatePageTemplate(pageId, template.name, now)
-                    dao.getPageById(pageId)?.journalId?.let { jId ->
+                    dao.getPageJournalId(pageId)?.let { jId ->
                         dao.getJournalById(jId)?.let { journal ->
                             dao.updateJournal(journal.copy(updatedAt = now))
                         }
@@ -970,7 +984,7 @@ class InkPaperRepository(
         val now = clock()
         inTransaction {
             dao.updatePageGrain(pageId, enabled, now)
-            dao.getPageById(pageId)?.journalId?.let { jId ->
+            dao.getPageJournalId(pageId)?.let { jId ->
                 dao.getJournalById(jId)?.let { journal ->
                     dao.updateJournal(journal.copy(updatedAt = now))
                 }
@@ -1553,7 +1567,7 @@ class InkPaperRepository(
             val payload = backupAdapter.fromJson(raw) ?: error("备份数据解析失败")
 
             val localJournalsById = dao.getAllJournalsOnce().associateBy { it.id }
-            val localPagesById = dao.getAllPagesOnce().associateBy { it.id }
+            val localPagesById = dao.getAllPageTimestampsOnce().associateBy { it.id }
 
             var conflictJournals = 0
             var localNewerJournals = 0
@@ -1703,7 +1717,7 @@ class InkPaperRepository(
             val initialLocalPageUpdatedAt: Map<String, Long>
             if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
                 initialLocalJournalUpdatedAt = initialLocalJournals.associate { it.id to it.updatedAt }
-                initialLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
+                initialLocalPageUpdatedAt = dao.getAllPageTimestampsOnce().associate { it.id to it.updatedAt }
             } else {
                 initialLocalJournalUpdatedAt = emptyMap()
                 initialLocalPageUpdatedAt = emptyMap()
@@ -1879,7 +1893,7 @@ class InkPaperRepository(
                     val survivingPages: List<Pair<PageEntity, Set<String>>>
                     if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
                         val latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
-                        val latestLocalPageUpdatedAt = dao.getAllPagesOnce().associate { it.id to it.updatedAt }
+                        val latestLocalPageUpdatedAt = dao.getAllPageTimestampsOnce().associate { it.id to it.updatedAt }
                         survivingJournals = preparedJournals.filter { (entity, _) ->
                             val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
                             localUpdatedAt == null || entity.updatedAt > localUpdatedAt

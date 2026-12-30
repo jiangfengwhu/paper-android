@@ -551,7 +551,7 @@ class InkPaperViewModel internal constructor(
         repository.getPageOnce(pageId)
     }
     internal var canvasPageOrderLoader: suspend (String) -> List<String> = { journalId ->
-        repository.getPagesOnce(journalId).map { it.id }
+        repository.getPageIdsOnce(journalId)
     }
     internal var pageCreator: suspend (String) -> PageEntity = { journalId ->
         repository.createPage(journalId)
@@ -2012,9 +2012,8 @@ class InkPaperViewModel internal constructor(
         _activeJournalId.value = targetJournalId
         updateActivePageMetadataIfMatches(activeId) { it.copy(journalId = targetJournalId) }
         if (_tier.value is AppTier.Canvas) {
-            val destIds = runCatching { journalPagesLoader(targetJournalId) }
+            val destIds = runCatching { canvasPageOrderLoader(targetJournalId) }
                 .getOrDefault(emptyList())
-                .map { it.id }
                 .let { ids -> if (activeId in ids) ids else ids + activeId }
             _canvasPageOrder.value = CanvasPageOrderSnapshot(
                 journalId = targetJournalId,

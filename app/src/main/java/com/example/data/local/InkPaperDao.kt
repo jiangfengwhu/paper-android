@@ -59,8 +59,23 @@ interface InkPaperDao {
     @Query("SELECT * FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
     suspend fun getPagesForJournalOnce(journalId: String): List<PageEntity>
 
+    @Query("SELECT id FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
+    suspend fun getPageIdsForJournalOnce(journalId: String): List<String>
+
+    @Query("SELECT id, pageIndex FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
+    suspend fun getPageIndexProjectionsForJournalOnce(journalId: String): List<PageIndexProjection>
+
+    @Query("SELECT id, paperTemplate FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
+    suspend fun getPageTemplatesForJournalOnce(journalId: String): List<PageTemplateProjection>
+
     @Query("SELECT * FROM pages")
     suspend fun getAllPagesOnce(): List<PageEntity>
+
+    @Query("SELECT id, updatedAt FROM pages")
+    suspend fun getAllPageTimestampsOnce(): List<PageTimestampProjection>
+
+    @Query("SELECT journalId FROM pages WHERE id = :pageId")
+    suspend fun getPageJournalId(pageId: String): String?
 
     @Query("SELECT id FROM pages WHERE INSTR(contentJson, '\"photos\"') > 0 AND INSTR(contentJson, '\"filePath\"') > 0")
     suspend fun getPageIdsWithPhotos(): List<String>
@@ -170,6 +185,21 @@ data class JournalPageCount(
 data class PageContentProjection(
     val id: String,
     val contentJson: String
+)
+
+data class PageIndexProjection(
+    val id: String,
+    val pageIndex: Int
+)
+
+data class PageTemplateProjection(
+    val id: String,
+    val paperTemplate: String
+)
+
+data class PageTimestampProjection(
+    val id: String,
+    val updatedAt: Long
 )
 
 data class PageSearchRow(
