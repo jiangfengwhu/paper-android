@@ -624,4 +624,77 @@ class DryInkDoubleBufferAndSmudgeParityTest {
             transparentBmp.recycle()
         }
     }
+
+    @Test
+    fun opticalModeLassoSmudge_compositesDoubleBufferAsSmudgeSource_withoutBlankOrWrongColor() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val w = 320
+        val h = 240
+        val warmPaper = 0xFFF4EBD9L
+
+        val pen = horizontalStroke("lasso_pen", BrushTool.FOUNTAIN_PEN, 0xFF1F1C19L, yNorm = 0.35f, baseSize = 18f)
+        val wc = horizontalStroke("lasso_wc", BrushTool.WATERCOLOR, 0xFF1E88E5L, yNorm = 0.45f, baseSize = 60f)
+        val smudge = verticalStroke("lasso_smudge", BrushTool.SMUDGE, 0xFF000000L, xNorm = 0.50f, yStart = 0.38f, yEnd = 0.72f, baseSize = 44f)
+        val strokes = listOf(pen, wc, smudge)
+
+        val surface = DrawingSurfaceView(context)
+        surface.layout(0, 0, w, h)
+        syncState(
+            surface,
+            strokes = strokes,
+            pageBackgroundArgb = warmPaper,
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = setOf(smudge.id)
+        )
+
+        val frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        try {
+            // 1. Initial draw in optical mode -> dryInkBitmap is unsynced (blank)
+            surface.draw(Canvas(frame))
+            assertEquals(0, surface.totalDryInkBitmapStrokesRenderedForTest)
+
+            // 2. Start dragging the selected smudge stroke -> triggers prepareLassoSmudgeSourceBitmap
+            val t0 = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, w * 0.50f, h * 0.50f, 0)
+            surface.onTouchEvent(down)
+            down.recycle()
+            val move = MotionEvent.obtain(t0, t0 + 24L, MotionEvent.ACTION_MOVE, w * 0.56f, h * 0.50f, 0)
+            surface.onTouchEvent(move)
+            move.recycle()
+            surface.draw(Canvas(frame))
+
+            assertTrue(
+                "Lasso drag with smudge stroke must prepare smudge source bitmap",
+                surface.totalLassoSmudgeSourcePreparesForTest >= 1
+            )
+            val smudgeSrc = surface.getLassoSmudgeSourceBitmapForTest()
+            assertTrue("Lasso smudge source bitmap must be allocated", smudgeSrc != null && !smudgeSrc.isRecycled)
+
+            // Untouched paper pixel in smudge source must be warm paper (from flattenedCompositeBitmap), not transparent
+            val srcPaperPx = smudgeSrc!!.getPixel((w * 0.10f).toInt(), (h * 0.85f).toInt())
+            assertEquals("Smudge source must have opaque backdrop from double-buffer", 255, Color.alpha(srcPaperPx))
+            assertEquals("Smudge source paper region must match warm paper", warmPaper.toInt(), srcPaperPx)
+
+            // Watercolor band in smudge source (away from smudge path) must contain optically multiplied blue pigment
+            val srcWcPx = smudgeSrc.getPixel((w * 0.30f).toInt(), (h * 0.45f).toInt())
+            assertTrue(
+                "Smudge source must contain optically composited watercolor pigment (diff from paper=${maxChannelDiff(warmPaper.toInt(), srcWcPx)})",
+                maxChannelDiff(warmPaper.toInt(), srcWcPx) > 25
+            )
+            assertTrue(
+                "Optically multiplied blue watercolor in smudge source must darken red channel more than blue (R=${Color.red(srcWcPx)}, B=${Color.blue(srcWcPx)})",
+                Color.red(warmPaper.toInt()) - Color.red(srcWcPx) > (Color.blue(warmPaper.toInt()) - Color.blue(srcWcPx)) + 20
+            )
+
+            // Lifted snapshot must render visible smudged pigment pushed downward into the warm paper area
+            val liftedFramePx = frame.getPixel((w * 0.56f).toInt(), (h * 0.62f).toInt())
+            assertTrue(
+                "Dragged lasso smudge cutout must carry visible smudged pigment instead of blank/black (px=${Integer.toHexString(liftedFramePx)})",
+                Color.alpha(liftedFramePx) == 255 && maxChannelDiff(warmPaper.toInt(), liftedFramePx) > 10
+            )
+        } finally {
+            detachSurface(surface)
+            frame.recycle()
+        }
+    }
 }

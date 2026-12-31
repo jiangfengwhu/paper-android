@@ -167,7 +167,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private data class DryInkCheckpoint(
         val strokeCount: Int,
-        val bitmap: Bitmap,
+        val bitmap: Bitmap?,
         val byteSize: Long,
         var doubleBufferSnapshot: DryInkDoubleBufferSnapshot? = null
     )
@@ -193,6 +193,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var dryInkBitmap: Bitmap? = null
     private var dryInkCanvas: Canvas? = null
     private var dryInkDirty: Boolean = true
+    private var dryInkBitmapSyncedWithStrokes: Boolean = false
     private var dryInkContentVersion: Int = 0
     // Double-buffer optical-multiply dry-ink pipeline (bounded strictly to <= 2 resident bitmaps):
     // 1) flattenedCompositeBitmap: sequentially bakes paper, visible photos & all committed segments
@@ -258,10 +259,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
     internal var totalDryInkStrokesRenderedForTest: Int = 0
         private set
+    internal var totalDryInkBitmapStrokesRenderedForTest: Int = 0
+        private set
+    internal var totalDoubleBufferStrokesRenderedForTest: Int = 0
+        private set
     internal var updateStateCallCountForTest: Int = 0
         private set
     internal val isDryInkDirtyForTest: Boolean
         get() = dryInkDirty
+    internal val isDryInkBitmapSyncedWithStrokesForTest: Boolean
+        get() = dryInkBitmapSyncedWithStrokes
     internal var hapticObserverForTest: ((Int) -> Unit)? = null
 
     override fun performHapticFeedback(feedbackConstant: Int): Boolean {
@@ -1338,6 +1345,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         dryInkCanvas = Canvas(dryInkBitmap!!)
         dryInkDirty = true
+        dryInkBitmapSyncedWithStrokes = false
         wetInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         wetInkCanvas = Canvas(wetInkBitmap!!)
         wetInkHasContent = false
@@ -1398,6 +1406,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap?.recycle()
         dryInkBitmap = null
         dryInkCanvas = null
+        dryInkBitmapSyncedWithStrokes = false
         invalidateLassoLiftedSnapshot(recycleBitmap = true)
         releaseLassoSmudgeSourceBitmap()
         wetInkBitmap?.recycle()
@@ -1449,9 +1458,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkCheckpoints.map { it.strokeCount }
 
     internal fun getDryInkCheckpointBitmapsForTest(): List<Bitmap> =
-        dryInkCheckpoints.map { it.bitmap }
+        dryInkCheckpoints.mapNotNull { it.bitmap }
 
-    internal fun getDryInkCheckpointTotalBytesForTest(): Long = dryInkCheckpointTotalBytes
+    internal fun getDryInkCheckpointDoubleBufferCountForTest(): Int =
+        dryInkCheckpoints.count { it.doubleBufferSnapshot != null }
+
+    internal fun getDryInkCheckpointDoubleBufferBytesForTest(): Long = dryInkCheckpointDoubleBufferBytes
+
+    internal fun getDryInkCheckpointTotalBytesForTest(): Long =
+        dryInkCheckpointTotalBytes + dryInkCheckpointDoubleBufferBytes
 
     internal fun getWetInkBitmapForTest(): Bitmap? = wetInkBitmap
 
@@ -1881,15 +1896,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun invalidateDoubleBufferSnapshotsInCheckpoints() {
-        for (cp in dryInkCheckpoints) {
-            val snap = cp.doubleBufferSnapshot ?: continue
-            recycleDoubleBufferSnapshot(snap)
-            cp.doubleBufferSnapshot = null
+        val iter = dryInkCheckpoints.iterator()
+        while (iter.hasNext()) {
+            val cp = iter.next()
+            val snap = cp.doubleBufferSnapshot
+            if (snap != null) {
+                recycleDoubleBufferSnapshot(snap)
+                cp.doubleBufferSnapshot = null
+            }
+            if (cp.bitmap == null) {
+                dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - cp.byteSize).coerceAtLeast(0L)
+                iter.remove()
+            }
         }
     }
 
     private fun recycleCheckpoint(cp: DryInkCheckpoint) {
-        if (!cp.bitmap.isRecycled) cp.bitmap.recycle()
+        cp.bitmap?.let { if (!it.isRecycled) it.recycle() }
         recycleDoubleBufferSnapshot(cp.doubleBufferSnapshot)
         cp.doubleBufferSnapshot = null
     }
@@ -1897,8 +1920,48 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private fun captureCheckpointIfNeeded(strokeCount: Int, bmp: Bitmap) {
         if (strokeCount <= 0 || strokeCount % CHECKPOINT_INTERVAL != 0) return
         if (bmp.isRecycled) return
-        val newBytes = bmp.width.toLong() * bmp.height.toLong() * 4L
-        if (newBytes <= 0L || newBytes > MAX_CHECKPOINT_BYTES) return
+        val singleBitmapBytes = bmp.width.toLong() * bmp.height.toLong() * 4L
+        if (singleBitmapBytes <= 0L || singleBitmapBytes > MAX_CHECKPOINT_BYTES) return
+
+        if (flattenedCompositeActive) {
+            val flatBmp = flattenedCompositeBitmap ?: return
+            if (flatBmp.isRecycled) return
+            val segBmp = activeSegmentBitmap?.takeIf { activeSegmentHasContent && !it.isRecycled }
+            val neededBytes = singleBitmapBytes * (if (segBmp != null) 2L else 1L)
+            // Keep combined double-buffer checkpoint snapshots strictly within the 32 MiB budget
+            // (e.g., at 2048x2048 where 2 resident bitmaps already occupy 32 MiB, skip extra copies).
+            if (singleBitmapBytes * 2L >= MAX_DRY_INK_BLEND_SEGMENT_BYTES) return
+            if (neededBytes > MAX_DRY_INK_BLEND_SEGMENT_BYTES || neededBytes > MAX_CHECKPOINT_BYTES) return
+
+            val existingIdx = dryInkCheckpoints.indexOfFirst { it.strokeCount == strokeCount }
+            if (existingIdx >= 0) {
+                val removed = dryInkCheckpoints.removeAt(existingIdx)
+                dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - removed.byteSize).coerceAtLeast(0L)
+                recycleCheckpoint(removed)
+            }
+
+            while (
+                dryInkCheckpoints.isNotEmpty() &&
+                (dryInkCheckpoints.size >= MAX_CHECKPOINT_COUNT ||
+                    dryInkCheckpointDoubleBufferBytes + neededBytes > MAX_DRY_INK_BLEND_SEGMENT_BYTES ||
+                    dryInkCheckpointTotalBytes + dryInkCheckpointDoubleBufferBytes + neededBytes > MAX_CHECKPOINT_BYTES)
+            ) {
+                val oldest = dryInkCheckpoints.removeFirst()
+                dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - oldest.byteSize).coerceAtLeast(0L)
+                recycleCheckpoint(oldest)
+            }
+
+            val dbSnapshot = captureDoubleBufferSnapshotIfWithinBudget(singleBitmapBytes) ?: return
+            dryInkCheckpoints.addLast(
+                DryInkCheckpoint(
+                    strokeCount = strokeCount,
+                    bitmap = null,
+                    byteSize = 0L,
+                    doubleBufferSnapshot = dbSnapshot
+                )
+            )
+            return
+        }
 
         // Replace existing checkpoint at the exact same strokeCount if present
         val existingIdx = dryInkCheckpoints.indexOfFirst { it.strokeCount == strokeCount }
@@ -1912,7 +1975,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         while (
             dryInkCheckpoints.isNotEmpty() &&
             (dryInkCheckpoints.size >= MAX_CHECKPOINT_COUNT ||
-                dryInkCheckpointTotalBytes + newBytes > MAX_CHECKPOINT_BYTES)
+                dryInkCheckpointTotalBytes + dryInkCheckpointDoubleBufferBytes + singleBitmapBytes > MAX_CHECKPOINT_BYTES)
         ) {
             val oldest = dryInkCheckpoints.removeFirst()
             dryInkCheckpointTotalBytes = (dryInkCheckpointTotalBytes - oldest.byteSize).coerceAtLeast(0L)
@@ -1920,9 +1983,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         val snapshot = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
-        val dbSnapshot = captureDoubleBufferSnapshotIfWithinBudget(newBytes)
-        dryInkCheckpoints.addLast(DryInkCheckpoint(strokeCount, snapshot, newBytes, dbSnapshot))
-        dryInkCheckpointTotalBytes += newBytes
+        dryInkCheckpoints.addLast(DryInkCheckpoint(strokeCount, snapshot, singleBitmapBytes, null))
+        dryInkCheckpointTotalBytes += singleBitmapBytes
     }
 
     private fun captureDoubleBufferSnapshotIfWithinBudget(singleBitmapBytes: Long): DryInkDoubleBufferSnapshot? {
@@ -1966,13 +2028,50 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
-    private fun findLatestCheckpointAtOrBefore(strokeCount: Int, targetBmp: Bitmap): DryInkCheckpoint? {
+    private fun findLatestCheckpointAtOrBefore(
+        strokeCount: Int,
+        targetBmp: Bitmap,
+        useOpticalMultiplyDoubleBuffer: Boolean,
+        desiredHiddenLassoIds: Set<String>
+    ): DryInkCheckpoint? {
+        if (useOpticalMultiplyDoubleBuffer) {
+            if (flattenedCompositeDirty) return null
+            var fallbackNonOptical: DryInkCheckpoint? = null
+            for (i in dryInkCheckpoints.size - 1 downTo 0) {
+                val cp = dryInkCheckpoints[i]
+                if (cp.strokeCount > strokeCount) continue
+                val dbSnap = cp.doubleBufferSnapshot
+                if (dbSnap != null &&
+                    !dbSnap.flattenedBitmap.isRecycled &&
+                    dbSnap.flattenedBitmap.width == targetBmp.width &&
+                    dbSnap.flattenedBitmap.height == targetBmp.height &&
+                    (dbSnap.activeSegmentBitmap == null || !dbSnap.activeSegmentBitmap.isRecycled)
+                ) {
+                    return cp
+                }
+                if (fallbackNonOptical == null) {
+                    val cpBmp = cp.bitmap
+                    if (cpBmp != null &&
+                        !cpBmp.isRecycled &&
+                        cpBmp.width == targetBmp.width &&
+                        cpBmp.height == targetBmp.height &&
+                        cp.strokeCount > 0 &&
+                        !strokesHaveOpticalMultiplyBefore(cp.strokeCount, desiredHiddenLassoIds)
+                    ) {
+                        fallbackNonOptical = cp
+                    }
+                }
+            }
+            return fallbackNonOptical
+        }
         for (i in dryInkCheckpoints.size - 1 downTo 0) {
             val cp = dryInkCheckpoints[i]
+            val cpBmp = cp.bitmap
             if (cp.strokeCount <= strokeCount &&
-                !cp.bitmap.isRecycled &&
-                cp.bitmap.width == targetBmp.width &&
-                cp.bitmap.height == targetBmp.height
+                cpBmp != null &&
+                !cpBmp.isRecycled &&
+                cpBmp.width == targetBmp.width &&
+                cpBmp.height == targetBmp.height
             ) {
                 return cp
             }
@@ -1990,6 +2089,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         renderedStrokes = emptyList()
         renderedHiddenLassoIds = emptySet()
         hasRenderedDryInk = false
+        dryInkBitmapSyncedWithStrokes = false
     }
 
     private fun ensureDoubleBufferBitmaps(bmpWidth: Int, bmpHeight: Int): Boolean {
@@ -2246,8 +2346,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             paperBaseColorArgb = currentPaperBaseColor,
             hiddenStrokeIds = desiredHiddenLassoIds
         )
+        val needsDryInkBitmapSync = !useOpticalMultiplyDoubleBuffer && !dryInkBitmapSyncedWithStrokes
 
-        if (!dryInkDirty) {
+        if (!dryInkDirty && !needsDryInkBitmapSync) {
             if (flattenedCompositeDirty) {
                 if (useOpticalMultiplyDoubleBuffer) {
                     rebuildFlattenedCompositeFromScratch(
@@ -2271,6 +2372,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val canCaptureCheckpoints = desiredHiddenLassoIds.isEmpty()
 
         if (!renderStyleChanged &&
+            !needsDryInkBitmapSync &&
             renderedStrokes === strokes &&
             renderedHiddenLassoIds == desiredHiddenLassoIds
         ) {
@@ -2305,6 +2407,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // No-op if effective rendered prefix already matches target state completely
         if (!renderStyleChanged &&
+            !needsDryInkBitmapSync &&
             commonPrefix == renderedStrokes.size &&
             commonPrefix == strokes.size
         ) {
@@ -2328,6 +2431,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         val isPureAppend = !renderStyleChanged &&
+            !needsDryInkBitmapSync &&
             commonPrefix == renderedStrokes.size &&
             strokes.size > renderedStrokes.size &&
             canCaptureCheckpoints &&
@@ -2335,12 +2439,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val startIndex: Int
         if (isPureAppend) {
-            // Incremental append: keep existing dryInkBitmap pixels and render only the new tail strokes
+            // Incremental append: keep existing rendered pixels and render only the new tail strokes
             startIndex = commonPrefix
             if (useOpticalMultiplyDoubleBuffer) {
                 if (flattenedCompositeActive && !flattenedCompositeDirty) {
                     // Reuse current double-buffer state directly
-                } else if (!flattenedCompositeActive && commonPrefix > 0 && !strokesHaveOpticalMultiplyBefore(commonPrefix, desiredHiddenLassoIds)) {
+                } else if (!flattenedCompositeActive && dryInkBitmapSyncedWithStrokes && commonPrefix > 0 && !strokesHaveOpticalMultiplyBefore(commonPrefix, desiredHiddenLassoIds)) {
                     // Transitioning from non-optical to optical page: seed activeSegment from existing regular dryInkBitmap
                     if (ensureDoubleBufferBitmaps(bmp.width, bmp.height)) {
                         seedFlattenedCompositeBackdrop(wF, hF)
@@ -2367,15 +2471,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 invalidateCheckpointsAfter(commonPrefix)
             }
             val checkpoint = if (!renderStyleChanged) {
-                findLatestCheckpointAtOrBefore(commonPrefix, bmp)
+                findLatestCheckpointAtOrBefore(
+                    strokeCount = commonPrefix,
+                    targetBmp = bmp,
+                    useOpticalMultiplyDoubleBuffer = useOpticalMultiplyDoubleBuffer,
+                    desiredHiddenLassoIds = desiredHiddenLassoIds
+                )
             } else {
                 null
             }
             if (checkpoint != null) {
-                c.drawBitmap(checkpoint.bitmap, 0f, 0f, checkpointRestorePaint)
-                startIndex = checkpoint.strokeCount
                 if (useOpticalMultiplyDoubleBuffer) {
                     val dbSnap = if (!flattenedCompositeDirty) checkpoint.doubleBufferSnapshot else null
+                    val cpBmp = checkpoint.bitmap
                     if (dbSnap != null && !dbSnap.flattenedBitmap.isRecycled && ensureDoubleBufferBitmaps(bmp.width, bmp.height)) {
                         flattenedCompositeCanvas?.drawBitmap(dbSnap.flattenedBitmap, 0f, 0f, checkpointRestorePaint)
                         activeSegmentCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
@@ -2388,35 +2496,47 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         }
                         activeSegmentIsOpticalMultiply = dbSnap.activeSegmentIsOpticalMultiply
                         flattenedHasCommittedSegments = dbSnap.flattenedHasCommittedSegments
-                    } else if (!flattenedCompositeDirty && startIndex > 0 && !strokesHaveOpticalMultiplyBefore(startIndex, desiredHiddenLassoIds)) {
+                        startIndex = checkpoint.strokeCount
+                    } else if (!flattenedCompositeDirty && cpBmp != null && !cpBmp.isRecycled && checkpoint.strokeCount > 0 && !strokesHaveOpticalMultiplyBefore(checkpoint.strokeCount, desiredHiddenLassoIds)) {
                         if (ensureDoubleBufferBitmaps(bmp.width, bmp.height)) {
                             seedFlattenedCompositeBackdrop(wF, hF)
-                            activeSegmentCanvas?.drawBitmap(checkpoint.bitmap, 0f, 0f, checkpointRestorePaint)
+                            activeSegmentCanvas?.drawBitmap(cpBmp, 0f, 0f, checkpointRestorePaint)
                             activeSegmentIsOpticalMultiply = false
                             activeSegmentHasContent = true
                         }
+                        startIndex = checkpoint.strokeCount
                     } else {
-                        rebuildFlattenedCompositeFromScratch(
-                            bmpWidth = bmp.width,
-                            bmpHeight = bmp.height,
-                            desiredHiddenLassoIds = desiredHiddenLassoIds,
-                            currentPaperBaseColor = currentPaperBaseColor,
-                            limitExclusive = startIndex
-                        )
+                        startIndex = 0
+                        if (ensureDoubleBufferBitmaps(bmp.width, bmp.height)) {
+                            seedFlattenedCompositeBackdrop(wF, hF)
+                            totalFlattenedCompositeRebuildsForTest++
+                        }
                     }
-                } else if (flattenedCompositeActive) {
-                    clearDryInkDoubleBuffer()
+                } else {
+                    val cpBmp = checkpoint.bitmap
+                    if (cpBmp != null && !cpBmp.isRecycled) {
+                        c.drawBitmap(cpBmp, 0f, 0f, checkpointRestorePaint)
+                        startIndex = checkpoint.strokeCount
+                    } else {
+                        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                        startIndex = 0
+                    }
+                    if (flattenedCompositeActive) {
+                        clearDryInkDoubleBuffer()
+                    }
                 }
             } else {
-                c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                 startIndex = 0
                 if (useOpticalMultiplyDoubleBuffer) {
                     if (ensureDoubleBufferBitmaps(bmp.width, bmp.height)) {
                         seedFlattenedCompositeBackdrop(wF, hF)
                         totalFlattenedCompositeRebuildsForTest++
                     }
-                } else if (flattenedCompositeActive) {
-                    clearDryInkDoubleBuffer()
+                } else {
+                    c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    if (flattenedCompositeActive) {
+                        clearDryInkDoubleBuffer()
+                    }
                 }
             }
         }
@@ -2433,22 +2553,26 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     hF = hF,
                     currentPaperBaseColor = currentPaperBaseColor
                 )
+                totalDoubleBufferStrokesRenderedForTest++
+            } else {
+                StrokeRenderer.renderStroke(
+                    canvas = c,
+                    stroke = stroke,
+                    width = wF,
+                    height = hF,
+                    sourceInkBitmap = bmp,
+                    paperGrainEnabled = paperGrainEnabled,
+                    paperBaseColorArgb = currentPaperBaseColor
+                )
+                totalDryInkBitmapStrokesRenderedForTest++
             }
-            StrokeRenderer.renderStroke(
-                canvas = c,
-                stroke = stroke,
-                width = wF,
-                height = hF,
-                sourceInkBitmap = bmp,
-                paperGrainEnabled = paperGrainEnabled,
-                paperBaseColorArgb = currentPaperBaseColor
-            )
             totalDryInkStrokesRenderedForTest++
             if (canCaptureCheckpoints) {
                 captureCheckpointIfNeeded(i + 1, bmp)
             }
         }
 
+        dryInkBitmapSyncedWithStrokes = !useOpticalMultiplyDoubleBuffer
         if (!isOnlyLassoHiddenToggle) {
             dryInkContentVersion++
         }
@@ -3763,12 +3887,25 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun prepareLassoSmudgeSourceBitmap(baseDryInk: Bitmap?): Bitmap? {
-        if (baseDryInk == null || baseDryInk.isRecycled || baseDryInk.width <= 0 || baseDryInk.height <= 0) {
-            return null
+        val flatBmp = if (flattenedCompositeActive) {
+            flattenedCompositeBitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+        } else {
+            null
         }
+        val segBmp = if (flattenedCompositeActive && activeSegmentHasContent) {
+            activeSegmentBitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+        } else {
+            null
+        }
+        val refBmp = if (flattenedCompositeActive) {
+            flatBmp ?: segBmp ?: baseDryInk?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+        } else {
+            baseDryInk?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+        } ?: return null
+
         totalLassoSmudgeSourcePreparesForTest++
-        val targetW = baseDryInk.width
-        val targetH = baseDryInk.height
+        val targetW = refBmp.width
+        val targetH = refBmp.height
         val existing = lassoSmudgeSourceBitmap
         val bmp = if (existing != null && !existing.isRecycled && existing.width == targetW && existing.height == targetH) {
             existing
@@ -3781,7 +3918,26 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         val c = lassoSmudgeSourceCanvas ?: Canvas(bmp).also { lassoSmudgeSourceCanvas = it }
         c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        c.drawBitmap(baseDryInk, 0f, 0f, null)
+        if (flattenedCompositeActive) {
+            if (flatBmp != null) {
+                c.drawBitmap(flatBmp, 0f, 0f, null)
+            }
+            if (segBmp != null) {
+                val segPaint = if (activeSegmentIsOpticalMultiply) {
+                    val currentPaperBaseColor = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
+                    StrokeRenderer.configureOpticalMultiplyCompositePaint(
+                        paint = dryInkWatercolorCompositePaint,
+                        alpha = 255,
+                        paperBaseColorArgb = currentPaperBaseColor
+                    )
+                } else {
+                    null
+                }
+                c.drawBitmap(segBmp, 0f, 0f, segPaint)
+            }
+        } else if (baseDryInk != null && !baseDryInk.isRecycled) {
+            c.drawBitmap(baseDryInk, 0f, 0f, null)
+        }
         return bmp
     }
 

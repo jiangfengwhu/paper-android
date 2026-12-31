@@ -510,18 +510,26 @@ class WatercolorMultiplyAndPaperGrainTest {
                     maxChannelDiff <= 1
                 )
 
-                // Verify dryInkBitmap actually rebuilt when switching grain / dark mode
-                val dryBmp = view.getDryInkBitmapForTest()!!
-                val dryPixels = IntArray(dryBmp.width * dryBmp.height)
-                dryBmp.getPixels(dryPixels, 0, dryBmp.width, 0, 0, dryBmp.width, dryBmp.height)
-                val dryHash = dryPixels.contentHashCode()
+                // Verify active dry-ink cache actually rebuilt when switching grain / dark mode
+                val viewHash = viewPixels.contentHashCode()
                 if (prevDryInkHash != 0) {
                     assertFalse(
-                        "dryInkBitmap must rebuild when switching to ${c.label}",
-                        dryHash == prevDryInkHash
+                        "Rendered dry-ink output must rebuild when switching to ${c.label}",
+                        viewHash == prevDryInkHash
                     )
                 }
-                prevDryInkHash = dryHash
+                prevDryInkHash = viewHash
+                if (c.customTint != null) {
+                    assertTrue(
+                        "Switching to dark paper (${c.label}) must lazily sync dryInkBitmap",
+                        view.isDryInkBitmapSyncedWithStrokesForTest
+                    )
+                } else {
+                    assertFalse(
+                        "Light optical paper (${c.label}) must skip redundant dryInkBitmap rasterization",
+                        view.isDryInkBitmapSyncedWithStrokesForTest
+                    )
+                }
 
                 exportBmp.recycle()
             }
