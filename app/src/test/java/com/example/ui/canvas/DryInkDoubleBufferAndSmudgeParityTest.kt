@@ -697,4 +697,136 @@ class DryInkDoubleBufferAndSmudgeParityTest {
             frame.recycle()
         }
     }
+
+    @Test
+    fun liveSmudgeLiftUpParity_normalDryInkAndOpticalMultiplyFlattenedModes_zeroJumpAndMatchesReplay() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val w = 320
+        val h = 240
+
+        fun verifyLiveToCommitParity(
+            modeLabel: String,
+            initialStrokes: List<CanvasStroke>,
+            pageBackgroundArgb: Long,
+            grainEnabled: Boolean
+        ) {
+            val surface = DrawingSurfaceView(context)
+            surface.layout(0, 0, w, h)
+            var committedStroke: CanvasStroke? = null
+            surface.onStrokeCompleted = { stroke -> committedStroke = stroke }
+
+            surface.updateState(
+                strokes = initialStrokes,
+                photos = emptyList(),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = grainEnabled,
+                spreadGutter = false,
+                pageBackgroundArgb = pageBackgroundArgb,
+                tool = BrushTool.SMUDGE,
+                colorArgb = 0xFF000000L,
+                eraserSoftness = EraserSoftness.HARD,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false
+            )
+
+            val liveFrame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val committedFrame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                // Warm up initial dry-ink buffer
+                surface.draw(Canvas(liveFrame))
+
+                val t0 = SystemClock.uptimeMillis()
+                val startX = w * 0.50f
+                val startY = h * 0.30f
+                val endY = h * 0.68f
+                val steps = 12
+                val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, startX, startY, 0)
+                surface.onTouchEvent(down)
+                down.recycle()
+                surface.draw(Canvas(liveFrame))
+
+                for (s in 1..steps) {
+                    val t = s.toFloat() / steps
+                    val py = startY + (endY - startY) * t
+                    val move = MotionEvent.obtain(t0, t0 + s * 16L, MotionEvent.ACTION_MOVE, startX, py, 0)
+                    surface.onTouchEvent(move)
+                    move.recycle()
+                    surface.draw(Canvas(liveFrame))
+                }
+
+                // Release to commit stroke (last move point == up point)
+                val up = MotionEvent.obtain(t0, t0 + (steps + 1) * 16L, MotionEvent.ACTION_UP, startX, endY, 0)
+                surface.onTouchEvent(up)
+                up.recycle()
+
+                val committed = committedStroke
+                assertTrue("$modeLabel: live smudge must commit a stroke", committed != null)
+
+                surface.updateState(
+                    strokes = initialStrokes + committed!!,
+                    photos = emptyList(),
+                    template = PaperTemplate.PURE_WHITE,
+                    grainEnabled = grainEnabled,
+                    spreadGutter = false,
+                    pageBackgroundArgb = pageBackgroundArgb,
+                    tool = BrushTool.SMUDGE,
+                    colorArgb = 0xFF000000L,
+                    eraserSoftness = EraserSoftness.HARD,
+                    palmRejection = false,
+                    rewindEnabled = true,
+                    smartShape = false,
+                    barrelEraser = true,
+                    preset = StylusPreset.STANDARD,
+                    selectedLassoIds = emptySet(),
+                    eyedropperActive = false
+                )
+                surface.draw(Canvas(committedFrame))
+
+                // Sample along the smudged trajectory (well inside finalized segments) for zero lift-up jump
+                var maxDiff = 0
+                val sx = (w * 0.50f).toInt()
+                for (sy in (h * 0.36f).toInt()..(h * 0.58f).toInt() step 2) {
+                    val lPx = liveFrame.getPixel(sx, sy)
+                    val cPx = committedFrame.getPixel(sx, sy)
+                    val d = maxChannelDiff(lPx, cPx)
+                    if (d > maxDiff) maxDiff = d
+                }
+                assertTrue(
+                    "$modeLabel: live smudge workspace must match committed dry-ink replay with zero jump (maxDiff=$maxDiff)",
+                    maxDiff <= 4
+                )
+            } finally {
+                detachSurface(surface)
+                liveFrame.recycle()
+                committedFrame.recycle()
+            }
+        }
+
+        // 1. Normal dry-ink mode (no optical-multiply watercolor, paperGrainEnabled = true)
+        verifyLiveToCommitParity(
+            modeLabel = "NormalDryInk",
+            initialStrokes = listOf(
+                horizontalStroke("norm_red", BrushTool.FOUNTAIN_PEN, 0xFFDC281EL, yNorm = 0.42f, baseSize = 36f),
+                horizontalStroke("norm_blue", BrushTool.FOUNTAIN_PEN, 0xFF1E6ED2L, yNorm = 0.52f, baseSize = 36f)
+            ),
+            pageBackgroundArgb = 0xFFFBF8F0L,
+            grainEnabled = true
+        )
+
+        // 2. Optical-multiply flattened composite mode (pen + watercolor on light paper, paperGrainEnabled = true)
+        verifyLiveToCommitParity(
+            modeLabel = "OpticalMultiplyFlattened",
+            initialStrokes = listOf(
+                horizontalStroke("opt_pen", BrushTool.FOUNTAIN_PEN, 0xFF222222L, yNorm = 0.40f, baseSize = 18f),
+                horizontalStroke("opt_wc", BrushTool.WATERCOLOR, 0xFF1E88E5L, yNorm = 0.48f, baseSize = 58f)
+            ),
+            pageBackgroundArgb = 0xFFF4EBD9L,
+            grainEnabled = true
+        )
+    }
 }
