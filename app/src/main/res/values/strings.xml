@@ -334,6 +334,7 @@
     <string name="tray_clear_custom_palette_title">清空当前色板页</string>
     <string name="tray_clear_custom_palette_message">确定要清空“%1$s”中的所有自定义颜色吗？清空后无法恢复。</string>
     <string name="tray_clear_custom_palette_confirm">清空</string>
+    <string name="cd_tray_inject_into_mixer">注入调色碗</string>
     <string name="cd_tray_replace_with_current_color">替换为当前颜色</string>
     <string name="cd_tray_remove_from_custom_palette">移出自定义色卡</string>
     <string name="cd_tray_move_prev">向前移动</string>
