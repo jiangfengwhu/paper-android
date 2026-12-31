@@ -80,6 +80,9 @@ interface InkPaperDao {
     @Query("SELECT journalId FROM pages WHERE id = :pageId")
     suspend fun getPageJournalId(pageId: String): String?
 
+    @Query("SELECT photoFileNames FROM pages WHERE hasPhotos = 1")
+    suspend fun getPhotoFileNamesForPagesWithPhotos(): List<String>
+
     @Query("SELECT id FROM pages WHERE INSTR(contentJson, '\"photos\"') > 0 AND INSTR(contentJson, '\"filePath\"') > 0")
     suspend fun getPageIdsWithPhotos(): List<String>
 
@@ -99,16 +102,34 @@ interface InkPaperDao {
     suspend fun getPagesByIds(pageIds: List<String>): List<PageEntity>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
-    suspend fun insertPage(page: PageEntity)
+    suspend fun insertPageRaw(page: PageEntity)
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
-    suspend fun insertPages(pages: List<PageEntity>)
+    suspend fun insertPagesRaw(pages: List<PageEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertPage(page: PageEntity)
+    suspend fun upsertPageRaw(page: PageEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertPages(pages: List<PageEntity>)
+    suspend fun upsertPagesRaw(pages: List<PageEntity>)
+
+    suspend fun insertPage(page: PageEntity) {
+        insertPageRaw(ensurePhotoIndexFields(page))
+    }
+
+    suspend fun insertPages(pages: List<PageEntity>) {
+        if (pages.isEmpty()) return
+        insertPagesRaw(pages.map(::ensurePhotoIndexFields))
+    }
+
+    suspend fun upsertPage(page: PageEntity) {
+        upsertPageRaw(ensurePhotoIndexFields(page))
+    }
+
+    suspend fun upsertPages(pages: List<PageEntity>) {
+        if (pages.isEmpty()) return
+        upsertPagesRaw(pages.map(::ensurePhotoIndexFields))
+    }
 
     @Query("UPDATE pages SET pageIndex = :pageIndex WHERE id = :pageId")
     suspend fun updatePageIndex(pageId: String, pageIndex: Int)
@@ -116,14 +137,44 @@ interface InkPaperDao {
     @Query("UPDATE pages SET journalId = :targetJournalId, pageIndex = :pageIndex, updatedAt = :updatedAt WHERE id = :pageId")
     suspend fun movePageColumns(pageId: String, targetJournalId: String, pageIndex: Int, updatedAt: Long)
 
-    @Query("UPDATE pages SET contentJson = :contentJson, noteSearchText = :noteSearchText, updatedAt = :updatedAt WHERE id = :pageId")
-    suspend fun updatePageContent(pageId: String, contentJson: String, noteSearchText: String, updatedAt: Long)
+    @Query(
+        "UPDATE pages SET contentJson = :contentJson, noteSearchText = :noteSearchText, " +
+            "hasPhotos = :hasPhotos, photoFileNames = :photoFileNames, updatedAt = :updatedAt WHERE id = :pageId"
+    )
+    suspend fun updatePageContent(
+        pageId: String,
+        contentJson: String,
+        noteSearchText: String,
+        hasPhotos: Boolean,
+        photoFileNames: String,
+        updatedAt: Long
+    )
+
+    suspend fun updatePageContent(
+        pageId: String,
+        contentJson: String,
+        noteSearchText: String,
+        updatedAt: Long
+    ) {
+        val photoFileNames = PagePhotoPathExtractor.buildPhotoFileNamesFromJson(contentJson)
+        updatePageContent(
+            pageId = pageId,
+            contentJson = contentJson,
+            noteSearchText = noteSearchText,
+            hasPhotos = photoFileNames.isNotEmpty(),
+            photoFileNames = photoFileNames,
+            updatedAt = updatedAt
+        )
+    }
 
     suspend fun updatePageContent(pageId: String, contentJson: String, updatedAt: Long) {
+        val photoFileNames = PagePhotoPathExtractor.buildPhotoFileNamesFromJson(contentJson)
         updatePageContent(
             pageId = pageId,
             contentJson = contentJson,
             noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(contentJson),
+            hasPhotos = photoFileNames.isNotEmpty(),
+            photoFileNames = photoFileNames,
             updatedAt = updatedAt
         )
     }
@@ -172,6 +223,34 @@ interface InkPaperDao {
 
     @Query("DELETE FROM journals")
     suspend fun deleteAllJournals()
+
+    companion object {
+        internal fun ensurePhotoIndexFields(page: PageEntity): PageEntity {
+            val hasStoredNames = page.photoFileNames.isNotBlank()
+            if (page.hasPhotos && hasStoredNames) {
+                // Fast path: already populated and contentJson still references a filePath
+                if (page.contentJson.contains("\"filePath\"")) {
+                    return page
+                }
+            }
+            if (!page.hasPhotos && !hasStoredNames) {
+                // Fast path: no photo references in contentJson
+                if (!page.contentJson.contains("\"photos\"") || !page.contentJson.contains("\"filePath\"")) {
+                    return page
+                }
+            }
+            val computedNames = PagePhotoPathExtractor.buildPhotoFileNamesFromJson(page.contentJson)
+            val computedHasPhotos = computedNames.isNotEmpty()
+            return if (page.hasPhotos == computedHasPhotos && page.photoFileNames == computedNames) {
+                page
+            } else {
+                page.copy(
+                    hasPhotos = computedHasPhotos,
+                    photoFileNames = computedNames
+                )
+            }
+        }
+    }
 }
 
 data class JournalPageCount(
