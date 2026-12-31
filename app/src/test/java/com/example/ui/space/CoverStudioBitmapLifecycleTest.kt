@@ -1,23 +1,35 @@
 package com.example.ui.space
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.JournalEntity
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
 import com.example.engine3d.CoverBitmapFactory
 import com.example.ui.components.JournalCoverStudioSheet
 import com.example.ui.theme.InkPaperTheme
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -197,6 +209,126 @@ class CoverStudioBitmapLifecycleTest {
                 "Bound preview bitmap must not be recycled on sheet dispose",
                 bitmap.isRecycled
             )
+        }
+    }
+
+    @Test
+    fun continuousCustomPhotoCropGesture_usesGpuLivePreviewAndCoalescesSingleRenderAfterRelease() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        CoverBitmapFactory.clearThumbnailCache()
+        CoverBitmapFactory.resetSpineColorExtractionCountForTest()
+        val photoFile = File(context.cacheDir, "live_crop_gesture_coalesce_test.png")
+        val srcBmp = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(srcBmp)
+        val paint = Paint()
+        paint.color = Color.rgb(215, 60, 60); canvas.drawRect(0f, 0f, 320f, 180f, paint)
+        paint.color = Color.rgb(55, 185, 80); canvas.drawRect(320f, 0f, 640f, 180f, paint)
+        paint.color = Color.rgb(50, 95, 220); canvas.drawRect(0f, 180f, 320f, 360f, paint)
+        paint.color = Color.rgb(235, 195, 45); canvas.drawRect(320f, 180f, 640f, 360f, paint)
+        FileOutputStream(photoFile).use { out ->
+            srcBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        srcBmp.recycle()
+
+        val renderedBitmaps = CopyOnWriteArrayList<Bitmap>()
+        val renderedJournals = CopyOnWriteArrayList<JournalEntity>()
+        var showSheet by mutableStateOf(true)
+
+        try {
+            composeRule.setContent {
+                InkPaperTheme {
+                    if (showSheet) {
+                        JournalCoverStudioSheet(
+                            initialTitle = "手势合并测试",
+                            initialCoverType = "CUSTOM_PHOTO",
+                            initialCoverValue = photoFile.absolutePath,
+                            initialTemplate = PaperTemplate.PURE_WHITE,
+                            isEditing = true,
+                            initialCoverCropScale = 2.0f,
+                            onDismiss = { showSheet = false },
+                            onImportCustomCover = { _, _ -> },
+                            onConfirm = { _, _, _, _ -> },
+                            coverPreviewRenderer = { ctx, journal ->
+                                withContext(Dispatchers.IO) {
+                                    renderedJournals.add(journal)
+                                    CoverBitmapFactory.renderJournalCover(
+                                        context = ctx,
+                                        journal = journal,
+                                        width = 256,
+                                        height = 350
+                                    ).also { renderedBitmaps.add(it) }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Wait for initial custom photo preview bitmap to settle
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                renderedJournals.size >= 1 &&
+                    composeRule.onAllNodesWithTag("cover_studio_preview_bitmap")
+                        .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            val baselineRenderCount = renderedJournals.size
+
+            // Begin continuous drag gesture WITHOUT lifting the finger yet
+            composeRule.onNodeWithTag("cover_studio_preview_card").performTouchInput {
+                down(center)
+                repeat(10) {
+                    moveBy(Offset(6f, -4f), delayMillis = 16L)
+                }
+            }
+            composeRule.waitForIdle()
+
+            // While gesture is active: GPU live preview must be displayed and ZERO extra full renders triggered
+            composeRule.onNodeWithTag("cover_studio_preview_live_crop").assertIsDisplayed()
+            composeRule.onNodeWithTag("cover_studio_preview_spine").assertIsDisplayed()
+            assertEquals(
+                "Continuous crop drag must not trigger coverPreviewRenderer while gesture is active",
+                baselineRenderCount,
+                renderedJournals.size
+            )
+
+            // Lift finger to end the gesture -> triggers a single coalesced full cover synthesis
+            composeRule.onNodeWithTag("cover_studio_preview_card").performTouchInput {
+                up()
+            }
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                renderedJournals.size == baselineRenderCount + 1 &&
+                    composeRule.onAllNodesWithTag("cover_studio_preview_bitmap")
+                        .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+
+            assertEquals(
+                "Ending continuous crop gesture must coalesce into exactly one coverPreviewRenderer call",
+                baselineRenderCount + 1,
+                renderedJournals.size
+            )
+            val finalRendered = renderedJournals.last()
+            assertTrue(
+                "Final coalesced render should reflect updated crop offsets (offX=${finalRendered.coverCropOffsetX}, offY=${finalRendered.coverCropOffsetY})",
+                abs(finalRendered.coverCropOffsetX) > 0.001f || abs(finalRendered.coverCropOffsetY) > 0.001f
+            )
+            composeRule.onNodeWithTag("cover_studio_preview_bitmap").assertIsDisplayed()
+            assertEquals(
+                "Spine color pixel scan must run only once for the same custom photo across gesture synthesis",
+                1,
+                CoverBitmapFactory.spineColorExtractionCountForTest
+            )
+            assertTrue(
+                "Rendered preview bitmaps must remain unrecycled",
+                renderedBitmaps.none { it.isRecycled }
+            )
+
+            composeRule.runOnIdle { showSheet = false }
+            composeRule.waitForIdle()
+        } finally {
+            photoFile.delete()
+            CoverBitmapFactory.clearThumbnailCache()
         }
     }
 }

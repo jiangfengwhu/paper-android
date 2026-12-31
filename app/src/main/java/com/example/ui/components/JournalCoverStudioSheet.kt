@@ -9,7 +9,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,15 +67,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -101,6 +114,8 @@ import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
@@ -322,10 +337,207 @@ internal fun applyCoverCropGesture(
     )
 }
 
+internal data class CoverLiveCropTransform(
+    val scale: Float,
+    val translationX: Float,
+    val translationY: Float,
+    val clampedOffsetX: Float,
+    val clampedOffsetY: Float
+)
+
+internal fun computeCoverLiveCropTransform(
+    srcWidth: Float,
+    srcHeight: Float,
+    panelWidth: Float,
+    panelHeight: Float,
+    cropScale: Float,
+    cropOffsetX: Float,
+    cropOffsetY: Float
+): CoverLiveCropTransform {
+    val safePanelW = panelWidth.coerceAtLeast(1f)
+    val safePanelH = panelHeight.coerceAtLeast(1f)
+    val clamped = CoverBitmapFactory.clampCoverCrop(
+        srcWidth = srcWidth,
+        srcHeight = srcHeight,
+        panelWidth = safePanelW,
+        panelHeight = safePanelH,
+        scale = cropScale,
+        offsetX = cropOffsetX,
+        offsetY = cropOffsetY
+    )
+    return CoverLiveCropTransform(
+        scale = clamped.scale,
+        translationX = clamped.offsetX * safePanelW,
+        translationY = clamped.offsetY * safePanelH,
+        clampedOffsetX = clamped.offsetX,
+        clampedOffsetY = clamped.offsetY
+    )
+}
+
+private data class CoverPreviewRenderRequest(
+    val coverType: String,
+    val coverValue: String,
+    val title: String,
+    val coverCropScale: Float,
+    val coverCropOffsetX: Float,
+    val coverCropOffsetY: Float,
+    val coverShowTitle: Boolean
+)
+
+private suspend fun PointerInputScope.detectCoverCropTransformGestures(
+    onGestureStart: () -> Unit,
+    onGesture: (centroid: Offset, pan: Offset, zoom: Float) -> Unit,
+    onGestureEnd: () -> Unit
+) {
+    awaitEachGesture {
+        var zoom = 1f
+        var pan = Offset.Zero
+        var pastTouchSlop = false
+        val touchSlop = viewConfiguration.touchSlop
+
+        awaitFirstDown(requireUnconsumed = false)
+        var gestureStarted = false
+        try {
+            do {
+                val event = awaitPointerEvent()
+                val canceled = event.changes.any { it.isConsumed }
+                if (!canceled) {
+                    val zoomChange = event.calculateZoom()
+                    val panChange = event.calculatePan()
+
+                    if (!pastTouchSlop) {
+                        zoom *= zoomChange
+                        pan += panChange
+
+                        val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                        val zoomMotion = abs(1f - zoom) * centroidSize
+                        val panMotion = pan.getDistance()
+
+                        if (zoomMotion > touchSlop || panMotion > touchSlop) {
+                            pastTouchSlop = true
+                            gestureStarted = true
+                            onGestureStart()
+                        }
+                    }
+
+                    if (pastTouchSlop) {
+                        val centroid = event.calculateCentroid(useCurrent = false)
+                        if (zoomChange != 1f || panChange != Offset.Zero) {
+                            onGesture(centroid, panChange, zoomChange)
+                        }
+                        event.changes.forEach {
+                            if (it.positionChanged()) {
+                                it.consume()
+                            }
+                        }
+                    }
+                }
+            } while (!canceled && event.changes.any { it.pressed })
+        } finally {
+            if (gestureStarted) {
+                onGestureEnd()
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomCoverGpuLivePreview(
+    sourceBitmap: Bitmap,
+    spineColor: Color,
+    cropScale: Float,
+    cropOffsetX: Float,
+    cropOffsetY: Float,
+    contentDescription: String
+) {
+    var panelSize by remember { mutableStateOf(IntSize.Zero) }
+    val imageBitmap = remember(sourceBitmap) { sourceBitmap.asImageBitmap() }
+    val spineSheenBrush = remember {
+        Brush.horizontalGradient(
+            0.00f to Color(0f, 0f, 0f, CoverBitmapFactory.SPINE_SHEEN_LEFT_SHADOW_ALPHA / 255f),
+            0.22f to Color(1f, 1f, 1f, CoverBitmapFactory.SPINE_SHEEN_HIGHLIGHT_ALPHA / 255f),
+            0.74f to Color.Transparent,
+            1.00f to Color(0f, 0f, 0f, CoverBitmapFactory.SPINE_SHEEN_HINGE_SHADOW_ALPHA / 255f)
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("cover_studio_preview_live_crop")
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(CoverBitmapFactory.SPINE_WIDTH_RATIO)
+                .fillMaxHeight()
+                .background(spineColor)
+                .background(spineSheenBrush)
+                .testTag("cover_studio_preview_spine")
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f - CoverBitmapFactory.SPINE_WIDTH_RATIO)
+                .fillMaxHeight()
+                .clipToBounds()
+                .onSizeChanged { panelSize = it }
+                .drawWithContent {
+                    drawContent()
+                    val cardWidth = size.width / (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO)
+                    val widthScale = cardWidth / COVER_STUDIO_PREVIEW_WIDTH.toFloat()
+                    val darkStroke = (cardWidth * 0.0042f).coerceAtLeast(1.8f * widthScale)
+                    val lightStroke = (cardWidth * 0.0035f).coerceAtLeast(1.5f * widthScale)
+                    val darkX = 1.0f * widthScale
+                    val lightX = 3.2f * widthScale
+                    drawLine(
+                        color = Color(0f, 0f, 0f, 56f / 255f),
+                        start = Offset(darkX, 0f),
+                        end = Offset(darkX, size.height),
+                        strokeWidth = darkStroke
+                    )
+                    drawLine(
+                        color = Color(1f, 1f, 1f, 72f / 255f),
+                        start = Offset(lightX, 0f),
+                        end = Offset(lightX, size.height),
+                        strokeWidth = lightStroke
+                    )
+                }
+        ) {
+            val panelW = panelSize.width.takeIf { it > 0 }?.toFloat()
+                ?: (COVER_STUDIO_PREVIEW_WIDTH * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO))
+            val panelH = panelSize.height.takeIf { it > 0 }?.toFloat()
+                ?: COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
+            val transform = computeCoverLiveCropTransform(
+                srcWidth = sourceBitmap.width.toFloat(),
+                srcHeight = sourceBitmap.height.toFloat(),
+                panelWidth = panelW,
+                panelHeight = panelH,
+                cropScale = cropScale,
+                cropOffsetX = cropOffsetX,
+                cropOffsetY = cropOffsetY
+            )
+            Image(
+                bitmap = imageBitmap,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = transform.scale
+                        scaleY = transform.scale
+                        translationX = transform.translationX
+                        translationY = transform.translationY
+                    }
+            )
+        }
+    }
+}
+
 private const val COVER_STUDIO_PREVIEW_WIDTH = 256
 private const val COVER_STUDIO_PREVIEW_HEIGHT = 350
 private const val COVER_STUDIO_PREVIEW_ASPECT =
     COVER_STUDIO_PREVIEW_WIDTH.toFloat() / COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
+private const val COVER_STUDIO_TITLE_DEBOUNCE_MS = 120L
+private const val COVER_STUDIO_CROP_SETTLE_DEBOUNCE_MS = 120L
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -395,9 +607,13 @@ internal fun JournalCoverStudioSheet(
         mutableStateOf(Color(CoverBitmapFactory.FALLBACK_CUSTOM_SPINE_COLOR))
     }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var lastRenderedRenderKey by remember { mutableStateOf<String?>(null) }
+    var lastRenderedRequest by remember { mutableStateOf<CoverPreviewRenderRequest?>(null) }
     var customSourceSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var customSourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isCropGestureActive by remember { mutableStateOf(false) }
     var previewCardSize by remember { mutableStateOf(IntSize.Zero) }
+    val latestCustomSourceSize by rememberUpdatedState(customSourceSize)
+    val latestPreviewCardSize by rememberUpdatedState(previewCardSize)
 
     LaunchedEffect(inlineFeedbackMessage) {
         if (inlineFeedbackMessage != null) {
@@ -407,16 +623,34 @@ internal fun JournalCoverStudioSheet(
     }
 
     LaunchedEffect(coverType, coverValue) {
-        val spineArgb = withContext(Dispatchers.IO) {
-            CoverBitmapFactory.resolveSpineColorForCover(coverType, coverValue)
-        }
-        resolvedSpineColor = Color(spineArgb)
-        customSourceSize = if (coverType == "CUSTOM_PHOTO" && coverValue.isNotBlank()) {
-            withContext(Dispatchers.IO) {
-                CoverBitmapFactory.readOrientedImageSize(File(coverValue))
+        isCropGestureActive = false
+        if (coverType == "CUSTOM_PHOTO" && coverValue.isNotBlank()) {
+            val file = File(coverValue)
+            val metadata = withContext(Dispatchers.IO) {
+                val spineArgb = CoverBitmapFactory.resolveSpineColorForCover(coverType, coverValue)
+                val orientedSize = CoverBitmapFactory.readOrientedImageSize(file)
+                val previewPanelW =
+                    (COVER_STUDIO_PREVIEW_WIDTH * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO) * 2f)
+                        .toInt()
+                        .coerceAtLeast(1)
+                val previewPanelH = COVER_STUDIO_PREVIEW_HEIGHT * 2
+                val decodedSource = CoverBitmapFactory.decodeCachedCustomCoverPhoto(
+                    file = file,
+                    reqWidth = previewPanelW,
+                    reqHeight = previewPanelH
+                )
+                Triple(spineArgb, orientedSize, decodedSource)
             }
+            resolvedSpineColor = Color(metadata.first)
+            customSourceSize = metadata.second
+            customSourceBitmap = metadata.third
         } else {
-            null
+            val spineArgb = withContext(Dispatchers.IO) {
+                CoverBitmapFactory.resolveSpineColorForCover(coverType, coverValue)
+            }
+            resolvedSpineColor = Color(spineArgb)
+            customSourceSize = null
+            customSourceBitmap = null
         }
     }
 
@@ -441,45 +675,80 @@ internal fun JournalCoverStudioSheet(
         }
     }
 
-    // Render WYSIWYG 3D-consistent cover preview bitmap asynchronously with title-input debounce.
+    // Render WYSIWYG 3D-consistent cover preview bitmap asynchronously.
+    // High-frequency crop state updates during active drag/pinch gestures are rendered via GPU
+    // graphicsLayer and suppressed here until the gesture finishes and settles, coalescing into a
+    // single full coverPreviewRenderer synthesis without per-frame cancellation or allocation.
     // Do NOT synchronously recycle bitmaps already bound to Compose state (previewBitmap):
     // RenderThread draws ImageBitmap asynchronously, and Android 8+ NativeAllocationRegistry
     // safely reclaims pixel memory via GC once RenderThread releases its reference.
-    LaunchedEffect(
-        coverType,
-        coverValue,
-        title,
-        coverCropScale,
-        coverCropOffsetX,
-        coverCropOffsetY,
-        coverShowTitle
-    ) {
-        val currentRenderKey =
-            "$coverType|$coverValue|$coverCropScale|$coverCropOffsetX|$coverCropOffsetY|$coverShowTitle"
-        if (lastRenderedRenderKey == currentRenderKey && previewBitmap != null) {
-            delay(120L)
+    LaunchedEffect(coverPreviewRenderer) {
+        snapshotFlow {
+            if (isCropGestureActive) {
+                null
+            } else {
+                CoverPreviewRenderRequest(
+                    coverType = coverType,
+                    coverValue = coverValue,
+                    title = title,
+                    coverCropScale = coverCropScale,
+                    coverCropOffsetX = coverCropOffsetX,
+                    coverCropOffsetY = coverCropOffsetY,
+                    coverShowTitle = coverShowTitle
+                )
+            }
         }
-        val previewJournal = JournalEntity(
-            id = "cover_studio_preview",
-            title = title.ifBlank { context.getString(R.string.common_untitled_journal) },
-            coverType = coverType,
-            coverValue = coverValue,
-            defaultTemplate = template.name,
-            sortOrder = 0,
-            createdAt = 0L,
-            updatedAt = 0L,
-            coverCropScale = coverCropScale,
-            coverCropOffsetX = coverCropOffsetX,
-            coverCropOffsetY = coverCropOffsetY,
-            coverShowTitle = coverShowTitle
-        )
-        val rendered = coverPreviewRenderer(context, previewJournal)
-        if (isActive) {
-            lastRenderedRenderKey = currentRenderKey
-            previewBitmap = rendered
-        } else if (!rendered.isRecycled) {
-            rendered.recycle()
-        }
+            .distinctUntilChanged()
+            .collectLatest { request ->
+                if (request == null) return@collectLatest
+                val previous = lastRenderedRequest
+                val isTitleOnlyChange = previous != null &&
+                    previewBitmap != null &&
+                    previous.coverType == request.coverType &&
+                    previous.coverValue == request.coverValue &&
+                    previous.coverCropScale == request.coverCropScale &&
+                    previous.coverCropOffsetX == request.coverCropOffsetX &&
+                    previous.coverCropOffsetY == request.coverCropOffsetY &&
+                    previous.coverShowTitle == request.coverShowTitle &&
+                    previous.title != request.title
+                val isCropOnlyChange = previous != null &&
+                    previewBitmap != null &&
+                    request.coverType == "CUSTOM_PHOTO" &&
+                    previous.coverType == request.coverType &&
+                    previous.coverValue == request.coverValue &&
+                    previous.coverShowTitle == request.coverShowTitle &&
+                    (previous.coverCropScale != request.coverCropScale ||
+                        previous.coverCropOffsetX != request.coverCropOffsetX ||
+                        previous.coverCropOffsetY != request.coverCropOffsetY)
+
+                if (isTitleOnlyChange) {
+                    delay(COVER_STUDIO_TITLE_DEBOUNCE_MS)
+                } else if (isCropOnlyChange) {
+                    delay(COVER_STUDIO_CROP_SETTLE_DEBOUNCE_MS)
+                }
+
+                val previewJournal = JournalEntity(
+                    id = "cover_studio_preview",
+                    title = request.title.ifBlank { context.getString(R.string.common_untitled_journal) },
+                    coverType = request.coverType,
+                    coverValue = request.coverValue,
+                    defaultTemplate = template.name,
+                    sortOrder = 0,
+                    createdAt = 0L,
+                    updatedAt = 0L,
+                    coverCropScale = request.coverCropScale,
+                    coverCropOffsetX = request.coverCropOffsetX,
+                    coverCropOffsetY = request.coverCropOffsetY,
+                    coverShowTitle = request.coverShowTitle
+                )
+                val rendered = coverPreviewRenderer(context, previewJournal)
+                if (isActive) {
+                    lastRenderedRequest = request
+                    previewBitmap = rendered
+                } else if (!rendered.isRecycled) {
+                    rendered.recycle()
+                }
+            }
     }
 
     val applyImportedCustomCover: (Long, String) -> Unit = { requestId, savedPath ->
@@ -572,31 +841,37 @@ internal fun JournalCoverStudioSheet(
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 val previewGestureModifier = if (isCustomCover) {
-                    Modifier.pointerInput(coverType, coverValue, customSourceSize, previewCardSize) {
-                        detectTransformGestures(panZoomLock = false) { centroid, pan, zoom, _ ->
-                            val cardW = previewCardSize.width.takeIf { it > 0 }?.toFloat()
-                                ?: COVER_STUDIO_PREVIEW_WIDTH.toFloat()
-                            val cardH = previewCardSize.height.takeIf { it > 0 }?.toFloat()
-                                ?: COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
-                            val srcW = customSourceSize?.first?.toFloat()
-                                ?: (cardW * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO))
-                            val srcH = customSourceSize?.second?.toFloat() ?: cardH
-                            val updated = applyCoverCropGesture(
-                                currentScale = coverCropScale,
-                                currentOffsetX = coverCropOffsetX,
-                                currentOffsetY = coverCropOffsetY,
-                                pan = pan,
-                                zoom = zoom,
-                                centroid = centroid,
-                                cardWidth = cardW,
-                                cardHeight = cardH,
-                                srcWidth = srcW,
-                                srcHeight = srcH
-                            )
-                            coverCropScale = updated.scale
-                            coverCropOffsetX = updated.offsetX
-                            coverCropOffsetY = updated.offsetY
-                        }
+                    Modifier.pointerInput(coverType, coverValue) {
+                        detectCoverCropTransformGestures(
+                            onGestureStart = { isCropGestureActive = true },
+                            onGesture = { centroid, pan, zoom ->
+                                val currentCardSize = latestPreviewCardSize
+                                val currentSrcSize = latestCustomSourceSize
+                                val cardW = currentCardSize.width.takeIf { it > 0 }?.toFloat()
+                                    ?: COVER_STUDIO_PREVIEW_WIDTH.toFloat()
+                                val cardH = currentCardSize.height.takeIf { it > 0 }?.toFloat()
+                                    ?: COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
+                                val srcW = currentSrcSize?.first?.toFloat()
+                                    ?: (cardW * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO))
+                                val srcH = currentSrcSize?.second?.toFloat() ?: cardH
+                                val updated = applyCoverCropGesture(
+                                    currentScale = coverCropScale,
+                                    currentOffsetX = coverCropOffsetX,
+                                    currentOffsetY = coverCropOffsetY,
+                                    pan = pan,
+                                    zoom = zoom,
+                                    centroid = centroid,
+                                    cardWidth = cardW,
+                                    cardHeight = cardH,
+                                    srcWidth = srcW,
+                                    srcHeight = srcH
+                                )
+                                coverCropScale = updated.scale
+                                coverCropOffsetX = updated.offsetX
+                                coverCropOffsetY = updated.offsetY
+                            },
+                            onGestureEnd = { isCropGestureActive = false }
+                        )
                     }
                 } else {
                     Modifier
@@ -622,6 +897,21 @@ internal fun JournalCoverStudioSheet(
                         .testTag("cover_studio_preview_card")
                 ) {
                     val activePreviewBmp = previewBitmap
+                    val liveSourceBmp = customSourceBitmap
+                    val syncedRequest = lastRenderedRequest
+                    val isPreviewBitmapSyncedWithCurrentCrop = activePreviewBmp != null &&
+                        !activePreviewBmp.isRecycled &&
+                        syncedRequest != null &&
+                        syncedRequest.coverType == coverType &&
+                        syncedRequest.coverValue == coverValue &&
+                        abs(syncedRequest.coverCropScale - coverCropScale) < 1e-4f &&
+                        abs(syncedRequest.coverCropOffsetX - coverCropOffsetX) < 1e-4f &&
+                        abs(syncedRequest.coverCropOffsetY - coverCropOffsetY) < 1e-4f
+                    val showGpuLivePreview = isCustomCover &&
+                        liveSourceBmp != null &&
+                        !liveSourceBmp.isRecycled &&
+                        (isCropGestureActive || !isPreviewBitmapSyncedWithCurrentCrop)
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -629,7 +919,16 @@ internal fun JournalCoverStudioSheet(
                                 if (isCustomCover) Color(0xFF3E3B39) else builtInCover.primaryColor
                             )
                     ) {
-                        if (activePreviewBmp != null && !activePreviewBmp.isRecycled) {
+                        if (showGpuLivePreview && liveSourceBmp != null) {
+                            CustomCoverGpuLivePreview(
+                                sourceBitmap = liveSourceBmp,
+                                spineColor = resolvedSpineColor,
+                                cropScale = coverCropScale,
+                                cropOffsetX = coverCropOffsetX,
+                                cropOffsetY = coverCropOffsetY,
+                                contentDescription = stringResource(R.string.cd_cover_custom_preview)
+                            )
+                        } else if (activePreviewBmp != null && !activePreviewBmp.isRecycled) {
                             Image(
                                 bitmap = activePreviewBmp.asImageBitmap(),
                                 contentDescription = if (isCustomCover) {
