@@ -292,6 +292,53 @@ class InkPaperRepository(
                 else -> "$operationLabel (HTTP $code)"
             }
         }
+
+        internal fun effectiveJournalTimestamp(updatedAt: Long, deletedAt: Long?): Long {
+            return maxOf(updatedAt, deletedAt ?: 0L)
+        }
+
+        /**
+         * Compares an incoming backup journal against an existing local journal under
+         * [RestoreConflictStrategy.KEEP_NEWER] using [effectiveJournalTimestamp].
+         *
+         * Returns `> 0` when the incoming journal wins (should overwrite local), `< 0` when
+         * the local journal wins (should be preserved), and `0` on an exact tie with identical
+         * soft-delete state (no overwrite needed). When effective timestamps are equal and only
+         * one side is soft-deleted, deterministically converges to the soft-deleted state.
+         */
+        internal fun compareJournalForKeepNewer(
+            localUpdatedAt: Long,
+            localDeletedAt: Long?,
+            incomingUpdatedAt: Long,
+            incomingDeletedAt: Long?
+        ): Int {
+            val localEffective = effectiveJournalTimestamp(localUpdatedAt, localDeletedAt)
+            val incomingEffective = effectiveJournalTimestamp(incomingUpdatedAt, incomingDeletedAt)
+            if (incomingEffective != localEffective) {
+                return incomingEffective.compareTo(localEffective)
+            }
+            val localDeleted = localDeletedAt != null
+            val incomingDeleted = incomingDeletedAt != null
+            return when {
+                incomingDeleted && !localDeleted -> 1
+                !incomingDeleted && localDeleted -> -1
+                else -> 0
+            }
+        }
+
+        internal fun shouldIncomingJournalOverwriteLocal(
+            local: JournalEntity?,
+            incomingUpdatedAt: Long,
+            incomingDeletedAt: Long?
+        ): Boolean {
+            if (local == null) return true
+            return compareJournalForKeepNewer(
+                localUpdatedAt = local.updatedAt,
+                localDeletedAt = local.deletedAt,
+                incomingUpdatedAt = incomingUpdatedAt,
+                incomingDeletedAt = incomingDeletedAt
+            ) > 0
+        }
     }
 
     private val transferHttpClient: OkHttpClient = defaultTransferHttpClient(httpClient)
@@ -421,6 +468,26 @@ class InkPaperRepository(
         orderedPages.forEachIndexed { idx, page ->
             if (page.pageIndex != idx) {
                 updates.add(page.id to idx)
+            }
+        }
+        updatePageIndicesBatch(updates)
+    }
+
+    private suspend fun normalizePageIndicesForJournalsInTx(journalIds: Collection<String>) {
+        if (journalIds.isEmpty()) return
+        val updates = ArrayList<Pair<String, Int>>()
+        for (journalId in journalIds) {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            val orderedPages = dao.getPageNormalizationProjectionsForJournalOnce(journalId)
+                .sortedWith(
+                    compareBy<PageNormalizationProjection> { it.pageIndex }
+                        .thenBy { it.updatedAt }
+                        .thenBy { it.id }
+                )
+            orderedPages.forEachIndexed { targetIndex, page ->
+                if (page.pageIndex != targetIndex) {
+                    updates.add(page.id to targetIndex)
+                }
             }
         }
         updatePageIndicesBatch(updates)
@@ -1868,7 +1935,13 @@ class InkPaperRepository(
                             val local = localJournalsById[dto.id]
                             if (local != null) {
                                 conflictJournals++
-                                if (local.updatedAt > dto.updatedAt) {
+                                if (compareJournalForKeepNewer(
+                                        localUpdatedAt = local.updatedAt,
+                                        localDeletedAt = local.deletedAt,
+                                        incomingUpdatedAt = dto.updatedAt,
+                                        incomingDeletedAt = dto.deletedAt
+                                    ) < 0
+                                ) {
                                     localNewerJournals++
                                 }
                             }
@@ -2367,13 +2440,13 @@ class InkPaperRepository(
             } else {
                 emptyList()
             }
-            val initialLocalJournalUpdatedAt: Map<String, Long>
+            val initialLocalJournalsById: Map<String, JournalEntity>
             val initialLocalPageUpdatedAt: Map<String, Long>
             if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
-                initialLocalJournalUpdatedAt = initialLocalJournals.associate { it.id to it.updatedAt }
+                initialLocalJournalsById = initialLocalJournals.associateBy { it.id }
                 initialLocalPageUpdatedAt = dao.getAllPageTimestampsOnce().associate { it.id to it.updatedAt }
             } else {
-                initialLocalJournalUpdatedAt = emptyMap()
+                initialLocalJournalsById = emptyMap()
                 initialLocalPageUpdatedAt = emptyMap()
             }
 
@@ -2389,10 +2462,11 @@ class InkPaperRepository(
             val candidateJournalDtos = allJournalDtos.filter { dto ->
                 when (strategy) {
                     RestoreConflictStrategy.OVERWRITE_ALL -> true
-                    RestoreConflictStrategy.KEEP_NEWER -> {
-                        val localUpdatedAt = initialLocalJournalUpdatedAt[dto.id]
-                        localUpdatedAt == null || dto.updatedAt > localUpdatedAt
-                    }
+                    RestoreConflictStrategy.KEEP_NEWER -> shouldIncomingJournalOverwriteLocal(
+                        local = initialLocalJournalsById[dto.id],
+                        incomingUpdatedAt = dto.updatedAt,
+                        incomingDeletedAt = dto.deletedAt
+                    )
                 }
             }
 
@@ -2507,18 +2581,21 @@ class InkPaperRepository(
                 inTransaction {
                     val existingLocalJournals = dao.getAllJournalsOnce()
                     val existingLocalJournalIds = existingLocalJournals.mapTo(HashSet()) { it.id }
-                    val latestLocalJournalUpdatedAt: Map<String, Long>
+                    val latestLocalJournalsById: Map<String, JournalEntity>
                     val latestLocalPageUpdatedAt: Map<String, Long>
                     val survivingJournals: List<Pair<JournalEntity, String?>>
                     if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
-                        latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
+                        latestLocalJournalsById = existingLocalJournals.associateBy { it.id }
                         latestLocalPageUpdatedAt = dao.getAllPageTimestampsOnce().associate { it.id to it.updatedAt }
                         survivingJournals = preparedJournals.filter { (entity, _) ->
-                            val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
-                            localUpdatedAt == null || entity.updatedAt > localUpdatedAt
+                            shouldIncomingJournalOverwriteLocal(
+                                local = latestLocalJournalsById[entity.id],
+                                incomingUpdatedAt = entity.updatedAt,
+                                incomingDeletedAt = entity.deletedAt
+                            )
                         }
                     } else {
-                        latestLocalJournalUpdatedAt = emptyMap()
+                        latestLocalJournalsById = emptyMap()
                         latestLocalPageUpdatedAt = emptyMap()
                         survivingJournals = preparedJournals
                     }
@@ -2587,6 +2664,7 @@ class InkPaperRepository(
                         legacyPayload!!.pages.forEach { processPageDto(it) }
                     }
                     flushPageBatch()
+                    normalizePageIndicesForJournalsInTx(affectedJournalIds)
 
                     BackupApplyResult(
                         appliedJournalCount = journalsToUpsert.size,

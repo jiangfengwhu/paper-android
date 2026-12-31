@@ -40,7 +40,7 @@ interface InkPaperDao {
     @Update
     suspend fun updateJournals(journals: List<JournalEntity>)
 
-    @Query("UPDATE journals SET deletedAt = :timestamp WHERE id = :id")
+    @Query("UPDATE journals SET deletedAt = :timestamp, updatedAt = :timestamp WHERE id = :id")
     suspend fun softDeleteJournal(id: String, timestamp: Long)
 
     @Query("UPDATE journals SET deletedAt = NULL, updatedAt = :timestamp WHERE id = :id")
@@ -64,6 +64,13 @@ interface InkPaperDao {
 
     @Query("SELECT id, pageIndex FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
     suspend fun getPageIndexProjectionsForJournalOnce(journalId: String): List<PageIndexProjection>
+
+    @Query(
+        "SELECT id, pageIndex, updatedAt FROM pages " +
+            "WHERE journalId = :journalId " +
+            "ORDER BY pageIndex ASC, updatedAt ASC, id ASC"
+    )
+    suspend fun getPageNormalizationProjectionsForJournalOnce(journalId: String): List<PageNormalizationProjection>
 
     @Query("SELECT id, paperTemplate FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
     suspend fun getPageTemplatesForJournalOnce(journalId: String): List<PageTemplateProjection>
@@ -271,6 +278,12 @@ data class PageJournalProjection(
 data class PageIndexProjection(
     val id: String,
     val pageIndex: Int
+)
+
+data class PageNormalizationProjection(
+    val id: String,
+    val pageIndex: Int,
+    val updatedAt: Long
 )
 
 data class PageTemplateProjection(
