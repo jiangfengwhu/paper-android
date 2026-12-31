@@ -3,7 +3,9 @@ package com.example.engine
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.MaskFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import com.example.data.model.BrushTool
@@ -11,9 +13,14 @@ import com.example.data.model.CanvasStroke
 import com.example.data.model.StrokePoint
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -974,5 +981,301 @@ class StrokeRendererIncrementalTest {
         wetBmp.recycle()
         liveScreen.recycle()
         dryScreen.recycle()
+    }
+
+    @Test
+    fun softEraserLiveBlurRadius_slowPrecisionStroke_matchesDryFormulaAndTailPreview() {
+        val width = 1000
+        val height = 1000
+        val baseSize = 40f
+        val scale = ColdPressPaperGrain.computeCanvasScale(width.toFloat())
+        val pressure = 0.75f
+
+        // Slow precision stroke: small steps with long dt so capsule diameter shrinks to ~0.45x
+        val slowPoints = List(16) { i ->
+            StrokePoint(
+                x = 0.20f + i * 0.004f,
+                y = 0.50f,
+                pressure = pressure,
+                timestamp = 1000L + i * 120L
+            )
+        }
+
+        val wetBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetBmp)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(
+            tool = BrushTool.ERASER,
+            colorArgb = 0xFF000000L,
+            baseSize = baseSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = width.toFloat(),
+            height = height.toFloat(),
+            isSoftEraser = true
+        )
+
+        // Single-point edge case: first dot must initialize eraserMinWidthPx to w0
+        val active = ArrayList<StrokePoint>(slowPoints.size)
+        active.add(slowPoints[0])
+        session.appendPoints(wetCanvas, active, includeTail = false)
+        val expectedFirstW0 = StrokeRenderer.computeEraserSegmentWidthPx(
+            baseSize = baseSize,
+            scale = scale,
+            speed = 0.35f,
+            pressure = pressure
+        )
+        assertEquals(
+            "Expected first-dot eraserMinWidthPx to match w0",
+            expectedFirstW0,
+            session.getEraserMinWidthPxForTest(),
+            0.05f
+        )
+        val firstBlurBase = StrokeRenderer.computeEraserWidthPx(baseSize, scale, pressure)
+        assertEquals(
+            "Expected first-dot blur radius to use computeSoftEraserBlurRadiusPx with w0",
+            StrokeRenderer.computeSoftEraserBlurRadiusPx(firstBlurBase, expectedFirstW0),
+            session.getEraserBlurRadiusForTest(),
+            0.26f
+        )
+
+        // Feed remaining slow points up to penultimate point so live tail preview covers the last segment
+        for (i in 1 until slowPoints.size) {
+            active.add(slowPoints[i])
+            session.appendPoints(wetCanvas, active, includeTail = false)
+        }
+
+        val finalizedSmoothed = session.getFinalizedSmoothedPoints()
+        val dryRadiiForFinalized = StrokeRenderer.computeEraserPointRadiiPx(
+            smoothedPoints = finalizedSmoothed,
+            baseSize = baseSize,
+            scale = scale,
+            width = width.toFloat(),
+            height = height.toFloat()
+        )
+        val expectedMinDiameterPx = (dryRadiiForFinalized.minOrNull() ?: (firstBlurBase * 0.5f)) * 2f
+        val expectedWetBlurRadius = StrokeRenderer.computeSoftEraserBlurRadiusPx(firstBlurBase, expectedMinDiameterPx)
+        val legacyHardcodedBlurRadius = max(2f, firstBlurBase * 0.25f)
+
+        assertEquals(
+            "Expected live eraserMinWidthPx to match dry minDiameterPx",
+            expectedMinDiameterPx,
+            session.getEraserMinWidthPxForTest(),
+            0.1f
+        )
+        assertEquals(
+            "Expected live wet soft eraser blur radius to match dry computeSoftEraserBlurRadiusPx",
+            expectedWetBlurRadius,
+            session.getEraserBlurRadiusForTest(),
+            0.26f
+        )
+        assertTrue(
+            "Expected slow precision wet blur radius (${session.getEraserBlurRadiusForTest()}) to tighten below legacy 0.25x ($legacyHardcodedBlurRadius)",
+            session.getEraserBlurRadiusForTest() < legacyHardcodedBlurRadius - 2f
+        )
+
+        // Live tail preview at 1:1 and scaled (0.5x) viewports must also match computeSoftEraserBlurRadiusPx
+        for (viewW in listOf(1000, 500)) {
+            val viewBmp = Bitmap.createBitmap(viewW, viewW, Bitmap.Config.ARGB_8888)
+            val viewCanvas = Canvas(viewBmp)
+            session.drawLiveTailPreview(viewCanvas, active, viewW.toFloat(), viewW.toFloat())
+            val ratioX = viewW.toFloat() / width.toFloat()
+            val vScale = ColdPressPaperGrain.computeCanvasScale(viewW.toFloat())
+            val blurBaseViewPx = StrokeRenderer.computeEraserWidthPx(baseSize, vScale, pressure)
+            val expectedTailBlur = StrokeRenderer.computeSoftEraserBlurRadiusPx(
+                blurBaseViewPx,
+                expectedMinDiameterPx * ratioX
+            )
+            val legacyTailBlur = max(2f, blurBaseViewPx * 0.25f)
+            assertEquals(
+                "Expected live tail blur radius at viewW=$viewW to match computeSoftEraserBlurRadiusPx",
+                expectedTailBlur,
+                session.getEraserTailBlurRadiusForTest(),
+                0.35f
+            )
+            assertTrue(
+                "Expected live tail blur radius (${session.getEraserTailBlurRadiusForTest()}) at viewW=$viewW to tighten below legacy ($legacyTailBlur)",
+                session.getEraserTailBlurRadiusForTest() < legacyTailBlur - 1f
+            )
+            viewBmp.recycle()
+        }
+
+        wetBmp.recycle()
+    }
+
+    @Test
+    fun softEraserLiveBlurRadius_fastToSlowTransition_refreshesWetAndTailMaskFilterCache() {
+        val width = 1000
+        val height = 1000
+        val baseSize = 44f
+        val pressure = 0.7f
+
+        val wetBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        var lastWetMaskFilter: MaskFilter? = null
+        val wetCanvas = object : Canvas(wetBmp) {
+            override fun drawPath(path: Path, paint: Paint) {
+                lastWetMaskFilter = paint.maskFilter
+                super.drawPath(path, paint)
+            }
+        }
+        val tailBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        var lastTailMaskFilter: MaskFilter? = null
+        val tailCanvas = object : Canvas(tailBmp) {
+            override fun drawPath(path: Path, paint: Paint) {
+                lastTailMaskFilter = paint.maskFilter
+                super.drawPath(path, paint)
+            }
+        }
+
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(
+            tool = BrushTool.ERASER,
+            colorArgb = 0xFF000000L,
+            baseSize = baseSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = width.toFloat(),
+            height = height.toFloat(),
+            isSoftEraser = true
+        )
+
+        // Phase 1: fast broad sweep with constant pressure
+        val active = ArrayList<StrokePoint>()
+        var t = 1000L
+        var x = 0.10f
+        for (i in 0 until 6) {
+            active.add(StrokePoint(x = x, y = 0.50f, pressure = pressure, timestamp = t))
+            session.appendPoints(wetCanvas, active, includeTail = false)
+            x += 0.08f
+            t += 4L
+        }
+        session.drawLiveTailPreview(tailCanvas, active, width.toFloat(), height.toFloat())
+
+        val fastMinWidth = session.getEraserMinWidthPxForTest()
+        val fastWetBlur = session.getEraserBlurRadiusForTest()
+        val fastTailBlur = session.getEraserTailBlurRadiusForTest()
+        val fastWetFilter = lastWetMaskFilter
+        val fastTailFilter = lastTailMaskFilter
+        assertNotNull("Expected wet BlurMaskFilter during fast phase", fastWetFilter)
+        assertNotNull("Expected tail BlurMaskFilter during fast phase", fastTailFilter)
+
+        // Phase 2: abrupt slowdown to precision trimming with the exact same constant pressure
+        for (i in 0 until 10) {
+            x += 0.003f
+            t += 140L
+            active.add(StrokePoint(x = x, y = 0.50f, pressure = pressure, timestamp = t))
+            session.appendPoints(wetCanvas, active, includeTail = false)
+        }
+        session.drawLiveTailPreview(tailCanvas, active, width.toFloat(), height.toFloat())
+
+        val slowMinWidth = session.getEraserMinWidthPxForTest()
+        val slowWetBlur = session.getEraserBlurRadiusForTest()
+        val slowTailBlur = session.getEraserTailBlurRadiusForTest()
+        val slowWetFilter = lastWetMaskFilter
+        val slowTailFilter = lastTailMaskFilter
+
+        assertTrue(
+            "Expected eraserMinWidthPx to shrink on fast->slow transition (fast=$fastMinWidth, slow=$slowMinWidth)",
+            slowMinWidth < fastMinWidth - 4f
+        )
+        assertTrue(
+            "Expected wet blur radius to shrink on fast->slow transition (fast=$fastWetBlur, slow=$slowWetBlur)",
+            slowWetBlur < fastWetBlur - 0.5f
+        )
+        assertTrue(
+            "Expected tail blur radius to shrink on fast->slow transition (fast=$fastTailBlur, slow=$slowTailBlur)",
+            slowTailBlur < fastTailBlur - 0.5f
+        )
+        assertNotNull("Expected refreshed wet BlurMaskFilter after slowdown", slowWetFilter)
+        assertNotNull("Expected refreshed tail BlurMaskFilter after slowdown", slowTailFilter)
+        assertNotSame("Expected wet eraserMaskPaint.maskFilter cache to be rebuilt after slowdown", fastWetFilter, slowWetFilter)
+        assertNotSame("Expected tail eraserTailPaint.maskFilter cache to be rebuilt after slowdown", fastTailFilter, slowTailFilter)
+
+        wetBmp.recycle()
+        tailBmp.recycle()
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun softEraserLiveBlurRadius_api26HardwareCanvas_clearsBlurMaskFilterAndZeroesRadius() {
+        val width = 512
+        val height = 512
+        val wetBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val observedWetFilters = ArrayList<MaskFilter?>()
+        val hwWetCanvas = object : Canvas(wetBmp) {
+            override fun isHardwareAccelerated(): Boolean = true
+
+            override fun drawCircle(cx: Float, cy: Float, radius: Float, paint: Paint) {
+                observedWetFilters.add(paint.maskFilter)
+                super.drawCircle(cx, cy, radius, paint)
+            }
+
+            override fun drawPath(path: Path, paint: Paint) {
+                observedWetFilters.add(paint.maskFilter)
+                super.drawPath(path, paint)
+            }
+        }
+        val tailBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val observedTailFilters = ArrayList<MaskFilter?>()
+        val hwTailCanvas = object : Canvas(tailBmp) {
+            override fun isHardwareAccelerated(): Boolean = true
+
+            override fun drawPath(path: Path, paint: Paint) {
+                observedTailFilters.add(paint.maskFilter)
+                super.drawPath(path, paint)
+            }
+        }
+
+        assertFalse(
+            "Expected API 26 hardware canvas to disallow BlurMaskFilter",
+            StrokeRenderer.isBlurMaskFilterSupported(hwWetCanvas)
+        )
+        assertFalse(
+            "Expected API 26 hardware tail canvas to disallow BlurMaskFilter",
+            StrokeRenderer.isBlurMaskFilterSupported(hwTailCanvas)
+        )
+
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(
+            tool = BrushTool.ERASER,
+            colorArgb = 0xFF000000L,
+            baseSize = 36f,
+            opacity = 1f,
+            isSmartShape = false,
+            width = width.toFloat(),
+            height = height.toFloat(),
+            isSoftEraser = true
+        )
+
+        val points = List(8) { i ->
+            StrokePoint(
+                x = 0.20f + i * 0.05f,
+                y = 0.50f,
+                pressure = 0.7f,
+                timestamp = 1000L + i * 40L
+            )
+        }
+        val active = ArrayList<StrokePoint>(points.size)
+        for (pt in points) {
+            active.add(pt)
+            session.appendPoints(hwWetCanvas, active, includeTail = false)
+        }
+        session.drawLiveTailPreview(hwTailCanvas, active, width.toFloat(), height.toFloat())
+
+        assertTrue("Expected wet eraser draw calls on hardware canvas", observedWetFilters.isNotEmpty())
+        assertTrue("Expected tail eraser draw call on hardware canvas", observedTailFilters.isNotEmpty())
+        for (filter in observedWetFilters) {
+            assertNull("Expected null maskFilter on API 26 hardware wet canvas", filter)
+        }
+        for (filter in observedTailFilters) {
+            assertNull("Expected null maskFilter on API 26 hardware tail canvas", filter)
+        }
+        assertEquals("Expected eraserBlurRadius == 0f on unsupported hardware canvas", 0f, session.getEraserBlurRadiusForTest(), 1e-6f)
+        assertEquals("Expected tail blur radius == 0f on unsupported hardware canvas", 0f, session.getEraserTailBlurRadiusForTest(), 1e-6f)
+        assertFalse("Expected eraserMaskPaint.maskFilter cleared on unsupported hardware canvas", session.hasEraserMaskFilterForTest())
+        assertFalse("Expected eraserTailPaint.maskFilter cleared on unsupported hardware canvas", session.hasEraserTailMaskFilterForTest())
+
+        wetBmp.recycle()
+        tailBmp.recycle()
     }
 }
