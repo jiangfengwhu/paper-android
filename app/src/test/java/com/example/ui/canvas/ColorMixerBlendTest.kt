@@ -1010,7 +1010,7 @@ class ColorMixerBlendTest {
     }
 
     @Test
-    fun inlineColorMixer_swirlDragDefersOnColorChangedUntilReleaseOrCancel() {
+    fun inlineColorMixer_swirlDragEmitsLiveOnColorChangedBeforeReleaseAndPreservesTargetB() {
         val initialBlue = 0xFF0000FFL
         val yellow = 0xFFFFFF00L
         val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
@@ -1037,28 +1037,47 @@ class ColorMixerBlendTest {
         composeRule.waitForIdle()
         emittedColors.clear()
 
-        // Multi-step drag WITHOUT releasing: must NOT fire onColorChanged per frame
+        // Multi-step clockwise drag WITHOUT releasing: must fire onColorChanged in real time
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             val radius = minOf(width, height) * 0.42f
             down(Offset(centerX + radius, centerY))
-            val steps = 16
+            val steps = 8
             for (i in 1..steps) {
-                val angle = (i.toFloat() / steps) * PI.toFloat()
+                val angle = (i.toFloat() / steps) * (0.5f * PI.toFloat())
                 moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
             }
         }
         composeRule.waitForIdle()
-        assertEquals("Expected zero onColorChanged callbacks while swirl drag is in progress", 0, emittedColors.size)
+        assertTrue("Expected live onColorChanged callbacks while swirl drag is in progress", emittedColors.isNotEmpty())
+        val midDragColor1 = emittedColors.last()
+        assertNotEquals("Expected mid-drag color to differ from initial blue", initialBlue, midDragColor1)
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
 
-        // Release finger -> commits final mixed color once
+        // Continue dragging before finger lift -> receives updated live color and preserves targetColorB
+        val emittedCountAfterFirstArc = emittedColors.size
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            val steps = 8
+            for (i in 1..steps) {
+                val angle = (0.5f * PI.toFloat()) + (i.toFloat() / steps) * (0.5f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+        }
+        composeRule.waitForIdle()
+        assertTrue("Expected additional live onColorChanged callback on continued drag", emittedColors.size > emittedCountAfterFirstArc)
+        val midDragColor2 = emittedColors.last()
+        assertNotEquals("Expected continued drag to advance mixed color", midDragColor1, midDragColor2)
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
+
+        // Release finger -> keeps final mixed color synced without resetting targetColorB
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             up()
         }
         composeRule.waitForIdle()
-        assertEquals("Expected exactly one onColorChanged commit on drag end", 1, emittedColors.size)
-        assertNotEquals("Expected committed color after swirl to differ from initial blue", initialBlue, emittedColors.last())
+        assertEquals(midDragColor2, activeColor)
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
 
-        // Second drag ended via cancel() -> also commits final mixed color once
+        // Second drag ended via cancel() -> also syncs live mid-drag and preserves targetColorB
         val colorBeforeSecondDrag = activeColor
         emittedColors.clear()
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
@@ -1071,18 +1090,19 @@ class ColorMixerBlendTest {
             }
         }
         composeRule.waitForIdle()
-        assertEquals("Expected zero callbacks mid-drag before cancel", 0, emittedColors.size)
+        assertTrue("Expected live callbacks mid-drag before cancel", emittedColors.isNotEmpty())
+        assertNotEquals("Expected color mid-drag before cancel to differ from previous color", colorBeforeSecondDrag, emittedColors.last())
 
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             cancel()
         }
         composeRule.waitForIdle()
-        assertEquals("Expected exactly one commit on drag cancel", 1, emittedColors.size)
-        assertNotEquals("Expected color after cancelled swirl to differ from previous color", colorBeforeSecondDrag, emittedColors.last())
+        assertEquals(emittedColors.last(), activeColor)
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
     }
 
     @Test
-    fun inlineColorMixer_dualColorCounterClockwiseSwirlAdvancesMixRatio() {
+    fun inlineColorMixer_dualColorClockwiseAdvancesAndCounterClockwiseRewindsToZero() {
         val initialBlue = 0xFF0000FFL
         val yellow = 0xFFFFFF00L
         val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
@@ -1103,11 +1123,14 @@ class ColorMixerBlendTest {
         composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
         composeRule.waitForIdle()
 
-        // Swirl strictly counter-clockwise (negative delta radians) from initial mixRatio = 0f
+        fun currentBowlState(): String = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+
+        // Swirling counter-clockwise from 0% stays clamped at 0% (pure base A)
         composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
             val radius = minOf(width, height) * 0.42f
             down(Offset(centerX + radius, centerY))
-            val steps = 14
+            val steps = 12
             for (i in 1..steps) {
                 val angle = -(i.toFloat() / steps) * PI.toFloat()
                 moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
@@ -1115,11 +1138,249 @@ class ColorMixerBlendTest {
             up()
         }
         composeRule.waitForIdle()
+        assertEquals("Expected counter-clockwise swirl from 0% to stay at initial blue", initialBlue, activeColor)
+        assertTrue("Expected mixRatio to remain at 0%, got ${currentBowlState()}", currentBowlState().contains("· 0%"))
 
-        assertNotEquals("Expected counter-clockwise swirl to blend blue and yellow", initialBlue, activeColor)
-        val bowlState = composeRule.onNodeWithTag("color_mixer_bowl")
+        // Swirl clockwise to advance mixRatio well past 0%
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 16
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * (1.5f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        val mixedAfterClockwise = activeColor
+        assertNotEquals("Expected clockwise swirl to blend blue and yellow", initialBlue, mixedAfterClockwise)
+        assertFalse("Expected mixRatio > 0% after clockwise swirl, got ${currentBowlState()}", currentBowlState().contains("· 0%"))
+
+        // Swirl counter-clockwise to smoothly rewind mixRatio all the way back to 0%
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val steps = 24
+            for (i in 1..steps) {
+                val angle = -(i.toFloat() / steps) * (3f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals("Expected counter-clockwise rewind to restore pure initial blue", initialBlue, activeColor)
+        assertTrue("Expected mixRatio to rewind back to 0%, got ${currentBowlState()}", currentBowlState().contains("· 0%"))
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
+    }
+
+    @Test
+    fun inlineColorMixer_dualColorBothBoundsTriggerSingleLongPressAndPreserveSingleUndoSnapshot() {
+        val recordedHaptics = mutableListOf<HapticFeedbackType>()
+        val fakeHaptic = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                recordedHaptics.add(hapticFeedbackType)
+            }
+        }
+        val initialBlue = 0xFF0000FFL
+        val yellow = 0xFFFFFF00L
+        val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
+        var activeColor by mutableStateOf(initialBlue)
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalHapticFeedback provides fakeHaptic) {
+                InkPaperTheme {
+                    InlineColorMixerPanel(
+                        initialColorArgb = activeColor,
+                        favoriteColors = listOf(yellow),
+                        onColorChanged = { activeColor = it },
+                        onSaveFavorite = {},
+                        onClose = {}
+                    )
+                }
+            }
+        }
+
+        // Load yellow secondary pigment (pushes 1 snapshot: pure blue single-color -> dual-color at 0%)
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.waitForIdle()
+
+        fun currentBowlState(): String = composeRule.onNodeWithTag("color_mixer_bowl")
             .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
-        assertFalse("Expected mixRatio to advance past 0% on counter-clockwise swirl, got $bowlState", bowlState.contains("· 0%"))
+
+        // Single continuous drag: clockwise to 100%, continue pushing at 100%, then reverse counter-clockwise all the way back to 0% and keep pushing
+        recordedHaptics.clear()
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val cwSteps = 48
+            for (i in 1..cwSteps) {
+                val angle = (i.toFloat() / cwSteps) * (6f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+        }
+        composeRule.waitForIdle()
+        assertEquals("Expected mixRatio 100% to equal pure yellow", yellow, activeColor)
+        assertEquals(
+            "Expected exactly one LongPress haptic upon reaching upper bound 1f",
+            1,
+            recordedHaptics.count { it == HapticFeedbackType.LongPress }
+        )
+
+        val countAtUpperBound = recordedHaptics.size
+        // Continue clockwise at 1f -> zero additional haptics
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            val steps = 16
+            for (i in 1..steps) {
+                val angle = (i.toFloat() / steps) * (2f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+        }
+        composeRule.waitForIdle()
+        assertEquals("Expected no repeated haptics while pushing past 1f", countAtUpperBound, recordedHaptics.size)
+
+        // Reverse counter-clockwise all the way back to 0f within the same drag (even multiple of PI ends continuously at angle 0)
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            val ccwSteps = 64
+            for (i in 1..ccwSteps) {
+                val angle = -(i.toFloat() / ccwSteps) * (8f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+        }
+        composeRule.waitForIdle()
+        assertEquals("Expected rewinding to 0f to restore pure initial blue", initialBlue, activeColor)
+        assertTrue("Expected bowl state at 0%, got ${currentBowlState()}", currentBowlState().contains("· 0%"))
+        assertEquals(
+            "Expected exactly two LongPress haptics total (once at 1f and once at 0f)",
+            2,
+            recordedHaptics.count { it == HapticFeedbackType.LongPress }
+        )
+        assertTrue(
+            "Expected TextHandleMove ticks when leaving 1f boundary towards 0f",
+            recordedHaptics.count { it == HapticFeedbackType.TextHandleMove } > 0
+        )
+
+        val countAtLowerBound = recordedHaptics.size
+        // Continue counter-clockwise at 0f -> zero additional haptics, then release
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            val steps = 16
+            for (i in 1..steps) {
+                val angle = -(i.toFloat() / steps) * (2f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals("Expected no repeated haptics while pushing past 0f", countAtLowerBound, recordedHaptics.size)
+
+        // Because the drag started at 0% and ended back at 0%, finishSwirlDrag should remove the redundant drag snapshot:
+        // a single Undo must unwind the yellow selection itself back to single-color mode!
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内揉搓调明暗", substring = true)
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
+
+        // Now re-select yellow and perform a single drag that goes clockwise then partially counter-clockwise (ending > 0%):
+        // must push ONLY ONE snapshot for the entire drag!
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+            val cwSteps = 16
+            for (i in 1..cwSteps) {
+                val angle = (i.toFloat() / cwSteps) * (2f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            val ccwSteps = 8
+            for (i in 1..ccwSteps) {
+                val angle = (2f * PI.toFloat()) - (i.toFloat() / ccwSteps) * PI.toFloat()
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            up()
+        }
+        composeRule.waitForIdle()
+        assertNotEquals("Expected partial rewind drag to end at a mixed color", initialBlue, activeColor)
+
+        // First Undo restores pre-drag dual-color 0% state (proving only 1 snapshot was pushed for the drag)
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialBlue, activeColor)
+        assertTrue(currentBowlState().contains("#0000FF · 0%"))
+        // Second Undo restores initial single-color state
+        composeRule.onNodeWithTag("mixer_undo_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_undo_button").assertIsNotEnabled()
+    }
+
+    @Test
+    fun inlineColorMixer_highFrequencyLiveSyncIgnoresStaleAsyncEchoWithoutResettingTargetB() {
+        val initialBlue = 0xFF0000FFL
+        val yellow = 0xFFFFFF00L
+        val yellowHex = String.format("%06X", yellow and 0xFFFFFFL)
+        val emittedColors = mutableListOf<Long>()
+        var hostInitialColor by mutableStateOf(initialBlue)
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineColorMixerPanel(
+                    initialColorArgb = hostInitialColor,
+                    favoriteColors = listOf(yellow),
+                    onColorChanged = { argb ->
+                        emittedColors.add(argb)
+                        // Deliberately do NOT echo immediately to simulate queued async ViewModel updates
+                    },
+                    onSaveFavorite = {},
+                    onClose = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("mixer_swatch_$yellowHex").performClick()
+        composeRule.waitForIdle()
+        emittedColors.clear()
+
+        // Emit > 20 distinct live colors across continuous drag increments before releasing
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            val radius = minOf(width, height) * 0.42f
+            down(Offset(centerX + radius, centerY))
+        }
+        for (segment in 0 until 24) {
+            composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+                val radius = minOf(width, height) * 0.42f
+                val angle = ((segment + 1).toFloat() / 24f) * (3f * PI.toFloat())
+                moveTo(Offset(centerX + cos(angle) * radius, centerY + sin(angle) * radius))
+            }
+            composeRule.waitForIdle()
+        }
+        assertTrue(
+            "Expected > 16 distinct live color emissions during continuous drag, got ${emittedColors.size}",
+            emittedColors.size > 16
+        )
+
+        // Deliver the very first stale emitted color asynchronously while still dragging -> must NOT reset targetColorB/mixRatio
+        val earliestEmitted = emittedColors.first()
+        hostInitialColor = earliestEmitted
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
+        val midState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        assertFalse("Expected stale async echo mid-drag not to reset mixRatio to 0%, got $midState", midState.contains("· 0%"))
+
+        // Release drag, then deliver another older emitted color from > 16 emissions ago -> pendingEmittedArgbs still protects it
+        composeRule.onNodeWithTag("color_mixer_bowl").performTouchInput {
+            up()
+        }
+        composeRule.waitForIdle()
+        hostInitialColor = emittedColors[1]
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_hint_text").assertTextContains("碗内打圈揉搓", substring = true)
+        val postDragState = composeRule.onNodeWithTag("color_mixer_bowl")
+            .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        assertFalse("Expected stale async echo after drag not to reset mixRatio to 0%, got $postDragState", postDragState.contains("· 0%"))
     }
 
     @Test
