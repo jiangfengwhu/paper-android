@@ -832,6 +832,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var lassoTapDownScreenX = 0f
     private var lassoTapDownScreenY = 0f
     private var lassoTapMaxDisplacementPx = 0f
+    private var lassoSecondaryStampCandidate = false
+    private var lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+    private var lassoSecondaryStampDownTime = 0L
+    private var lassoSecondaryStampDownX = 0f
+    private var lassoSecondaryStampDownY = 0f
+    private var lassoSecondaryStampPrimaryDownX = 0f
+    private var lassoSecondaryStampPrimaryDownY = 0f
+    private var lassoSecondaryStampStartSpan = 0f
+    private var lassoSecondaryStampStartAngle = 0f
+    private var lassoHoldStampTriggeredInGesture = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val quickEyedropperRunnable = Runnable {
@@ -7179,6 +7189,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 twoFingerLassoStartedInLoupe = false
                 lassoTapCandidate = false
                 lassoTapMaxDisplacementPx = 0f
+                lassoSecondaryStampCandidate = false
+                lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+                lassoHoldStampTriggeredInGesture = false
                 resetSingleFingerRulerDrag()
                 isTwoFingerRulerTransforming = false
                 twoFingerRulerStartedInLoupe = false
@@ -7299,12 +7312,39 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke) {
                     cancelActiveStroke()
                 }
+                if (pointerCount > 2) {
+                    lassoSecondaryStampCandidate = false
+                    lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+                }
                 if (pointerCount == 2) {
                     if (activeTool == BrushTool.CUT_LASSO && hasLassoSelection) {
                         isMultiTouchTransforming = false
-                        isTwoFingerLassoTransforming = true
-                        twoFingerLassoStartedInLoupe = (isDraggingLasso && wasLassoStartedInLoupe) ||
+                        val startedInLoupe = (isDraggingLasso && wasLassoStartedInLoupe) ||
                             (loupeState.active && width > 0 && height > 0 && isTwoFingerGestureHittingCurrentLoupe(event))
+                        twoFingerLassoStartedInLoupe = startedInLoupe
+                        val primaryIndex = if (isDraggingLasso && activeStrokePointerId != MotionEvent.INVALID_POINTER_ID) {
+                            findActiveStrokePointerIndex(event)
+                        } else {
+                            -1
+                        }
+                        val secondaryPointerId = if (downIndex in 0 until pointerCount) {
+                            event.getPointerId(downIndex)
+                        } else {
+                            MotionEvent.INVALID_POINTER_ID
+                        }
+                        val primaryHeldOrMoved = (event.eventTime - gestureStartTime) >= LASSO_HOLD_BEFORE_STAMP_MIN_MS ||
+                            gestureMoved ||
+                            abs(lassoDragDx) > 0.002f ||
+                            abs(lassoDragDy) > 0.002f ||
+                            lassoHoldStampTriggeredInGesture
+                        val canArmSecondaryStamp = isDraggingLasso &&
+                            !downIsStylus &&
+                            primaryIndex in 0 until pointerCount &&
+                            downIndex in 0 until pointerCount &&
+                            secondaryPointerId != MotionEvent.INVALID_POINTER_ID &&
+                            secondaryPointerId != activeStrokePointerId &&
+                            primaryHeldOrMoved
+
                         if (!isDraggingLasso) {
                             computeSelectedLassoBounds()?.let { bounds ->
                                 lassoPivotX = (bounds.left + bounds.right) * 0.5f
@@ -7322,6 +7362,23 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
                         prevAngle = getTwoFingerAngle(event)
                         cumulativeRewindAngle = 0f
+                        if (canArmSecondaryStamp) {
+                            strokeStartedInLoupe = wasLassoStartedInLoupe
+                            isTwoFingerLassoTransforming = false
+                            lassoSecondaryStampCandidate = true
+                            lassoSecondaryStampPointerId = secondaryPointerId
+                            lassoSecondaryStampDownTime = event.eventTime
+                            lassoSecondaryStampDownX = event.getX(downIndex)
+                            lassoSecondaryStampDownY = event.getY(downIndex)
+                            lassoSecondaryStampPrimaryDownX = event.getX(primaryIndex)
+                            lassoSecondaryStampPrimaryDownY = event.getY(primaryIndex)
+                            lassoSecondaryStampStartSpan = prevSpan
+                            lassoSecondaryStampStartAngle = prevAngle
+                        } else {
+                            lassoSecondaryStampCandidate = false
+                            lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+                            isTwoFingerLassoTransforming = true
+                        }
                         invalidate()
                         return true
                     }
@@ -7752,6 +7809,46 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     prevAngle = angle
                     invalidate()
                     return true
+                }
+
+                if (lassoSecondaryStampCandidate && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus) {
+                    val secondaryIndex = event.findPointerIndex(lassoSecondaryStampPointerId)
+                    val primaryIndex = findActiveStrokePointerIndex(event)
+                    val slopPx = lassoTapSlopPx()
+                    val elapsedMs = event.eventTime - lassoSecondaryStampDownTime
+                    val span = getTwoFingerSpan(event)
+                    val angle = getTwoFingerAngle(event)
+                    var angleDelta = angle - lassoSecondaryStampStartAngle
+                    while (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
+                    while (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
+                    val secondaryDisp = if (secondaryIndex in 0 until pointerCount) {
+                        hypot(
+                            event.getX(secondaryIndex) - lassoSecondaryStampDownX,
+                            event.getY(secondaryIndex) - lassoSecondaryStampDownY
+                        )
+                    } else {
+                        Float.MAX_VALUE
+                    }
+                    val primaryDisp = if (primaryIndex in 0 until pointerCount) {
+                        hypot(
+                            event.getX(primaryIndex) - lassoSecondaryStampPrimaryDownX,
+                            event.getY(primaryIndex) - lassoSecondaryStampPrimaryDownY
+                        )
+                    } else {
+                        Float.MAX_VALUE
+                    }
+                    val spanDelta = abs(span - lassoSecondaryStampStartSpan)
+                    val exceededTransformThreshold = secondaryDisp > slopPx ||
+                        primaryDisp > slopPx ||
+                        spanDelta > slopPx ||
+                        abs(angleDelta) > LASSO_SECONDARY_STAMP_ANGLE_SLOP_RAD ||
+                        elapsedMs > LASSO_HOLD_STAMP_MAX_DURATION_MS
+                    if (!exceededTransformThreshold) {
+                        return true
+                    }
+                    lassoSecondaryStampCandidate = false
+                    lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+                    isTwoFingerLassoTransforming = true
                 }
 
                 if (isTwoFingerLassoTransforming && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus) {
@@ -8254,6 +8351,59 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     invalidate()
                     return true
                 }
+                if (lassoSecondaryStampCandidate) {
+                    val expectedSecondaryId = lassoSecondaryStampPointerId
+                    val upPointerId = getActionPointerId(event)
+                    val upIndex = event.actionIndex
+                    val elapsedMs = event.eventTime - lassoSecondaryStampDownTime
+                    val secondaryDisp = if (upIndex in 0 until pointerCount) {
+                        hypot(
+                            event.getX(upIndex) - lassoSecondaryStampDownX,
+                            event.getY(upIndex) - lassoSecondaryStampDownY
+                        )
+                    } else {
+                        Float.MAX_VALUE
+                    }
+                    lassoSecondaryStampCandidate = false
+                    lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+
+                    if (pointerCount == 2 &&
+                        upPointerId == expectedSecondaryId &&
+                        hasLassoSelection &&
+                        elapsedMs <= LASSO_HOLD_STAMP_MAX_DURATION_MS &&
+                        secondaryDisp <= lassoTapSlopPx()
+                    ) {
+                        val bounds = computeSelectedLassoBounds()
+                        val baseCenterX = if (bounds != null) (bounds.left + bounds.right) * 0.5f else lassoPivotX
+                        val baseCenterY = if (bounds != null) (bounds.top + bounds.bottom) * 0.5f else lassoPivotY
+                        val stampX = (baseCenterX + lassoDragDx).coerceIn(0f, 1f)
+                        val stampY = (baseCenterY + lassoDragDy).coerceIn(0f, 1f)
+                        lassoHoldStampTriggeredInGesture = true
+                        gestureMoved = true
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onLassoTapStampRequested?.invoke(stampX, stampY)
+                        invalidate()
+                        return true
+                    }
+
+                    if (pointerCount == 2) {
+                        val remainingIndex = if (upIndex == 0) 1 else 0
+                        val remainingId = event.getPointerId(remainingIndex)
+                        if (remainingId != activeStrokePointerId) {
+                            activeStrokePointerId = remainingId
+                            strokeStartedInLoupe = twoFingerLassoStartedInLoupe
+                            val remainingNorm = toNormalizedPoint(
+                                event,
+                                remainingIndex,
+                                isStylusAtIndex(event, remainingIndex),
+                                useLoupeMapping = strokeStartedInLoupe
+                            )
+                            lassoStartNormX = remainingNorm.x - lassoDragDx
+                            lassoStartNormY = remainingNorm.y - lassoDragDy
+                        }
+                    }
+                    return true
+                }
                 if (isTwoFingerLassoTransforming) {
                     if (pointerCount == 2) {
                         val remainingIndex = if (event.actionIndex == 0) 1 else 0
@@ -8405,12 +8555,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val dy = lassoDragDy
                     val scale = lassoScale
                     val rot = lassoRotationRad
-                    val wasTwoFingerLasso = isTwoFingerLassoTransforming
-                    val wasTapStampCandidate = lassoTapCandidate &&
-                        !wasTwoFingerLasso &&
-                        maxPointersInGesture == 1 &&
-                        !gestureMoved &&
-                        lassoTapMaxDisplacementPx <= lassoTapSlopPx()
                     resetLassoTransformState()
                     dryInkDirty = true
                     invalidate()
@@ -8434,11 +8578,6 @@ class DrawingSurfaceView(context: Context) : View(context) {
                                     lassoPivotY,
                                     aspectRatio
                                 )
-                            } else if (wasTapStampCandidate && hasLassoSelection) {
-                                val upIndex = event.actionIndex.takeIf { it in 0 until pointerCount } ?: 0
-                                val tapNorm = toNormalizedPoint(event, upIndex, isStylusAtIndex(event, upIndex), strokeStartedInLoupe)
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                onLassoTapStampRequested?.invoke(tapNorm.x, tapNorm.y)
                             }
                         }
                         resetGestureFlags()
@@ -8518,17 +8657,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isDrawingStroke && action == MotionEvent.ACTION_UP) {
                     val upPointerId = getActionPointerId(event)
                     if (activeStrokePointerId != MotionEvent.INVALID_POINTER_ID && upPointerId == activeStrokePointerId) {
-                        val isOutsideLassoTapStamp = activeDrawingTool == BrushTool.CUT_LASSO &&
+                        val isOutsideLassoTapDrop = activeDrawingTool == BrushTool.CUT_LASSO &&
                             hasLassoSelection &&
                             lassoTapCandidate &&
                             maxPointersInGesture == 1 &&
                             !gestureMoved &&
                             lassoTapMaxDisplacementPx <= lassoTapSlopPx()
-                        if (isOutsideLassoTapStamp) {
-                            val upIndex = event.actionIndex.takeIf { it in 0 until pointerCount } ?: 0
-                            val tapNorm = toNormalizedPoint(event, upIndex, isStylusAtIndex(event, upIndex), strokeStartedInLoupe)
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onLassoTapStampRequested?.invoke(tapNorm.x, tapNorm.y)
+                        if (isOutsideLassoTapDrop) {
+                            selectedLassoIds = emptySet()
+                            selectedLassoPhotoIds = emptySet()
+                            selectedLassoNoteIds = emptySet()
+                            selectedLassoPolygon = emptyList()
+                            resetLassoTransformState()
+                            dryInkDirty = true
+                            onLassoSelectionChanged?.invoke(emptySet())
+                            invalidate()
                         } else {
                             notifyDrawingActiveIfPending()
                             commitActiveStroke()
@@ -9372,6 +9515,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isStylusBlockedOnRulerBody = false
         lassoTapCandidate = false
         lassoTapMaxDisplacementPx = 0f
+        lassoSecondaryStampCandidate = false
+        lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
+        lassoHoldStampTriggeredInGesture = false
         activeStrokeRulerEdge = null
         isRewinding = false
         rewindMode = REWIND_MODE_NONE
@@ -9696,6 +9842,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isDraggingLasso = false
         isTwoFingerLassoTransforming = false
         twoFingerLassoStartedInLoupe = false
+        lassoSecondaryStampCandidate = false
+        lassoSecondaryStampPointerId = MotionEvent.INVALID_POINTER_ID
         lassoDragDx = 0f
         lassoDragDy = 0f
         lassoScale = 1f
@@ -9839,6 +9987,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         internal const val MAX_DRY_INK_BLEND_SEGMENT_BYTES = 32L * 1024L * 1024L
         internal const val LASSO_LIFT_SCALE_SELECTED = 1.022f
         internal const val LASSO_LIFT_SCALE_DRAGGING = 1.038f
+        internal const val LASSO_HOLD_STAMP_MAX_DURATION_MS = 260L
+        internal const val LASSO_HOLD_BEFORE_STAMP_MIN_MS = 80L
+        internal const val LASSO_SECONDARY_STAMP_ANGLE_SLOP_RAD = 0.08f
         internal const val LASSO_SNAPSHOT_MAX_DIM = 2048
         internal const val MAX_CACHED_LIFTED_SEGMENTS = 8
         internal const val CHECKPOINT_INTERVAL = 20

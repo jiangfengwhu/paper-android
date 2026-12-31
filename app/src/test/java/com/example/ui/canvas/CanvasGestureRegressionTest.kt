@@ -28,11 +28,11 @@ import java.util.concurrent.TimeUnit
 class CanvasGestureRegressionTest {
 
     // -------------------------------------------------------------------------
-    // 1. Palm rejection + pure photo lasso selection: finger drag & tap-stamp
+    // 1. Palm rejection + pure photo lasso selection: finger drag, inside tap, hold-stamp & outside drop
     // -------------------------------------------------------------------------
 
     @Test
-    fun palmRejectionEnabled_photoOnlyLassoSelection_supportsFingerDragAndTapStamp() {
+    fun palmRejectionEnabled_photoOnlyLassoSelection_supportsFingerDragHoldStampAndStylusOutsideDrop() {
         val surface = createLaidOutSurfaceView(1000, 1000)
         val photo = CollagePhotoItem(
             id = "photo_cutout_1",
@@ -64,6 +64,7 @@ class CanvasGestureRegressionTest {
         var committedDx = 0f
         var committedDy = 0f
         var viewportTransformed = false
+        var selectionClearedCount = 0
         val tapStamps = mutableListOf<Pair<Float, Float>>()
 
         surface.onLassoTransformCommitted = { _, dx, dy, _, _, _, _, _ ->
@@ -77,6 +78,9 @@ class CanvasGestureRegressionTest {
         surface.onLassoTapStampRequested = { nx, ny ->
             tapStamps.add(nx to ny)
         }
+        surface.onLassoSelectionChanged = { ids ->
+            if (ids.isEmpty()) selectionClearedCount++
+        }
 
         // A. Finger drags the photo-only lasso selection from (500, 500) -> (650, 580)
         val t0 = SystemClock.uptimeMillis()
@@ -89,14 +93,52 @@ class CanvasGestureRegressionTest {
         assertEquals(0.08f, committedDy, 0.01f)
         assertFalse("Finger drag on photo-only lasso must not enter viewport pan", viewportTransformed)
 
-        // B. Finger taps on the photo-only lasso selection -> triggers tap-stamp
+        // B. Finger taps inside photo-only lasso selection without movement -> stays floating, NO accidental stamp
         val t1 = t0 + 100L
         dispatchSingle(surface, t1, t1, MotionEvent.ACTION_DOWN, 2, MotionEvent.TOOL_TYPE_FINGER, 500f, 500f)
         dispatchSingle(surface, t1, t1 + 20L, MotionEvent.ACTION_UP, 2, MotionEvent.TOOL_TYPE_FINGER, 502f, 499f)
 
-        assertEquals("Expected photo-only lasso finger tap to trigger tap-stamp", 1, tapStamps.size)
-        assertEquals(0.502f, tapStamps.first().first, 0.01f)
-        assertEquals(0.499f, tapStamps.first().second, 0.01f)
+        assertTrue("Stationary tap inside photo-only lasso must not stamp", tapStamps.isEmpty())
+        assertEquals("Stationary tap inside photo-only lasso must not drop selection", 0, selectionClearedCount)
+        assertTrue("Photo-only lasso selection should remain floating", surface.isLassoPaperLiftedForTest())
+
+        // C. Finger holds photo-only lasso selection + secondary finger quick-taps -> triggers in-place stamp
+        val t2 = t1 + 100L
+        dispatchSingle(surface, t2, t2, MotionEvent.ACTION_DOWN, 3, MotionEvent.TOOL_TYPE_FINGER, 500f, 500f)
+        dispatchMulti(
+            view = surface,
+            downTime = t2,
+            eventTime = t2 + 110L,
+            action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(3, 4),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(500f, 200f),
+            ys = floatArrayOf(500f, 200f)
+        )
+        dispatchMulti(
+            view = surface,
+            downTime = t2,
+            eventTime = t2 + 150L,
+            action = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(3, 4),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(500f, 201f),
+            ys = floatArrayOf(500f, 200f)
+        )
+        dispatchSingle(surface, t2, t2 + 190L, MotionEvent.ACTION_UP, 3, MotionEvent.TOOL_TYPE_FINGER, 500f, 500f)
+
+        assertEquals("Expected hold + secondary finger tap to trigger 1 stamp", 1, tapStamps.size)
+        assertEquals(0.50f, tapStamps.first().first, 0.01f)
+        assertEquals(0.50f, tapStamps.first().second, 0.01f)
+
+        // D. Stylus taps outside selection -> drops & exits selection without stamping
+        val t3 = t2 + 300L
+        dispatchSingle(surface, t3, t3, MotionEvent.ACTION_DOWN, 5, MotionEvent.TOOL_TYPE_STYLUS, 120f, 120f)
+        dispatchSingle(surface, t3, t3 + 20L, MotionEvent.ACTION_UP, 5, MotionEvent.TOOL_TYPE_STYLUS, 121f, 121f)
+
+        assertEquals("Outside tap must not stamp", 1, tapStamps.size)
+        assertEquals("Outside tap must clear selection", 1, selectionClearedCount)
+        assertFalse("Lasso selection must be cleared after outside tap", surface.isLassoPaperLiftedForTest())
     }
 
     // -------------------------------------------------------------------------

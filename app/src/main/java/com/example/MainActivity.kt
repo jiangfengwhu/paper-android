@@ -1413,6 +1413,7 @@ internal fun CanvasLayerHost(
         onDuplicateLasso = { viewModel.stampSelectedStrokes() },
         onDeleteLasso = { viewModel.deleteSelectedStrokes() },
         lassoClipboardCount = lassoClipboardStrokes.size + lassoClipboardPhotos.size + lassoClipboardNotes.size,
+        onCutLassoToClipboard = { viewModel.cutSelectedStrokesToClipboard() },
         onCopyLassoToClipboard = { viewModel.copySelectedStrokesToClipboard() },
         onPasteLassoFromClipboard = { viewModel.pasteLassoClipboardStrokes() },
         onTogglePalmRejection = { viewModel.setPalmRejection(it) },

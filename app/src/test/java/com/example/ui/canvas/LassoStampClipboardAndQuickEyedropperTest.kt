@@ -642,6 +642,7 @@ class LassoStampClipboardAndQuickEyedropperTest {
     @Test
     fun lassoActionPillAndTopBarPasteButton_meet48dpTouchTargetsHaveChineseSemanticsAndInvokeCallbacks() {
         var stampClicks = 0
+        var cutClicks = 0
         var copyClicks = 0
         var deleteClicks = 0
         var pasteClicks = 0
@@ -697,6 +698,7 @@ class LassoStampClipboardAndQuickEyedropperTest {
                     onDeleteTextNote = {},
                     onExportImage = { _, _ -> },
                     lassoClipboardCount = 2,
+                    onCutLassoToClipboard = { cutClicks += 1 },
                     onCopyLassoToClipboard = { copyClicks += 1 },
                     onPasteLassoFromClipboard = { pasteClicks += 1 }
                 )
@@ -705,6 +707,7 @@ class LassoStampClipboardAndQuickEyedropperTest {
 
         val expectedButtons = mapOf(
             "lasso_stamp_button" to "盖章复制",
+            "lasso_cut_button" to "剪切到剪贴板",
             "lasso_copy_button" to "复制到剪贴板",
             "lasso_delete_button" to "删除所选笔迹",
             "lasso_done_button" to "完成选区",
@@ -723,15 +726,92 @@ class LassoStampClipboardAndQuickEyedropperTest {
         }
 
         composeRule.onNodeWithTag("lasso_stamp_button").performClick()
+        composeRule.onNodeWithTag("lasso_cut_button").performClick()
         composeRule.onNodeWithTag("lasso_copy_button").performClick()
         composeRule.onNodeWithTag("lasso_delete_button").performClick()
         composeRule.onNodeWithTag("canvas_paste_lasso_button").performClick()
         composeRule.waitForIdle()
 
         assertEquals(1, stampClicks)
+        assertEquals(1, cutClicks)
         assertEquals(1, copyClicks)
         assertEquals(1, deleteClicks)
         assertEquals(1, pasteClicks)
+    }
+
+    @Test
+    fun lassoActionPill_cutButtonWiredToViewModel_cutsSelectionToClipboardAndRestoresOnUndo() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val s1 = makeStroke("cut_ui_1", listOf(StrokePoint(0.25f, 0.30f), StrokePoint(0.40f, 0.45f)))
+        val page = pageEntity(vm, "page_cut_ui", listOf(s1))
+        vm.pageLoader = { if (it == "page_cut_ui") page else null }
+        vm.openPageCanvas("j_lasso", "page_cut_ui")
+        advanceUntilIdle()
+        vm.selectTool(BrushTool.CUT_LASSO)
+        vm.setLassoSelection(setOf("cut_ui_1"))
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = page,
+                    pageIndexLabel = "1 / 1",
+                    content = vm.livePageContent.value,
+                    toolState = vm.toolState.value,
+                    settings = StudioSettings(),
+                    canUndo = vm.canUndo.value,
+                    canRedo = vm.canRedo.value,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { vm.undo() },
+                    onRedo = { vm.redo() },
+                    onClearCanvas = {},
+                    onSelectTool = { vm.selectTool(it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = { vm.setLassoSelection(it) },
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = { vm.stampSelectedStrokes() },
+                    onDeleteLasso = { vm.deleteSelectedStrokes() },
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> },
+                    lassoClipboardCount = vm.lassoClipboardStrokes.value.size,
+                    onCutLassoToClipboard = { vm.cutSelectedStrokesToClipboard() },
+                    onCopyLassoToClipboard = { vm.copySelectedStrokesToClipboard() },
+                    onPasteLassoFromClipboard = { vm.pasteLassoClipboardStrokes() }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("lasso_cut_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        advanceUntilIdle()
+
+        assertTrue("Cut button must remove selected stroke from page", vm.livePageContent.value.strokes.isEmpty())
+        assertEquals("Cut button must place stroke into cross-page clipboard", 1, vm.lassoClipboardStrokes.value.size)
+        assertTrue("Cut button must clear active lasso selection", vm.toolState.value.selectedLassoStrokeIds.isEmpty())
+
+        assertTrue("Undo after cut must restore stroke", vm.undo())
+        advanceUntilIdle()
+        assertEquals(1, vm.livePageContent.value.strokes.size)
+        assertEquals("cut_ui_1", vm.livePageContent.value.strokes.first().id)
     }
 
     // =========================================================================
