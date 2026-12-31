@@ -120,6 +120,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var hasSpotlightStrokes: Boolean = false
     private var spotlightOverlayStrokes: List<CanvasStroke> = emptyList()
     private var photos: List<CollagePhotoItem> = emptyList()
+    private var livePreviewPhoto: CollagePhotoItem? = null
     private var notes: List<CanvasTextNote> = emptyList()
     private var editingNoteId: String? = null
     private var noteTopSafeBottomPx: Float = 0f
@@ -341,6 +342,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal var photoDecodeCallCountForTest: Int = 0
         private set
     internal var photoDecodeRanOnMainThreadForTest: Boolean = false
+        private set
+    internal var syncPhotoBitmapCacheCallCountForTest: Int = 0
+        private set
+    internal var invalidateDoubleBufferSnapshotsCallCountForTest: Int = 0
         private set
 
     // Offscreen Wet-Ink incremental cache bitmap & stateful live session
@@ -1118,13 +1123,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 invalidateLoupeSmudgeBaseCacheKey()
             }
         }
-        val photosChanged = if (photos !== this.photos) {
-            val changed = this.photos != photos
+        val previousPhotos = this.photos
+        val photosChanged = if (photos !== previousPhotos) {
+            val changed = previousPhotos != photos
             this.photos = photos
             changed
         } else {
             false
         }
+        val photoFilePathsChanged = photosChanged && havePhotoFilePathsChanged(previousPhotos, photos)
         val notesChanged = if (notes !== this.notes) {
             val changed = this.notes != notes
             this.notes = notes
@@ -1143,8 +1150,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
             abs(this.noteBottomSafeLimitPx - safeNoteBottom) > 0.5f
         this.noteTopSafeBottomPx = safeNoteTop
         this.noteBottomSafeLimitPx = safeNoteBottom
+        var livePreviewCleared = false
         if (photosChanged) {
-            syncPhotoBitmapCache()
+            val currentPreview = livePreviewPhoto
+            if (currentPreview != null && photos.none { it.id == currentPreview.id }) {
+                livePreviewPhoto = null
+                livePreviewCleared = true
+            }
+            if (photoFilePathsChanged) {
+                syncPhotoBitmapCache()
+            }
             flattenedCompositeDirty = true
             invalidateDoubleBufferSnapshotsInCheckpoints()
             invalidateLoupeSmudgeBaseCacheKey()
@@ -1184,6 +1199,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.stylusPreset = preset
         this.isEyedropperActive = eyedropperActive
         this.isPhotoEditMode = photoEditMode
+        if (!photoEditMode && livePreviewPhoto != null) {
+            livePreviewPhoto = null
+            livePreviewCleared = true
+            if (flattenedCompositeActive) {
+                flattenedCompositeDirty = true
+            }
+        }
         val eyedropperSafeInsetsChanged =
             abs(this.eyedropperTopSafeInsetPx - eyedropperTopSafeInsetPx.coerceAtLeast(0f)) > 0.5f ||
                 abs(this.eyedropperBottomSafeInsetPx - eyedropperBottomSafeInsetPx.coerceAtLeast(0f)) > 0.5f
@@ -1266,7 +1288,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         val rulerChanged = syncRulerSelectionState(triggerInvalidate = false)
 
-        if (dryInkDirty || paperChanged || lassoChanged || photosChanged || loupeChanged || rulerChanged ||
+        if (dryInkDirty || paperChanged || lassoChanged || photosChanged || livePreviewCleared || loupeChanged || rulerChanged ||
             (this.selectedLassoNoteIds.isNotEmpty() && (notesChanged || editingNoteChanged || noteInsetsChanged)) ||
             (this.loupeState.active && (notesChanged || editingNoteChanged || noteInsetsChanged)) ||
             (eyedropperSafeInsetsChanged && eyedropperPoint != null)
@@ -1275,7 +1297,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Lightweight per-frame photo transform preview channel used during photo edit gestures.
+     * Substitutes the target photo's geometry when rendering Layer 1.5 (under dry ink, preserving
+     * optical watercolor multiply and spotlight blend order) and marks only the active composite
+     * dirty when needed, without rescanning the photo bitmap cache or invalidating dry-ink
+     * checkpoint double-buffer snapshots.
+     */
+    fun setLivePreviewPhoto(photo: CollagePhotoItem?) {
+        if (livePreviewPhoto == photo) return
+        livePreviewPhoto = photo
+        if (flattenedCompositeActive) {
+            flattenedCompositeDirty = true
+        }
+        invalidate()
+    }
+
     fun resetViewport() {
+        if (livePreviewPhoto != null) {
+            livePreviewPhoto = null
+            if (flattenedCompositeActive) {
+                flattenedCompositeDirty = true
+            }
+        }
         springBackAnimator?.cancel()
         springBackAnimator = null
         viewScale = 1f
@@ -1432,6 +1476,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         photoLongPressTargetId = null
         photoLongPressPointerId = MotionEvent.INVALID_POINTER_ID
         drawingActiveNotified = false
+        livePreviewPhoto = null
         springBackAnimator?.cancel()
         springBackAnimator = null
         clearPhotoBitmapCache()
@@ -1606,6 +1651,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getCachedPhotoBitmapsForTest(): Map<String, Bitmap> =
         photoBitmapCache.mapValues { it.value.bitmap }
 
+    internal fun getLivePreviewPhotoForTest(): CollagePhotoItem? = livePreviewPhoto
+
     internal fun getPhotoCacheTotalBytesForTest(): Long = photoCacheTotalBytes
 
     internal fun getPendingPhotoDecodeCountForTest(): Int = pendingPhotoDecodeFutures.size
@@ -1712,7 +1759,33 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     internal fun getActiveStrokePointerIdForTest(): Int = activeStrokePointerId
 
+    private fun havePhotoFilePathsChanged(
+        previous: List<CollagePhotoItem>,
+        next: List<CollagePhotoItem>
+    ): Boolean {
+        if (previous.size == next.size) {
+            var allPathsMatch = true
+            for (i in previous.indices) {
+                if (previous[i].filePath != next[i].filePath) {
+                    allPathsMatch = false
+                    break
+                }
+            }
+            if (allPathsMatch) return false
+        }
+        val prevPaths = previous.asSequence()
+            .map { it.filePath }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val nextPaths = next.asSequence()
+            .map { it.filePath }
+            .filter { it.isNotBlank() }
+            .toSet()
+        return prevPaths != nextPaths
+    }
+
     private fun syncPhotoBitmapCache() {
+        syncPhotoBitmapCacheCallCountForTest++
         if (isViewDetached) return
         val activePaths = photos.asSequence()
             .map { it.filePath }
@@ -2018,6 +2091,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun invalidateDoubleBufferSnapshotsInCheckpoints() {
+        invalidateDoubleBufferSnapshotsCallCountForTest++
         val iter = dryInkCheckpoints.iterator()
         while (iter.hasNext()) {
             val cp = iter.next()
@@ -2235,10 +2309,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun getVisibleBasePhotosForComposite(): List<CollagePhotoItem> {
-        return if (selectedLassoPhotoIds.isEmpty()) {
-            photos
-        } else {
-            photos.filterNot { it.id in selectedLassoPhotoIds }
+        val preview = livePreviewPhoto
+        if (selectedLassoPhotoIds.isEmpty()) {
+            if (preview == null) return photos
+            return photos.map { if (it.id == preview.id) preview else it }
+        }
+        return photos.mapNotNull { photo ->
+            if (photo.id in selectedLassoPhotoIds) return@mapNotNull null
+            if (preview != null && photo.id == preview.id) preview else photo
         }
     }
 
@@ -4475,11 +4553,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         drawPaperBackgroundLayer(canvas, wF, hF)
 
         // Layer 1.5: Collage photos underneath ink (hide lasso-lifted photos so they render inside the lifted cutout)
-        val basePhotos = if (selectedLassoPhotoIds.isEmpty()) {
-            photos
-        } else {
-            photos.filterNot { it.id in selectedLassoPhotoIds }
-        }
+        val basePhotos = getVisibleBasePhotosForComposite()
         drawPhotosLayer(canvas, wF, hF, basePhotos)
 
         // Layer 2: Cached Dry-Ink offscreen bitmap(s) (with optical watercolor multiply segments & live DST_OUT eraser preview)
