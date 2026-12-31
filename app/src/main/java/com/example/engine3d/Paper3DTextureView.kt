@@ -786,6 +786,7 @@ class Paper3DTextureView(
         lastFrameNanos = nowNanos
 
         val (needsMoreFrames, snap) = controller.stepPhysicsAndCaptureSnapshot(dtSec)
+        lodTextures.updateActivePageWindow(computeActivePageWindow(controller, snap))
         val hasMoreTextureUploads = lodTextures.processPendingUploadsOnGlThread(maxPerFrame = 2)
 
         // Pre-warm both viewport-aspect and 4:3 L1 textures for the zooming page OR resting focused Fan page
@@ -2954,6 +2955,175 @@ class Paper3DTextureView(
         ): Float {
             if (!hasValidZoomTarget || canvasZoom <= 0.001f) return 1f
             return (1f - Math3D.smoothStep(0f, 0.55f, canvasZoom)).coerceIn(0f, 1f)
+        }
+
+        internal const val FAN_VISIBLE_WINDOW_RADIUS = 7
+        internal const val FAN_PREFETCH_HYSTERESIS_RADIUS = 2
+        internal const val GRID_PREFETCH_HYSTERESIS_ROWS = 1
+
+        /**
+         * Computes the per-frame active viewport page window (visible pages, prefetch hysteresis buffer,
+         * focused page, and zoom target page) for [LodTextureManager] across Shelf, 3D Grid, and 3D Accordion Fan paths.
+         */
+        internal fun computeActivePageWindow(
+            controller: Unified3DSceneController,
+            snap: Unified3DSceneController.RenderSnapshot
+        ): LodTextureManager.ActivePageWindow {
+            val pages = snap.pages
+            val visibleDistances = HashMap<String, Float>(32)
+            val prefetchDistances = HashMap<String, Float>(16)
+
+            fun recordVisible(pageId: String, dist: Float) {
+                val prev = visibleDistances[pageId]
+                if (prev == null || dist < prev) {
+                    visibleDistances[pageId] = dist
+                }
+                prefetchDistances.remove(pageId)
+            }
+
+            fun recordPrefetch(pageId: String, dist: Float) {
+                if (pageId in visibleDistances) return
+                val prev = prefetchDistances[pageId]
+                if (prev == null || dist < prev) {
+                    prefetchDistances[pageId] = dist
+                }
+            }
+
+            val zoomTargetPageId = snap.zoomingPageId?.takeIf { zoomId ->
+                pages.any { it.id == zoomId }
+            }
+            var focusedPageId: String? = null
+
+            val openP = snap.openP
+            val gridFan = snap.gridFan
+            val isDirectFanPath = gridFan <= 0.008f
+
+            if (isDirectFanPath) {
+                val handoff = computeDirectOpenHandoffState(openP)
+                if (handoff.drawFanBook && canRenderSteppedFanPages(pages, snap.activeJournalId)) {
+                    val maxPage = (pages.size - 1).coerceAtLeast(0).toFloat()
+                    val fanPos = snap.fanPage.coerceIn(
+                        -Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL,
+                        maxPage + Unified3DSceneController.FAN_BOUNDARY_MAX_OVERSCROLL
+                    )
+                    val baseIdx = kotlin.math.floor(fanPos).toInt().coerceIn(0, pages.lastIndex)
+                    val nextIdx = kotlin.math.ceil(fanPos).toInt().coerceIn(0, pages.lastIndex)
+                    val frac = (fanPos - baseIdx).coerceIn(0f, 1f)
+                    val activeIdx = if (frac >= 0.5f) nextIdx else baseIdx
+                    focusedPageId = pages[activeIdx].id
+
+                    val minVis = (baseIdx - FAN_VISIBLE_WINDOW_RADIUS).coerceAtLeast(0)
+                    val maxVis = (nextIdx + FAN_VISIBLE_WINDOW_RADIUS).coerceAtMost(pages.lastIndex)
+                    for (i in minVis..maxVis) {
+                        recordVisible(pages[i].id, abs(i.toFloat() - fanPos))
+                    }
+
+                    val minPrefetch = (minVis - FAN_PREFETCH_HYSTERESIS_RADIUS).coerceAtLeast(0)
+                    val maxPrefetch = (maxVis + FAN_PREFETCH_HYSTERESIS_RADIUS).coerceAtMost(pages.lastIndex)
+                    for (i in minPrefetch until minVis) {
+                        recordPrefetch(pages[i].id, abs(i.toFloat() - fanPos))
+                    }
+                    for (i in (maxVis + 1)..maxPrefetch) {
+                        recordPrefetch(pages[i].id, abs(i.toFloat() - fanPos))
+                    }
+                }
+                if (handoff.drawShelfBooks && snap.journals.isNotEmpty()) {
+                    val openingId = snap.activeJournalId
+                        ?: snap.journals.getOrNull(snap.shelfScroll.roundToInt().coerceIn(0, snap.journals.lastIndex))?.id
+                    val openingPage = resolveShelfOpeningPage(
+                        pages = pages,
+                        openingJournalId = openingId,
+                        mode = snap.mode,
+                        fanPage = snap.fanPage,
+                        rememberedPageIndex = openingId?.let { controller.getRememberedPageIndex(it) }
+                    )
+                    if (openingPage != null) {
+                        recordVisible(openingPage.id, 0f)
+                        if (focusedPageId == null) {
+                            focusedPageId = openingPage.id
+                        }
+                    }
+                }
+            } else {
+                if (openP < 0.70f && snap.journals.isNotEmpty()) {
+                    val openingId = snap.activeJournalId
+                        ?: snap.journals.getOrNull(snap.shelfScroll.roundToInt().coerceIn(0, snap.journals.lastIndex))?.id
+                    val openingPage = resolveShelfOpeningPage(
+                        pages = pages,
+                        openingJournalId = openingId,
+                        mode = snap.mode,
+                        fanPage = snap.fanPage,
+                        rememberedPageIndex = openingId?.let { controller.getRememberedPageIndex(it) }
+                    )
+                    if (openingPage != null) {
+                        recordVisible(openingPage.id, 0f)
+                    }
+                }
+
+                if (openP >= 0.44f && pages.isNotEmpty()) {
+                    val isSettledGrid = isSettledGridRenderMode(openP, gridFan)
+                    val visibleRange = controller.computeVisibleGridIndexRange(
+                        pageCount = pages.size,
+                        gridScroll = snap.gridScroll
+                    )
+                    val focusIdx = snap.fanPage.roundToInt().coerceIn(0, pages.lastIndex)
+
+                    if (!visibleRange.isEmpty()) {
+                        for (i in visibleRange) {
+                            val dist = abs(controller.computeGridCardSlot(i).cy)
+                            recordVisible(pages[i].id, dist)
+                        }
+                        val prefetchCount = controller.computeGridColumns().coerceAtLeast(1) * GRID_PREFETCH_HYSTERESIS_ROWS
+                        val minPrefetch = (visibleRange.first - prefetchCount).coerceAtLeast(0)
+                        val maxPrefetch = (visibleRange.last + prefetchCount).coerceAtMost(pages.lastIndex)
+                        for (i in minPrefetch until visibleRange.first) {
+                            val dist = abs(controller.computeGridCardSlot(i).cy)
+                            recordPrefetch(pages[i].id, dist)
+                        }
+                        for (i in (visibleRange.last + 1)..maxPrefetch) {
+                            val dist = abs(controller.computeGridCardSlot(i).cy)
+                            recordPrefetch(pages[i].id, dist)
+                        }
+                    }
+
+                    if (!isSettledGrid) {
+                        val fanMin = (focusIdx - 6).coerceAtLeast(0)
+                        val fanMax = (focusIdx + 6).coerceAtMost(pages.lastIndex)
+                        for (i in fanMin..fanMax) {
+                            recordVisible(pages[i].id, abs(i - focusIdx).toFloat())
+                        }
+                        if (openP < 0.98f) {
+                            recordVisible(pages[0].id, 0f)
+                        }
+                        focusedPageId = pages[focusIdx].id
+                    } else if (focusIdx in visibleRange) {
+                        focusedPageId = pages[focusIdx].id
+                    }
+
+                    val dragId = snap.draggingPageId ?: snap.settlingDragPageId
+                    if (dragId != null) recordVisible(dragId, 0f)
+                    for (id in snap.draggingPageIds) recordVisible(id, 0f)
+                    for (id in snap.settlingDragPageIds) recordVisible(id, 0f)
+                }
+            }
+
+            if (snap.isCrossJournalShelfDrag && snap.dragStackPages.isNotEmpty() && snap.dragLift > 0.01f) {
+                val maxLayers = snap.dragStackPages.size.coerceAtMost(4)
+                for (i in 0 until maxLayers) {
+                    recordVisible(snap.dragStackPages[i].id, 0f)
+                }
+            }
+
+            if (zoomTargetPageId != null) {
+                recordVisible(zoomTargetPageId, 0f)
+            }
+
+            return LodTextureManager.ActivePageWindow(
+                visiblePageDistances = visibleDistances,
+                prefetchPageDistances = prefetchDistances,
+                focusedPageId = focusedPageId,
+                zoomTargetPageId = zoomTargetPageId
+            )
         }
 
         internal fun resolveSteppedFanZoomTargetIndex(
