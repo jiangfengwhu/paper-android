@@ -406,7 +406,7 @@ class InkPaperRepository(
         }
     }
 
-    private suspend fun reindexChangedPages(orderedPages: List<PageEntity>) {
+    private suspend fun reindexChangedPageProjections(orderedPages: List<PageIndexProjection>) {
         val updates = ArrayList<Pair<String, Int>>()
         orderedPages.forEachIndexed { idx, page ->
             if (page.pageIndex != idx) {
@@ -416,14 +416,16 @@ class InkPaperRepository(
         updatePageIndicesBatch(updates)
     }
 
-    private suspend fun reindexChangedPageProjections(orderedPages: List<PageIndexProjection>) {
-        val updates = ArrayList<Pair<String, Int>>()
-        orderedPages.forEachIndexed { idx, page ->
-            if (page.pageIndex != idx) {
-                updates.add(page.id to idx)
+    private suspend fun getPagesByIdsChunked(pageIds: List<String>): Map<String, PageEntity> {
+        if (pageIds.isEmpty()) return emptyMap()
+        val distinctIds = pageIds.distinct()
+        val result = LinkedHashMap<String, PageEntity>(distinctIds.size)
+        distinctIds.chunked(SQLITE_DELETE_CHUNK_SIZE).forEach { chunk ->
+            dao.getPagesByIds(chunk).forEach { page ->
+                result[page.id] = page
             }
         }
-        updatePageIndicesBatch(updates)
+        return result
     }
 
     private suspend fun deletePageIdsChunked(pageIds: List<String>) {
@@ -731,24 +733,28 @@ class InkPaperRepository(
             val grouped = pages.groupBy { it.journalId }
 
             grouped.forEach { (journalId, groupPages) ->
-                val existing = dao.getPagesForJournalOnce(journalId)
-                val existingIds = existing.map { it.id }.toSet()
+                val existingProjections = dao.getPageIndexProjectionsForJournalOnce(journalId)
+                val existingIds = existingProjections.map { it.id }.toSet()
                 val selectedIds = groupPages.map { it.id }.toSet()
+                val selectedExistingIds = existingProjections
+                    .mapNotNull { projection -> projection.id.takeIf { it in selectedIds } }
+                val selectedPagesById = getPagesByIdsChunked(selectedExistingIds)
 
                 val createdInJournal = mutableListOf<PageEntity>()
-                val finalOrder = mutableListOf<PageEntity>()
-                val newPageIds = mutableSetOf<String>()
+                val finalOrder = ArrayList<PageIndexProjection>(existingProjections.size + groupPages.size)
+                val newPagesById = HashMap<String, PageEntity>(groupPages.size)
 
-                existing.forEach { current ->
+                existingProjections.forEach { current ->
                     finalOrder.add(current)
-                    if (current.id in selectedIds) {
-                        val copy = current.copy(
+                    val selectedPage = selectedPagesById[current.id]
+                    if (selectedPage != null) {
+                        val copy = selectedPage.copy(
                             id = "p_${UUID.randomUUID()}",
-                            title = "${current.title} 副本",
+                            title = "${selectedPage.title} 副本",
                             updatedAt = now
                         )
-                        newPageIds.add(copy.id)
-                        finalOrder.add(copy)
+                        newPagesById[copy.id] = copy
+                        finalOrder.add(PageIndexProjection(id = copy.id, pageIndex = copy.pageIndex))
                     }
                 }
 
@@ -762,15 +768,16 @@ class InkPaperRepository(
                             title = "${fallbackPage.title} 副本",
                             updatedAt = now
                         )
-                        newPageIds.add(copy.id)
+                        newPagesById[copy.id] = copy
                         val insertAt = (fallbackPage.pageIndex + 1).coerceIn(0, finalOrder.size)
-                        finalOrder.add(insertAt, copy)
+                        finalOrder.add(insertAt, PageIndexProjection(id = copy.id, pageIndex = copy.pageIndex))
                     }
 
                 val indexUpdates = mutableListOf<Pair<String, Int>>()
                 finalOrder.forEachIndexed { idx, item ->
-                    if (item.id in newPageIds) {
-                        createdInJournal.add(item.copy(pageIndex = idx))
+                    val newPage = newPagesById[item.id]
+                    if (newPage != null) {
+                        createdInJournal.add(newPage.copy(pageIndex = idx))
                     } else if (item.pageIndex != idx) {
                         indexUpdates.add(item.id to idx)
                     }
@@ -803,10 +810,12 @@ class InkPaperRepository(
             val journalId = pages.first().journalId
             val targetPages = pages.filter { it.journalId == journalId }
             val targetIds = targetPages.map { it.id }.toSet()
-            val existingPages = dao.getPagesForJournalOnce(journalId)
-            val existingById = existingPages.associateBy { it.id }
-            val snapshots = targetIds
-                .mapNotNull { id -> existingById[id] }
+            val existingProjections = dao.getPageIndexProjectionsForJournalOnce(journalId)
+            val existingIdSet = existingProjections.map { it.id }.toSet()
+            val matchingIds = targetIds.filter { it in existingIdSet }
+            val existingTargetsById = getPagesByIdsChunked(matchingIds)
+            val snapshots = matchingIds
+                .mapNotNull { id -> existingTargetsById[id] }
                 .ifEmpty { targetPages }
                 .sortedBy { it.pageIndex }
 
@@ -818,11 +827,11 @@ class InkPaperRepository(
             val deletedIdSet = deletedIds.toSet()
             deletePageIdsChunked(deletedIds)
 
-            val remaining = existingPages.filterNot { it.id in deletedIdSet }
+            val remaining = existingProjections.filterNot { it.id in deletedIdSet }
             val replacementPageId = if (remaining.isEmpty()) {
                 createPageInTx(journalId).id
             } else {
-                reindexChangedPages(remaining)
+                reindexChangedPageProjections(remaining)
                 null
             }
             DeletedPagesSnapshot(
@@ -837,40 +846,43 @@ class InkPaperRepository(
         if (snapshot.deletedPages.isEmpty() || snapshot.journalId.isBlank()) return@withContext
         inTransaction {
             val journal = dao.getJournalById(snapshot.journalId) ?: return@inTransaction
-            val currentPages = dao.getPagesForJournalOnce(snapshot.journalId).toMutableList()
+            val currentProjections = dao.getPageIndexProjectionsForJournalOnce(snapshot.journalId).toMutableList()
 
             snapshot.autoCreatedReplacementPageId?.let { replacementId ->
-                val replacement = currentPages.firstOrNull { it.id == replacementId }
-                if (replacement != null) {
-                    val content = parsePageContent(replacement.contentJson)
-                    val isUntouchedBlank = content.strokes.isEmpty() && content.photos.isEmpty() && content.notes.isEmpty()
-                    if (isUntouchedBlank) {
-                        dao.deletePageById(replacementId)
-                        currentPages.removeAll { it.id == replacementId }
+                if (currentProjections.any { it.id == replacementId }) {
+                    val replacement = dao.getPageById(replacementId)
+                    if (replacement != null) {
+                        val content = parsePageContent(replacement.contentJson)
+                        val isUntouchedBlank = content.strokes.isEmpty() && content.photos.isEmpty() && content.notes.isEmpty()
+                        if (isUntouchedBlank) {
+                            dao.deletePageById(replacementId)
+                            currentProjections.removeAll { it.id == replacementId }
+                        }
                     }
                 }
             }
 
-            val existingIds = currentPages.map { it.id }.toSet()
+            val existingIds = currentProjections.map { it.id }.toSet()
             val pagesToRestore = snapshot.deletedPages
                 .filterNot { it.id in existingIds }
                 .sortedBy { it.pageIndex }
 
             if (pagesToRestore.isEmpty()) return@inTransaction
 
-            val restoreIds = pagesToRestore.map { it.id }.toSet()
+            val restoreById = pagesToRestore.associateBy { it.id }
             pagesToRestore.forEach { restored ->
-                val insertAt = restored.pageIndex.coerceIn(0, currentPages.size)
-                currentPages.add(insertAt, restored)
+                val insertAt = restored.pageIndex.coerceIn(0, currentProjections.size)
+                currentProjections.add(insertAt, PageIndexProjection(id = restored.id, pageIndex = restored.pageIndex))
             }
 
             val toInsert = mutableListOf<PageEntity>()
             val indexUpdates = mutableListOf<Pair<String, Int>>()
-            currentPages.forEachIndexed { idx, page ->
-                if (page.id in restoreIds) {
-                    toInsert.add(page.copy(pageIndex = idx))
-                } else if (page.pageIndex != idx) {
-                    indexUpdates.add(page.id to idx)
+            currentProjections.forEachIndexed { idx, projection ->
+                val restoredPage = restoreById[projection.id]
+                if (restoredPage != null) {
+                    toInsert.add(restoredPage.copy(pageIndex = idx))
+                } else if (projection.pageIndex != idx) {
+                    indexUpdates.add(projection.id to idx)
                 }
             }
 

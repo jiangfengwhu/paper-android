@@ -1023,4 +1023,182 @@ class BatchPageTransactionAndMigrationTest {
             )
         }
     }
+
+    @Test
+    fun duplicatePages_missingCallerPageFallback_preservesOrderWithoutFullJournalSelectStar() = runBlocking {
+        val initialPages = seedJournalWithPages(db, "j_dup_fallback", "缺失页兜底复制", 12)
+        installForbidContentJsonUpdateTrigger(db)
+
+        val missingCallerPage = PageEntity(
+            id = "p_missing_from_db",
+            journalId = "j_dup_fallback",
+            pageIndex = 3,
+            title = "缓存旧页",
+            paperTemplate = PaperTemplate.DOT_GRID.name,
+            paperGrainEnabled = false,
+            contentJson = buildRealisticContentJson(99, strokeCount = 2, pointsPerStroke = 6),
+            updatedAt = 1_700_000_099_000L
+        )
+
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+        val created = repo.duplicatePages(listOf(initialPages[1], missingCallerPage, initialPages[8]))
+        queryExecutor.submit {}.get()
+        val sqlSnapshot = executedSql.toList()
+
+        assertEquals(3, created.size)
+        val after = dao.getPagesForJournalOnce("j_dup_fallback")
+        assertEquals(15, after.size)
+        assertEquals((0 until 15).toList(), after.map { it.pageIndex })
+
+        // Verify existing selected pages were duplicated immediately after their source
+        val pos1 = after.indexOfFirst { it.id == initialPages[1].id }
+        assertEquals("${initialPages[1].title} 副本", after[pos1 + 1].title)
+        assertEquals(initialPages[1].contentJson, after[pos1 + 1].contentJson)
+
+        val pos8 = after.indexOfFirst { it.id == initialPages[8].id }
+        assertEquals("${initialPages[8].title} 副本", after[pos8 + 1].title)
+        assertEquals(initialPages[8].contentJson, after[pos8 + 1].contentJson)
+
+        // Verify missing caller-supplied fallback page was inserted at index (pageIndex + 1) = 4
+        assertEquals("缓存旧页 副本", after[4].title)
+        assertEquals(missingCallerPage.contentJson, after[4].contentJson)
+
+        // Verify no full-journal SELECT * FROM pages WHERE journalId was executed
+        assertTrue(
+            "duplicatePages must not run full-journal SELECT * FROM pages WHERE journalId; sql=$sqlSnapshot",
+            sqlSnapshot.none { sql ->
+                val upper = sql.uppercase()
+                upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("JOURNALID")
+            }
+        )
+        assertTrue(
+            "duplicatePages should batch-load selected pages via WHERE id IN",
+            sqlSnapshot.any { sql ->
+                val upper = sql.uppercase()
+                upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("WHERE ID IN")
+            }
+        )
+    }
+
+    @Test
+    fun deleteAllAndRestore_cleansUntouchedReplacementAndPreservesEditedReplacement() = runBlocking {
+        // Case 1: Untouched blank replacement page is automatically removed on restore
+        val pages1 = seedJournalWithPages(db, "j_restore_blank", "全删恢复空白替换", 4)
+        val snap1 = repo.deletePagesWithSnapshot(pages1)
+        val blankReplacementId = snap1.autoCreatedReplacementPageId
+        assertTrue("Expected auto-created replacement page ID", !blankReplacementId.isNullOrBlank())
+
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+        repo.restoreDeletedPages(snap1)
+        queryExecutor.submit {}.get()
+        val blankRestoreSql = executedSql.toList()
+
+        val afterBlankRestore = dao.getPagesForJournalOnce("j_restore_blank")
+        assertEquals(pages1.map { it.id }, afterBlankRestore.map { it.id })
+        assertEquals((0 until 4).toList(), afterBlankRestore.map { it.pageIndex })
+        assertTrue("Untouched replacement page should be deleted", afterBlankRestore.none { it.id == blankReplacementId })
+        assertTrue(
+            "restoreDeletedPages must not run full-journal SELECT * FROM pages WHERE journalId; sql=$blankRestoreSql",
+            blankRestoreSql.none { sql ->
+                val upper = sql.uppercase()
+                upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("JOURNALID")
+            }
+        )
+
+        // Case 2: Edited replacement page is preserved and reindexed contiguously on restore
+        val pages2 = seedJournalWithPages(db, "j_restore_edited", "全删恢复已编辑替换", 3)
+        val snap2 = repo.deletePagesWithSnapshot(pages2)
+        val editedReplacementId = snap2.autoCreatedReplacementPageId!!
+        val editedContent = PageContent(
+            notes = listOf(
+                CanvasTextNote(
+                    id = "note_edited_replacement",
+                    text = "用户在新空白页写下的笔记",
+                    x = 0.2f,
+                    y = 0.2f
+                )
+            )
+        )
+        repo.savePageContent(editedReplacementId, editedContent)
+
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+        repo.restoreDeletedPages(snap2)
+        queryExecutor.submit {}.get()
+        val editedRestoreSql = executedSql.toList()
+
+        val afterEditedRestore = dao.getPagesForJournalOnce("j_restore_edited")
+        assertEquals(4, afterEditedRestore.size)
+        assertEquals((0 until 4).toList(), afterEditedRestore.map { it.pageIndex })
+        assertTrue("Edited replacement page must be preserved", afterEditedRestore.any { it.id == editedReplacementId })
+        pages2.forEach { orig ->
+            assertTrue("Original deleted page ${orig.id} must be restored", afterEditedRestore.any { it.id == orig.id })
+        }
+        assertTrue(
+            "restoreDeletedPages must not run full-journal SELECT * FROM pages WHERE journalId; sql=$editedRestoreSql",
+            editedRestoreSql.none { sql ->
+                val upper = sql.uppercase()
+                upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("JOURNALID")
+            }
+        )
+    }
+
+    @Test
+    fun batchDuplicateAndDelete_over500Pages_chunkGetPagesByIdsSafelyBelowSqliteBindLimit() = runBlocking {
+        val pages = seedJournalWithPages(db, "j_chunk_550", "超500页分块查询手账", 555, realisticPayload = false)
+        installForbidContentJsonUpdateTrigger(db)
+
+        // 1. Duplicate 550 pages -> 2 chunked SELECT * FROM pages WHERE id IN batches, 0 full-journal SELECT *
+        val toDuplicate = pages.take(550)
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+        val created = repo.duplicatePages(toDuplicate)
+        queryExecutor.submit {}.get()
+        val dupSql = executedSql.toList()
+
+        assertEquals(550, created.size)
+        val afterDup = dao.getPageIndexProjectionsForJournalOnce("j_chunk_550")
+        assertEquals(1105, afterDup.size)
+        assertEquals((0 until 1105).toList(), afterDup.map { it.pageIndex })
+
+        val dupSelectInCount = dupSql.count { sql ->
+            val upper = sql.uppercase()
+            upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("WHERE ID IN")
+        }
+        assertEquals("550 IDs with chunk size 500 should execute 2 SELECT IN batches", 2, dupSelectInCount)
+        assertTrue(
+            "duplicatePages must not run full-journal SELECT * FROM pages WHERE journalId",
+            dupSql.none { sql ->
+                val upper = sql.uppercase()
+                upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("JOURNALID")
+            }
+        )
+
+        // 2. Delete the 550 newly created pages -> 2 chunked SELECT IN batches + 2 chunked DELETE IN batches
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+        val snapshot = repo.deletePagesWithSnapshot(created)
+        queryExecutor.submit {}.get()
+        val delSql = executedSql.toList()
+
+        assertEquals(550, snapshot.deletedPages.size)
+        val afterDel = dao.getPageIndexProjectionsForJournalOnce("j_chunk_550")
+        assertEquals(555, afterDel.size)
+        assertEquals((0 until 555).toList(), afterDel.map { it.pageIndex })
+
+        val delSelectInCount = delSql.count { sql ->
+            val upper = sql.uppercase()
+            upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("WHERE ID IN")
+        }
+        assertEquals("550 IDs with chunk size 500 should execute 2 SELECT IN batches", 2, delSelectInCount)
+        assertTrue(
+            "deletePagesWithSnapshot must not run full-journal SELECT * FROM pages WHERE journalId",
+            delSql.none { sql ->
+                val upper = sql.uppercase()
+                upper.startsWith("SELECT *") && upper.contains("FROM PAGES") && upper.contains("JOURNALID")
+            }
+        )
+    }
 }

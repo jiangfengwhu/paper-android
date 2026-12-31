@@ -92,6 +92,9 @@ interface InkPaperDao {
     @Query("SELECT * FROM pages WHERE id = :pageId")
     suspend fun getPageById(pageId: String): PageEntity?
 
+    @Query("SELECT * FROM pages WHERE id IN (:pageIds)")
+    suspend fun getPagesByIds(pageIds: List<String>): List<PageEntity>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertPage(page: PageEntity)
 

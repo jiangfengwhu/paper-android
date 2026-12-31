@@ -2176,17 +2176,18 @@ class InkPaperViewModel internal constructor(
 
     fun movePageToIndex(journalId: String, pageId: String, targetIndex: Int) {
         viewModelScope.launch {
-            val source = targetJournalPages.value
+            val pageIds = (targetJournalPages.value
                 .takeIf { list -> list.any { it.id == pageId && it.journalId == journalId } }
-                ?: repository.getPagesOnce(journalId)
-            val pages = source.toMutableList()
-            val currentIdx = pages.indexOfFirst { it.id == pageId }
-            if (currentIdx < 0 || pages.size < 2) return@launch
-            val clampedTarget = targetIndex.coerceIn(0, pages.lastIndex)
+                ?.map { it.id }
+                ?: repository.getPageIdsOnce(journalId))
+                .toMutableList()
+            val currentIdx = pageIds.indexOf(pageId)
+            if (currentIdx < 0 || pageIds.size < 2) return@launch
+            val clampedTarget = targetIndex.coerceIn(0, pageIds.lastIndex)
             if (currentIdx == clampedTarget) return@launch
-            val moved = pages.removeAt(currentIdx)
-            pages.add(clampedTarget, moved)
-            repository.reorderPages(journalId, pages.map { it.id })
+            val moved = pageIds.removeAt(currentIdx)
+            pageIds.add(clampedTarget, moved)
+            repository.reorderPages(journalId, pageIds)
         }
     }
 
