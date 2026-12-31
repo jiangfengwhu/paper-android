@@ -431,6 +431,35 @@ object StrokeRenderer {
         return endGap <= closeThreshold
     }
 
+    private class SpotlightPaintSet {
+        val layerPaint = Paint().apply {
+            alpha = SPOTLIGHT_DIM_ALPHA
+        }
+        val maskFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val restorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+    }
+
+    private val spotlightPaintSetThreadLocal = ThreadLocal.withInitial { SpotlightPaintSet() }
+
+    internal var totalRenderSpotlightOverlayCallsForTest: Int = 0
+        private set
+
+    internal fun resetSpotlightOverlayCallCountForTest() {
+        totalRenderSpotlightOverlayCallsForTest = 0
+    }
+
     /**
      * Renders Paper's signature Spotlight overlay in an isolated offscreen saveLayer:
      * dims the underlying paper/photos/ink with ~55% black, punches out illuminated highlight regions
@@ -448,6 +477,7 @@ object StrokeRenderer {
         liveTool: BrushTool = BrushTool.SPOTLIGHT,
         liveIsSoftEraser: Boolean = false
     ) {
+        totalRenderSpotlightOverlayCallsForTest++
         val hasCommittedSpotlight = hasSpotlightStrokes(spotlightStrokes)
         val hasLiveSpotlight = liveTool == BrushTool.SPOTLIGHT && !livePoints.isNullOrEmpty()
         val hasLiveEraser = liveTool == BrushTool.ERASER && !livePoints.isNullOrEmpty()
@@ -455,30 +485,17 @@ object StrokeRenderer {
         if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
 
         val scale = (width / 1000f).coerceAtLeast(0.001f)
+        val paints = spotlightPaintSetThreadLocal.get() ?: SpotlightPaintSet()
         // Draw the mask at full opacity inside the saveLayer and apply SPOTLIGHT_DIM_ALPHA once
         // on layer restore so eraser restorations never double-darken already-dimmed pixels and
         // soft BlurMaskFilter edges feather monotonically with zero halo artifacts.
-        val layerPaint = Paint().apply {
-            alpha = SPOTLIGHT_DIM_ALPHA
-        }
-        val saveCount = canvas.saveLayer(0f, 0f, width, height, layerPaint)
+        paints.layerPaint.alpha = SPOTLIGHT_DIM_ALPHA
+        val saveCount = canvas.saveLayer(0f, 0f, width, height, paints.layerPaint)
         try {
-            val maskFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.BLACK
-                style = Paint.Style.FILL
-            }
-            canvas.drawRect(0f, 0f, width, height, maskFillPaint)
+            canvas.drawRect(0f, 0f, width, height, paints.maskFillPaint)
 
-            val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
-            val restorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.BLACK
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
+            val clearPaint = paints.clearPaint
+            val restorePaint = paints.restorePaint
             val allowBlur = isBlurMaskFilterSupported(canvas)
 
             var seenSpotlight = false
@@ -539,7 +556,141 @@ object StrokeRenderer {
                 )
             }
         } finally {
+            paints.clearPaint.maskFilter = null
+            paints.restorePaint.maskFilter = null
             canvas.restoreToCount(saveCount)
+        }
+    }
+
+    /**
+     * Bakes committed Spotlight and subsequent Eraser strokes directly onto an offscreen
+     * full-opacity mask bitmap [canvas] (opaque [Color.BLACK] base, [PorterDuff.Mode.CLEAR]
+     * punches, [Color.BLACK] restorations) without allocating an extra `saveLayer`.
+     */
+    internal fun renderSpotlightMaskBitmap(
+        canvas: Canvas,
+        spotlightStrokes: List<CanvasStroke>,
+        width: Float,
+        height: Float,
+        excludedSpotlightIds: Set<String> = emptySet()
+    ) {
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
+        canvas.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
+
+        val scale = (width / 1000f).coerceAtLeast(0.001f)
+        val paints = spotlightPaintSetThreadLocal.get() ?: SpotlightPaintSet()
+        val clearPaint = paints.clearPaint
+        val restorePaint = paints.restorePaint
+        val allowBlur = isBlurMaskFilterSupported(canvas)
+
+        try {
+            var seenSpotlight = false
+            for (stroke in spotlightStrokes) {
+                when (stroke.tool) {
+                    BrushTool.SPOTLIGHT.name -> {
+                        if (excludedSpotlightIds.isNotEmpty() && stroke.id in excludedSpotlightIds) {
+                            continue
+                        }
+                        seenSpotlight = true
+                        punchSpotlightStroke(
+                            canvas = canvas,
+                            rawPoints = stroke.points,
+                            baseSize = stroke.baseSize,
+                            scale = scale,
+                            width = width,
+                            height = height,
+                            clearPaint = clearPaint,
+                            allowBlur = allowBlur
+                        )
+                    }
+                    BrushTool.ERASER.name -> {
+                        if (seenSpotlight) {
+                            restoreSpotlightMaskStroke(
+                                canvas = canvas,
+                                rawPoints = stroke.points,
+                                baseSize = stroke.baseSize,
+                                isSoftEraser = stroke.isSoftEraser,
+                                scale = scale,
+                                width = width,
+                                height = height,
+                                restorePaint = restorePaint,
+                                allowBlur = allowBlur
+                            )
+                        }
+                    }
+                }
+            }
+        } finally {
+            clearPaint.maskFilter = null
+            restorePaint.maskFilter = null
+        }
+    }
+
+    /**
+     * Incrementally punches a single active or transformed Spotlight stroke onto a mask [canvas]
+     * (either an offscreen mask bitmap or an active Spotlight `saveLayer`).
+     */
+    internal fun punchSpotlightStrokeToMask(
+        canvas: Canvas,
+        rawPoints: List<StrokePoint>,
+        baseSize: Float,
+        width: Float,
+        height: Float
+    ) {
+        if (rawPoints.isEmpty()) return
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
+        val scale = (width / 1000f).coerceAtLeast(0.001f)
+        val paints = spotlightPaintSetThreadLocal.get() ?: SpotlightPaintSet()
+        val clearPaint = paints.clearPaint
+        val allowBlur = isBlurMaskFilterSupported(canvas)
+        try {
+            punchSpotlightStroke(
+                canvas = canvas,
+                rawPoints = rawPoints,
+                baseSize = baseSize,
+                scale = scale,
+                width = width,
+                height = height,
+                clearPaint = clearPaint,
+                allowBlur = allowBlur
+            )
+        } finally {
+            clearPaint.maskFilter = null
+        }
+    }
+
+    /**
+     * Incrementally restores opaque [Color.BLACK] dimming along a single active Eraser stroke
+     * onto a Spotlight mask [canvas].
+     */
+    internal fun restoreSpotlightMaskStrokeToMask(
+        canvas: Canvas,
+        rawPoints: List<StrokePoint>,
+        baseSize: Float,
+        isSoftEraser: Boolean,
+        width: Float,
+        height: Float
+    ) {
+        if (rawPoints.isEmpty()) return
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
+        val scale = (width / 1000f).coerceAtLeast(0.001f)
+        val paints = spotlightPaintSetThreadLocal.get() ?: SpotlightPaintSet()
+        val restorePaint = paints.restorePaint
+        val allowBlur = isBlurMaskFilterSupported(canvas)
+        try {
+            restoreSpotlightMaskStroke(
+                canvas = canvas,
+                rawPoints = rawPoints,
+                baseSize = baseSize,
+                isSoftEraser = isSoftEraser,
+                scale = scale,
+                width = width,
+                height = height,
+                restorePaint = restorePaint,
+                allowBlur = allowBlur
+            )
+        } finally {
+            restorePaint.maskFilter = null
         }
     }
 

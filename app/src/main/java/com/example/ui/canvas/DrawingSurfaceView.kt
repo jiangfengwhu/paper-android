@@ -196,11 +196,36 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val isOpticalMultiply: Boolean
     )
 
+    private data class SpotlightMaskCacheKey(
+        val strokesVersion: Int,
+        val bmpWidth: Int,
+        val bmpHeight: Int,
+        val excludedLassoSpotlightIds: Set<String>
+    )
+
     private var dryInkBitmap: Bitmap? = null
     private var dryInkCanvas: Canvas? = null
     private var dryInkDirty: Boolean = true
     private var dryInkBitmapSyncedWithStrokes: Boolean = false
     private var dryInkContentVersion: Int = 0
+    // On-demand offscreen cache for committed Spotlight mask (allocated only when hasSpotlightStrokes == true)
+    private var spotlightMaskBitmap: Bitmap? = null
+    private var spotlightMaskCanvas: Canvas? = null
+    private var spotlightMaskCacheKey: SpotlightMaskCacheKey? = null
+    private val spotlightMaskDrawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        alpha = StrokeRenderer.SPOTLIGHT_DIM_ALPHA
+    }
+    private val spotlightMaskOpaqueCopyPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val spotlightMaskLayerPaint = Paint().apply {
+        alpha = StrokeRenderer.SPOTLIGHT_DIM_ALPHA
+    }
+    private val spotlightMaskFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.FILL
+    }
+    private val spotlightMaskDestRect = RectF()
+    internal var totalSpotlightMaskRebuildsForTest: Int = 0
+        private set
     // Double-buffer optical-multiply dry-ink pipeline (bounded strictly to <= 2 resident bitmaps):
     // 1) flattenedCompositeBitmap: sequentially bakes paper, visible photos & all committed segments
     // 2) activeSegmentBitmap: single reusable buffer for the current contiguous blend-mode segment
@@ -1083,6 +1108,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
             } else {
                 emptyList()
             }
+            if (!hasSpotlight) {
+                releaseSpotlightMaskCache()
+            }
             dryInkDirty = true
             if (strokes.none { it.tool == BrushTool.SMUDGE.name }) {
                 clearLoupeSmudgeBaseCache()
@@ -1337,6 +1365,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         clearConnectorSnapTargetsCache()
         clearLoupeVisibleStrokesCache()
+        releaseSpotlightMaskCache()
         if (w <= 0 || h <= 0) {
             liveSnapPreviewAnchors = emptyList()
             return
@@ -1425,6 +1454,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap = null
         dryInkCanvas = null
         dryInkBitmapSyncedWithStrokes = false
+        releaseSpotlightMaskCache()
         invalidateLassoLiftedSnapshot(recycleBitmap = true)
         releaseLassoSmudgeSourceBitmap()
         wetInkBitmap?.recycle()
@@ -1438,6 +1468,77 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getPaperBitmapForTest(): Bitmap? = paperBitmap
 
     internal fun getDryInkBitmapForTest(): Bitmap? = dryInkBitmap
+
+    internal fun getSpotlightMaskBitmapForTest(): Bitmap? = spotlightMaskBitmap
+
+    private fun releaseSpotlightMaskCache() {
+        spotlightMaskBitmap?.recycle()
+        spotlightMaskBitmap = null
+        spotlightMaskCanvas = null
+        spotlightMaskCacheKey = null
+    }
+
+    private fun rebuildSpotlightMaskIfNeeded(
+        excludedLassoSpotlightIds: Set<String> = emptySet()
+    ): Bitmap? {
+        if (!hasSpotlightStrokes) {
+            releaseSpotlightMaskCache()
+            return null
+        }
+        val dryBmp = dryInkBitmap
+        if (dryBmp == null || dryBmp.isRecycled) return null
+        val bmpW = dryBmp.width
+        val bmpH = dryBmp.height
+        if (bmpW <= 0 || bmpH <= 0) return null
+
+        val desiredExcluded = if (excludedLassoSpotlightIds.isEmpty()) emptySet() else excludedLassoSpotlightIds
+        val currentBmp = spotlightMaskBitmap
+        val currentKey = spotlightMaskCacheKey
+        if (
+            currentBmp != null &&
+            !currentBmp.isRecycled &&
+            currentKey != null &&
+            currentKey.strokesVersion == strokesVersion &&
+            currentKey.bmpWidth == bmpW &&
+            currentKey.bmpHeight == bmpH &&
+            currentKey.excludedLassoSpotlightIds == desiredExcluded
+        ) {
+            return currentBmp
+        }
+
+        val maskBmp = if (
+            currentBmp != null &&
+            !currentBmp.isRecycled &&
+            currentBmp.width == bmpW &&
+            currentBmp.height == bmpH
+        ) {
+            currentBmp
+        } else {
+            currentBmp?.recycle()
+            Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).also {
+                spotlightMaskBitmap = it
+                spotlightMaskCanvas = Canvas(it)
+            }
+        }
+        val maskCanvas = spotlightMaskCanvas ?: Canvas(maskBmp).also {
+            spotlightMaskCanvas = it
+        }
+        StrokeRenderer.renderSpotlightMaskBitmap(
+            canvas = maskCanvas,
+            spotlightStrokes = spotlightOverlayStrokes,
+            width = bmpW.toFloat(),
+            height = bmpH.toFloat(),
+            excludedSpotlightIds = desiredExcluded
+        )
+        spotlightMaskCacheKey = SpotlightMaskCacheKey(
+            strokesVersion = strokesVersion,
+            bmpWidth = bmpW,
+            bmpHeight = bmpH,
+            excludedLassoSpotlightIds = if (desiredExcluded.isEmpty()) emptySet() else desiredExcluded.toSet()
+        )
+        totalSpotlightMaskRebuildsForTest++
+        return maskBmp
+    }
 
     internal fun getDryInkBlendSegmentCountForTest(): Int {
         if (!flattenedCompositeActive) return 0
@@ -2818,27 +2919,21 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun applySpotlightOverlayToSampleColor(canvasX: Float, canvasY: Float, baseColor: Int): Int {
-        val sampleBmp = eyedropperSampleBitmap?.takeIf { !it.isRecycled }
-            ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also {
-                eyedropperSampleBitmap = it
-                eyedropperSampleCanvas = Canvas(it)
-            }
-        val sampleCanvas = eyedropperSampleCanvas ?: Canvas(sampleBmp).also {
-            eyedropperSampleCanvas = it
-        }
-        sampleCanvas.drawColor(baseColor)
-        sampleCanvas.save()
-        sampleCanvas.translate(-canvasX + 0.5f, -canvasY + 0.5f)
-        StrokeRenderer.renderSpotlightOverlay(
-            canvas = sampleCanvas,
-            spotlightStrokes = spotlightOverlayStrokes,
-            livePoints = null,
-            liveBaseSize = BrushTool.SPOTLIGHT.defaultSize,
-            width = width.toFloat(),
-            height = height.toFloat()
-        )
-        sampleCanvas.restore()
-        return sampleBmp.getPixel(0, 0)
+        if (width <= 0 || height <= 0) return baseColor
+        val maskBmp = rebuildSpotlightMaskIfNeeded(emptySet()) ?: return baseColor
+        if (maskBmp.isRecycled) return baseColor
+        val nx = canvasX / width.toFloat()
+        val ny = canvasY / height.toFloat()
+        val px = (nx * maskBmp.width).toInt().coerceIn(0, maskBmp.width - 1)
+        val py = (ny * maskBmp.height).toInt().coerceIn(0, maskBmp.height - 1)
+        val maskAlpha = Color.alpha(maskBmp.getPixel(px, py))
+        if (maskAlpha <= 0) return baseColor
+        val effectiveAlpha = (maskAlpha / 255f) * (StrokeRenderer.SPOTLIGHT_DIM_ALPHA / 255f)
+        val inv = 1f - effectiveAlpha
+        val r = (Color.red(baseColor) * inv).roundToInt().coerceIn(0, 255)
+        val g = (Color.green(baseColor) * inv).roundToInt().coerceIn(0, 255)
+        val b = (Color.blue(baseColor) * inv).roundToInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
     }
 
     private fun rebuildPaperBackgroundIfNeeded() {
@@ -4222,12 +4317,41 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             null
         }
-        if (hasSpotlightStrokes || liveSpotlightPoints != null) {
-            val effectiveSpotlightStrokes = if (
-                isDraggingLasso &&
-                selectedLassoIds.isNotEmpty() &&
-                spotlightOverlayStrokes.any { it.tool == BrushTool.SPOTLIGHT.name && it.id in selectedLassoIds }
-            ) {
+        if (!hasSpotlightStrokes && liveSpotlightPoints == null) return
+        if (!wF.isFinite() || !hF.isFinite() || wF <= 0f || hF <= 0f) return
+
+        val isLassoDraggingSpotlight = isDraggingLasso &&
+            selectedLassoIds.isNotEmpty() &&
+            spotlightOverlayStrokes.any { it.tool == BrushTool.SPOTLIGHT.name && it.id in selectedLassoIds }
+
+        val isSteadyState = liveSpotlightPoints == null &&
+            liveEraserPointsForSpotlight == null &&
+            !isLassoDraggingSpotlight
+
+        if (isSteadyState) {
+            val maskBmp = rebuildSpotlightMaskIfNeeded(emptySet()) ?: return
+            if (maskBmp.isRecycled) return
+            spotlightMaskDestRect.set(0f, 0f, wF, hF)
+            canvas.drawBitmap(maskBmp, null, spotlightMaskDestRect, spotlightMaskDrawPaint)
+            return
+        }
+
+        if (isLassoDraggingSpotlight) {
+            val excludedIds = HashSet<String>()
+            for (stroke in spotlightOverlayStrokes) {
+                if (stroke.tool == BrushTool.SPOTLIGHT.name && stroke.id in selectedLassoIds) {
+                    excludedIds.add(stroke.id)
+                }
+            }
+            val baseMaskBmp = rebuildSpotlightMaskIfNeeded(excludedIds)
+            val saveCount = canvas.saveLayer(0f, 0f, wF, hF, spotlightMaskLayerPaint)
+            try {
+                if (baseMaskBmp != null && !baseMaskBmp.isRecycled) {
+                    spotlightMaskDestRect.set(0f, 0f, wF, hF)
+                    canvas.drawBitmap(baseMaskBmp, null, spotlightMaskDestRect, spotlightMaskOpaqueCopyPaint)
+                } else {
+                    canvas.drawRect(0f, 0f, wF, hF, spotlightMaskFillPaint)
+                }
                 val pivotPxX = lassoPivotX * wF
                 val pivotPxY = lassoPivotY * hF
                 val cosR = cos(lassoRotationRad)
@@ -4235,42 +4359,59 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val dxPx = lassoDragDx * wF
                 val dyPx = lassoDragDy * hF
                 val safeScale = lassoScale.coerceAtLeast(0.1f)
-                spotlightOverlayStrokes.map { stroke ->
-                    if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.id !in selectedLassoIds) {
-                        stroke
-                    } else {
-                        stroke.copy(
-                            baseSize = stroke.baseSize * safeScale,
-                            points = stroke.points.map { pt ->
-                                val relX = pt.x * wF - pivotPxX
-                                val relY = pt.y * hF - pivotPxY
-                                val newPx = pivotPxX + dxPx + (relX * cosR - relY * sinR) * safeScale
-                                val newPy = pivotPxY + dyPx + (relX * sinR + relY * cosR) * safeScale
-                                pt.copy(x = newPx / wF, y = newPy / hF)
-                            }
-                        )
+                for (stroke in spotlightOverlayStrokes) {
+                    if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.id !in excludedIds) continue
+                    val transformedPoints = stroke.points.map { pt ->
+                        val relX = pt.x * wF - pivotPxX
+                        val relY = pt.y * hF - pivotPxY
+                        val newPx = pivotPxX + dxPx + (relX * cosR - relY * sinR) * safeScale
+                        val newPy = pivotPxY + dyPx + (relX * sinR + relY * cosR) * safeScale
+                        pt.copy(x = newPx / wF, y = newPy / hF)
                     }
+                    StrokeRenderer.punchSpotlightStrokeToMask(
+                        canvas = canvas,
+                        rawPoints = transformedPoints,
+                        baseSize = stroke.baseSize * safeScale,
+                        width = wF,
+                        height = hF
+                    )
                 }
-            } else {
-                spotlightOverlayStrokes
+            } finally {
+                canvas.restoreToCount(saveCount)
             }
-            val liveOverlayPoints = liveSpotlightPoints ?: liveEraserPointsForSpotlight
-            val liveOverlayTool = if (liveSpotlightPoints != null) BrushTool.SPOTLIGHT else BrushTool.ERASER
-            val liveOverlayBaseSize = if (liveSpotlightPoints != null) {
-                BrushTool.SPOTLIGHT.defaultSize
+            return
+        }
+
+        // Incremental live Spotlight or live Eraser over cached committed mask (or opaque black if first spotlight)
+        val baseMaskBmp = if (hasSpotlightStrokes) rebuildSpotlightMaskIfNeeded(emptySet()) else null
+        val saveCount = canvas.saveLayer(0f, 0f, wF, hF, spotlightMaskLayerPaint)
+        try {
+            if (baseMaskBmp != null && !baseMaskBmp.isRecycled) {
+                spotlightMaskDestRect.set(0f, 0f, wF, hF)
+                canvas.drawBitmap(baseMaskBmp, null, spotlightMaskDestRect, spotlightMaskOpaqueCopyPaint)
             } else {
-                BrushTool.ERASER.defaultSize
+                canvas.drawRect(0f, 0f, wF, hF, spotlightMaskFillPaint)
             }
-            StrokeRenderer.renderSpotlightOverlay(
-                canvas = canvas,
-                spotlightStrokes = effectiveSpotlightStrokes,
-                livePoints = liveOverlayPoints,
-                liveBaseSize = liveOverlayBaseSize,
-                width = wF,
-                height = hF,
-                liveTool = liveOverlayTool,
-                liveIsSoftEraser = eraserSoftness == EraserSoftness.SOFT
-            )
+            if (liveSpotlightPoints != null) {
+                StrokeRenderer.punchSpotlightStrokeToMask(
+                    canvas = canvas,
+                    rawPoints = liveSpotlightPoints,
+                    baseSize = BrushTool.SPOTLIGHT.defaultSize,
+                    width = wF,
+                    height = hF
+                )
+            } else if (liveEraserPointsForSpotlight != null && hasSpotlightStrokes) {
+                StrokeRenderer.restoreSpotlightMaskStrokeToMask(
+                    canvas = canvas,
+                    rawPoints = liveEraserPointsForSpotlight,
+                    baseSize = BrushTool.ERASER.defaultSize,
+                    isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                    width = wF,
+                    height = hF
+                )
+            }
+        } finally {
+            canvas.restoreToCount(saveCount)
         }
     }
 
