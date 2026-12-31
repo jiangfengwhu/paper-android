@@ -25,8 +25,12 @@ import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.rounded.CheckCircleOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,9 +46,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +72,19 @@ import com.example.ui.theme.InkMuted
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.StudioTrayBorder
 import com.example.ui.theme.TerracottaPrimary
+import kotlinx.coroutines.delay
+
+enum class SettingsSyncFeedbackType {
+    SUCCESS,
+    ERROR,
+    CANCELLED
+}
+
+data class SettingsSyncFeedback(
+    val type: SettingsSyncFeedbackType,
+    val message: String,
+    val id: Long = System.nanoTime()
+)
 
 private enum class StudioSettingsTab(@StringRes val labelRes: Int, val testTag: String) {
     STYLUS(R.string.settings_tab_stylus, "settings_tab_stylus"),
@@ -86,7 +105,10 @@ internal fun StudioSettingsSheet(
     onTriggerBackupImport: () -> Unit,
     onUploadWebDav: (String, String, String) -> Unit,
     onDownloadWebDav: (String, String, String) -> Unit,
-    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> }
+    onTestWebDav: (String, String, String) -> Unit = { _, _, _ -> },
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {}
 ) {
     var selectedTab by remember { mutableStateOf(StudioSettingsTab.STYLUS) }
     var webDavExpanded by remember(settings.webDavCredentialDecryptionFailed) {
@@ -96,6 +118,15 @@ internal fun StudioSettingsSheet(
     var webDavUser by remember(settings.webDavUser) { mutableStateOf(settings.webDavUser) }
     var webDavPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
     var webDavPassVisible by remember { mutableStateOf(false) }
+
+    val latestOnDismissSyncFeedback by rememberUpdatedState(onDismissSyncFeedback)
+    LaunchedEffect(syncFeedback?.id) {
+        val feedback = syncFeedback ?: return@LaunchedEffect
+        if (feedback.type != SettingsSyncFeedbackType.ERROR) {
+            delay(5_000L)
+            latestOnDismissSyncFeedback()
+        }
+    }
 
     val formattedSyncTime = remember(settings.lastWebDavSyncAt) {
         if (settings.lastWebDavSyncAt > 0L) {
@@ -240,6 +271,13 @@ internal fun StudioSettingsSheet(
                     }
 
                     StudioSettingsTab.BACKUP -> {
+                        if (syncFeedback != null) {
+                            SyncFeedbackInlineBanner(
+                                feedback = syncFeedback,
+                                onDismiss = onDismissSyncFeedback
+                            )
+                        }
+
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = Color.White,
@@ -266,7 +304,10 @@ internal fun StudioSettingsSheet(
                                 ) {
                                     Button(
                                         onClick = onTriggerBackupExport,
-                                        modifier = Modifier.weight(1f),
+                                        enabled = !isSyncBusy,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_backup_export_button"),
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(containerColor = InkCharcoal)
                                     ) {
@@ -276,7 +317,10 @@ internal fun StudioSettingsSheet(
                                     }
                                     OutlinedButton(
                                         onClick = onTriggerBackupImport,
-                                        modifier = Modifier.weight(1f),
+                                        enabled = !isSyncBusy,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_backup_import_button"),
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
                                         Text(stringResource(R.string.settings_backup_import))
@@ -356,7 +400,12 @@ internal fun StudioSettingsSheet(
                                         }
                                         OutlinedTextField(
                                             value = webDavUrl,
-                                            onValueChange = { webDavUrl = it },
+                                            onValueChange = {
+                                                webDavUrl = it
+                                                if (syncFeedback?.type == SettingsSyncFeedbackType.ERROR) {
+                                                    onDismissSyncFeedback()
+                                                }
+                                            },
                                             label = { Text(stringResource(R.string.settings_webdav_url_label)) },
                                             placeholder = { Text("https://dav.jianguoyun.com/dav/InkPaper/") },
                                             singleLine = true,
@@ -373,7 +422,12 @@ internal fun StudioSettingsSheet(
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             OutlinedTextField(
                                                 value = webDavUser,
-                                                onValueChange = { webDavUser = it },
+                                                onValueChange = {
+                                                    webDavUser = it
+                                                    if (syncFeedback?.type == SettingsSyncFeedbackType.ERROR) {
+                                                        onDismissSyncFeedback()
+                                                    }
+                                                },
                                                 label = { Text(stringResource(R.string.settings_webdav_user_label)) },
                                                 singleLine = true,
                                                 modifier = Modifier
@@ -382,7 +436,12 @@ internal fun StudioSettingsSheet(
                                             )
                                             OutlinedTextField(
                                                 value = webDavPass,
-                                                onValueChange = { webDavPass = it },
+                                                onValueChange = {
+                                                    webDavPass = it
+                                                    if (syncFeedback?.type == SettingsSyncFeedbackType.ERROR) {
+                                                        onDismissSyncFeedback()
+                                                    }
+                                                },
                                                 label = { Text(stringResource(R.string.settings_webdav_password_label)) },
                                                 singleLine = true,
                                                 isError = settings.webDavCredentialDecryptionFailed && webDavPass.isEmpty(),
@@ -414,7 +473,10 @@ internal fun StudioSettingsSheet(
                                         }
                                         OutlinedButton(
                                             onClick = { onTestWebDav(webDavUrl, webDavUser, webDavPass) },
-                                            modifier = Modifier.fillMaxWidth(),
+                                            enabled = !isSyncBusy,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_webdav_test_button"),
                                             shape = RoundedCornerShape(12.dp)
                                         ) {
                                             Text(stringResource(R.string.settings_webdav_test_and_save))
@@ -425,7 +487,10 @@ internal fun StudioSettingsSheet(
                                         ) {
                                             OutlinedButton(
                                                 onClick = { onUploadWebDav(webDavUrl, webDavUser, webDavPass) },
-                                                modifier = Modifier.weight(1f),
+                                                enabled = !isSyncBusy,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("settings_webdav_upload_button"),
                                                 shape = RoundedCornerShape(12.dp)
                                             ) {
                                                 Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -434,7 +499,10 @@ internal fun StudioSettingsSheet(
                                             }
                                             OutlinedButton(
                                                 onClick = { onDownloadWebDav(webDavUrl, webDavUser, webDavPass) },
-                                                modifier = Modifier.weight(1f),
+                                                enabled = !isSyncBusy,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("settings_webdav_download_button"),
                                                 shape = RoundedCornerShape(12.dp)
                                             ) {
                                                 Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -448,6 +516,82 @@ internal fun StudioSettingsSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncFeedbackInlineBanner(
+    feedback: SettingsSyncFeedback,
+    onDismiss: () -> Unit
+) {
+    val containerColor: Color
+    val borderColor: Color
+    val contentColor: Color
+    val icon = when (feedback.type) {
+        SettingsSyncFeedbackType.ERROR -> {
+            containerColor = MaterialTheme.colorScheme.errorContainer
+            borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+            contentColor = MaterialTheme.colorScheme.onErrorContainer
+            Icons.Rounded.ErrorOutline
+        }
+        SettingsSyncFeedbackType.SUCCESS -> {
+            containerColor = Color(0xFFEAF5EC)
+            borderColor = Color(0xFF2E7D32).copy(alpha = 0.35f)
+            contentColor = Color(0xFF1B5E20)
+            Icons.Rounded.CheckCircleOutline
+        }
+        SettingsSyncFeedbackType.CANCELLED -> {
+            containerColor = Color(0xFFF3EFE8)
+            borderColor = StudioTrayBorder
+            contentColor = InkCharcoal
+            Icons.Rounded.Info
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_sync_feedback_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = feedback.message,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = contentColor,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_sync_feedback_message")
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(32.dp)
+                    .testTag("settings_sync_feedback_dismiss")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.cd_close),
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }

@@ -172,6 +172,7 @@ import com.example.ui.components.FrostedTopCircle
 import com.example.ui.components.GlobalSearchDialog
 import com.example.ui.components.JournalCoverStudioSheet
 import com.example.ui.components.PageActionDropdown
+import com.example.ui.components.SettingsSyncFeedback
 import com.example.ui.components.StudioSettingsSheet
 import com.example.ui.components.WhiteActionCircleButton
 import com.example.ui.theme.InkCharcoal
@@ -270,7 +271,10 @@ fun SpaceHudOverlay(
         coverCropOffsetX: Float,
         coverCropOffsetY: Float,
         coverShowTitle: Boolean
-    ) -> Unit)? = null
+    ) -> Unit)? = null,
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {}
 ) {
     val latestHud = rememberUpdatedState(hud)
     SpaceHudOverlay(
@@ -324,7 +328,10 @@ fun SpaceHudOverlay(
         onShowUserMessage = onShowUserMessage,
         onImportCameraCover = onImportCameraCover,
         onCreateJournalWithMeta = onCreateJournalWithMeta,
-        onUpdateJournalWithMeta = onUpdateJournalWithMeta
+        onUpdateJournalWithMeta = onUpdateJournalWithMeta,
+        isSyncBusy = isSyncBusy,
+        syncFeedback = syncFeedback,
+        onDismissSyncFeedback = onDismissSyncFeedback
     )
 }
 
@@ -400,7 +407,10 @@ fun SpaceHudOverlay(
         coverCropOffsetX: Float,
         coverCropOffsetY: Float,
         coverShowTitle: Boolean
-    ) -> Unit)? = null
+    ) -> Unit)? = null,
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {}
 ) {
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
@@ -1106,7 +1116,10 @@ fun SpaceHudOverlay(
             onTriggerBackupImport = onTriggerBackupImport,
             onUploadWebDav = onUploadWebDav,
             onDownloadWebDav = onDownloadWebDav,
-            onTestWebDav = onTestWebDav
+            onTestWebDav = onTestWebDav,
+            isSyncBusy = isSyncBusy,
+            syncFeedback = syncFeedback,
+            onDismissSyncFeedback = onDismissSyncFeedback
         )
     }
 }
@@ -1390,7 +1403,10 @@ fun PagesHudOverlay(
     onQuickCreateTextPage: (() -> Unit)? = null,
     onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
-    onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null
+    onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null,
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {}
 ) {
     val latestHud = rememberUpdatedState(hud)
     PagesHudOverlay(
@@ -1447,7 +1463,10 @@ fun PagesHudOverlay(
         onQuickCreateTextPage = onQuickCreateTextPage,
         onCreatePageWithCameraPhoto = onCreatePageWithCameraPhoto,
         onShowUserMessage = onShowUserMessage,
-        onExportPageImageWithAction = onExportPageImageWithAction
+        onExportPageImageWithAction = onExportPageImageWithAction,
+        isSyncBusy = isSyncBusy,
+        syncFeedback = syncFeedback,
+        onDismissSyncFeedback = onDismissSyncFeedback
     )
 }
 
@@ -1507,7 +1526,10 @@ fun PagesHudOverlay(
     onQuickCreateTextPage: (() -> Unit)? = null,
     onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
-    onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null
+    onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null,
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {}
 ) {
     LocalHudRecompositionTracker.current?.invoke("PagesHudOverlay")
 
@@ -2164,7 +2186,10 @@ fun PagesHudOverlay(
             onTriggerBackupImport = onTriggerBackupImport,
             onUploadWebDav = onUploadWebDav,
             onDownloadWebDav = onDownloadWebDav,
-            onTestWebDav = onTestWebDav
+            onTestWebDav = onTestWebDav,
+            isSyncBusy = isSyncBusy,
+            syncFeedback = syncFeedback,
+            onDismissSyncFeedback = onDismissSyncFeedback
         )
     }
 

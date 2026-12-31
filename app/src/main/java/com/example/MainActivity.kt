@@ -70,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -86,6 +87,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
@@ -96,6 +99,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.BackupRestoreSummary
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
+import com.example.data.local.PreferencesRepository
 import com.example.data.local.RestoreConflictStrategy
 import com.example.data.model.PaperTemplate
 import com.example.engine.ExportEngine
@@ -116,7 +120,10 @@ import com.example.ui.SpaceHudOverlay
 import com.example.ui.hudHorizontalSafePadding
 import com.example.ui.canvas.resolveHighContrastNoteInkColor
 import com.example.ui.SyncOperationState
+import com.example.ui.SyncOperationType
 import com.example.ui.canvas.CanvasScreen
+import com.example.ui.components.SettingsSyncFeedback
+import com.example.ui.components.SettingsSyncFeedbackType
 import com.example.ui.theme.InkCharcoal
 import com.example.ui.theme.InkIvory
 import com.example.ui.theme.InkMuted
@@ -510,6 +517,26 @@ private fun InkPaperAppRoot(
     var renderErrorMessage by remember { mutableStateOf<String?>(null) }
     var skipCanvasExitFade by remember { mutableStateOf(false) }
     var isLiveCanvasPinchExitActive by remember { mutableStateOf(false) }
+    val isSyncBusy by remember(viewModel) {
+        viewModel.syncOperationState.map { it != null }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    var settingsSyncFeedback by remember { mutableStateOf<SettingsSyncFeedback?>(null) }
+    var settingsSyncFeedbackSeq by remember { mutableLongStateOf(0L) }
+    var awaitingSettingsSyncFeedback by remember { mutableStateOf(false) }
+    var lastObservedSyncType by remember { mutableStateOf<SyncOperationType?>(null) }
+
+    LaunchedEffect(viewModel) {
+        viewModel.syncOperationState
+            .map { it?.type }
+            .distinctUntilChanged()
+            .collect { activeType ->
+                if (activeType != null) {
+                    lastObservedSyncType = activeType
+                    awaitingSettingsSyncFeedback = true
+                    settingsSyncFeedback = null
+                }
+            }
+    }
 
     // Single Unified 3D Scene Controller + TextureView EGL Host
     var paper3DViewRef by remember { mutableStateOf<Paper3DTextureView?>(null) }
@@ -733,8 +760,20 @@ private fun InkPaperAppRoot(
         if (uri != null) {
             openBackupExportStreamOrNotify(
                 openStream = { context.contentResolver.openOutputStream(uri) },
-                onStreamReady = { out -> viewModel.exportInkPaperBackup(out) },
-                onError = { message -> viewModel.showUserMessage(message) }
+                onStreamReady = { out ->
+                    lastObservedSyncType = SyncOperationType.BACKUP_EXPORT
+                    awaitingSettingsSyncFeedback = true
+                    settingsSyncFeedback = null
+                    viewModel.exportInkPaperBackup(out)
+                },
+                onError = { message ->
+                    settingsSyncFeedback = SettingsSyncFeedback(
+                        type = SettingsSyncFeedbackType.ERROR,
+                        message = message,
+                        id = ++settingsSyncFeedbackSeq
+                    )
+                    viewModel.showUserMessage(message)
+                }
             )
         }
     }
@@ -745,8 +784,20 @@ private fun InkPaperAppRoot(
         if (uri != null) {
             openBackupImportStreamOrNotify(
                 openStream = { context.contentResolver.openInputStream(uri) },
-                onStreamReady = { input -> viewModel.importInkPaperBackup(input) },
-                onError = { message -> viewModel.showUserMessage(message) }
+                onStreamReady = { input ->
+                    lastObservedSyncType = SyncOperationType.BACKUP_IMPORT
+                    awaitingSettingsSyncFeedback = true
+                    settingsSyncFeedback = null
+                    viewModel.importInkPaperBackup(input)
+                },
+                onError = { message ->
+                    settingsSyncFeedback = SettingsSyncFeedback(
+                        type = SettingsSyncFeedbackType.ERROR,
+                        message = message,
+                        id = ++settingsSyncFeedbackSeq
+                    )
+                    viewModel.showUserMessage(message)
+                }
             )
         }
     }
@@ -770,6 +821,25 @@ private fun InkPaperAppRoot(
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvent.collect { event ->
+            val syncInProgress = viewModel.syncOperationState.value != null
+            if ((awaitingSettingsSyncFeedback || syncInProgress) && event.actionLabel == null) {
+                val feedbackType = classifySettingsSyncFeedbackType(
+                    context = context,
+                    message = event.message,
+                    operationType = viewModel.syncOperationState.value?.type ?: lastObservedSyncType
+                )
+                settingsSyncFeedback = SettingsSyncFeedback(
+                    type = feedbackType,
+                    message = event.message,
+                    id = ++settingsSyncFeedbackSeq
+                )
+                if (!syncInProgress &&
+                    viewModel.pendingRestore.value == null &&
+                    viewModel.pendingWebDavOverwrite.value == null
+                ) {
+                    awaitingSettingsSyncFeedback = false
+                }
+            }
             val result = snackbarHostState.showSnackbar(
                 message = event.message,
                 actionLabel = event.actionLabel,
@@ -896,6 +966,14 @@ private fun InkPaperAppRoot(
                     },
                     onTriggerBackupImport = {
                         backupImportLauncher.launch(arrayOf("*/*"))
+                    },
+                    isSyncBusy = isSyncBusy,
+                    syncFeedback = settingsSyncFeedback,
+                    onDismissSyncFeedback = { settingsSyncFeedback = null },
+                    onSyncActionStarted = { opType ->
+                        lastObservedSyncType = opType
+                        awaitingSettingsSyncFeedback = true
+                        settingsSyncFeedback = null
                     }
                 )
             },
@@ -915,6 +993,14 @@ private fun InkPaperAppRoot(
                     },
                     onTriggerBackupImport = {
                         backupImportLauncher.launch(arrayOf("*/*"))
+                    },
+                    isSyncBusy = isSyncBusy,
+                    syncFeedback = settingsSyncFeedback,
+                    onDismissSyncFeedback = { settingsSyncFeedback = null },
+                    onSyncActionStarted = { opType ->
+                        lastObservedSyncType = opType
+                        awaitingSettingsSyncFeedback = true
+                        settingsSyncFeedback = null
                     }
                 )
             }
@@ -981,7 +1067,11 @@ internal fun SpaceHudHost(
     sceneController: Unified3DSceneController,
     paper3DView: Paper3DTextureView,
     onTriggerBackupExport: () -> Unit,
-    onTriggerBackupImport: () -> Unit
+    onTriggerBackupImport: () -> Unit,
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {},
+    onSyncActionStarted: (SyncOperationType) -> Unit = {}
 ) {
     LocalHudRecompositionTracker.current?.invoke("SpaceHudHost")
     val trashedJournals by viewModel.trashedJournals.collectAsStateWithLifecycle()
@@ -1123,9 +1213,21 @@ internal fun SpaceHudHost(
         onSelectStylusPreset = { viewModel.setStylusPreset(it) },
         onTriggerBackupExport = onTriggerBackupExport,
         onTriggerBackupImport = onTriggerBackupImport,
-        onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
-        onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
-        onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
+        onUploadWebDav = { u, usr, pw ->
+            onSyncActionStarted(SyncOperationType.WEBDAV_UPLOAD)
+            viewModel.syncUploadWebDav(u, usr, pw)
+        },
+        onDownloadWebDav = { u, usr, pw ->
+            onSyncActionStarted(SyncOperationType.WEBDAV_DOWNLOAD)
+            viewModel.syncDownloadWebDav(u, usr, pw)
+        },
+        onTestWebDav = { u, usr, pw ->
+            onSyncActionStarted(SyncOperationType.WEBDAV_TEST)
+            viewModel.testWebDavConnection(u, usr, pw)
+        },
+        isSyncBusy = isSyncBusy,
+        syncFeedback = syncFeedback,
+        onDismissSyncFeedback = onDismissSyncFeedback
     )
 }
 
@@ -1140,7 +1242,11 @@ internal fun PagesHudHost(
     sceneController: Unified3DSceneController,
     paper3DView: Paper3DTextureView,
     onTriggerBackupExport: () -> Unit,
-    onTriggerBackupImport: () -> Unit
+    onTriggerBackupImport: () -> Unit,
+    isSyncBusy: Boolean = false,
+    syncFeedback: SettingsSyncFeedback? = null,
+    onDismissSyncFeedback: () -> Unit = {},
+    onSyncActionStarted: (SyncOperationType) -> Unit = {}
 ) {
     LocalHudRecompositionTracker.current?.invoke("PagesHudHost")
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
@@ -1269,9 +1375,21 @@ internal fun PagesHudHost(
         onSelectStylusPreset = { viewModel.setStylusPreset(it) },
         onTriggerBackupExport = onTriggerBackupExport,
         onTriggerBackupImport = onTriggerBackupImport,
-        onUploadWebDav = { u, usr, pw -> viewModel.syncUploadWebDav(u, usr, pw) },
-        onDownloadWebDav = { u, usr, pw -> viewModel.syncDownloadWebDav(u, usr, pw) },
-        onTestWebDav = { u, usr, pw -> viewModel.testWebDavConnection(u, usr, pw) }
+        onUploadWebDav = { u, usr, pw ->
+            onSyncActionStarted(SyncOperationType.WEBDAV_UPLOAD)
+            viewModel.syncUploadWebDav(u, usr, pw)
+        },
+        onDownloadWebDav = { u, usr, pw ->
+            onSyncActionStarted(SyncOperationType.WEBDAV_DOWNLOAD)
+            viewModel.syncDownloadWebDav(u, usr, pw)
+        },
+        onTestWebDav = { u, usr, pw ->
+            onSyncActionStarted(SyncOperationType.WEBDAV_TEST)
+            viewModel.testWebDavConnection(u, usr, pw)
+        },
+        isSyncBusy = isSyncBusy,
+        syncFeedback = syncFeedback,
+        onDismissSyncFeedback = onDismissSyncFeedback
     )
 }
 
@@ -1780,6 +1898,37 @@ internal fun ExportShareFallbackDialog(
     )
 }
 
+internal fun classifySettingsSyncFeedbackType(
+    context: Context,
+    message: String,
+    operationType: SyncOperationType?
+): SettingsSyncFeedbackType {
+    val cancelPrefix = context.getString(R.string.camera_capture_cancelled).take(3)
+    if (message.startsWith(cancelPrefix)) {
+        return SettingsSyncFeedbackType.CANCELLED
+    }
+    val failedToken = context.getString(R.string.search_failed_message).substring(2, 4)
+    val decryptFailedMessage = context.getString(R.string.settings_webdav_decrypt_failed)
+    if (message == InkPaperViewModel.BUSY_SYNC_OR_EXPORT_MESSAGE ||
+        message == decryptFailedMessage ||
+        message.contains(PreferencesRepository.KEYSTORE_PASSWORD_SAVE_ERROR) ||
+        message.contains(failedToken)
+    ) {
+        return SettingsSyncFeedbackType.ERROR
+    }
+    val donePrefix = context.getString(R.string.export_saved_to_gallery).take(1)
+    val encryptedSaveToken = context.getString(R.string.settings_webdav_test_and_save).substring(5, 9)
+    val restoreToken = context.getString(R.string.backup_restore_confirm_action).takeLast(2)
+    val isSuccess = when {
+        message.startsWith(donePrefix) && message.contains(".inkpaper") -> true
+        message.startsWith(donePrefix) && message.contains("WebDAV") -> true
+        message.contains("WebDAV") && message.contains(encryptedSaveToken) -> true
+        operationType == SyncOperationType.BACKUP_IMPORT && message.contains(restoreToken) -> true
+        else -> false
+    }
+    return if (isSuccess) SettingsSyncFeedbackType.SUCCESS else SettingsSyncFeedbackType.ERROR
+}
+
 internal fun formatTransferBytes(bytes: Long): String {
     val safeBytes = bytes.coerceAtLeast(0L)
     return when {
@@ -1800,85 +1949,101 @@ internal fun SyncProgressOverlay(
             onCancel()
         }
     }
-    Box(
-        modifier = modifier.testTag("sync_progress_overlay"),
-        contentAlignment = Alignment.Center
+    Dialog(
+        onDismissRequest = {
+            if (state.cancellable) {
+                onCancel()
+            }
+        },
+        properties = DialogProperties(
+            dismissOnBackPress = state.cancellable,
+            dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false
+        )
     ) {
         Box(
-            modifier = Modifier
+            modifier = modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.42f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
-                    onClick = {}
-                )
-        )
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = InkCharcoal.copy(alpha = 0.94f),
-            shadowElevation = 12.dp,
-            modifier = Modifier.widthIn(min = 240.dp, max = 320.dp)
+                .testTag("sync_progress_overlay"),
+            contentAlignment = Alignment.Center
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                        onClick = {}
+                    )
+            )
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = InkCharcoal.copy(alpha = 0.94f),
+                shadowElevation = 12.dp,
+                modifier = Modifier.widthIn(min = 240.dp, max = 320.dp)
             ) {
-                val hasDeterminateProgress = state.totalBytes > 0L
-                val fraction = if (hasDeterminateProgress) {
-                    (state.bytesTransferred.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-                val percent = (fraction * 100f).roundToInt().coerceIn(0, 100)
+                Column(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val hasDeterminateProgress = state.totalBytes > 0L
+                    val fraction = if (hasDeterminateProgress) {
+                        (state.bytesTransferred.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    val percent = (fraction * 100f).roundToInt().coerceIn(0, 100)
 
-                if (!hasDeterminateProgress) {
-                    CircularProgressIndicator(
-                        color = TerracottaPrimary,
-                        modifier = Modifier.size(36.dp)
-                    )
-                }
-                Text(
-                    text = state.stageMessage,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = InkIvory,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.testTag("sync_progress_stage")
-                )
-                if (hasDeterminateProgress) {
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        color = TerracottaPrimary,
-                        trackColor = InkWarmSilver.copy(alpha = 0.25f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("sync_progress_bar")
-                    )
+                    if (!hasDeterminateProgress) {
+                        CircularProgressIndicator(
+                            color = TerracottaPrimary,
+                            modifier = Modifier.size(36.dp)
+                        )
+                    }
                     Text(
-                        text = "$percent% · ${formatTransferBytes(state.bytesTransferred)} / ${formatTransferBytes(state.totalBytes)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = InkWarmSilver,
+                        text = state.stageMessage,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = InkIvory,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("sync_progress_detail")
+                        modifier = Modifier.testTag("sync_progress_stage")
                     )
-                } else if (state.bytesTransferred > 0L) {
-                    Text(
-                        text = stringResource(R.string.sync_progress_transferred, formatTransferBytes(state.bytesTransferred)),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = InkWarmSilver,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("sync_progress_detail")
-                    )
-                }
-                if (state.cancellable) {
-                    OutlinedButton(
-                        onClick = onCancel,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, InkWarmSilver.copy(alpha = 0.45f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = InkIvory)
-                    ) {
-                        Text(stringResource(R.string.common_cancel))
+                    if (hasDeterminateProgress) {
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            color = TerracottaPrimary,
+                            trackColor = InkWarmSilver.copy(alpha = 0.25f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("sync_progress_bar")
+                        )
+                        Text(
+                            text = "$percent% · ${formatTransferBytes(state.bytesTransferred)} / ${formatTransferBytes(state.totalBytes)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = InkWarmSilver,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.testTag("sync_progress_detail")
+                        )
+                    } else if (state.bytesTransferred > 0L) {
+                        Text(
+                            text = stringResource(R.string.sync_progress_transferred, formatTransferBytes(state.bytesTransferred)),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = InkWarmSilver,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.testTag("sync_progress_detail")
+                        )
+                    }
+                    if (state.cancellable) {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, InkWarmSilver.copy(alpha = 0.45f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = InkIvory),
+                            modifier = Modifier.testTag("sync_progress_cancel_button")
+                        ) {
+                            Text(stringResource(R.string.common_cancel))
+                        }
                     }
                 }
             }
