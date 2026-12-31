@@ -195,6 +195,10 @@ class Unified3DSceneController(
     private var dragSourceJournalId: String? = null
     private var dragInitialPageOrder: List<PageEntity> = emptyList()
     private var dragStackPages: List<PageEntity> = emptyList()
+    private var dragPageIdSet: Set<String> = emptySet()
+    private var dragNonDraggedPages: List<PageEntity> = emptyList()
+    private var dragCurrentInsertIndex: Int = -1
+    private var dragShelfCurrentIndex: Int = -1
     private var dragStartedInMultiSelect: Boolean = false
     private var dragStartedFromFanSpread: Boolean = false
     private var lastDragScreenX: Float = 0f
@@ -280,6 +284,8 @@ class Unified3DSceneController(
         private set
     @Volatile internal var debugGridCardSlotComputeCount: Int = 0
         private set
+    @Volatile internal var debugShelfSlotComputeCount: Int = 0
+        private set
 
     internal fun resetDebugPerfCounters() {
         debugFanLayoutComputeCount = 0
@@ -288,6 +294,7 @@ class Unified3DSceneController(
         debugFanObbUpdateCount = 0
         debugGridReorderOffsetLockCount = 0
         debugGridCardSlotComputeCount = 0
+        debugShelfSlotComputeCount = 0
     }
 
     internal fun debugGridObbCount(): Int = synchronized(lock) { gridObbList.size }
@@ -419,9 +426,13 @@ class Unified3DSceneController(
                 (activeJournalId == null || pages.first().journalId == activeJournalId)
             if (draggingJournalId == null) {
                 journals = newJournals.toList()
+                dragShelfCurrentIndex = -1
             }
             if (draggingPageId == null) {
                 pages = newPages.toList()
+                dragPageIdSet = emptySet()
+                dragNonDraggedPages = emptyList()
+                dragCurrentInsertIndex = -1
             }
             if (mode != SceneMode.SHELF || isCrossJournalShelfDrag) {
                 activeJournalId = currentJournalId
@@ -1779,6 +1790,7 @@ class Unified3DSceneController(
     }
 
     fun computeShelfSlot(index: Int): ShelfBookSlot {
+        debugShelfSlotComputeCount++
         val (_, visH) = visibleWorldSizeAtZ0()
         val (bookW, bookH, spacing) = computeShelfMetrics()
         val offset = index - shelfScroll.value
@@ -1890,6 +1902,122 @@ class Unified3DSceneController(
         val firstIdx = (rowRange.first * cols).coerceIn(0, pageCount - 1)
         val lastIdx = ((rowRange.last + 1) * cols - 1).coerceIn(firstIdx, pageCount - 1)
         return firstIdx..lastIdx
+    }
+
+    private fun computeShelfSpacingScalar(): Float {
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
+        val visW = visH * aspect
+        val isWide = visW >= visH * 0.92f
+        val safeH = visH * (1f - shelfSafeTopRatio - shelfSafeBottomRatio).coerceIn(0.45f, 0.85f)
+        val bookW = if (isWide) (visW * 0.22f).coerceIn(1.10f, 1.85f) else (visW * 0.50f).coerceIn(1.25f, 1.85f)
+        val maxBookH = if (isWide) safeH * 0.86f else safeH * 0.78f
+        val bookH = (bookW / 0.72f).coerceAtMost(maxBookH)
+        val finalW = bookH * 0.72f
+        return finalW * 1.19f
+    }
+
+    /**
+     * Analytically computes the closest 3D Shelf slot index in O(1) time with zero allocations,
+     * matching the exact distance and strict-`<` tie-breaking of a full linear scan over `computeShelfSlot`.
+     */
+    internal fun findClosestShelfSlotIndexAnalytic(
+        worldX: Float,
+        journalCount: Int = this.journals.size,
+        shelfScrollValue: Float = shelfScroll.value,
+        spacing: Float = computeShelfSpacingScalar(),
+        fallbackIndex: Int = dragTargetIndex
+    ): Int {
+        if (journalCount <= 0) return -1
+        val lastIdx = journalCount - 1
+        if (!worldX.isFinite() || !shelfScrollValue.isFinite() || spacing <= 1e-6f) {
+            return fallbackIndex.coerceIn(0, lastIdx)
+        }
+        val rawIdx = worldX / spacing + shelfScrollValue
+        val i0 = floor(rawIdx).toInt().coerceIn(0, lastIdx)
+        val i1 = (i0 + 1).coerceAtMost(lastIdx)
+        val d0 = abs(worldX - (i0 - shelfScrollValue) * spacing)
+        val d1 = abs(worldX - (i1 - shelfScrollValue) * spacing)
+        return if (d1 < d0) i1 else i0
+    }
+
+    /**
+     * Analytically computes the closest 3D Grid card slot index in O(1) time with zero allocations,
+     * including partial last-row boundary comparison and strict-`<` tie-breaking to match a full
+     * linear scan over `computeGridCardSlot`.
+     */
+    internal fun findClosestGridSlotIndexAnalytic(
+        worldX: Float,
+        worldY: Float,
+        pageCount: Int = this.pages.size,
+        gridScroll: Float = gridScrollSpring.value,
+        fallbackIndex: Int = dragTargetIndex
+    ): Int {
+        if (pageCount <= 0) return -1
+        val lastIdx = pageCount - 1
+        if (!worldX.isFinite() || !worldY.isFinite() || !gridScroll.isFinite()) {
+            return fallbackIndex.coerceIn(0, lastIdx)
+        }
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
+        val visW = visH * aspect
+        val cols = computeGridColumns()
+        val marginX = visW * 0.045f
+        val gap = visW * 0.028f
+        val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
+        val cardH = cardW / 1.33f
+        val startX = -visW * 0.5f + marginX + cardW * 0.5f
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
+        val topStartY = topSafeY - cardH * 0.5f
+        val colStride = cardW + gap
+        val rowStride = cardH + gap
+        if (colStride <= 1e-6f || rowStride <= 1e-6f) {
+            return fallbackIndex.coerceIn(0, lastIdx)
+        }
+
+        val maxRow = lastIdx / cols
+        val lastRowCols = pageCount - maxRow * cols
+        val rawCol = (worldX - startX) / colStride
+        val rawRow = (topStartY + gridScroll - worldY) / rowStride
+
+        // Best candidate on the last row (which may have fewer than `cols` cards)
+        val lastRowMaxCol = lastRowCols - 1
+        val lc0 = floor(rawCol).toInt().coerceIn(0, lastRowMaxCol)
+        val lc1 = (lc0 + 1).coerceAtMost(lastRowMaxCol)
+        val ldx0 = worldX - (startX + lc0 * colStride)
+        val ldx1 = worldX - (startX + lc1 * colStride)
+        val bestLastCol = if (ldx1 * ldx1 < ldx0 * ldx0) lc1 else lc0
+        val bestLastDx = if (bestLastCol == lc1) ldx1 else ldx0
+        val bestLastDy = worldY - (topStartY - maxRow * rowStride + gridScroll)
+        val bestLastDistSq = bestLastDx * bestLastDx + bestLastDy * bestLastDy
+        val bestLastIdx = maxRow * cols + bestLastCol
+
+        if (maxRow == 0) {
+            return bestLastIdx
+        }
+
+        // Best candidate across all full rows [0 .. maxRow - 1]
+        val fullMaxCol = cols - 1
+        val fc0 = floor(rawCol).toInt().coerceIn(0, fullMaxCol)
+        val fc1 = (fc0 + 1).coerceAtMost(fullMaxCol)
+        val fdx0 = worldX - (startX + fc0 * colStride)
+        val fdx1 = worldX - (startX + fc1 * colStride)
+        val bestFullCol = if (fdx1 * fdx1 < fdx0 * fdx0) fc1 else fc0
+        val bestFullDx = if (bestFullCol == fc1) fdx1 else fdx0
+
+        val fullMaxRow = maxRow - 1
+        val fr0 = floor(rawRow).toInt().coerceIn(0, fullMaxRow)
+        val fr1 = (fr0 + 1).coerceAtMost(fullMaxRow)
+        val fdy0 = worldY - (topStartY - fr0 * rowStride + gridScroll)
+        val fdy1 = worldY - (topStartY - fr1 * rowStride + gridScroll)
+        val bestFullRow = if (fdy1 * fdy1 < fdy0 * fdy0) fr1 else fr0
+        val bestFullDy = if (bestFullRow == fr1) fdy1 else fdy0
+
+        val bestFullDistSq = bestFullDx * bestFullDx + bestFullDy * bestFullDy
+        val bestFullIdx = bestFullRow * cols + bestFullCol
+
+        // bestFullIdx < bestLastIdx always; strict `<` preserves original linear-scan tie-breaking
+        return if (bestLastDistSq < bestFullDistSq) bestLastIdx else bestFullIdx
     }
 
     fun isLandscapeViewport(): Boolean = viewportW.toFloat() > viewportH.coerceAtLeast(1).toFloat() * 1.05f
@@ -2847,6 +2975,9 @@ class Unified3DSceneController(
         dragSourceJournalId = null
         dragInitialPageOrder = emptyList()
         dragStackPages = emptyList()
+        dragPageIdSet = emptySet()
+        dragNonDraggedPages = emptyList()
+        dragCurrentInsertIndex = -1
         dragStartedInMultiSelect = false
         dragStartedFromFanSpread = false
         isCrossJournalShelfDrag = false
@@ -2866,6 +2997,9 @@ class Unified3DSceneController(
             gridReorderOffsetX.clear()
             gridReorderOffsetY.clear()
         }
+        dragPageIdSet = emptySet()
+        dragNonDraggedPages = emptyList()
+        dragCurrentInsertIndex = -1
 
         val sourceIdx = journals.indexOfFirst { it.id == sourceId }
         if (sourceIdx >= 0) {
@@ -2935,19 +3069,42 @@ class Unified3DSceneController(
         fromMultiSelect: Boolean,
         fromFanSpread: Boolean
     ) {
-        val dragIdSet = orderedDragIds.toSet()
+        val dragIdSet = HashSet<String>(orderedDragIds.size)
+        for (id in orderedDragIds) dragIdSet.add(id)
+        val nonDragged = ArrayList<PageEntity>((pages.size - dragIdSet.size).coerceAtLeast(0))
+        val stackPages = ArrayList<PageEntity>(dragIdSet.size)
+        var firstDraggedIdx = -1
+        var lastDraggedIdx = -1
+        for (i in pages.indices) {
+            val page = pages[i]
+            if (page.id in dragIdSet) {
+                stackPages.add(page)
+                if (firstDraggedIdx < 0) firstDraggedIdx = i
+                lastDraggedIdx = i
+            } else {
+                nonDragged.add(page)
+            }
+        }
         isDragging = false
         isDraggingFan = false
         accordionFlipActive = false
         accordionFlipInitSlope = 0f
         draggingJournalId = null
+        dragShelfCurrentIndex = -1
         draggingPageId = leadPageId
         draggingPageIds = orderedDragIds
         settlingDragPageId = null
         settlingDragPageIds = emptyList()
         settlingDragJournalId = null
         dragInitialPageOrder = pages.toList()
-        dragStackPages = pages.filter { it.id in dragIdSet }
+        dragStackPages = stackPages
+        dragPageIdSet = dragIdSet
+        dragNonDraggedPages = nonDragged
+        dragCurrentInsertIndex = if (stackPages.isNotEmpty() && lastDraggedIdx - firstDraggedIdx + 1 == stackPages.size) {
+            firstDraggedIdx
+        } else {
+            -1
+        }
         dragSourceJournalId = activeJournalId ?: focusedJournal()?.id
         dragStartedInMultiSelect = fromMultiSelect
         dragStartedFromFanSpread = fromFanSpread
@@ -2989,6 +3146,7 @@ class Unified3DSceneController(
                     draggingJournalId = hit.id
                     settlingDragJournalId = null
                     dragTargetIndex = hit.index
+                    dragShelfCurrentIndex = hit.index
                     dragCardWorldX = slot.centerX
                     dragCardWorldY = slot.bottomY + slot.height * slot.scale * 0.5f
                     dragCardVelX = 0f
@@ -3176,108 +3334,178 @@ class Unified3DSceneController(
 
     private fun evaluateHoveredShelfReorderSlotLocked() {
         val dragId = draggingJournalId ?: return
-        if (journals.size < 2) return
+        val count = journals.size
+        if (count < 2) return
 
-        var closestIdx = dragTargetIndex.coerceIn(0, journals.lastIndex)
-        var bestDist = Float.POSITIVE_INFINITY
-        for (i in journals.indices) {
-            val s = computeShelfSlot(i)
-            val dist = abs(dragCardWorldX - s.centerX)
-            if (dist < bestDist) {
-                bestDist = dist
-                closestIdx = i
+        val spacing = computeShelfSpacingScalar()
+        val scrollVal = shelfScroll.value
+        val closestIdx = findClosestShelfSlotIndexAnalytic(
+            worldX = dragCardWorldX,
+            journalCount = count,
+            shelfScrollValue = scrollVal,
+            spacing = spacing,
+            fallbackIndex = dragTargetIndex
+        )
+
+        var currentIdx = dragShelfCurrentIndex
+        if (currentIdx !in journals.indices || journals[currentIdx].id != dragId) {
+            currentIdx = journals.indexOfFirst { it.id == dragId }
+            dragShelfCurrentIndex = currentIdx
+        }
+        if (currentIdx < 0 || closestIdx == currentIdx || closestIdx !in journals.indices) return
+
+        val reordered = ArrayList<JournalEntity>(count)
+        reordered.addAll(journals)
+        val moved = reordered.removeAt(currentIdx)
+        reordered.add(closestIdx, moved)
+        journals = reordered
+        dragTargetIndex = closestIdx
+        dragShelfCurrentIndex = closestIdx
+
+        // Only update visual X offset for books whose slot index actually changed.
+        if (closestIdx > currentIdx) {
+            for (newIdx in currentIdx until closestIdx) {
+                val oldIdx = newIdx + 1
+                val jId = reordered[newIdx].id
+                val oldCenterX = (oldIdx - scrollVal) * spacing
+                val newCenterX = (newIdx - scrollVal) * spacing
+                val oldOx = shelfReorderOffsetX[jId] ?: 0f
+                shelfReorderOffsetX[jId] = (oldCenterX + oldOx) - newCenterX
+            }
+        } else {
+            for (newIdx in (closestIdx + 1)..currentIdx) {
+                val oldIdx = newIdx - 1
+                val jId = reordered[newIdx].id
+                val oldCenterX = (oldIdx - scrollVal) * spacing
+                val newCenterX = (newIdx - scrollVal) * spacing
+                val oldOx = shelfReorderOffsetX[jId] ?: 0f
+                shelfReorderOffsetX[jId] = (oldCenterX + oldOx) - newCenterX
             }
         }
-
-        val currentIdx = journals.indexOfFirst { it.id == dragId }
-        if (currentIdx >= 0 && closestIdx != currentIdx && closestIdx in journals.indices) {
-            // Snapshot every book's current visual world X so displaced books glide smoothly instead of snapping!
-            val oldVisualX = HashMap<String, Float>(journals.size)
-            for (i in journals.indices) {
-                val jId = journals[i].id
-                val s = computeShelfSlot(i)
-                val ox = shelfReorderOffsetX[jId] ?: 0f
-                oldVisualX[jId] = s.centerX + ox
-            }
-
-            val reordered = journals.toMutableList()
-            val moved = reordered.removeAt(currentIdx)
-            reordered.add(closestIdx, moved)
-            journals = reordered
-            dragTargetIndex = closestIdx
-
-            for (i in journals.indices) {
-                val jId = journals[i].id
-                if (jId == dragId) continue
-                val newSlot = computeShelfSlot(i)
-                val oldX = oldVisualX[jId] ?: continue
-                shelfReorderOffsetX[jId] = oldX - newSlot.centerX
-            }
-            onHapticTick()
-            emitHudIfChanged(force = true)
-        }
+        onHapticTick()
+        emitHudIfChanged(force = true)
     }
 
     private fun evaluateHoveredReorderSlotLocked() {
         val dragId = draggingPageId ?: return
-        val stackIds = if (draggingPageIds.isNotEmpty()) draggingPageIds else listOf(dragId)
-        if (pages.size < 2 || stackIds.size >= pages.size) return
+        val pageCount = pages.size
+        if (pageCount < 2) return
 
-        var closestIdx = dragTargetIndex.coerceIn(0, pages.lastIndex)
-        var bestDistSq = Float.POSITIVE_INFINITY
-        for (i in pages.indices) {
-            val s = computeGridCardSlot(i)
-            val dx = dragCardWorldX - s.cx
-            val dy = dragCardWorldY - s.cy
-            val distSq = dx * dx + dy * dy
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq
-                closestIdx = i
+        // Defensive sync in case session cache was cleared or pages changed unexpectedly
+        var dragSet = dragPageIdSet
+        var nonDragged = dragNonDraggedPages
+        var draggedEntities = dragStackPages
+        if (dragSet.isEmpty() || nonDragged.size + draggedEntities.size != pageCount) {
+            val stackIds = if (draggingPageIds.isNotEmpty()) draggingPageIds else listOf(dragId)
+            val rebuiltSet = HashSet<String>(stackIds.size)
+            for (id in stackIds) rebuiltSet.add(id)
+            val rebuiltNonDragged = ArrayList<PageEntity>((pageCount - rebuiltSet.size).coerceAtLeast(0))
+            val rebuiltStack = ArrayList<PageEntity>(rebuiltSet.size)
+            var firstDraggedIdx = -1
+            var lastDraggedIdx = -1
+            for (i in pages.indices) {
+                val page = pages[i]
+                if (page.id in rebuiltSet) {
+                    rebuiltStack.add(page)
+                    if (firstDraggedIdx < 0) firstDraggedIdx = i
+                    lastDraggedIdx = i
+                } else {
+                    rebuiltNonDragged.add(page)
+                }
+            }
+            dragSet = rebuiltSet
+            nonDragged = rebuiltNonDragged
+            draggedEntities = rebuiltStack
+            dragPageIdSet = rebuiltSet
+            dragNonDraggedPages = rebuiltNonDragged
+            dragStackPages = rebuiltStack
+            dragCurrentInsertIndex = if (rebuiltStack.isNotEmpty() && lastDraggedIdx - firstDraggedIdx + 1 == rebuiltStack.size) {
+                firstDraggedIdx
+            } else {
+                -1
             }
         }
 
-        val dragSet = stackIds.toSet()
-        val nonDragged = pages.filter { it.id !in dragSet }
-        val draggedEntities = stackIds.mapNotNull { id -> pages.firstOrNull { it.id == id } }
-        if (draggedEntities.isEmpty()) return
+        val stackSize = draggedEntities.size
+        if (stackSize == 0 || stackSize >= pageCount) return
 
+        val gridScroll = gridScrollSpring.value
+        val closestIdx = findClosestGridSlotIndexAnalytic(
+            worldX = dragCardWorldX,
+            worldY = dragCardWorldY,
+            pageCount = pageCount,
+            gridScroll = gridScroll,
+            fallbackIndex = dragTargetIndex
+        )
         val insertIdx = closestIdx.coerceIn(0, nonDragged.size)
-        val reordered = ArrayList<PageEntity>(pages.size)
-        reordered.addAll(nonDragged.subList(0, insertIdx))
-        reordered.addAll(draggedEntities)
-        reordered.addAll(nonDragged.subList(insertIdx, nonDragged.size))
+        val oldInsert = dragCurrentInsertIndex
+        if (insertIdx == oldInsert) return
 
-        var orderChanged = false
-        for (i in pages.indices) {
-            if (pages[i].id != reordered[i].id) {
-                orderChanged = true
-                break
+        // Scalar grid geometry for zero-allocation affected-range offset computation
+        val aspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val visH = Math3D.exactVisibleHeightAtDistance(baseCameraZ, fovYDeg)
+        val visW = visH * aspect
+        val cols = computeGridColumns()
+        val marginX = visW * 0.045f
+        val gap = visW * 0.028f
+        val cardW = (visW - marginX * 2f - gap * (cols - 1)) / cols
+        val cardH = cardW / 1.33f
+        val startX = -visW * 0.5f + marginX + cardW * 0.5f
+        val topSafeY = visH * (0.5f - (pagesSafeTopRatio + 0.025f))
+        val topStartY = topSafeY - cardH * 0.5f
+        val colStride = cardW + gap
+        val rowStride = cardH + gap
+
+        if (oldInsert >= 0) {
+            val startAffected = minOf(oldInsert, insertIdx)
+            val endAffected = maxOf(oldInsert, insertIdx)
+            val movedForward = insertIdx > oldInsert
+            for (j in startAffected until endAffected) {
+                val oldIdx = if (movedForward) j + stackSize else j
+                val newIdx = if (movedForward) j else j + stackSize
+                val pId = nonDragged[j].id
+                val oldCx = startX + (oldIdx % cols) * colStride
+                val oldCy = topStartY - (oldIdx / cols) * rowStride + gridScroll
+                val newCx = startX + (newIdx % cols) * colStride
+                val newCy = topStartY - (newIdx / cols) * rowStride + gridScroll
+                val oldOx = gridReorderOffsetX[pId] ?: 0f
+                val oldOy = gridReorderOffsetY[pId] ?: 0f
+                gridReorderOffsetX[pId] = (oldCx + oldOx) - newCx
+                gridReorderOffsetY[pId] = (oldCy + oldOy) - newCy
             }
-        }
-        if (orderChanged) {
-            // Snapshot every card's current visual world center so displaced cards spring smoothly instead of snapping!
-            val oldVisualPos = HashMap<String, Pair<Float, Float>>(pages.size)
-            for (i in pages.indices) {
-                val pId = pages[i].id
-                val s = computeGridCardSlot(i)
-                val ox = gridReorderOffsetX[pId] ?: 0f
-                val oy = gridReorderOffsetY[pId] ?: 0f
-                oldVisualPos[pId] = (s.cx + ox) to (s.cy + oy)
-            }
-
-            pages = reordered
-            dragTargetIndex = insertIdx
-
-            for (i in pages.indices) {
-                val pId = pages[i].id
+        } else {
+            var nonDragIdx = 0
+            for (oldIdx in pages.indices) {
+                val page = pages[oldIdx]
+                val pId = page.id
                 if (pId in dragSet) continue
-                val newSlot = computeGridCardSlot(i)
-                val old = oldVisualPos[pId] ?: continue
-                gridReorderOffsetX[pId] = old.first - newSlot.cx
-                gridReorderOffsetY[pId] = old.second - newSlot.cy
+                val newIdx = if (nonDragIdx < insertIdx) nonDragIdx else nonDragIdx + stackSize
+                nonDragIdx++
+                if (newIdx != oldIdx) {
+                    val oldCx = startX + (oldIdx % cols) * colStride
+                    val oldCy = topStartY - (oldIdx / cols) * rowStride + gridScroll
+                    val newCx = startX + (newIdx % cols) * colStride
+                    val newCy = topStartY - (newIdx / cols) * rowStride + gridScroll
+                    val oldOx = gridReorderOffsetX[pId] ?: 0f
+                    val oldOy = gridReorderOffsetY[pId] ?: 0f
+                    gridReorderOffsetX[pId] = (oldCx + oldOx) - newCx
+                    gridReorderOffsetY[pId] = (oldCy + oldOy) - newCy
+                }
             }
-            onHapticTick()
         }
+
+        val reordered = ArrayList<PageEntity>(pageCount)
+        for (i in 0 until insertIdx) {
+            reordered.add(nonDragged[i])
+        }
+        reordered.addAll(draggedEntities)
+        for (i in insertIdx until nonDragged.size) {
+            reordered.add(nonDragged[i])
+        }
+        pages = reordered
+        dragTargetIndex = insertIdx
+        dragCurrentInsertIndex = insertIdx
+        onHapticTick()
     }
 
     fun onReorderDragCancel() {
@@ -3314,6 +3542,7 @@ class Unified3DSceneController(
                     lastHapticBookIndex = finalIdx
                     draggingJournalId = null
                     dragTargetIndex = -1
+                    dragShelfCurrentIndex = -1
                     dragEdgeScrollDir = 0f
                     dragLiftSpring.target = 0f
                     commitShelfPair = dragJournalId to finalIdx
@@ -3442,6 +3671,9 @@ class Unified3DSceneController(
                         dragSourceJournalId = null
                         dragInitialPageOrder = emptyList()
                         dragStackPages = emptyList()
+                        dragPageIdSet = emptySet()
+                        dragNonDraggedPages = emptyList()
+                        dragCurrentInsertIndex = -1
                         dragStartedInMultiSelect = false
                         dragStartedFromFanSpread = false
                         isCrossJournalShelfDrag = false
