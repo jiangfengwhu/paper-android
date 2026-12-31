@@ -66,6 +66,18 @@ object StrokeRenderer {
     private const val WC_CORE_ALPHA = 136
     private const val WC_GRAIN_ALPHA = 72
 
+    // Velocity-bucketed concentration & controlled single-stroke wet buildup constants
+    internal const val WC_CONCENTRATION_BUCKET_COUNT = 5
+    internal const val WC_MAX_WET_PASSES = 4
+    internal const val WC_DEFAULT_FALLBACK_SPEED = 0.85f
+    internal const val WC_MAX_SPEED = 8.0f
+    internal const val WC_CONCENTRATION_SMOOTHING_PREV = 0.52f
+    internal const val WC_CONCENTRATION_SMOOTHING_CURR = 0.48f
+    private val WC_BUCKET_WASH_FACTORS = floatArrayOf(0.28f, 0.37f, 0.46f, 0.56f, 0.68f)
+    private val WC_BUILDUP_PASS_WEIGHTS = floatArrayOf(0f, 0.34f, 0.24f, 0.16f)
+    private const val WC_BUILDUP_MAX_ANCHORS = 256
+    private const val WC_PASS_REVERSAL_DOT_THRESHOLD = -0.42f
+
     internal enum class WatercolorBlendMode {
         OPTICAL_MULTIPLY,
         API24_DARKEN_FALLBACK,
@@ -993,6 +1005,242 @@ object StrokeRenderer {
     internal fun computeWatercolorWashAlpha(avgPressureRaw: Float, opacity: Float): Int {
         val avgPressure = sanitizePressure(avgPressureRaw).coerceIn(0.15f, 1f)
         return ((0.20f + avgPressure * 0.28f) * opacity.coerceIn(0f, 1f) * 255f).toInt().coerceIn(32, 142)
+    }
+
+    /**
+     * Computes outer optical-layer alpha for bucketed watercolor rendering.
+     * Per-bucket pigment density is modulated inside the layer, while stroke [opacity]
+     * scales the unified outer optical composite pass once.
+     */
+    internal fun computeWatercolorOuterCompositeAlpha(opacity: Float): Int {
+        val safeOpacity = if (opacity.isFinite()) opacity.coerceIn(0f, 1f) else 1f
+        return (safeOpacity * 255f + 0.5f).toInt().coerceIn(0, 255)
+    }
+
+    /**
+     * Computes normalized watercolor segment speed (reference units per ms).
+     * Safely falls back to [WC_DEFAULT_FALLBACK_SPEED] when timestamps are missing or non-monotonic
+     * so historical strokes without valid timestamps render at balanced medium concentration.
+     */
+    internal fun computeWatercolorSegmentSpeed(
+        p0: StrokePoint,
+        p1: StrokePoint,
+        distPx: Float,
+        scale: Float
+    ): Float {
+        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+        if (!distPx.isFinite() || distPx < 0f) return WC_DEFAULT_FALLBACK_SPEED
+        val t0 = p0.timestamp
+        val t1 = p1.timestamp
+        if (t0 <= 0L || t1 <= 0L || t1 <= t0) {
+            return WC_DEFAULT_FALLBACK_SPEED
+        }
+        val dtMs = (t1 - t0).coerceIn(1L, 500L).toFloat()
+        return ((distPx / safeScale) / dtMs).coerceIn(0f, WC_MAX_SPEED)
+    }
+
+    /**
+     * Shared monotonic velocity + pressure watercolor concentration curve in `[0f, 1f]`.
+     * Fast sweeps dilute toward translucent washes (`~0.18..0.35`); slow strokes and brief pauses
+     * concentrate pigment toward rich saturation (`~0.85..1.00`).
+     */
+    internal fun computeWatercolorSegmentConcentration(
+        speed: Float,
+        pressure: Float
+    ): Float {
+        val safeSpeed = if (speed.isFinite()) speed.coerceIn(0f, WC_MAX_SPEED) else WC_DEFAULT_FALLBACK_SPEED
+        val p = sanitizePressure(pressure).coerceIn(0.15f, 1f)
+        val speedDilution = 1f / (1f + (safeSpeed * 0.42f).pow(1.18f))
+        val pressureFactor = 0.68f + p * 0.32f
+        val speedWeight = 0.14f + 0.86f * speedDilution
+        return (speedWeight * pressureFactor).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Quantizes a smoothed `[0f, 1f]` watercolor concentration into `0 until WC_CONCENTRATION_BUCKET_COUNT`.
+     */
+    internal fun quantizeWatercolorConcentrationBucket(concentration: Float): Int {
+        val c = if (concentration.isFinite()) concentration.coerceIn(0f, 1f) else 0.5f
+        // Map effective operating range [0.24, 0.94] evenly across 5 buckets
+        val normalized = ((c - 0.24f) / 0.70f).coerceIn(0f, 0.9999f)
+        return (normalized * WC_CONCENTRATION_BUCKET_COUNT).toInt()
+            .coerceIn(0, WC_CONCENTRATION_BUCKET_COUNT - 1)
+    }
+
+    /**
+     * Returns the wash density factor for concentration bucket [bucketIndex].
+     */
+    internal fun getWatercolorBucketWashFactor(bucketIndex: Int): Float {
+        return WC_BUCKET_WASH_FACTORS[bucketIndex.coerceIn(0, WC_CONCENTRATION_BUCKET_COUNT - 1)]
+    }
+
+    /**
+     * Computes the exact SRC_OVER incremental delta alpha needed to advance a single watercolor
+     * channel from [prevDrawnBucket] (or `-1` if none drawn yet) to [targetBucket].
+     */
+    internal fun computeWatercolorChannelDeltaAlpha(
+        baseChannelAlpha: Int,
+        targetBucket: Int,
+        prevDrawnBucket: Int
+    ): Int {
+        val baseNorm = (baseChannelAlpha.coerceIn(0, 255) / 255f)
+        val targetNorm = (baseNorm * getWatercolorBucketWashFactor(targetBucket)).coerceIn(0f, 0.98f)
+        val prevNorm = if (prevDrawnBucket >= 0) {
+            (baseNorm * getWatercolorBucketWashFactor(prevDrawnBucket)).coerceIn(0f, 0.97f)
+        } else {
+            0f
+        }
+        val deltaNorm = if (prevNorm <= 0f) {
+            targetNorm
+        } else {
+            ((targetNorm - prevNorm) / (1f - prevNorm).coerceAtLeast(0.02f)).coerceIn(0f, 1f)
+        }
+        return (deltaNorm * 255f + 0.5f).toInt().coerceIn(0, 255)
+    }
+
+    /**
+     * Computes the soft translucent buildup alpha for wet-on-wet pass [passIndex] (`1..WC_MAX_WET_PASSES-1`),
+     * modulated by that pass's average concentration and asymptotically attenuated to prevent mud/blackout.
+     */
+    internal fun computeWatercolorBuildupAlpha(
+        passIndex: Int,
+        avgConcentration: Float
+    ): Int {
+        if (passIndex <= 0 || passIndex >= WC_MAX_WET_PASSES) return 0
+        val weight = WC_BUILDUP_PASS_WEIGHTS[passIndex]
+        val conc = if (avgConcentration.isFinite()) avgConcentration.coerceIn(0.25f, 1f) else 0.65f
+        val washScale = 0.45f + 0.55f * conc
+        val alphaNorm = (WC_CORE_ALPHA / 255f) * weight * washScale
+        return (alphaNorm * 255f + 0.5f).toInt().coerceIn(10, 74)
+    }
+
+    /**
+     * Deterministic single-stroke wet-on-wet pass detector shared 1:1 between dry-ink [drawWatercolor]
+     * and live wet-ink [LiveStrokeSession]. Detects back-and-forth reversals and self-crossing loops
+     * after sufficient arc length, capping pass depth at [WC_MAX_WET_PASSES] - 1.
+     */
+    internal class WatercolorPassTracker {
+        var currentPass: Int = 0
+            private set
+        private var totalArcLen: Float = 0f
+        private var passArcLen: Float = 0f
+        private var dirX: Float = 0f
+        private var dirY: Float = 0f
+        private var hasDir: Boolean = false
+
+        private val anchorX = FloatArray(WC_BUILDUP_MAX_ANCHORS)
+        private val anchorY = FloatArray(WC_BUILDUP_MAX_ANCHORS)
+        private val anchorArc = FloatArray(WC_BUILDUP_MAX_ANCHORS)
+        private val anchorPass = IntArray(WC_BUILDUP_MAX_ANCHORS)
+        private var anchorCount: Int = 0
+        private var lastAnchorArcLen: Float = -1e6f
+
+        fun reset() {
+            currentPass = 0
+            totalArcLen = 0f
+            passArcLen = 0f
+            dirX = 0f
+            dirY = 0f
+            hasDir = false
+            anchorCount = 0
+            lastAnchorArcLen = -1e6f
+        }
+
+        fun beginAt(x: Float, y: Float) {
+            reset()
+            recordAnchor(x, y)
+        }
+
+        fun advanceSegment(
+            x0: Float,
+            y0: Float,
+            x1: Float,
+            y1: Float,
+            widthPx: Float,
+            scale: Float
+        ): Int {
+            val dx = x1 - x0
+            val dy = y1 - y0
+            val dist = hypot(dx, dy)
+            if (!dist.isFinite() || dist < 0.25f) return currentPass
+
+            val safeWidth = if (widthPx.isFinite()) widthPx.coerceAtLeast(6f) else 24f
+            val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+            val ux = dx / dist
+            val uy = dy / dist
+
+            totalArcLen += dist
+            passArcLen += dist
+
+            if (currentPass < WC_MAX_WET_PASSES - 1) {
+                val minReversalArc = max(safeWidth * 1.35f, 24f * safeScale)
+                var triggeredNewPass = false
+
+                if (hasDir && passArcLen >= minReversalArc) {
+                    val dot = dirX * ux + dirY * uy
+                    if (dot < WC_PASS_REVERSAL_DOT_THRESHOLD) {
+                        triggeredNewPass = true
+                    }
+                }
+
+                if (!triggeredNewPass) {
+                    val minLoopArc = max(safeWidth * 2.5f, 48f * safeScale)
+                    val hitRadiusSq = (safeWidth * 0.85f) * (safeWidth * 0.85f)
+                    for (i in 0 until anchorCount) {
+                        if (anchorPass[i] != currentPass) continue
+                        if (totalArcLen - anchorArc[i] < minLoopArc) continue
+                        val adx = x1 - anchorX[i]
+                        val ady = y1 - anchorY[i]
+                        if (adx * adx + ady * ady <= hitRadiusSq) {
+                            triggeredNewPass = true
+                            break
+                        }
+                    }
+                }
+
+                if (triggeredNewPass) {
+                    currentPass = (currentPass + 1).coerceAtMost(WC_MAX_WET_PASSES - 1)
+                    passArcLen = dist
+                    dirX = ux
+                    dirY = uy
+                    hasDir = true
+                    recordAnchor(x1, y1)
+                    return currentPass
+                }
+            }
+
+            if (!hasDir) {
+                dirX = ux
+                dirY = uy
+                hasDir = true
+            } else {
+                // Smooth incoming heading to resist single-sample pointer jitter while reacting to real turns
+                val blend = (dist / max(safeWidth * 0.75f, 12f * safeScale)).coerceIn(0.18f, 0.65f)
+                val nx = dirX * (1f - blend) + ux * blend
+                val ny = dirY * (1f - blend) + uy * blend
+                val nLen = hypot(nx, ny)
+                if (nLen > 1e-4f) {
+                    dirX = nx / nLen
+                    dirY = ny / nLen
+                }
+            }
+
+            val anchorSpacing = max(safeWidth * 0.5f, 10f * safeScale)
+            if (totalArcLen - lastAnchorArcLen >= anchorSpacing) {
+                recordAnchor(x1, y1)
+            }
+            return currentPass
+        }
+
+        private fun recordAnchor(x: Float, y: Float) {
+            if (anchorCount >= WC_BUILDUP_MAX_ANCHORS) return
+            anchorX[anchorCount] = x
+            anchorY[anchorCount] = y
+            anchorArc[anchorCount] = totalArcLen
+            anchorPass[anchorCount] = currentPass
+            anchorCount++
+            lastAnchorArcLen = totalArcLen
+        }
     }
 
     internal fun computeWatercolorWidthPx(baseSize: Float, scale: Float, avgPressureRaw: Float): Float {
@@ -2242,12 +2490,14 @@ object StrokeRenderer {
         canvas.drawPath(path, paint)
 
         paint.style = Paint.Style.STROKE
-        for (layer in 1..strokeLayers) {
-            val fraction = layer.toFloat() / strokeLayers.toFloat()
-            paint.strokeWidth = max(1.2f, featherWidthPx * fraction)
-            val alphaScale = (0.36f / layer.toFloat())
-            paint.alpha = (origAlpha * alphaScale).toInt().coerceIn(0, 255)
-            canvas.drawPath(path, paint)
+        withClipOutPaths(canvas, path) {
+            for (layer in 1..strokeLayers) {
+                val fraction = layer.toFloat() / strokeLayers.toFloat()
+                paint.strokeWidth = max(1.2f, featherWidthPx * fraction)
+                val alphaScale = (0.36f / layer.toFloat())
+                paint.alpha = (origAlpha * alphaScale).toInt().coerceIn(0, 255)
+                canvas.drawPath(path, paint)
+            }
         }
 
         paint.style = origStyle
@@ -2348,6 +2598,224 @@ object StrokeRenderer {
                 }
             }
         } finally {
+            if (saveCount >= 0) {
+                canvas.restoreToCount(saveCount)
+            }
+        }
+    }
+
+    /**
+     * Renders the 4-channel velocity-bucketed watercolor stroke (5 cumulative concentration buckets
+     * with unified stroke-wide capillary edge clip-out) followed by controlled wet-on-wet buildup
+     * passes (`pass >= 1`) clipped strictly to earlier passes' core silhouettes so overlapping
+     * back-and-forth painting deepens naturally with zero internal dark capillary rings.
+     */
+    internal fun drawWatercolorBucketedPasses(
+        canvas: Canvas,
+        cumHaloPaths: Array<Path>,
+        cumEdgePaths: Array<Path>,
+        cumCorePaths: Array<Path>,
+        cumGrainPaths: Array<Path>,
+        cumSegmentCounts: IntArray,
+        passCorePaths: Array<Path>?,
+        passSegmentCounts: IntArray?,
+        passConcentrationSums: FloatArray?,
+        earlierCoreScratchPath: Path?,
+        bounds: RectF?,
+        outerWashAlpha: Int?,
+        blurBaseWidthPx: Float,
+        haloPaint: Paint,
+        edgePaint: Paint,
+        corePaint: Paint,
+        grainPaint: Paint,
+        haloBlur: BlurMaskFilter?,
+        edgeBlur: BlurMaskFilter?,
+        coreBlur: BlurMaskFilter?,
+        includeGrainPass: Boolean = true,
+        paperBaseColorArgb: Int? = null,
+        compositeLayerPaint: Paint? = null,
+        allowBlurOverride: Boolean? = null
+    ) {
+        if (cumSegmentCounts.isEmpty() || cumSegmentCounts[0] <= 0) return
+        val allowBlur = allowBlurOverride ?: isBlurMaskFilterSupported(canvas)
+        val saveCount = if (outerWashAlpha != null && bounds != null) {
+            val layerPaint = configureWatercolorCompositePaint(
+                paint = compositeLayerPaint ?: Paint(),
+                alpha = outerWashAlpha,
+                paperBaseColorArgb = paperBaseColorArgb
+            )
+            canvas.saveLayer(bounds, layerPaint)
+        } else {
+            -1
+        }
+
+        val origHaloAlpha = haloPaint.alpha
+        val origEdgeAlpha = edgePaint.alpha
+        val origCoreAlpha = corePaint.alpha
+        val origGrainAlpha = grainPaint.alpha
+        val fullCoreClipOut = cumCorePaths[0]
+
+        try {
+            // Helper to iterate only non-empty, non-redundant cumulative bucket levels
+            fun forEachActiveBucketLevel(drawLevel: (bucket: Int, prevBucket: Int) -> Unit) {
+                var prevDrawn = -1
+                for (k in 0 until WC_CONCENTRATION_BUCKET_COUNT) {
+                    val count = cumSegmentCounts[k]
+                    if (count <= 0) break
+                    val nextCount = if (k + 1 < WC_CONCENTRATION_BUCKET_COUNT) cumSegmentCounts[k + 1] else 0
+                    if (count == nextCount) continue
+                    drawLevel(k, prevDrawn)
+                    prevDrawn = k
+                }
+            }
+
+            if (allowBlur) {
+                haloPaint.maskFilter = haloBlur
+                corePaint.maskFilter = coreBlur
+                edgePaint.maskFilter = edgeBlur
+
+                // Pass 1: Soft capillary halo across active cumulative buckets
+                forEachActiveBucketLevel { bucket, prevBucket ->
+                    val alpha = computeWatercolorChannelDeltaAlpha(WC_HALO_ALPHA, bucket, prevBucket)
+                    if (alpha > 0) {
+                        haloPaint.alpha = alpha
+                        canvas.drawPath(cumHaloPaths[bucket], haloPaint)
+                    }
+                }
+
+                // Pass 2: Translucent pigment core across active cumulative buckets
+                forEachActiveBucketLevel { bucket, prevBucket ->
+                    val alpha = computeWatercolorChannelDeltaAlpha(WC_CORE_ALPHA, bucket, prevBucket)
+                    if (alpha > 0) {
+                        corePaint.alpha = alpha
+                        canvas.drawPath(cumCorePaths[bucket], corePaint)
+                    }
+                }
+
+                // Pass 3: Hollow capillary edge pooling clipped by the WHOLE stroke's core (zero inner rings)
+                if (!cumEdgePaths[0].isEmpty) {
+                    withClipOutPaths(canvas, fullCoreClipOut) {
+                        forEachActiveBucketLevel { bucket, prevBucket ->
+                            val alpha = computeWatercolorChannelDeltaAlpha(WC_EDGE_ALPHA, bucket, prevBucket)
+                            if (alpha > 0 && !cumEdgePaths[bucket].isEmpty) {
+                                edgePaint.alpha = alpha
+                                canvas.drawPath(cumEdgePaths[bucket], edgePaint)
+                            }
+                        }
+                    }
+                }
+            } else {
+                // API 24-27 hardware-accelerated fallback without BlurMaskFilter
+                forEachActiveBucketLevel { bucket, prevBucket ->
+                    val alpha = computeWatercolorChannelDeltaAlpha(WC_HALO_ALPHA, bucket, prevBucket)
+                    if (alpha > 0) {
+                        haloPaint.alpha = alpha
+                        drawWatercolorSoftFallbackPass(
+                            canvas,
+                            cumHaloPaths[bucket],
+                            haloPaint,
+                            featherWidthPx = max(2.4f, blurBaseWidthPx * 0.44f),
+                            fillAlphaRatio = 0.56f,
+                            strokeLayers = 3
+                        )
+                    }
+                }
+                forEachActiveBucketLevel { bucket, prevBucket ->
+                    val alpha = computeWatercolorChannelDeltaAlpha(WC_CORE_ALPHA, bucket, prevBucket)
+                    if (alpha > 0) {
+                        corePaint.alpha = alpha
+                        drawWatercolorSoftFallbackPass(
+                            canvas,
+                            cumCorePaths[bucket],
+                            corePaint,
+                            featherWidthPx = max(1.8f, blurBaseWidthPx * 0.22f),
+                            fillAlphaRatio = 0.78f,
+                            strokeLayers = 2
+                        )
+                    }
+                }
+                if (!cumEdgePaths[0].isEmpty) {
+                    withClipOutPaths(canvas, fullCoreClipOut) {
+                        forEachActiveBucketLevel { bucket, prevBucket ->
+                            val alpha = computeWatercolorChannelDeltaAlpha(WC_EDGE_ALPHA, bucket, prevBucket)
+                            if (alpha > 0 && !cumEdgePaths[bucket].isEmpty) {
+                                edgePaint.alpha = alpha
+                                drawWatercolorSoftFallbackPass(
+                                    canvas,
+                                    cumEdgePaths[bucket],
+                                    edgePaint,
+                                    featherWidthPx = max(1.4f, blurBaseWidthPx * 0.12f),
+                                    fillAlphaRatio = 0.84f,
+                                    strokeLayers = 2
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Controlled wet-on-wet buildup passes for single-stroke back-and-forth / self-overlap
+            if (passCorePaths != null && passSegmentCounts != null && passConcentrationSums != null) {
+                var hasAnyBuildup = false
+                for (p in 1 until min(WC_MAX_WET_PASSES, passSegmentCounts.size)) {
+                    if (passSegmentCounts[p] > 0 && !passCorePaths[p].isEmpty) {
+                        hasAnyBuildup = true
+                        break
+                    }
+                }
+                if (hasAnyBuildup && passSegmentCounts[0] > 0 && !passCorePaths[0].isEmpty) {
+                    val earlierCore = earlierCoreScratchPath ?: Path()
+                    earlierCore.reset()
+                    earlierCore.addPath(passCorePaths[0])
+
+                    for (p in 1 until min(WC_MAX_WET_PASSES, passSegmentCounts.size)) {
+                        val segCount = passSegmentCounts[p]
+                        if (segCount > 0 && !passCorePaths[p].isEmpty) {
+                            val avgConc = passConcentrationSums[p] / segCount.toFloat()
+                            val buildupAlpha = computeWatercolorBuildupAlpha(p, avgConc)
+                            if (buildupAlpha > 0) {
+                                val clipSave = canvas.save()
+                                try {
+                                    canvas.clipPath(earlierCore)
+                                    corePaint.alpha = buildupAlpha
+                                    if (allowBlur) {
+                                        corePaint.maskFilter = coreBlur
+                                        canvas.drawPath(passCorePaths[p], corePaint)
+                                    } else {
+                                        drawWatercolorSoftFallbackPass(
+                                            canvas,
+                                            passCorePaths[p],
+                                            corePaint,
+                                            featherWidthPx = max(1.8f, blurBaseWidthPx * 0.22f),
+                                            fillAlphaRatio = 0.78f,
+                                            strokeLayers = 2
+                                        )
+                                    }
+                                } finally {
+                                    canvas.restoreToCount(clipSave)
+                                }
+                            }
+                            earlierCore.addPath(passCorePaths[p])
+                        }
+                    }
+                }
+            }
+
+            // Pass 4: Cold-press cotton paper valley granulation across active cumulative buckets
+            if (includeGrainPass) {
+                forEachActiveBucketLevel { bucket, prevBucket ->
+                    val alpha = computeWatercolorChannelDeltaAlpha(WC_GRAIN_ALPHA, bucket, prevBucket)
+                    if (alpha > 0 && !cumGrainPaths[bucket].isEmpty) {
+                        grainPaint.alpha = alpha
+                        canvas.drawPath(cumGrainPaths[bucket], grainPaint)
+                    }
+                }
+            }
+        } finally {
+            haloPaint.alpha = origHaloAlpha
+            edgePaint.alpha = origEdgeAlpha
+            corePaint.alpha = origCoreAlpha
+            grainPaint.alpha = origGrainAlpha
             if (saveCount >= 0) {
                 canvas.restoreToCount(saveCount)
             }
@@ -2977,23 +3445,47 @@ object StrokeRenderer {
         val avgPressure = pts.map { sanitizePressure(it.pressure) }.average().toFloat().coerceIn(0.15f, 1f)
         val avgWidthPx = computeWatercolorWidthPx(stroke.baseSize, scale, avgPressure)
 
-        // Build per-segment dynamic-width capsule envelopes for the 4 watercolor passes
-        val haloPath = Path()
-        val edgePath = Path()
-        val corePath = Path()
-        val grainPath = Path()
+        // Exact-bucket capsule paths (0..4) and wet-on-wet buildup pass core paths (0..3)
+        val bucketHaloPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val bucketEdgePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val bucketCorePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val bucketGrainPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val bucketSegCounts = IntArray(WC_CONCENTRATION_BUCKET_COUNT)
+
+        val passCorePaths = Array(WC_MAX_WET_PASSES) { Path() }
+        val passSegCounts = IntArray(WC_MAX_WET_PASSES)
+        val passConcSums = FloatArray(WC_MAX_WET_PASSES)
+        val passTracker = WatercolorPassTracker()
 
         var prevWidth = computeWatercolorSegmentWidthPx(stroke.baseSize, scale, speed = 0.35f, pressure = pts[0].pressure)
         var maxWidthPx = prevWidth
         val xStart = sanitizeCoord(pts[0].x) * width
         val yStart = sanitizeCoord(pts[0].y) * height
         val rStart = prevWidth * 0.5f
-        haloPath.addCircle(xStart, yStart, rStart * WC_HALO_RADIUS_RATIO, Path.Direction.CW)
-        edgePath.addCircle(xStart, yStart, rStart * WC_EDGE_RADIUS_RATIO, Path.Direction.CW)
-        corePath.addCircle(xStart, yStart, rStart * WC_CORE_RADIUS_RATIO, Path.Direction.CW)
-        if (paperGrainEnabled) {
-            grainPath.addCircle(xStart, yStart, rStart * WC_GRAIN_RADIUS_RATIO, Path.Direction.CW)
+
+        val firstSegSpeed = if (pts.size >= 2) {
+            val x1Init = sanitizeCoord(pts[1].x) * width
+            val y1Init = sanitizeCoord(pts[1].y) * height
+            computeWatercolorSegmentSpeed(pts[0], pts[1], hypot(x1Init - xStart, y1Init - yStart), scale)
+        } else {
+            WC_DEFAULT_FALLBACK_SPEED
         }
+        var prevConcentration = computeWatercolorSegmentConcentration(firstSegSpeed, pts[0].pressure)
+        var prevBucket = quantizeWatercolorConcentrationBucket(prevConcentration)
+        var prevPass = 0
+        passTracker.beginAt(xStart, yStart)
+
+        bucketHaloPaths[prevBucket].addCircle(xStart, yStart, rStart * WC_HALO_RADIUS_RATIO, Path.Direction.CW)
+        bucketEdgePaths[prevBucket].addCircle(xStart, yStart, rStart * WC_EDGE_RADIUS_RATIO, Path.Direction.CW)
+        bucketCorePaths[prevBucket].addCircle(xStart, yStart, rStart * WC_CORE_RADIUS_RATIO, Path.Direction.CW)
+        if (paperGrainEnabled) {
+            bucketGrainPaths[prevBucket].addCircle(xStart, yStart, rStart * WC_GRAIN_RADIUS_RATIO, Path.Direction.CW)
+        }
+        bucketSegCounts[prevBucket]++
+
+        passCorePaths[0].addCircle(xStart, yStart, rStart * WC_CORE_RADIUS_RATIO, Path.Direction.CW)
+        passSegCounts[0]++
+        passConcSums[0] += prevConcentration
 
         for (i in 0 until pts.size - 1) {
             val p0 = pts[i]
@@ -3003,26 +3495,71 @@ object StrokeRenderer {
             val x1 = sanitizeCoord(p1.x) * width
             val y1 = sanitizeCoord(p1.y) * height
             val dist = hypot(x1 - x0, y1 - y0)
-            val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
-            val speed = (dist / scale) / dt
+            val speed = computeWatercolorSegmentSpeed(p0, p1, dist, scale)
             val targetWidth = computeWatercolorSegmentWidthPx(stroke.baseSize, scale, speed, p1.pressure)
             val w1 = prevWidth * 0.45f + targetWidth * 0.55f
             val r0 = prevWidth * 0.5f
             val r1 = w1 * 0.5f
-            appendVariableWidthCapsule(haloPath, x0, y0, r0 * WC_HALO_RADIUS_RATIO, x1, y1, r1 * WC_HALO_RADIUS_RATIO, includeStartCap = false)
-            appendVariableWidthCapsule(edgePath, x0, y0, r0 * WC_EDGE_RADIUS_RATIO, x1, y1, r1 * WC_EDGE_RADIUS_RATIO, includeStartCap = false)
-            appendVariableWidthCapsule(corePath, x0, y0, r0 * WC_CORE_RADIUS_RATIO, x1, y1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap = false)
+
+            val targetConc = computeWatercolorSegmentConcentration(speed, p1.pressure)
+            val conc = prevConcentration * WC_CONCENTRATION_SMOOTHING_PREV +
+                targetConc * WC_CONCENTRATION_SMOOTHING_CURR
+            val bucket = quantizeWatercolorConcentrationBucket(conc)
+            val passIdx = passTracker.advanceSegment(x0, y0, x1, y1, max(prevWidth, w1), scale)
+
+            val includeBucketStartCap = (bucket != prevBucket || bucketSegCounts[bucket] == 0)
+            appendVariableWidthCapsule(bucketHaloPaths[bucket], x0, y0, r0 * WC_HALO_RADIUS_RATIO, x1, y1, r1 * WC_HALO_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
+            appendVariableWidthCapsule(bucketEdgePaths[bucket], x0, y0, r0 * WC_EDGE_RADIUS_RATIO, x1, y1, r1 * WC_EDGE_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
+            appendVariableWidthCapsule(bucketCorePaths[bucket], x0, y0, r0 * WC_CORE_RADIUS_RATIO, x1, y1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
             if (paperGrainEnabled) {
-                appendVariableWidthCapsule(grainPath, x0, y0, r0 * WC_GRAIN_RADIUS_RATIO, x1, y1, r1 * WC_GRAIN_RADIUS_RATIO, includeStartCap = false)
+                appendVariableWidthCapsule(bucketGrainPaths[bucket], x0, y0, r0 * WC_GRAIN_RADIUS_RATIO, x1, y1, r1 * WC_GRAIN_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
             }
+            bucketSegCounts[bucket]++
+
+            val includePassStartCap = (passIdx != prevPass || passSegCounts[passIdx] == 0)
+            appendVariableWidthCapsule(passCorePaths[passIdx], x0, y0, r0 * WC_CORE_RADIUS_RATIO, x1, y1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap = includePassStartCap)
+            passSegCounts[passIdx]++
+            passConcSums[passIdx] += conc
+
             prevWidth = w1
+            prevConcentration = conc
+            prevBucket = bucket
+            prevPass = passIdx
             if (w1 > maxWidthPx) maxWidthPx = w1
+        }
+
+        // Build cumulative concentration levels from highest bucket down to 0 so adjacent buckets
+        // share continuous underlying paths with zero hard seams or double-blend knots.
+        val cumHaloPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val cumEdgePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val cumCorePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val cumGrainPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        val cumSegCounts = IntArray(WC_CONCENTRATION_BUCKET_COUNT)
+        for (k in WC_CONCENTRATION_BUCKET_COUNT - 1 downTo 0) {
+            if (k + 1 < WC_CONCENTRATION_BUCKET_COUNT && cumSegCounts[k + 1] > 0) {
+                cumHaloPaths[k].addPath(cumHaloPaths[k + 1])
+                cumEdgePaths[k].addPath(cumEdgePaths[k + 1])
+                cumCorePaths[k].addPath(cumCorePaths[k + 1])
+                if (paperGrainEnabled) {
+                    cumGrainPaths[k].addPath(cumGrainPaths[k + 1])
+                }
+                cumSegCounts[k] = cumSegCounts[k + 1]
+            }
+            if (bucketSegCounts[k] > 0) {
+                cumHaloPaths[k].addPath(bucketHaloPaths[k])
+                cumEdgePaths[k].addPath(bucketEdgePaths[k])
+                cumCorePaths[k].addPath(bucketCorePaths[k])
+                if (paperGrainEnabled) {
+                    cumGrainPaths[k].addPath(bucketGrainPaths[k])
+                }
+                cumSegCounts[k] += bucketSegCounts[k]
+            }
         }
 
         val bounds = computeBounds(pts, width, height, maxWidthPx * 2.4f)
 
-        // Isolate entire wet stroke into a single translucent optical layer (zero extra nesting)
-        val washAlpha = computeWatercolorWashAlpha(avgPressure, stroke.opacity)
+        // Isolate entire wet stroke into a single optical-blend layer (outer opacity applied once)
+        val outerWashAlpha = computeWatercolorOuterCompositeAlpha(stroke.opacity)
         val allowBlur = isBlurMaskFilterSupported(canvas)
 
         // Pass 1: Soft water capillary halo (bleeds softly into cotton paper fibers)
@@ -3061,14 +3598,19 @@ object StrokeRenderer {
             style = Paint.Style.FILL
         }
 
-        drawWatercolorLayeredPaths(
+        drawWatercolorBucketedPasses(
             canvas = canvas,
-            haloPath = haloPath,
-            edgePath = edgePath,
-            corePath = corePath,
-            grainPath = grainPath,
+            cumHaloPaths = cumHaloPaths,
+            cumEdgePaths = cumEdgePaths,
+            cumCorePaths = cumCorePaths,
+            cumGrainPaths = cumGrainPaths,
+            cumSegmentCounts = cumSegCounts,
+            passCorePaths = passCorePaths,
+            passSegmentCounts = passSegCounts,
+            passConcentrationSums = passConcSums,
+            earlierCoreScratchPath = null,
             bounds = bounds,
-            washAlpha = washAlpha,
+            outerWashAlpha = outerWashAlpha,
             blurBaseWidthPx = avgWidthPx,
             haloPaint = haloPaint,
             edgePaint = edgeBloomPaint,
@@ -3282,20 +3824,34 @@ object StrokeRenderer {
         }
 
         private class WatercolorChunk {
-            val haloPath = Path()
-            val edgePath = Path()
-            val corePath = Path()
-            val grainPath = Path()
+            val bucketHaloPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+            val bucketEdgePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+            val bucketCorePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+            val bucketGrainPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+            val bucketSegmentCounts = IntArray(WC_CONCENTRATION_BUCKET_COUNT)
+
+            val passCorePaths = Array(WC_MAX_WET_PASSES) { Path() }
+            val passSegmentCounts = IntArray(WC_MAX_WET_PASSES)
+            val passConcentrationSums = FloatArray(WC_MAX_WET_PASSES)
+
             val bounds = RectF()
             var hasBounds: Boolean = false
             var segmentCount: Int = 0
             var maxWidthPx: Float = 0f
 
             fun reset() {
-                haloPath.reset()
-                edgePath.reset()
-                corePath.reset()
-                grainPath.reset()
+                for (k in 0 until WC_CONCENTRATION_BUCKET_COUNT) {
+                    bucketHaloPaths[k].reset()
+                    bucketEdgePaths[k].reset()
+                    bucketCorePaths[k].reset()
+                    bucketGrainPaths[k].reset()
+                    bucketSegmentCounts[k] = 0
+                }
+                for (p in 0 until WC_MAX_WET_PASSES) {
+                    passCorePaths[p].reset()
+                    passSegmentCounts[p] = 0
+                    passConcentrationSums[p] = 0f
+                }
                 bounds.setEmpty()
                 hasBounds = false
                 segmentCount = 0
@@ -3393,11 +3949,20 @@ object StrokeRenderer {
         private var wcHaloBlur: BlurMaskFilter? = null
         private var wcEdgeBlur: BlurMaskFilter? = null
         private var wcCoreBlur: BlurMaskFilter? = null
-        private var wcWashAlpha: Int = 86
-        private val wcHaloPath = Path()
-        private val wcEdgePath = Path()
-        private val wcCorePath = Path()
-        private val wcGrainPath = Path()
+        private var wcWashAlpha: Int = 255
+        private var wcPrevConcentration: Float = 0.65f
+        private var wcPrevBucket: Int = 2
+        private var wcPrevPassIndex: Int = 0
+        private val wcPassTracker = WatercolorPassTracker()
+        private val wcCumHaloPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        private val wcCumEdgePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        private val wcCumCorePaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        private val wcCumGrainPaths = Array(WC_CONCENTRATION_BUCKET_COUNT) { Path() }
+        private val wcCumSegCounts = IntArray(WC_CONCENTRATION_BUCKET_COUNT)
+        private val wcMergedPassCorePaths = Array(WC_MAX_WET_PASSES) { Path() }
+        private val wcMergedPassSegCounts = IntArray(WC_MAX_WET_PASSES)
+        private val wcMergedPassConcSums = FloatArray(WC_MAX_WET_PASSES)
+        private val wcEarlierCoreScratchPath = Path()
         private val wcChunks = ArrayList<WatercolorChunk>(16)
         private var wcActiveChunkCount: Int = 0
         private val wcIntersectingChunks = ArrayList<WatercolorChunk>(8)
@@ -3650,10 +4215,23 @@ object StrokeRenderer {
                     wcHaloBlur = null
                     wcEdgeBlur = null
                     wcCoreBlur = null
-                    wcHaloPath.reset()
-                    wcEdgePath.reset()
-                    wcCorePath.reset()
-                    wcGrainPath.reset()
+                    wcPrevConcentration = computeWatercolorSegmentConcentration(WC_DEFAULT_FALLBACK_SPEED, 0.5f)
+                    wcPrevBucket = quantizeWatercolorConcentrationBucket(wcPrevConcentration)
+                    wcPrevPassIndex = 0
+                    wcPassTracker.reset()
+                    for (k in 0 until WC_CONCENTRATION_BUCKET_COUNT) {
+                        wcCumHaloPaths[k].reset()
+                        wcCumEdgePaths[k].reset()
+                        wcCumCorePaths[k].reset()
+                        wcCumGrainPaths[k].reset()
+                        wcCumSegCounts[k] = 0
+                    }
+                    for (p in 0 until WC_MAX_WET_PASSES) {
+                        wcMergedPassCorePaths[p].reset()
+                        wcMergedPassSegCounts[p] = 0
+                        wcMergedPassConcSums[p] = 0f
+                    }
+                    wcEarlierCoreScratchPath.reset()
                     wcStrokeBounds.setEmpty()
                     wcPrevDirtyRect.setEmpty()
                     wcHasBounds = false
@@ -3859,10 +4437,23 @@ object StrokeRenderer {
             wcHaloBlur = null
             wcEdgeBlur = null
             wcCoreBlur = null
-            wcHaloPath.reset()
-            wcEdgePath.reset()
-            wcCorePath.reset()
-            wcGrainPath.reset()
+            wcPrevConcentration = 0.65f
+            wcPrevBucket = 2
+            wcPrevPassIndex = 0
+            wcPassTracker.reset()
+            for (k in 0 until WC_CONCENTRATION_BUCKET_COUNT) {
+                wcCumHaloPaths[k].reset()
+                wcCumEdgePaths[k].reset()
+                wcCumCorePaths[k].reset()
+                wcCumGrainPaths[k].reset()
+                wcCumSegCounts[k] = 0
+            }
+            for (p in 0 until WC_MAX_WET_PASSES) {
+                wcMergedPassCorePaths[p].reset()
+                wcMergedPassSegCounts[p] = 0
+                wcMergedPassConcSums[p] = 0f
+            }
+            wcEarlierCoreScratchPath.reset()
             resetWatercolorChunks()
             wcStrokeBounds.setEmpty()
             wcPrevDirtyRect.setEmpty()
@@ -4242,6 +4833,25 @@ object StrokeRenderer {
             return !outRect.isEmpty
         }
 
+        internal fun saveUnifiedTranslucentLayer(
+            canvas: Canvas,
+            bounds: RectF,
+            layerPaint: Paint,
+            paperBaseColorOverride: Int? = paperBaseColorArgb
+        ): Int {
+            return when (tool) {
+                BrushTool.WATERCOLOR -> {
+                    configureWatercolorCompositePaint(layerPaint, compositeAlpha, paperBaseColorOverride)
+                    canvas.saveLayer(bounds, layerPaint)
+                }
+                BrushTool.MARKER -> {
+                    configureMarkerCompositePaint(layerPaint, compositeAlpha, paperBaseColorOverride)
+                    canvas.saveLayer(bounds, layerPaint)
+                }
+                else -> canvas.saveLayerAlpha(bounds, compositeAlpha)
+            }
+        }
+
         /**
          * Composites [wetBitmap] together with the optional live tail preview onto [canvas].
          * For translucent tools ([BrushTool.WATERCOLOR], [BrushTool.MARKER]), merges both into a
@@ -4319,17 +4929,8 @@ object StrokeRenderer {
             if (compositeViewBounds.isEmpty) return
 
             if (usesUnifiedTranslucentComposite()) {
-                val saveCount = when (tool) {
-                    BrushTool.WATERCOLOR -> {
-                        configureWatercolorCompositePaint(wcCompositeLayerPaint, compositeAlpha, paperBaseColorArgb)
-                        canvas.saveLayer(compositeViewBounds, wcCompositeLayerPaint)
-                    }
-                    BrushTool.MARKER -> {
-                        configureMarkerCompositePaint(markerCompositeLayerPaint, compositeAlpha, paperBaseColorArgb)
-                        canvas.saveLayer(compositeViewBounds, markerCompositeLayerPaint)
-                    }
-                    else -> canvas.saveLayerAlpha(compositeViewBounds, compositeAlpha)
-                }
+                val layerPaint = if (tool == BrushTool.MARKER) markerCompositeLayerPaint else wcCompositeLayerPaint
+                val saveCount = saveUnifiedTranslucentLayer(canvas, compositeViewBounds, layerPaint)
                 try {
                     if (hasSrcRect) {
                         bitmapPaint.alpha = 255
@@ -4591,13 +5192,17 @@ object StrokeRenderer {
                     val bDist = hypot(bx1 - bx0, by1 - by0)
                     if (bDist < 0.25f) return
 
-                    val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
-                    val speed = (bDist / scale) / dt
+                    val speed = computeWatercolorSegmentSpeed(p0, p1, bDist, scale)
                     val targetW = computeWatercolorSegmentWidthPx(baseSize, scale, speed, p1.pressure)
                     val w0 = wcPrevWidthPx
                     val w1 = w0 * 0.45f + targetW * 0.55f
                     val r0 = w0 * 0.5f
                     val r1 = w1 * 0.5f
+
+                    val tailTargetConc = computeWatercolorSegmentConcentration(speed, p1.pressure)
+                    val tailConc = wcPrevConcentration * WC_CONCENTRATION_SMOOTHING_PREV +
+                        tailTargetConc * WC_CONCENTRATION_SMOOTHING_CURR
+                    val tailBucket = quantizeWatercolorConcentrationBucket(tailConc)
 
                     val includeStartCap = !initialDotDrawn
                     buildWatercolorTailPassPath(wcTailHaloPath, bx0, by0, r0 * WC_HALO_RADIUS_RATIO, bx1, by1, r1 * WC_HALO_RADIUS_RATIO, includeStartCap)
@@ -4630,33 +5235,49 @@ object StrokeRenderer {
                         (max(bx0, bx1) + pad).coerceAtMost(width),
                         (max(by0, by1) + pad).coerceAtMost(height)
                     )
+                    val origHaloAlpha = wcHaloPaint.alpha
+                    val origEdgeAlpha = wcEdgePaint.alpha
+                    val origCoreAlpha = wcCorePaint.alpha
+                    val origGrainAlpha = wcGrainPaint.alpha
+                    wcHaloPaint.alpha = computeWatercolorChannelDeltaAlpha(WC_HALO_ALPHA, tailBucket, -1)
+                    wcEdgePaint.alpha = computeWatercolorChannelDeltaAlpha(WC_EDGE_ALPHA, tailBucket, -1)
+                    wcCorePaint.alpha = computeWatercolorChannelDeltaAlpha(WC_CORE_ALPHA, tailBucket, -1)
+                    wcGrainPaint.alpha = computeWatercolorChannelDeltaAlpha(WC_GRAIN_ALPHA, tailBucket, -1)
+
                     canvas.save()
                     canvas.scale(ratioX, ratioY)
-                    drawWatercolorLayeredPaths(
-                        canvas = canvas,
-                        haloPath = wcTailHaloPath,
-                        edgePath = wcTailEdgePath,
-                        corePath = wcTailCorePath,
-                        grainPath = wcTailGrainPath,
-                        bounds = if (applyCompositeAlpha) dirtyRect else null,
-                        washAlpha = if (applyCompositeAlpha) wcWashAlpha else null,
-                        blurBaseWidthPx = wcStrokeWidthPx,
-                        haloPaint = wcHaloPaint,
-                        edgePaint = wcEdgePaint,
-                        corePaint = wcCorePaint,
-                        grainPaint = wcGrainPaint,
-                        haloBlur = wcHaloBlur,
-                        edgeBlur = wcEdgeBlur,
-                        coreBlur = wcCoreBlur,
-                        includeGrainPass = paperGrainEnabled,
-                        paperBaseColorArgb = paperBaseColorArgb,
-                        compositeLayerPaint = wcCompositeLayerPaint,
-                        haloClipOutPath = haloClipOut,
-                        edgeClipOutPath = edgeAndCoreClipOut,
-                        coreClipOutPath = edgeAndCoreClipOut,
-                        grainClipOutPath = grainClipOut
-                    )
-                    canvas.restore()
+                    try {
+                        drawWatercolorLayeredPaths(
+                            canvas = canvas,
+                            haloPath = wcTailHaloPath,
+                            edgePath = wcTailEdgePath,
+                            corePath = wcTailCorePath,
+                            grainPath = wcTailGrainPath,
+                            bounds = if (applyCompositeAlpha) dirtyRect else null,
+                            washAlpha = if (applyCompositeAlpha) wcWashAlpha else null,
+                            blurBaseWidthPx = wcStrokeWidthPx,
+                            haloPaint = wcHaloPaint,
+                            edgePaint = wcEdgePaint,
+                            corePaint = wcCorePaint,
+                            grainPaint = wcGrainPaint,
+                            haloBlur = wcHaloBlur,
+                            edgeBlur = wcEdgeBlur,
+                            coreBlur = wcCoreBlur,
+                            includeGrainPass = paperGrainEnabled,
+                            paperBaseColorArgb = paperBaseColorArgb,
+                            compositeLayerPaint = wcCompositeLayerPaint,
+                            haloClipOutPath = haloClipOut,
+                            edgeClipOutPath = edgeAndCoreClipOut,
+                            coreClipOutPath = edgeAndCoreClipOut,
+                            grainClipOutPath = grainClipOut
+                        )
+                    } finally {
+                        canvas.restore()
+                        wcHaloPaint.alpha = origHaloAlpha
+                        wcEdgePaint.alpha = origEdgeAlpha
+                        wcCorePaint.alpha = origCoreAlpha
+                        wcGrainPaint.alpha = origGrainAlpha
+                    }
                 }
                 BrushTool.SMUDGE -> {
                     if (sourceInkBitmap == null || sourceInkBitmap.isRecycled) return
@@ -5140,7 +5761,7 @@ object StrokeRenderer {
         private fun updateWatercolorWidthAndAlpha(avgPressureRaw: Float, forceRebuild: Boolean = false) {
             val widthPx = computeWatercolorWidthPx(baseSize, scale, avgPressureRaw)
             wcStrokeWidthPx = widthPx
-            wcWashAlpha = computeWatercolorWashAlpha(avgPressureRaw, opacity)
+            wcWashAlpha = computeWatercolorOuterCompositeAlpha(opacity)
             compositeAlpha = wcWashAlpha
             if (wcCachedWidthPx < 0f) {
                 wcCachedWidthPx = widthPx
@@ -5712,14 +6333,27 @@ object StrokeRenderer {
                 val w0 = computeWatercolorSegmentWidthPx(baseSize, scale, speed = 0.35f, pressure = p0.pressure)
                 wcPrevWidthPx = w0
                 wcMaxWidthPx = w0
+                val initConc = computeWatercolorSegmentConcentration(WC_DEFAULT_FALLBACK_SPEED, p0.pressure)
+                val initBucket = quantizeWatercolorConcentrationBucket(initConc)
+                wcPrevConcentration = initConc
+                wcPrevBucket = initBucket
+                wcPrevPassIndex = 0
+                wcPassTracker.beginAt(x0, y0)
+
                 val r0 = w0 * 0.5f
                 val chunk = obtainWatercolorChunk()
-                chunk.haloPath.addCircle(x0, y0, r0 * WC_HALO_RADIUS_RATIO, Path.Direction.CW)
-                chunk.edgePath.addCircle(x0, y0, r0 * WC_EDGE_RADIUS_RATIO, Path.Direction.CW)
-                chunk.corePath.addCircle(x0, y0, r0 * WC_CORE_RADIUS_RATIO, Path.Direction.CW)
+                chunk.bucketHaloPaths[initBucket].addCircle(x0, y0, r0 * WC_HALO_RADIUS_RATIO, Path.Direction.CW)
+                chunk.bucketEdgePaths[initBucket].addCircle(x0, y0, r0 * WC_EDGE_RADIUS_RATIO, Path.Direction.CW)
+                chunk.bucketCorePaths[initBucket].addCircle(x0, y0, r0 * WC_CORE_RADIUS_RATIO, Path.Direction.CW)
                 if (paperGrainEnabled) {
-                    chunk.grainPath.addCircle(x0, y0, r0 * WC_GRAIN_RADIUS_RATIO, Path.Direction.CW)
+                    chunk.bucketGrainPaths[initBucket].addCircle(x0, y0, r0 * WC_GRAIN_RADIUS_RATIO, Path.Direction.CW)
                 }
+                chunk.bucketSegmentCounts[initBucket]++
+
+                chunk.passCorePaths[0].addCircle(x0, y0, r0 * WC_CORE_RADIUS_RATIO, Path.Direction.CW)
+                chunk.passSegmentCounts[0]++
+                chunk.passConcentrationSums[0] += initConc
+
                 chunk.includePoint(x0, y0, w0)
                 chunk.segmentCount++
                 includeWatercolorBounds(x0, y0)
@@ -5738,8 +6372,7 @@ object StrokeRenderer {
                 val x1 = sanitizeCoord(p1.x) * width
                 val y1 = sanitizeCoord(p1.y) * height
                 val dist = hypot(x1 - x0, y1 - y0)
-                val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
-                val speed = (dist / scale) / dt
+                val speed = computeWatercolorSegmentSpeed(p0, p1, dist, scale)
                 val targetW = computeWatercolorSegmentWidthPx(baseSize, scale, speed, p1.pressure)
                 val w0 = wcPrevWidthPx
                 val w1 = w0 * 0.45f + targetW * 0.55f
@@ -5747,18 +6380,39 @@ object StrokeRenderer {
                 val r1 = w1 * 0.5f
                 val segMaxW = max(w0, w1)
 
-                val chunk = obtainWatercolorChunk()
-                appendVariableWidthCapsule(chunk.haloPath, x0, y0, r0 * WC_HALO_RADIUS_RATIO, x1, y1, r1 * WC_HALO_RADIUS_RATIO, includeStartCap = false)
-                appendVariableWidthCapsule(chunk.edgePath, x0, y0, r0 * WC_EDGE_RADIUS_RATIO, x1, y1, r1 * WC_EDGE_RADIUS_RATIO, includeStartCap = false)
-                appendVariableWidthCapsule(chunk.corePath, x0, y0, r0 * WC_CORE_RADIUS_RATIO, x1, y1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap = false)
-                if (paperGrainEnabled) {
-                    appendVariableWidthCapsule(chunk.grainPath, x0, y0, r0 * WC_GRAIN_RADIUS_RATIO, x1, y1, r1 * WC_GRAIN_RADIUS_RATIO, includeStartCap = false)
+                val targetConc = computeWatercolorSegmentConcentration(speed, p1.pressure)
+                val conc = if (nextSegmentIndex == 0) {
+                    targetConc
+                } else {
+                    wcPrevConcentration * WC_CONCENTRATION_SMOOTHING_PREV +
+                        targetConc * WC_CONCENTRATION_SMOOTHING_CURR
                 }
+                val bucket = quantizeWatercolorConcentrationBucket(conc)
+                val passIdx = wcPassTracker.advanceSegment(x0, y0, x1, y1, segMaxW, scale)
+
+                val chunk = obtainWatercolorChunk()
+                val includeBucketStartCap = (bucket != wcPrevBucket || chunk.bucketSegmentCounts[bucket] == 0)
+                appendVariableWidthCapsule(chunk.bucketHaloPaths[bucket], x0, y0, r0 * WC_HALO_RADIUS_RATIO, x1, y1, r1 * WC_HALO_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
+                appendVariableWidthCapsule(chunk.bucketEdgePaths[bucket], x0, y0, r0 * WC_EDGE_RADIUS_RATIO, x1, y1, r1 * WC_EDGE_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
+                appendVariableWidthCapsule(chunk.bucketCorePaths[bucket], x0, y0, r0 * WC_CORE_RADIUS_RATIO, x1, y1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
+                if (paperGrainEnabled) {
+                    appendVariableWidthCapsule(chunk.bucketGrainPaths[bucket], x0, y0, r0 * WC_GRAIN_RADIUS_RATIO, x1, y1, r1 * WC_GRAIN_RADIUS_RATIO, includeStartCap = includeBucketStartCap)
+                }
+                chunk.bucketSegmentCounts[bucket]++
+
+                val includePassStartCap = (passIdx != wcPrevPassIndex || chunk.passSegmentCounts[passIdx] == 0)
+                appendVariableWidthCapsule(chunk.passCorePaths[passIdx], x0, y0, r0 * WC_CORE_RADIUS_RATIO, x1, y1, r1 * WC_CORE_RADIUS_RATIO, includeStartCap = includePassStartCap)
+                chunk.passSegmentCounts[passIdx]++
+                chunk.passConcentrationSums[passIdx] += conc
+
                 chunk.includePoint(x0, y0, segMaxW)
                 chunk.includePoint(x1, y1, segMaxW)
                 chunk.segmentCount++
 
                 wcPrevWidthPx = w1
+                wcPrevConcentration = conc
+                wcPrevBucket = bucket
+                wcPrevPassIndex = passIdx
                 if (w1 > wcMaxWidthPx) wcMaxWidthPx = w1
                 includeWatercolorBounds(x0, y0)
                 includeWatercolorBounds(x1, y1)
@@ -5818,48 +6472,68 @@ object StrokeRenderer {
             if (intersectingCount == 0) return
             totalChunksRasterized += intersectingCount
 
-            val haloPathToDraw: Path
-            val edgePathToDraw: Path
-            val corePathToDraw: Path
-            val grainPathToDraw: Path
-            if (intersectingCount == 1) {
-                val chunk = wcIntersectingChunks[0]
-                haloPathToDraw = chunk.haloPath
-                edgePathToDraw = chunk.edgePath
-                corePathToDraw = chunk.corePath
-                grainPathToDraw = chunk.grainPath
-            } else {
-                // Merge only intersecting chunks into reusable scratch paths so multi-pass blur & alpha
-                // compositing stays 100% dark-knot-free at chunk boundaries and self-crossings.
-                wcHaloPath.reset()
-                wcEdgePath.reset()
-                wcCorePath.reset()
-                wcGrainPath.reset()
+            // Merge only intersecting chunks into reusable cumulative bucket paths and pass core paths
+            // so dirty-rect refreshes stay local while remaining 100% dark-knot-free across chunk seams.
+            for (k in WC_CONCENTRATION_BUCKET_COUNT - 1 downTo 0) {
+                wcCumHaloPaths[k].reset()
+                wcCumEdgePaths[k].reset()
+                wcCumCorePaths[k].reset()
+                wcCumGrainPaths[k].reset()
+                wcCumSegCounts[k] = 0
+                if (k + 1 < WC_CONCENTRATION_BUCKET_COUNT && wcCumSegCounts[k + 1] > 0) {
+                    wcCumHaloPaths[k].addPath(wcCumHaloPaths[k + 1])
+                    wcCumEdgePaths[k].addPath(wcCumEdgePaths[k + 1])
+                    wcCumCorePaths[k].addPath(wcCumCorePaths[k + 1])
+                    if (paperGrainEnabled) {
+                        wcCumGrainPaths[k].addPath(wcCumGrainPaths[k + 1])
+                    }
+                    wcCumSegCounts[k] = wcCumSegCounts[k + 1]
+                }
                 for (i in 0 until intersectingCount) {
                     val chunk = wcIntersectingChunks[i]
-                    wcHaloPath.addPath(chunk.haloPath)
-                    wcEdgePath.addPath(chunk.edgePath)
-                    wcCorePath.addPath(chunk.corePath)
-                    if (paperGrainEnabled) {
-                        wcGrainPath.addPath(chunk.grainPath)
+                    val segCount = chunk.bucketSegmentCounts[k]
+                    if (segCount > 0) {
+                        wcCumHaloPaths[k].addPath(chunk.bucketHaloPaths[k])
+                        wcCumEdgePaths[k].addPath(chunk.bucketEdgePaths[k])
+                        wcCumCorePaths[k].addPath(chunk.bucketCorePaths[k])
+                        if (paperGrainEnabled) {
+                            wcCumGrainPaths[k].addPath(chunk.bucketGrainPaths[k])
+                        }
+                        wcCumSegCounts[k] += segCount
                     }
                 }
-                haloPathToDraw = wcHaloPath
-                edgePathToDraw = wcEdgePath
-                corePathToDraw = wcCorePath
-                grainPathToDraw = wcGrainPath
+            }
+
+            for (p in 0 until WC_MAX_WET_PASSES) {
+                wcMergedPassCorePaths[p].reset()
+                wcMergedPassSegCounts[p] = 0
+                wcMergedPassConcSums[p] = 0f
+                for (i in 0 until intersectingCount) {
+                    val chunk = wcIntersectingChunks[i]
+                    val pCount = chunk.passSegmentCounts[p]
+                    if (pCount > 0) {
+                        wcMergedPassCorePaths[p].addPath(chunk.passCorePaths[p])
+                        wcMergedPassSegCounts[p] += pCount
+                        wcMergedPassConcSums[p] += chunk.passConcentrationSums[p]
+                    }
+                }
             }
 
             val drawSave = canvas.save()
             canvas.clipRect(dirtyRect)
-            drawWatercolorLayeredPaths(
+            drawWatercolorBucketedPasses(
                 canvas = canvas,
-                haloPath = haloPathToDraw,
-                edgePath = edgePathToDraw,
-                corePath = corePathToDraw,
-                grainPath = grainPathToDraw,
+                cumHaloPaths = wcCumHaloPaths,
+                cumEdgePaths = wcCumEdgePaths,
+                cumCorePaths = wcCumCorePaths,
+                cumGrainPaths = wcCumGrainPaths,
+                cumSegmentCounts = wcCumSegCounts,
+                passCorePaths = wcMergedPassCorePaths,
+                passSegmentCounts = wcMergedPassSegCounts,
+                passConcentrationSums = wcMergedPassConcSums,
+                earlierCoreScratchPath = wcEarlierCoreScratchPath,
                 bounds = null,
-                washAlpha = null,
+                outerWashAlpha = null,
                 blurBaseWidthPx = wcStrokeWidthPx,
                 haloPaint = wcHaloPaint,
                 edgePaint = wcEdgePaint,

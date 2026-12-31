@@ -5050,25 +5050,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 loupeLiveStrokeSession.drawLiveTailPreview(canvas, livePts, wF, hF, sourceInkBitmap)
             }
         } else if (loupeLiveStrokeSession.usesUnifiedTranslucentComposite()) {
-            val layerSaveCount = when (activeDrawingTool) {
-                BrushTool.WATERCOLOR -> {
-                    StrokeRenderer.configureWatercolorCompositePaint(
-                        loupeHdWatercolorLayerPaint,
-                        loupeLiveStrokeSession.compositeAlpha,
-                        currentPaperBaseColor
-                    )
-                    canvas.saveLayer(loupeHdDestRect, loupeHdWatercolorLayerPaint)
-                }
-                BrushTool.MARKER -> {
-                    StrokeRenderer.configureMarkerCompositePaint(
-                        loupeHdWatercolorLayerPaint,
-                        loupeLiveStrokeSession.compositeAlpha,
-                        currentPaperBaseColor
-                    )
-                    canvas.saveLayer(loupeHdDestRect, loupeHdWatercolorLayerPaint)
-                }
-                else -> canvas.saveLayerAlpha(loupeHdDestRect, loupeLiveStrokeSession.compositeAlpha)
-            }
+            val layerSaveCount = loupeLiveStrokeSession.saveUnifiedTranslucentLayer(
+                canvas = canvas,
+                bounds = loupeHdDestRect,
+                layerPaint = loupeHdWatercolorLayerPaint,
+                paperBaseColorOverride = currentPaperBaseColor
+            )
             try {
                 if (loupeHdWetInkHasContent && !targetBmp.isRecycled) {
                     loupeHdWetCompositePaint.alpha = 255
