@@ -3416,7 +3416,9 @@ class InkPaperViewModel internal constructor(
         colorArgb: Long,
         fontSizeSp: Float,
         backgroundTintArgb: Long,
-        blockStyle: NoteBlockStyle = NoteBlockStyle.BODY
+        blockStyle: NoteBlockStyle = NoteBlockStyle.BODY,
+        anchorX: Float? = null,
+        anchorY: Float? = null
     ) {
         if (text.isBlank()) {
             if (existingId != null) deleteTextNote(existingId)
@@ -3434,7 +3436,11 @@ class InkPaperViewModel internal constructor(
         )
         val current = _livePageContent.value
         val updatedNotes = if (existingId == null) {
-            val (nextX, nextY) = com.example.data.model.PaperNoteLayoutSpec.computeNextNotePlacement(current.notes)
+            val (nextX, nextY) = if (anchorX != null && anchorY != null) {
+                com.example.data.model.PaperNoteLayoutSpec.clampNoteAnchor(anchorX, anchorY)
+            } else {
+                com.example.data.model.PaperNoteLayoutSpec.computeNextNotePlacement(current.notes)
+            }
             current.notes + CanvasTextNote(
                 id = "nt_${UUID.randomUUID()}",
                 text = normalizedText,
@@ -3447,10 +3453,17 @@ class InkPaperViewModel internal constructor(
                 blockStyle = resolvedBlockStyle.name
             )
         } else {
+            val clampedAnchor = if (anchorX != null && anchorY != null) {
+                com.example.data.model.PaperNoteLayoutSpec.clampNoteAnchor(anchorX, anchorY)
+            } else {
+                null
+            }
             current.notes.map {
                 if (it.id == existingId) {
                     it.copy(
                         text = normalizedText,
+                        x = clampedAnchor?.first ?: it.x,
+                        y = clampedAnchor?.second ?: it.y,
                         fontStyle = fontStyle.name,
                         colorArgb = colorArgb,
                         fontSizeSp = fontSizeSp,

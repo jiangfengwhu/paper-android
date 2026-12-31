@@ -33,6 +33,7 @@ import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -163,6 +164,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.input.pointer.positionChanged
@@ -237,6 +239,7 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -645,7 +648,8 @@ fun CanvasScreen(
     autoEditPhotoId: String? = null,
     onConsumeAutoEditPhotoId: (() -> Unit)? = null,
     onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null,
-    onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null
+    onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null,
+    onSaveTextNoteWithAnchor: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float?, Float?) -> Unit)? = null
 ) {
     CanvasScreen(
         pageMetadata = page?.toActivePageMetadata(),
@@ -715,7 +719,8 @@ fun CanvasScreen(
         onConsumeAutoOpenNewNote = onConsumeAutoOpenNewNote,
         autoEditPhotoId = autoEditPhotoId,
         onConsumeAutoEditPhotoId = onConsumeAutoEditPhotoId,
-        onSmartShapeStrokeCompleted = onSmartShapeStrokeCompleted
+        onSmartShapeStrokeCompleted = onSmartShapeStrokeCompleted,
+        onSaveTextNoteWithAnchor = onSaveTextNoteWithAnchor
     )
 }
 
@@ -789,7 +794,8 @@ fun CanvasScreen(
     autoEditPhotoId: String? = null,
     onConsumeAutoEditPhotoId: (() -> Unit)? = null,
     onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null,
-    onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null
+    onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null,
+    onSaveTextNoteWithAnchor: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float?, Float?) -> Unit)? = null
 ) {
     val pageId = pageMetadata?.id
     val context = LocalContext.current
@@ -816,6 +822,18 @@ fun CanvasScreen(
     var showPhotoSourceDialog by remember { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<CanvasTextNote?>(null) }
     var showNewNoteDialog by remember { mutableStateOf(false) }
+    var pendingNewNoteAnchor by remember(pageId) { mutableStateOf<Pair<Set<String>, Pair<Float, Float>>?>(null) }
+    val latestOnMoveTextNote by rememberUpdatedState(onMoveTextNote)
+    LaunchedEffect(content.notes, pendingNewNoteAnchor) {
+        val pending = pendingNewNoteAnchor ?: return@LaunchedEffect
+        val (previousIds, targetAnchor) = pending
+        val created = content.notes.lastOrNull { it.id !in previousIds } ?: return@LaunchedEffect
+        pendingNewNoteAnchor = null
+        val (clampedX, clampedY) = PaperNoteLayoutSpec.clampNoteAnchor(targetAnchor.first, targetAnchor.second)
+        if (abs(created.x - clampedX) > 0.001f || abs(created.y - clampedY) > 0.001f) {
+            latestOnMoveTextNote(created.id, clampedX, clampedY)
+        }
+    }
     var isPhotoEditMode by remember { mutableStateOf(false) }
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
     val photoEditPreviewState = remember(pageId) { PhotoEditPreviewState() }
@@ -2081,7 +2099,19 @@ fun CanvasScreen(
                     }
                     val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(normalized, blockStyle)
                     if (current != null || (text.isNotBlank() && normalized.isNotBlank())) {
-                        if (onSaveTextNoteWithStyle != null) {
+                        if (onSaveTextNoteWithAnchor != null) {
+                            onSaveTextNoteWithAnchor(
+                                current?.id,
+                                normalized,
+                                fontStyle,
+                                color,
+                                fontSize,
+                                bgTint,
+                                summaryStyle,
+                                null,
+                                null
+                            )
+                        } else if (onSaveTextNoteWithStyle != null) {
                             onSaveTextNoteWithStyle(
                                 current?.id,
                                 normalized,
@@ -2093,6 +2123,54 @@ fun CanvasScreen(
                             )
                         } else {
                             onSaveTextNote(current?.id, normalized, fontStyle, color, fontSize, bgTint)
+                        }
+                        gestureHintController.onEditCompleted()
+                    }
+                    showNewNoteDialog = false
+                    editingNote = null
+                },
+                onSaveWithAnchor = { text, fontStyle, color, fontSize, bgTint, blockStyle, anchorX, anchorY ->
+                    val hasExplicitPrefixes = PaperNoteFormatter.hasExplicitLinePrefix(text)
+                    val normalized = if (hasExplicitPrefixes) {
+                        text
+                    } else {
+                        PaperNoteFormatter.convertTextForBlockStyle(text, blockStyle)
+                    }
+                    val summaryStyle = PaperNoteFormatter.resolveNoteSummaryBlockStyle(normalized, blockStyle)
+                    val (clampedX, clampedY) = PaperNoteLayoutSpec.clampNoteAnchor(anchorX, anchorY)
+                    if (current != null || (text.isNotBlank() && normalized.isNotBlank())) {
+                        if (onSaveTextNoteWithAnchor != null) {
+                            onSaveTextNoteWithAnchor(
+                                current?.id,
+                                normalized,
+                                fontStyle,
+                                color,
+                                fontSize,
+                                bgTint,
+                                summaryStyle,
+                                clampedX,
+                                clampedY
+                            )
+                        } else {
+                            if (current == null) {
+                                pendingNewNoteAnchor = content.notes.map { it.id }.toSet() to (clampedX to clampedY)
+                            }
+                            if (onSaveTextNoteWithStyle != null) {
+                                onSaveTextNoteWithStyle(
+                                    current?.id,
+                                    normalized,
+                                    fontStyle,
+                                    color,
+                                    fontSize,
+                                    bgTint,
+                                    summaryStyle
+                                )
+                            } else {
+                                onSaveTextNote(current?.id, normalized, fontStyle, color, fontSize, bgTint)
+                            }
+                            if (current != null && (abs(current.x - clampedX) > 0.001f || abs(current.y - clampedY) > 0.001f)) {
+                                onMoveTextNote(current.id, clampedX, clampedY)
+                            }
                         }
                         gestureHintController.onEditCompleted()
                     }
@@ -3633,6 +3711,41 @@ private enum class InlineNoteTraySection {
     BACKGROUND
 }
 
+internal fun computeDampedRowSwipePreviewDx(
+    rawDxPx: Float,
+    maxPreviewPx: Float
+): Float {
+    if (!rawDxPx.isFinite() || rawDxPx == 0f) return 0f
+    val limit = maxPreviewPx.coerceAtLeast(1f)
+    val sign = if (rawDxPx >= 0f) 1f else -1f
+    val mag = abs(rawDxPx)
+    return sign * (limit * (1f - exp(-mag / (limit * 1.35f))))
+}
+
+internal fun computeCanvasTapNormalizedAnchor(
+    tapXPx: Float,
+    tapYPx: Float,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float
+): Pair<Float, Float> {
+    val safeScale = viewScale.coerceAtLeast(0.1f)
+    val safeWidth = containerWidthPx.coerceAtLeast(1f)
+    val safeHeight = containerHeightPx.coerceAtLeast(1f)
+    val rawNormX = (tapXPx - viewOffsetX) / (safeWidth * safeScale)
+    val rawNormY = (tapYPx - viewOffsetY) / (safeHeight * safeScale)
+    return PaperNoteLayoutSpec.clampNoteAnchor(rawNormX, rawNormY)
+}
+
+private enum class FloatingNoteGestureMode {
+    UNDECIDED,
+    ROW_HORIZONTAL_SWIPE,
+    CARD_FREE_DRAG,
+    CANCELLED_SWIPE
+}
+
 internal fun computeDraggedNoteNormalizedPosition(
     startNx: Float,
     startNy: Float,
@@ -3838,33 +3951,35 @@ internal fun FloatingTextNotesLayer(
                     },
                     onCycleLineStyle = { lineIndex, forward ->
                         val fallbackStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
-                        val (updatedText, summaryStyle) = PaperNoteListEditorModel.cycleLineStyleLossless(
+                        val (updatedText, summaryStyle) = PaperNoteListEditorModel.applyLineHorizontalSwipeLossless(
                             text = note.text,
                             lineIndex = lineIndex,
-                            forward = forward,
+                            swipeRight = forward,
                             fallbackBlockStyle = fallbackStyle
                         )
-                        val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
-                            ?: NoteFontStyle.HANDWRITING
-                        if (onSaveTextNoteWithStyle != null) {
-                            onSaveTextNoteWithStyle(
-                                note.id,
-                                updatedText,
-                                noteFontStyle,
-                                note.colorArgb,
-                                note.fontSizeSp,
-                                note.backgroundTintArgb,
-                                summaryStyle
-                            )
-                        } else {
-                            onSaveTextNote(
-                                note.id,
-                                updatedText,
-                                noteFontStyle,
-                                note.colorArgb,
-                                note.fontSizeSp,
-                                note.backgroundTintArgb
-                            )
+                        if (updatedText != note.text || summaryStyle != fallbackStyle) {
+                            val noteFontStyle = NoteFontStyle.entries.firstOrNull { it.name == note.fontStyle }
+                                ?: NoteFontStyle.HANDWRITING
+                            if (onSaveTextNoteWithStyle != null) {
+                                onSaveTextNoteWithStyle(
+                                    note.id,
+                                    updatedText,
+                                    noteFontStyle,
+                                    note.colorArgb,
+                                    note.fontSizeSp,
+                                    note.backgroundTintArgb,
+                                    summaryStyle
+                                )
+                            } else {
+                                onSaveTextNote(
+                                    note.id,
+                                    updatedText,
+                                    noteFontStyle,
+                                    note.colorArgb,
+                                    note.fontSizeSp,
+                                    note.backgroundTintArgb
+                                )
+                            }
                         }
                     },
                     onReorderListText = { reorderedText ->
@@ -4216,6 +4331,8 @@ internal fun FloatingTextNoteItem(
     }
     var dragPreviewDx by remember(note.id) { mutableFloatStateOf(0f) }
     var dragPreviewDy by remember(note.id) { mutableFloatStateOf(0f) }
+    var swipingRowId by remember(note.id) { mutableStateOf<Long?>(null) }
+    var swipingRowPreviewDx by remember(note.id) { mutableFloatStateOf(0f) }
     var draggingRowId by remember(note.id) { mutableStateOf<Long?>(null) }
     var rowDragOffsetY by remember(note.id) { mutableFloatStateOf(0f) }
     val rowDragDirectionState = remember(note.id) {
@@ -4265,6 +4382,8 @@ internal fun FloatingTextNoteItem(
         draggingRowId = null
         rowDragOffsetY = 0f
         draggingRows = null
+        swipingRowId = null
+        swipingRowPreviewDx = 0f
         if (!interactive) {
             dragPreviewDx = 0f
             dragPreviewDy = 0f
@@ -4317,97 +4436,174 @@ internal fun FloatingTextNoteItem(
 
     val pointerModifier = if (interactive) {
         Modifier.pointerInput(note.id) {
+            val maxRowSwipePreviewPx = swipeThresholdPx * 1.25f
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val downPos = down.position
                 val downTime = down.uptimeMillis
                 var lastPos = downPos
                 var lastTime = downTime
-                var isDragging = false
+                var gestureMode = FloatingNoteGestureMode.UNDECIDED
+                var targetSwipeLineIdx: Int? = null
                 var wasConsumedByChild = false
                 val touchSlop = viewConfiguration.touchSlop
 
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (change.isConsumed) {
-                        wasConsumedByChild = true
-                        break
-                    }
-                    if (!change.pressed) {
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) {
+                            wasConsumedByChild = true
+                            break
+                        }
+                        if (!change.pressed) {
+                            lastPos = change.position
+                            lastTime = change.uptimeMillis
+                            break
+                        }
                         lastPos = change.position
                         lastTime = change.uptimeMillis
-                        break
-                    }
-                    lastPos = change.position
-                    lastTime = change.uptimeMillis
-                    val dx = lastPos.x - downPos.x
-                    val dy = lastPos.y - downPos.y
-                    if (!isDragging && hypot(dx, dy) > touchSlop) {
-                        isDragging = true
-                    }
-                    if (isDragging) {
-                        change.consume()
-                        dragPreviewDx = dx
-                        dragPreviewDy = dy
-                    }
-                }
+                        val dx = lastPos.x - downPos.x
+                        val dy = lastPos.y - downPos.y
+                        val elapsed = (lastTime - downTime).coerceAtLeast(0L)
 
-                val totalDx = lastPos.x - downPos.x
-                val totalDy = lastPos.y - downPos.y
-                val elapsed = (lastTime - downTime).coerceAtLeast(0L)
-                dragPreviewDx = 0f
-                dragPreviewDy = 0f
+                        if (gestureMode == FloatingNoteGestureMode.UNDECIDED && hypot(dx, dy) > touchSlop) {
+                            if (abs(dx) > abs(dy) * 1.5f && elapsed <= 500L) {
+                                gestureMode = FloatingNoteGestureMode.ROW_HORIZONTAL_SWIPE
+                                val activeClampedScale = computeFloatingNoteClampedScale(
+                                    currentViewportStateProvider().scale
+                                )
+                                val resolvedLineIdx = resolveFloatingNoteLineIndexAtY(
+                                    touchYPx = downPos.y / activeClampedScale,
+                                    boxPadYPx = baseLayoutSpec.padYPx,
+                                    rowSpacingPx = rowSpacingPx,
+                                    rows = currentBaseRows,
+                                    rowHeightsPx = rowHeightsPx,
+                                    lineIndexById = currentLineIndexById,
+                                    fallbackRowHeightPx = fallbackRowHeightPx,
+                                    spacingAfterProvider = { idx, r ->
+                                        PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                            style = r.style,
+                                            scale = baseLayoutSpec.scale,
+                                            isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
+                                            isLastLine = idx == currentBaseRows.lastIndex
+                                        )
+                                    }
+                                )
+                                targetSwipeLineIdx = resolvedLineIdx
+                                val hitRow = currentBaseRows.firstOrNull { r ->
+                                    (currentLineIndexById[r.id] ?: -1) == resolvedLineIdx
+                                }
+                                swipingRowId = if (hitRow != null && !PaperNoteLayoutSpec.isBlankRow(hitRow)) {
+                                    hitRow.id
+                                } else {
+                                    null
+                                }
+                            } else {
+                                gestureMode = FloatingNoteGestureMode.CARD_FREE_DRAG
+                            }
+                        }
 
-                if (wasConsumedByChild) return@awaitEachGesture
-
-                if (!isDragging) {
-                    currentOnEdit()
-                } else {
-                    val activeViewportScale = currentViewportStateProvider().scale
-                    val activeClampedScale = computeFloatingNoteClampedScale(activeViewportScale)
-                    val isHorizontalSwipe = abs(totalDx) >= swipeThresholdPx &&
-                        abs(totalDx) > abs(totalDy) * 1.5f &&
-                        elapsed <= 500L
-                    if (isHorizontalSwipe) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        val cycleLine = currentOnCycleLineStyle
-                        if (cycleLine != null) {
-                            val targetLineIdx = resolveFloatingNoteLineIndexAtY(
-                                touchYPx = downPos.y / activeClampedScale,
-                                boxPadYPx = baseLayoutSpec.padYPx,
-                                rowSpacingPx = rowSpacingPx,
-                                rows = currentBaseRows,
-                                rowHeightsPx = rowHeightsPx,
-                                lineIndexById = currentLineIndexById,
-                                fallbackRowHeightPx = fallbackRowHeightPx,
-                                spacingAfterProvider = { idx, r ->
-                                    PaperNoteLayoutSpec.rowSpacingAfterPx(
-                                        style = r.style,
-                                        scale = baseLayoutSpec.scale,
-                                        isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
-                                        isLastLine = idx == currentBaseRows.lastIndex
+                        when (gestureMode) {
+                            FloatingNoteGestureMode.ROW_HORIZONTAL_SWIPE -> {
+                                val deviatedVertically = abs(dy) > touchSlop && abs(dx) <= abs(dy) * 1.2f
+                                if (elapsed > 500L || deviatedVertically) {
+                                    gestureMode = FloatingNoteGestureMode.CANCELLED_SWIPE
+                                    swipingRowId = null
+                                    swipingRowPreviewDx = 0f
+                                    change.consume()
+                                } else {
+                                    change.consume()
+                                    val activeClampedScale = computeFloatingNoteClampedScale(
+                                        currentViewportStateProvider().scale
+                                    ).coerceAtLeast(0.1f)
+                                    swipingRowPreviewDx = computeDampedRowSwipePreviewDx(
+                                        rawDxPx = dx / activeClampedScale,
+                                        maxPreviewPx = maxRowSwipePreviewPx
                                     )
                                 }
-                            )
-                            cycleLine(targetLineIdx, totalDx > 0f)
-                        } else {
-                            currentOnCycleBlockStyle(totalDx > 0f)
+                            }
+                            FloatingNoteGestureMode.CARD_FREE_DRAG -> {
+                                change.consume()
+                                dragPreviewDx = dx
+                                dragPreviewDy = dy
+                            }
+                            FloatingNoteGestureMode.CANCELLED_SWIPE -> {
+                                change.consume()
+                            }
+                            FloatingNoteGestureMode.UNDECIDED -> Unit
                         }
-                    } else {
-                        val (nextNx, nextNy) = computeDraggedNoteNormalizedPosition(
-                            startNx = nx,
-                            startNy = ny,
-                            dragDxPx = totalDx,
-                            dragDyPx = totalDy,
-                            containerWidthPx = currentContainerWidthPx,
-                            containerHeightPx = currentContainerHeightPx,
-                            viewScale = activeViewportScale
-                        )
-                        nx = nextNx
-                        ny = nextNy
-                        currentOnMove(nx, ny)
                     }
+
+                    val totalDx = lastPos.x - downPos.x
+                    val totalDy = lastPos.y - downPos.y
+                    val elapsed = (lastTime - downTime).coerceAtLeast(0L)
+                    dragPreviewDx = 0f
+                    dragPreviewDy = 0f
+                    swipingRowId = null
+                    swipingRowPreviewDx = 0f
+
+                    if (wasConsumedByChild) return@awaitEachGesture
+
+                    when (gestureMode) {
+                        FloatingNoteGestureMode.UNDECIDED -> {
+                            currentOnEdit()
+                        }
+                        FloatingNoteGestureMode.CANCELLED_SWIPE -> Unit
+                        FloatingNoteGestureMode.ROW_HORIZONTAL_SWIPE -> {
+                            val isHorizontalSwipe = abs(totalDx) >= swipeThresholdPx &&
+                                abs(totalDx) > abs(totalDy) * 1.5f &&
+                                elapsed <= 500L
+                            if (isHorizontalSwipe) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val cycleLine = currentOnCycleLineStyle
+                                if (cycleLine != null) {
+                                    val activeViewportScale = currentViewportStateProvider().scale
+                                    val activeClampedScale = computeFloatingNoteClampedScale(activeViewportScale)
+                                    val targetLineIdx = targetSwipeLineIdx ?: resolveFloatingNoteLineIndexAtY(
+                                        touchYPx = downPos.y / activeClampedScale,
+                                        boxPadYPx = baseLayoutSpec.padYPx,
+                                        rowSpacingPx = rowSpacingPx,
+                                        rows = currentBaseRows,
+                                        rowHeightsPx = rowHeightsPx,
+                                        lineIndexById = currentLineIndexById,
+                                        fallbackRowHeightPx = fallbackRowHeightPx,
+                                        spacingAfterProvider = { idx, r ->
+                                            PaperNoteLayoutSpec.rowSpacingAfterPx(
+                                                style = r.style,
+                                                scale = baseLayoutSpec.scale,
+                                                isBlankLine = PaperNoteLayoutSpec.isBlankRow(r),
+                                                isLastLine = idx == currentBaseRows.lastIndex
+                                            )
+                                        }
+                                    )
+                                    cycleLine(targetLineIdx, totalDx > 0f)
+                                } else {
+                                    currentOnCycleBlockStyle(totalDx > 0f)
+                                }
+                            }
+                        }
+                        FloatingNoteGestureMode.CARD_FREE_DRAG -> {
+                            val activeViewportScale = currentViewportStateProvider().scale
+                            val (nextNx, nextNy) = computeDraggedNoteNormalizedPosition(
+                                startNx = nx,
+                                startNy = ny,
+                                dragDxPx = totalDx,
+                                dragDyPx = totalDy,
+                                containerWidthPx = currentContainerWidthPx,
+                                containerHeightPx = currentContainerHeightPx,
+                                viewScale = activeViewportScale
+                            )
+                            nx = nextNx
+                            ny = nextNy
+                            currentOnMove(nx, ny)
+                        }
+                    }
+                } finally {
+                    dragPreviewDx = 0f
+                    dragPreviewDy = 0f
+                    swipingRowId = null
+                    swipingRowPreviewDx = 0f
                 }
             }
         }
@@ -4494,6 +4690,7 @@ internal fun FloatingTextNoteItem(
                     val lineMaxTextWidthDp = with(density) { lineLayoutSpec.maxTextWidthPx.toDp() }
                     LocalHudRecompositionTracker.current?.let { it("FloatingTextNoteRow_${row.id}") }
                     val isRowDragging = draggingRowId == row.id
+                    val isRowSwiping = swipingRowId == row.id && !isRowDragging
                     val rowTag = when (row.style) {
                         NoteBlockStyle.CHECKLIST -> "checklist_row_${note.id}_$lineIndex"
                         NoteBlockStyle.BULLET -> "bullet_row_${note.id}_$lineIndex"
@@ -4690,6 +4887,8 @@ internal fun FloatingTextNoteItem(
                                     shadowElevation = liftShadowPx
                                     shape = RoundedCornerShape(8.dp)
                                     clip = false
+                                } else if (isRowSwiping && interactive) {
+                                    translationX = swipingRowPreviewDx
                                 }
                             }
                             .then(
@@ -4968,7 +5167,8 @@ internal fun InlineCanvasTextNoteEditor(
     defaultAnchorNormY: Float = 0.24f,
     onDismiss: () -> Unit,
     onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
-    onDelete: (() -> Unit)?
+    onDelete: (() -> Unit)?,
+    onSaveWithAnchor: ((String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float, Float) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("InlineCanvasTextNoteEditor")
     val initialBlockStyle = remember(initial?.id) {
@@ -4994,6 +5194,11 @@ internal fun InlineCanvasTextNoteEditor(
     var pendingFocusRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
     var draggingRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
     var rowDragOffsetY by remember(initial?.id) { mutableFloatStateOf(0f) }
+    var swipingRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
+    var swipingRowPreviewDx by remember(initial?.id) { mutableFloatStateOf(0f) }
+    var anchorNormX by remember(initial?.id) { mutableFloatStateOf(initial?.x ?: defaultAnchorNormX) }
+    var anchorNormY by remember(initial?.id) { mutableFloatStateOf(initial?.y ?: defaultAnchorNormY) }
+    var isPickingAnchorOnCanvas by remember(initial?.id) { mutableStateOf(false) }
     val rowDragDirectionState = remember(initial?.id) {
         derivedStateOf { resolveNoteRowDragDirection(rowDragOffsetY) }
     }
@@ -5056,6 +5261,9 @@ internal fun InlineCanvasTextNoteEditor(
         val (finalText, summaryStyle) = PaperNoteListEditorModel.serializeMixedRows(editableRows)
         if (initial == null && (finalText.isBlank() || editableRows.all { it.text.isBlank() })) {
             onDismiss()
+        } else if (onSaveWithAnchor != null) {
+            val (clampedX, clampedY) = PaperNoteLayoutSpec.clampNoteAnchor(anchorNormX, anchorNormY)
+            onSaveWithAnchor(finalText, fontStyle, colorArgb, fontSize, bgTintArgb, summaryStyle, clampedX, clampedY)
         } else {
             onSave(finalText, fontStyle, colorArgb, fontSize, bgTintArgb, summaryStyle)
         }
@@ -5137,8 +5345,9 @@ internal fun InlineCanvasTextNoteEditor(
         PaperNoteLayoutSpec.REFERENCE_CANVAS_WIDTH * density.density
     }
     val scaledCanvasWidthPx = referenceWidthPx * clampedScale
-    val anchorNormX = initial?.x ?: defaultAnchorNormX
-    val anchorNormY = initial?.y ?: defaultAnchorNormY
+    val currentAnchorNormX by rememberUpdatedState(anchorNormX)
+    val currentAnchorNormY by rememberUpdatedState(anchorNormY)
+    val currentIsPickingAnchorOnCanvas by rememberUpdatedState(isPickingAnchorOnCanvas)
     val layoutSpec = PaperNoteLayoutSpec.compute(
         blockStyle = activeRowStyle,
         baseFontSizeSp = fontSize,
@@ -5227,7 +5436,7 @@ internal fun InlineCanvasTextNoteEditor(
             isCompactFocused = isCompactFocused
         )
 
-        // Backdrop: subtle dim scrim in compact/landscape IME mode to prevent overlapping text with underlying notes & chrome; tap anywhere outside to auto-save & exit
+        // Backdrop: subtle dim scrim in compact/landscape IME mode to prevent overlapping text with underlying notes & chrome; tap anywhere outside to auto-save & exit (or place anchor when anchor-pick mode is active)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -5238,106 +5447,206 @@ internal fun InlineCanvasTextNoteEditor(
                         Modifier
                     }
                 )
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = { commitAndExit() }
+                .then(
+                    if (isPickingAnchorOnCanvas) {
+                        Modifier.pointerInput(initial?.id, availableWidthPx, availableHeightPx, viewScale, viewOffsetX, viewOffsetY) {
+                            detectTapGestures { tapOffset ->
+                                val canvasW = if (containerWidthPx > 0f) containerWidthPx else availableWidthPx
+                                val canvasH = if (containerHeightPx > 0f) containerHeightPx else availableHeightPx
+                                val (nextX, nextY) = computeCanvasTapNormalizedAnchor(
+                                    tapXPx = tapOffset.x,
+                                    tapYPx = tapOffset.y,
+                                    containerWidthPx = canvasW,
+                                    containerHeightPx = canvasH,
+                                    viewScale = viewScale,
+                                    viewOffsetX = viewOffsetX,
+                                    viewOffsetY = viewOffsetY
+                                )
+                                anchorNormX = nextX
+                                anchorNormY = nextY
+                                isPickingAnchorOnCanvas = false
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    } else {
+                        Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { commitAndExit() }
+                        )
+                    }
                 )
                 .testTag("inline_note_backdrop")
         )
 
-        // Editor column: dedicated top style swipe handle + conflict-free per-line text input container
+        // Editor column: dedicated top style swipe handle + anchor drag handle + conflict-free per-line text input container
         Column(
             modifier = Modifier
                 .offset { IntOffset(clampedXPx, clampedYPx) }
                 .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Dedicated top style handle: tap or horizontal swipe cycles active line style without conflicting with text cursor/selection or IME composition
+            // Dedicated top bar: style swipe pill + anchor drag/tap-to-place handle
             val styleSwipeDesc = stringResource(R.string.cd_canvas_note_style_swipe, activeRowStyle.label)
             val prevStyleActionLabel = stringResource(R.string.cd_canvas_note_style_prev)
             val nextStyleActionLabel = stringResource(R.string.cd_canvas_note_style_next)
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .sizeIn(minWidth = 120.dp, minHeight = 48.dp)
-                    .pointerInput(initial?.id) {
-                        var horizontalAccumulator = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { horizontalAccumulator = 0f },
-                            onDragCancel = { horizontalAccumulator = 0f },
-                            onDragEnd = {
-                                if (abs(horizontalAccumulator) >= swipeThresholdPx) {
+            var anchorHandleCoords by remember(initial?.id) { mutableStateOf<LayoutCoordinates?>(null) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .sizeIn(minWidth = 120.dp, minHeight = 48.dp)
+                        .pointerInput(initial?.id) {
+                            var horizontalAccumulator = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { horizontalAccumulator = 0f },
+                                onDragCancel = { horizontalAccumulator = 0f },
+                                onDragEnd = {
+                                    if (abs(horizontalAccumulator) >= swipeThresholdPx) {
+                                        val nextStyle = PaperNoteFormatter.cycleBlockStyle(
+                                            current = currentActiveRowStyle,
+                                            forward = horizontalAccumulator > 0f
+                                        )
+                                        applyActiveRowStyle(nextStyle, withHaptic = true)
+                                    }
+                                    horizontalAccumulator = 0f
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    horizontalAccumulator += dragAmount
+                                }
+                            )
+                        }
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = styleSwipeDesc
+                            customActions = listOf(
+                                CustomAccessibilityAction(label = prevStyleActionLabel) {
+                                    val prevStyle = PaperNoteFormatter.cycleBlockStyle(
+                                        current = currentActiveRowStyle,
+                                        forward = false
+                                    )
+                                    applyActiveRowStyle(prevStyle, withHaptic = true)
+                                    true
+                                },
+                                CustomAccessibilityAction(label = nextStyleActionLabel) {
                                     val nextStyle = PaperNoteFormatter.cycleBlockStyle(
                                         current = currentActiveRowStyle,
-                                        forward = horizontalAccumulator > 0f
+                                        forward = true
                                     )
                                     applyActiveRowStyle(nextStyle, withHaptic = true)
+                                    true
                                 }
-                                horizontalAccumulator = 0f
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                horizontalAccumulator += dragAmount
-                            }
-                        )
-                    }
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = styleSwipeDesc
-                        customActions = listOf(
-                            CustomAccessibilityAction(label = prevStyleActionLabel) {
-                                val prevStyle = PaperNoteFormatter.cycleBlockStyle(
-                                    current = currentActiveRowStyle,
-                                    forward = false
-                                )
-                                applyActiveRowStyle(prevStyle, withHaptic = true)
-                                true
-                            },
-                            CustomAccessibilityAction(label = nextStyleActionLabel) {
-                                val nextStyle = PaperNoteFormatter.cycleBlockStyle(
-                                    current = currentActiveRowStyle,
-                                    forward = true
-                                )
-                                applyActiveRowStyle(nextStyle, withHaptic = true)
-                                true
-                            }
-                        )
-                    }
-                    .clickable(
-                        role = Role.Button,
-                        onClickLabel = nextStyleActionLabel
-                    ) {
-                        val nextStyle = PaperNoteFormatter.cycleBlockStyle(
-                            current = currentActiveRowStyle,
-                            forward = true
-                        )
-                        applyActiveRowStyle(nextStyle, withHaptic = true)
-                    }
-                    .testTag("inline_note_style_swipe_handle"),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = StudioCardSurface.copy(alpha = 0.92f),
-                    border = BorderStroke(1.dp, inkColor.copy(alpha = 0.16f)),
-                    modifier = Modifier.widthIn(min = 120.dp)
+                            )
+                        }
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = nextStyleActionLabel
+                        ) {
+                            val nextStyle = PaperNoteFormatter.cycleBlockStyle(
+                                current = currentActiveRowStyle,
+                                forward = true
+                            )
+                            applyActiveRowStyle(nextStyle, withHaptic = true)
+                        }
+                        .testTag("inline_note_style_swipe_handle"),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = StudioCardSurface.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, inkColor.copy(alpha = 0.16f)),
+                        modifier = Modifier.widthIn(min = 120.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(18.dp)
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(inkColor.copy(alpha = 0.28f))
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(18.dp)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(inkColor.copy(alpha = 0.28f))
+                            )
+                            Text(
+                                text = "‹ ${activeRowStyle.label} ›",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkMuted
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .onGloballyPositioned { anchorHandleCoords = it }
+                        .pointerInput(initial?.id, containerWidthPx, containerHeightPx, availableWidthPx, availableHeightPx, viewScale) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downRoot = anchorHandleCoords?.localToRoot(down.position) ?: down.position
+                                val startNormX = currentAnchorNormX
+                                val startNormY = currentAnchorNormY
+                                val touchSlop = viewConfiguration.touchSlop
+                                val canvasW = (if (containerWidthPx > 0f) containerWidthPx else availableWidthPx).coerceAtLeast(1f)
+                                val canvasH = (if (containerHeightPx > 0f) containerHeightPx else availableHeightPx).coerceAtLeast(1f)
+                                val safeScale = viewScale.coerceAtLeast(0.1f)
+                                var dragged = false
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) break
+                                    val currentRoot = anchorHandleCoords?.localToRoot(change.position) ?: change.position
+                                    val dx = currentRoot.x - downRoot.x
+                                    val dy = currentRoot.y - downRoot.y
+                                    if (!dragged && hypot(dx, dy) > touchSlop) {
+                                        dragged = true
+                                        isPickingAnchorOnCanvas = false
+                                    }
+                                    if (dragged) {
+                                        change.consume()
+                                        val (clampedX, clampedY) = PaperNoteLayoutSpec.clampNoteAnchor(
+                                            normX = startNormX + dx / (canvasW * safeScale),
+                                            normY = startNormY + dy / (canvasH * safeScale)
+                                        )
+                                        anchorNormX = clampedX
+                                        anchorNormY = clampedY
+                                    }
+                                }
+                                if (!dragged) {
+                                    isPickingAnchorOnCanvas = !currentIsPickingAnchorOnCanvas
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            }
+                        }
+                        .testTag("inline_note_anchor_drag_handle"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isPickingAnchorOnCanvas) {
+                            TerracottaPrimary.copy(alpha = 0.18f)
+                        } else {
+                            StudioCardSurface.copy(alpha = 0.92f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isPickingAnchorOnCanvas) TerracottaPrimary else inkColor.copy(alpha = 0.16f)
                         )
-                        Text(
-                            text = "‹ ${activeRowStyle.label} ›",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = InkMuted
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DragIndicator,
+                            contentDescription = null,
+                            tint = if (isPickingAnchorOnCanvas) TerracottaPrimary else InkMuted,
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .size(16.dp)
                         )
                     }
                 }
@@ -5435,6 +5744,7 @@ internal fun InlineCanvasTextNoteEditor(
                             )
                             LocalHudRecompositionTracker.current?.let { it("InlineNoteEditorRow_${row.id}") }
                             val isRowDragging = draggingRowId == row.id
+                            val isRowSwiping = swipingRowId == row.id && !isRowDragging
                             val inputTestTag = if (isSinglePlainRow) {
                                 "inline_note_text_input"
                             } else {
@@ -5446,6 +5756,7 @@ internal fun InlineCanvasTextNoteEditor(
                                     .zIndex(if (isRowDragging) 1f else 0f)
                                     .onSizeChanged { rowHeightsPx[row.id] = it.height }
                                     .pointerInput(row.id) {
+                                        val maxInlineRowSwipePreviewPx = rowSwipeThresholdPx * 1.25f
                                         awaitEachGesture {
                                             val down = awaitFirstDown(requireUnconsumed = false)
                                             if (currentDraggingRowId != null) return@awaitEachGesture
@@ -5461,79 +5772,99 @@ internal fun InlineCanvasTextNoteEditor(
                                             var lastTime = downTime
                                             var movedPastSlop = false
                                             var horizontalLocked = false
+                                            var swipeAborted = false
                                             var wasConsumedByChild = false
                                             var exceededLongPressBeforeMove = false
 
-                                            while (true) {
-                                                val event = awaitPointerEvent(PointerEventPass.Main)
-                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                if (change.isConsumed) {
-                                                    wasConsumedByChild = true
-                                                    break
-                                                }
-                                                if (!change.pressed) {
-                                                    lastPos = change.position
-                                                    lastTime = change.uptimeMillis
-                                                    break
-                                                }
-                                                lastPos = change.position
-                                                lastTime = change.uptimeMillis
-                                                val dx = lastPos.x - downPos.x
-                                                val dy = lastPos.y - downPos.y
-                                                if (!movedPastSlop) {
-                                                    if (lastTime - downTime >= longPressTimeoutMs) {
-                                                        exceededLongPressBeforeMove = true
+                                            try {
+                                                while (true) {
+                                                    val event = awaitPointerEvent(PointerEventPass.Main)
+                                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                    if (change.isConsumed) {
+                                                        wasConsumedByChild = true
                                                         break
                                                     }
-                                                    if (hypot(dx, dy) > touchSlop) {
-                                                        movedPastSlop = true
-                                                        if (abs(dx) > abs(dy) * 1.5f) {
-                                                            horizontalLocked = true
-                                                        } else {
+                                                    if (!change.pressed) {
+                                                        lastPos = change.position
+                                                        lastTime = change.uptimeMillis
+                                                        break
+                                                    }
+                                                    lastPos = change.position
+                                                    lastTime = change.uptimeMillis
+                                                    val dx = lastPos.x - downPos.x
+                                                    val dy = lastPos.y - downPos.y
+                                                    if (!movedPastSlop) {
+                                                        if (lastTime - downTime >= longPressTimeoutMs) {
+                                                            exceededLongPressBeforeMove = true
                                                             break
+                                                        }
+                                                        if (hypot(dx, dy) > touchSlop) {
+                                                            movedPastSlop = true
+                                                            if (abs(dx) > abs(dy) * 1.5f) {
+                                                                horizontalLocked = true
+                                                                swipingRowId = row.id
+                                                            } else {
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                    if (horizontalLocked) {
+                                                        val deviatedVertically = abs(dy) > touchSlop && abs(dx) <= abs(dy) * 1.2f
+                                                        if (lastTime - downTime > 500L || deviatedVertically) {
+                                                            swipeAborted = true
+                                                            if (swipingRowId == row.id) {
+                                                                swipingRowId = null
+                                                                swipingRowPreviewDx = 0f
+                                                            }
+                                                            break
+                                                        }
+                                                        change.consume()
+                                                        swipingRowPreviewDx = computeDampedRowSwipePreviewDx(
+                                                            rawDxPx = dx,
+                                                            maxPreviewPx = maxInlineRowSwipePreviewPx
+                                                        )
+                                                    }
+                                                }
+
+                                                if (swipingRowId == row.id) {
+                                                    swipingRowId = null
+                                                    swipingRowPreviewDx = 0f
+                                                }
+
+                                                val latestTfv = currentRowFieldValues[row.id]
+                                                val totalDx = lastPos.x - downPos.x
+                                                val totalDy = lastPos.y - downPos.y
+                                                val elapsed = (lastTime - downTime).coerceAtLeast(0L)
+                                                if (!swipeAborted && shouldTriggerInlineRowStyleSwipe(
+                                                        totalDx = totalDx,
+                                                        totalDy = totalDy,
+                                                        elapsedMs = elapsed,
+                                                        swipeThresholdPx = rowSwipeThresholdPx,
+                                                        wasConsumedByChild = wasConsumedByChild || exceededLongPressBeforeMove,
+                                                        hasActiveSelection = latestTfv != null && !latestTfv.selection.collapsed,
+                                                        hasActiveComposition = latestTfv?.composition != null,
+                                                        isRowDragActive = currentDraggingRowId != null
+                                                    )
+                                                ) {
+                                                    val rowsSnapshot = currentEditableRows
+                                                    val targetIdx = rowsSnapshot.indexOfFirst { it.id == row.id }
+                                                    if (targetIdx in rowsSnapshot.indices) {
+                                                        val updatedRows = PaperNoteListEditorModel.applyRowHorizontalSwipe(
+                                                            rows = rowsSnapshot,
+                                                            rowIndex = targetIdx,
+                                                            swipeRight = totalDx > 0f
+                                                        )
+                                                        if (updatedRows !== rowsSnapshot) {
+                                                            editableRows = updatedRows
+                                                            focusedRowId = row.id
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         }
                                                     }
                                                 }
-                                                if (horizontalLocked) {
-                                                    if (lastTime - downTime > 500L) {
-                                                        break
-                                                    }
-                                                    change.consume()
-                                                }
-                                            }
-
-                                            val latestTfv = currentRowFieldValues[row.id]
-                                            val totalDx = lastPos.x - downPos.x
-                                            val totalDy = lastPos.y - downPos.y
-                                            val elapsed = (lastTime - downTime).coerceAtLeast(0L)
-                                            if (shouldTriggerInlineRowStyleSwipe(
-                                                    totalDx = totalDx,
-                                                    totalDy = totalDy,
-                                                    elapsedMs = elapsed,
-                                                    swipeThresholdPx = rowSwipeThresholdPx,
-                                                    wasConsumedByChild = wasConsumedByChild || exceededLongPressBeforeMove,
-                                                    hasActiveSelection = latestTfv != null && !latestTfv.selection.collapsed,
-                                                    hasActiveComposition = latestTfv?.composition != null,
-                                                    isRowDragActive = currentDraggingRowId != null
-                                                )
-                                            ) {
-                                                val rowsSnapshot = currentEditableRows
-                                                val targetIdx = rowsSnapshot.indexOfFirst { it.id == row.id }
-                                                if (targetIdx in rowsSnapshot.indices) {
-                                                    val targetRow = rowsSnapshot[targetIdx]
-                                                    val nextStyle = PaperNoteFormatter.cycleBlockStyle(
-                                                        current = targetRow.style,
-                                                        forward = totalDx > 0f
-                                                    )
-                                                    if (targetRow.style != nextStyle) {
-                                                        editableRows = PaperNoteListEditorModel.setRowStyle(
-                                                            rowsSnapshot,
-                                                            targetIdx,
-                                                            nextStyle
-                                                        )
-                                                        focusedRowId = row.id
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    }
+                                            } finally {
+                                                if (swipingRowId == row.id) {
+                                                    swipingRowId = null
+                                                    swipingRowPreviewDx = 0f
                                                 }
                                             }
                                         }
@@ -5546,6 +5877,8 @@ internal fun InlineCanvasTextNoteEditor(
                                             shadowElevation = liftShadowPx
                                             shape = RoundedCornerShape(8.dp)
                                             clip = false
+                                        } else if (isRowSwiping) {
+                                            translationX = swipingRowPreviewDx
                                         }
                                     }
                                     .then(
