@@ -422,7 +422,7 @@ class Paper3DTextureViewTouchTest {
     }
 
     @Test
-    fun `shelf reorder drag safely lands and commits on ACTION_CANCEL`() {
+    fun `shelf reorder drag safely lands and rolls back without committing on ACTION_CANCEL`() {
         var reorderedResult: Pair<String, Int>? = null
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = Unified3DSceneController(
@@ -462,7 +462,9 @@ class Paper3DTextureViewTouchTest {
 
         assertNull("ACTION_CANCEL must clear draggingJournalId", controller.draggingJournalId)
         assertEquals(0f, controller.dragLiftSpring.target, 1e-4f)
-        assertNotNull("ACTION_CANCEL must commit reordered journal position", reorderedResult)
+        assertNull("ACTION_CANCEL must roll back without committing reordered journal position", reorderedResult)
+        assertEquals(listOf("j-0", "j-1", "j-2"), controller.journals.map { it.id })
+        assertEquals(1f, controller.shelfScroll.target, 1e-4f)
 
         down.recycle()
         move.recycle()

@@ -598,4 +598,110 @@ class Engine3DReorderAnalyticSlotAndCacheTest {
         assertEquals("j-0-p-5", controller.pages[2].id)
         controller.onReorderDragEnd()
     }
+
+    @Test
+    fun shelfReorderCancelRestoresInitialOrderAndScrollWithoutPersisting() {
+        val persistedReorders = mutableListOf<Pair<String, Int>>()
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {},
+            onShelfJournalReordered = { journalId, targetIdx ->
+                persistedReorders.add(journalId to targetIdx)
+            }
+        )
+        controller.setViewport(1080, 1920)
+        val initialJournals = sampleJournals(6)
+        val initialIds = initialJournals.map { it.id }
+        controller.updateData(
+            newJournals = initialJournals,
+            newPages = emptyList(),
+            currentJournalId = "j-2"
+        )
+        controller.shelfScroll.snapTo(2f)
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(2f, controller.shelfScroll.target, 1e-4f)
+
+        // Long-press j-1 and drag to slot 3 (also advance physics so dragLiftSpring > settle threshold)
+        val (j1x, j1y) = screenPointOfShelfSlot(controller, 1)
+        val (j3x, j3y) = screenPointOfShelfSlot(controller, 3)
+        controller.onLongPress(j1x, j1y)
+        assertEquals("j-1", controller.draggingJournalId)
+        repeat(10) { controller.stepPhysicsAndCaptureSnapshot(1f / 60f) }
+        controller.onReorderDragMove(j3x, j3y)
+        assertEquals(
+            listOf("j-0", "j-2", "j-3", "j-1", "j-4", "j-5"),
+            controller.journals.map { it.id }
+        )
+        assertTrue(abs(controller.getShelfReorderOffsetX("j-2")) > 1e-4f)
+
+        // Simulate edge auto-scroll shifting shelfScroll during the drag before cancellation
+        controller.shelfScroll.snapTo(3.4f)
+
+        // Cancel drag (e.g. MotionEvent.ACTION_CANCEL) -> must restore order & scroll target and skip DB persistence
+        controller.onReorderDragCancel()
+        assertNull(controller.draggingJournalId)
+        assertNull(controller.settlingDragJournalId)
+        assertEquals(initialIds, controller.journals.map { it.id })
+        assertEquals(2f, controller.shelfScroll.target, 1e-4f)
+        assertTrue("Cancelled shelf reorder must not persist to database", persistedReorders.isEmpty())
+        for (id in initialIds) {
+            assertEquals("Cancelled shelf reorder must clear offset for $id", 0f, controller.getShelfReorderOffsetX(id), 1e-6f)
+        }
+        settlePhysics(controller)
+        assertEquals(2f, controller.shelfScroll.value, 1e-2f)
+        assertEquals("j-2", latestHud.focusedJournalId)
+
+        // Subsequent normal drag must commit cleanly with no stale snapshot interference
+        val (j1xAfter, j1yAfter) = screenPointOfShelfSlot(controller, 1)
+        val (j3xAfter, j3yAfter) = screenPointOfShelfSlot(controller, 3)
+        controller.onLongPress(j1xAfter, j1yAfter)
+        controller.onReorderDragMove(j3xAfter, j3yAfter)
+        controller.onReorderDragEnd()
+        assertNull(controller.draggingJournalId)
+        assertEquals(listOf("j-1" to 3), persistedReorders)
+        assertEquals(
+            listOf("j-0", "j-2", "j-3", "j-1", "j-4", "j-5"),
+            controller.journals.map { it.id }
+        )
+        assertEquals(3f, controller.shelfScroll.target, 1e-4f)
+    }
+
+    @Test
+    fun shelfReorderRollbackGuardSkipsRestoreWhenJournalSetChangedConcurrently() {
+        val controller = createController()
+        val initial = sampleJournals(4) // j-0, j-1, j-2, j-3
+
+        // 1. Same ID set reordered (with refreshed metadata) -> restores initial order with latest entities
+        val reorderedRefreshed = listOf(
+            initial[2].copy(title = "更新后的手账 2"),
+            initial[0],
+            initial[3],
+            initial[1]
+        )
+        val restored = controller.resolveRestoredShelfJournalOrderLocked(reorderedRefreshed, initial)
+        assertEquals(listOf("j-0", "j-1", "j-2", "j-3"), restored.map { it.id })
+        assertEquals("更新后的手账 2", restored[2].title)
+
+        // 2. Concurrent deletion (j-3 removed) -> must NOT resurrect deleted journal
+        val afterDeletion = listOf(initial[2], initial[0], initial[1])
+        val keptAfterDeletion = controller.resolveRestoredShelfJournalOrderLocked(afterDeletion, initial)
+        assertEquals(listOf("j-2", "j-0", "j-1"), keptAfterDeletion.map { it.id })
+
+        // 3. Concurrent addition (j-4 added) -> must NOT drop newly added journal
+        val extraJournal = initial[0].copy(id = "j-4", title = "手账 4", sortOrder = 4)
+        val afterAddition = listOf(initial[2], initial[0], initial[1], initial[3], extraJournal)
+        val keptAfterAddition = controller.resolveRestoredShelfJournalOrderLocked(afterAddition, initial)
+        assertEquals(afterAddition.map { it.id }, keptAfterAddition.map { it.id })
+
+        // 4. Same size but replaced ID (j-3 deleted, j-4 added) -> must NOT resurrect j-3
+        val afterReplacement = listOf(initial[2], initial[0], initial[1], extraJournal)
+        val keptAfterReplacement = controller.resolveRestoredShelfJournalOrderLocked(afterReplacement, initial)
+        assertEquals(afterReplacement.map { it.id }, keptAfterReplacement.map { it.id })
+    }
 }

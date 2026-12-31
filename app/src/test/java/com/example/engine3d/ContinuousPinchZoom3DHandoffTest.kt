@@ -714,4 +714,115 @@ class ContinuousPinchZoom3DHandoffTest {
         assertNull(controller.zoomingPageId)
         assertEquals("onCanvasZoomOutSettled must fire once after pinch-exit zoom settles", 1, settledCount)
     }
+
+    @Test
+    fun `shelf side-journal pinch abort below threshold restores pre-pinch scroll target without jumping`() {
+        var latestHud = SceneHudSnapshot()
+        var openedCount = 0
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = { openedCount++ },
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        controller.updateData(
+            newJournals = sampleJournals(4),
+            newPages = samplePages("j-0", 4),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 4, "j-1" to 2, "j-2" to 1, "j-3" to 3)
+        )
+        controller.scrollToJournalIndex(0)
+        settlePhysics(controller)
+        assertEquals(0f, controller.shelfScroll.target, 1e-4f)
+        assertEquals(0f, controller.shelfScroll.value, 1e-4f)
+        assertEquals("j-0", latestHud.focusedJournalId)
+
+        // Case 1: Immediate pinch end on side journal j-1 restores shelfScroll.target to 0f and does not jump
+        val (j1x, j1y) = screenPointOfShelfSlot(controller, 1)
+        controller.onPinchBegin(j1x, j1y)
+        assertEquals("j-1", controller.activeJournalId)
+        assertEquals(1f, controller.shelfScroll.target, 1e-4f)
+
+        controller.onPinchEnd()
+        assertEquals("Immediate side-journal pinch abort must restore shelfScroll.target", 0f, controller.shelfScroll.target, 1e-4f)
+        assertNull(controller.activeJournalId)
+        assertEquals("j-0", latestHud.focusedJournalId)
+        settlePhysics(controller)
+        assertEquals("Shelf must not jump toward side journal after immediate abort", 0f, controller.shelfScroll.value, 1e-4f)
+        assertEquals(0, openedCount)
+
+        // Case 2: Sub-threshold outward pinch (< 0.34f) on side journal j-1 then release -> restores target 0f & stays on j-0
+        val (sideX, sideY) = screenPointOfShelfSlot(controller, 1)
+        controller.onPinchBegin(sideX, sideY)
+        controller.onPinchScale(1.18f) // bookOpen ~= 0.198 (< 0.34f threshold)
+        assertTrue(controller.bookOpenSpring.value in 0.05f..0.33f)
+        assertEquals(1f, controller.shelfScroll.target, 1e-4f)
+
+        controller.onPinchEnd()
+        assertEquals("Sub-threshold side-journal pinch abort must restore shelfScroll.target immediately", 0f, controller.shelfScroll.target, 1e-4f)
+        assertEquals("j-0", latestHud.focusedJournalId)
+
+        // Advancing frames must close cover cleanly while keeping shelfScroll pinned at 0f
+        repeat(15) {
+            controller.stepPhysics(1f / 60f)
+            assertEquals("Shelf must not drift during cover close after pinch abort", 0f, controller.shelfScroll.value, 1e-3f)
+        }
+        settlePhysics(controller)
+        assertEquals(SceneMode.SHELF, controller.mode)
+        assertEquals(0f, controller.bookOpenSpring.value, 1e-4f)
+        assertEquals(0f, controller.shelfScroll.value, 1e-4f)
+        assertEquals(0f, controller.shelfScroll.target, 1e-4f)
+        assertNull(controller.activeJournalId)
+        assertEquals("j-0", latestHud.focusedJournalId)
+        assertEquals(0, openedCount)
+    }
+
+    @Test
+    fun `shelf side-journal pinch abort clamps restored scroll target when journals shrink concurrently`() {
+        var latestHud = SceneHudSnapshot()
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = { latestHud = it },
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 1920)
+        val initialJournals = sampleJournals(4)
+        controller.updateData(
+            newJournals = initialJournals,
+            newPages = samplePages("j-2", 2),
+            currentJournalId = "j-2",
+            pageCounts = mapOf("j-0" to 2, "j-1" to 2, "j-2" to 2, "j-3" to 2)
+        )
+        controller.scrollToJournalIndex(2)
+        settlePhysics(controller)
+        assertEquals(2f, controller.shelfScroll.target, 1e-4f)
+
+        // Begin pinch on side journal j-1 while focused on j-2
+        val (j1x, j1y) = screenPointOfShelfSlot(controller, 1)
+        controller.onPinchBegin(j1x, j1y)
+        assertEquals("j-1", controller.activeJournalId)
+        assertEquals(1f, controller.shelfScroll.target, 1e-4f)
+
+        // External data refresh shrinks journals to a single journal [j-0] mid-pinch
+        controller.updateData(
+            newJournals = initialJournals.take(1),
+            newPages = samplePages("j-0", 2),
+            currentJournalId = "j-0",
+            pageCounts = mapOf("j-0" to 2)
+        )
+
+        // Abort pinch -> restored shelfScroll.target (saved 2f) must be safely clamped to maxIdx (0f)
+        controller.onPinchEnd()
+        assertEquals(0f, controller.shelfScroll.target, 1e-4f)
+        assertNull(controller.activeJournalId)
+        settlePhysics(controller)
+        assertEquals(0f, controller.shelfScroll.value, 1e-3f)
+        assertEquals("j-0", latestHud.focusedJournalId)
+    }
 }
