@@ -51,6 +51,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -150,15 +151,27 @@ internal data class InlineMixerLayoutSpec(
     val favoriteDropZoneHeight: Dp
 )
 
-internal fun computeInlineMixerLayoutSpec(maxWidth: Dp, maxHeight: Dp): InlineMixerLayoutSpec {
+internal fun computeInlineMixerLayoutSpec(
+    maxWidth: Dp,
+    maxHeight: Dp,
+    showInternalPaletteStrips: Boolean = true
+): InlineMixerLayoutSpec {
     val isCompactHeight = maxHeight <= INLINE_MIXER_COMPACT_HEIGHT_THRESHOLD_DP
     val isDualColumn = isCompactHeight && maxWidth >= INLINE_MIXER_DUAL_COLUMN_MIN_WIDTH_DP
     val isCompactWidth = maxWidth <= 370.dp
     val bowlOuterSize: Dp = if (isCompactHeight) {
-        when {
-            maxHeight <= 350.dp -> 108.dp
-            maxHeight <= 400.dp -> 116.dp
-            else -> 124.dp
+        if (!showInternalPaletteStrips) {
+            when {
+                maxHeight <= 350.dp -> 92.dp
+                maxHeight <= 400.dp -> 100.dp
+                else -> 110.dp
+            }
+        } else {
+            when {
+                maxHeight <= 350.dp -> 108.dp
+                maxHeight <= 400.dp -> 116.dp
+                else -> 124.dp
+            }
         }
     } else {
         when {
@@ -167,17 +180,23 @@ internal fun computeInlineMixerLayoutSpec(maxWidth: Dp, maxHeight: Dp): InlineMi
             else -> 172.dp
         }
     }
-    val bezelInset: Dp = if (isCompactHeight) 18.dp else 22.dp
+    val bezelInset: Dp = if (isCompactHeight) {
+        if (!showInternalPaletteStrips) 14.dp else 18.dp
+    } else {
+        22.dp
+    }
     val canvasInset: Dp = if (isCompactHeight) 4.dp else 6.dp
     val bowlInnerSize: Dp = bowlOuterSize - bezelInset
     val bowlCanvasSize: Dp = bowlInnerSize - canvasInset
     val centerBeadSize: Dp = when {
+        isCompactHeight && !showInternalPaletteStrips -> 26.dp
         isCompactHeight -> 30.dp
         isCompactWidth -> 38.dp
         else -> 42.dp
     }
     val sideColumnWidth: Dp = if (isCompactWidth) 74.dp else 84.dp
     val favoriteDropZoneHeight: Dp = when {
+        isCompactHeight && !showInternalPaletteStrips -> 72.dp
         isCompactHeight -> 84.dp
         isCompactWidth -> 96.dp
         else -> 104.dp
@@ -492,7 +511,15 @@ fun InlineColorMixerPanel(
     onSaveFavoriteWithResult: ((pageIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null,
     onAssignColorToSlotWithResult: ((pageIndex: Int, slotIndex: Int, argb: Long) -> CustomPaletteWriteResult)? = null,
     onBowlBoundsChanged: ((Rect) -> Unit)? = null,
-    externalInjectedColor: Pair<Int, Long>? = null
+    externalInjectedColor: Pair<Int, Long>? = null,
+    externalSelectedColorEvent: Pair<Int, Long>? = null,
+    showInternalPaletteStrips: Boolean = true,
+    isExternalDragOverBowlState: State<Boolean>? = null,
+    externalHoveredSlotIndexState: State<Int?>? = null,
+    onCenterBeadDragStart: ((argb: Long, pointerInRoot: Offset) -> Unit)? = null,
+    onCenterBeadDragMove: ((pointerInRoot: Offset) -> Unit)? = null,
+    onCenterBeadDragEnd: ((argb: Long, pointerInRoot: Offset) -> Boolean)? = null,
+    onCenterBeadDragCancel: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -693,11 +720,11 @@ fun InlineColorMixerPanel(
         return bestSlot
     }
 
-    val isSwatchDragOverBowl = activeDrag?.let { drag ->
+    val isSwatchDragOverBowl = (activeDrag?.let { drag ->
         drag.source == DragBeadSource.SWATCH_TO_BOWL &&
             !bowlBoundsInRoot.isEmpty &&
             bowlBoundsInRoot.inflate(20f).contains(drag.pointerInRoot)
-    } ?: false
+    } ?: false) || (isExternalDragOverBowlState?.value == true)
 
     val hoveredPaletteSlotIndex = activeDrag?.let { drag ->
         if (drag.source == DragBeadSource.MIXED_TO_FAVORITE) {
@@ -946,11 +973,38 @@ fun InlineColorMixerPanel(
     val currentTriggerSave by rememberUpdatedState(::triggerSaveFavorite)
     val currentTriggerAssignToSlot by rememberUpdatedState(::triggerAssignToSlot)
     val currentOnBowlBoundsChanged by rememberUpdatedState(onBowlBoundsChanged)
+    val currentOnCenterBeadDragStart by rememberUpdatedState(onCenterBeadDragStart)
+    val currentOnCenterBeadDragMove by rememberUpdatedState(onCenterBeadDragMove)
+    val currentOnCenterBeadDragEnd by rememberUpdatedState(onCenterBeadDragEnd)
+    val currentOnCenterBeadDragCancel by rememberUpdatedState(onCenterBeadDragCancel)
 
     LaunchedEffect(externalInjectedColor) {
         val event = externalInjectedColor ?: return@LaunchedEffect
         if (event.first > 0) {
             currentDropIntoBowl(event.second)
+        }
+    }
+
+    LaunchedEffect(externalSelectedColorEvent) {
+        val event = externalSelectedColorEvent ?: return@LaunchedEffect
+        if (event.first > 0) {
+            val selectedColor = Color(event.second)
+            val before = currentBowlSnapshot()
+            val after = MixerBowlSnapshot(
+                colorA = selectedColor,
+                colorB = null,
+                mixRatio = 0f,
+                activeSlot = 0
+            )
+            if (!before.isEquivalentTo(after)) {
+                mixerHistory.pushBoundedSnapshot(before)
+            }
+            pendingEmittedArgbs.clear()
+            lastEmittedArgb = event.second
+            targetColorA = selectedColor
+            targetColorB = null
+            mixRatio = 0f
+            activeSlot = 0
         }
     }
 
@@ -969,7 +1023,8 @@ fun InlineColorMixerPanel(
         }
         val layoutSpec = computeInlineMixerLayoutSpec(
             maxWidth = maxWidth,
-            maxHeight = effectiveMaxHeight
+            maxHeight = effectiveMaxHeight,
+            showInternalPaletteStrips = showInternalPaletteStrips
         )
         val bowlOuterSize = layoutSpec.bowlOuterSize
         val bowlInnerSize = layoutSpec.bowlInnerSize
@@ -994,8 +1049,9 @@ fun InlineColorMixerPanel(
             animationSpec = tween(durationMillis = 180),
             label = "mixerHintColor"
         )
+        val effectiveHoveredSlotIndex = externalHoveredSlotIndexState?.value ?: hoveredPaletteSlotIndex
         val hintText = when {
-            hoveredPaletteSlotIndex != null -> stringResource(R.string.mixer_hint_drop_to_slot, hoveredPaletteSlotIndex + 1)
+            effectiveHoveredSlotIndex != null -> stringResource(R.string.mixer_hint_drop_to_slot, effectiveHoveredSlotIndex + 1)
             targetColorB == null -> stringResource(R.string.mixer_hint_single_pigment)
             else -> stringResource(R.string.mixer_hint_dual_pigment)
         }
@@ -1554,34 +1610,52 @@ fun InlineColorMixerPanel(
                                 detectDragGestures(
                                     onDragStart = { startOffset ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val startArgb = mixedArgbState.value
+                                        val startPointer = centerBeadPosInRoot + startOffset
                                         activeDrag = ActiveBeadDrag(
-                                            argb = mixedArgbState.value,
+                                            argb = startArgb,
                                             source = DragBeadSource.MIXED_TO_FAVORITE,
-                                            pointerInRoot = centerBeadPosInRoot + startOffset
+                                            pointerInRoot = startPointer
                                         )
+                                        currentOnCenterBeadDragStart?.invoke(startArgb, startPointer)
                                     },
                                     onDragEnd = {
                                         val drag = activeDrag
                                         if (drag != null && drag.source == DragBeadSource.MIXED_TO_FAVORITE) {
-                                            val targetSlot = findHoveredPaletteSlot(drag.pointerInRoot)
-                                            if (targetSlot != null) {
-                                                currentTriggerAssignToSlot(targetSlot, drag.argb)
-                                            } else if (!currentFavoriteBounds.isEmpty &&
-                                                currentFavoriteBounds.inflate(24f).contains(drag.pointerInRoot)
-                                            ) {
-                                                currentTriggerSave(drag.argb)
+                                            val handledExternally = currentOnCenterBeadDragEnd?.invoke(
+                                                drag.argb,
+                                                drag.pointerInRoot
+                                            ) == true
+                                            if (!handledExternally) {
+                                                val targetSlot = if (showInternalPaletteStrips) {
+                                                    findHoveredPaletteSlot(drag.pointerInRoot)
+                                                } else {
+                                                    null
+                                                }
+                                                if (targetSlot != null) {
+                                                    currentTriggerAssignToSlot(targetSlot, drag.argb)
+                                                } else if (!currentFavoriteBounds.isEmpty &&
+                                                    currentFavoriteBounds.inflate(24f).contains(drag.pointerInRoot)
+                                                ) {
+                                                    currentTriggerSave(drag.argb)
+                                                }
                                             }
+                                        } else {
+                                            currentOnCenterBeadDragCancel?.invoke()
                                         }
                                         activeDrag = null
                                     },
                                     onDragCancel = {
+                                        currentOnCenterBeadDragCancel?.invoke()
                                         activeDrag = null
                                     }
                                 ) { change, _ ->
                                     change.consume()
+                                    val nextPointer = centerBeadPosInRoot + change.position
                                     activeDrag = activeDrag?.copy(
-                                        pointerInRoot = centerBeadPosInRoot + change.position
+                                        pointerInRoot = nextPointer
                                     )
+                                    currentOnCenterBeadDragMove?.invoke(nextPointer)
                                 }
                             }
                     ) {
@@ -2149,71 +2223,121 @@ fun InlineColorMixerPanel(
             if (targetColorB == null) R.string.mixer_slot_secondary_pending else R.string.mixer_slot_secondary_b
         )
         if (layoutSpec.isDualColumn) {
-            // Landscape compact dual-column layout: left bowl + A/B chips, right header + swatches + slots
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .testTag("inline_color_mixer_dual_column"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Column(
-                    modifier = Modifier.width(bowlOuterSize + 36.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+            if (!showInternalPaletteStrips) {
+                // Streamlined landscape dual-column layout above coexisting HorizontalPager palette strip
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .testTag("inline_color_mixer_dual_column"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     MixingBowlContent()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        CompactPigmentSlotChip(
-                            label = slotALabel,
-                            color = targetColorA,
-                            selected = activeSlot == 0,
-                            testTag = "mixer_slot_a",
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                activeSlot = 0
-                            }
-                        )
-                        CompactPigmentSlotChip(
-                            label = slotBLabel,
-                            color = targetColorB,
-                            selected = activeSlot == 1,
-                            testTag = "mixer_slot_b",
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                activeSlot = 1
-                            }
-                        )
+                        HeaderRow(singleLineCompact = true)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CompactPigmentSlotChip(
+                                label = slotALabel,
+                                color = targetColorA,
+                                selected = activeSlot == 0,
+                                testTag = "mixer_slot_a",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeSlot = 0
+                                }
+                            )
+                            CompactPigmentSlotChip(
+                                label = slotBLabel,
+                                color = targetColorB,
+                                selected = activeSlot == 1,
+                                testTag = "mixer_slot_b",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeSlot = 1
+                                }
+                            )
+                            FavoriteDropZone(compactHorizontal = true)
+                        }
                     }
                 }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+            } else {
+                // Landscape compact dual-column layout: left bowl + A/B chips, right header + swatches + slots
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .testTag("inline_color_mixer_dual_column"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    HeaderRow(singleLineCompact = true)
-                    SwatchStripRow()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.width(bowlOuterSize + 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        PaletteSlotStripRow(modifier = Modifier.weight(1f))
-                        FavoriteDropZone(compactHorizontal = true)
+                        MixingBowlContent()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CompactPigmentSlotChip(
+                                label = slotALabel,
+                                color = targetColorA,
+                                selected = activeSlot == 0,
+                                testTag = "mixer_slot_a",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeSlot = 0
+                                }
+                            )
+                            CompactPigmentSlotChip(
+                                label = slotBLabel,
+                                color = targetColorB,
+                                selected = activeSlot == 1,
+                                testTag = "mixer_slot_b",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeSlot = 1
+                                }
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        HeaderRow(singleLineCompact = true)
+                        SwatchStripRow()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PaletteSlotStripRow(modifier = Modifier.weight(1f))
+                            FavoriteDropZone(compactHorizontal = true)
+                        }
                     }
                 }
             }
         } else if (layoutSpec.isCompactHeight) {
             // Narrow & short split-screen fallback: pinned compact header + locally scrollable shrunk single-column body
-            val maxSplitPanelHeight = (effectiveMaxHeight - 108.dp)
-                .coerceAtLeast(160.dp)
+            val reservedBottomHeight = if (showInternalPaletteStrips) 108.dp else 172.dp
+            val maxSplitPanelHeight = (effectiveMaxHeight - reservedBottomHeight)
+                .coerceAtLeast(136.dp)
                 .coerceAtMost(effectiveMaxHeight)
             Column(
                 modifier = Modifier
@@ -2268,8 +2392,10 @@ fun InlineColorMixerPanel(
                         MixingBowlContent()
                         FavoriteDropZone(compactHorizontal = false)
                     }
-                    SwatchStripRow()
-                    PaletteSlotStripRow(modifier = Modifier.fillMaxWidth())
+                    if (showInternalPaletteStrips) {
+                        SwatchStripRow()
+                        PaletteSlotStripRow(modifier = Modifier.fillMaxWidth())
+                    }
                 }
             }
         } else {
@@ -2324,34 +2450,39 @@ fun InlineColorMixerPanel(
                     FavoriteDropZone(compactHorizontal = false)
                 }
 
-                // 3. Bottom Scrollable Pigment Bead Strip (favorites first, deduplicated; drag up or tap into bowl)
-                SwatchStripRow()
+                if (showInternalPaletteStrips) {
+                    // 3. Bottom Scrollable Pigment Bead Strip (favorites first, deduplicated; drag up or tap into bowl)
+                    SwatchStripRow()
 
-                // 4. Compact Bottom Palette Slot Strip: drag center mixed bead directly onto a specific slot
-                PaletteSlotStripRow(modifier = Modifier.fillMaxWidth())
+                    // 4. Compact Bottom Palette Slot Strip: drag center mixed bead directly onto a specific slot
+                    PaletteSlotStripRow(modifier = Modifier.fillMaxWidth())
+                }
             }
         }
 
         // Floating dragged pigment bead overlay rendered cleanly above the entire inline panel
-        activeDrag?.let { drag ->
-            val beadDiameterPx = with(density) { 36.dp.toPx() }
-            val localOffset = drag.pointerInRoot - panelRootPosition
-            Box(
-                modifier = Modifier
-                    .zIndex(10f)
-                    .offset {
-                        IntOffset(
-                            x = (localOffset.x - beadDiameterPx * 0.5f).roundToInt(),
-                            y = (localOffset.y - beadDiameterPx * 0.5f).roundToInt()
-                        )
-                    }
-                    .size(36.dp)
-                    .shadow(10.dp, CircleShape, ambientColor = Color(0xAA000000))
-                    .clip(CircleShape)
-                    .background(Color(drag.argb))
-                    .border(2.2.dp, Color.White, CircleShape)
-                    .testTag("mixer_floating_drag_bead")
-            )
+        // (suppressed when embedded in PhysicalToolTray, which renders the unified top-level floating bead)
+        if (currentOnCenterBeadDragStart == null) {
+            activeDrag?.let { drag ->
+                val beadDiameterPx = with(density) { 36.dp.toPx() }
+                val localOffset = drag.pointerInRoot - panelRootPosition
+                Box(
+                    modifier = Modifier
+                        .zIndex(10f)
+                        .offset {
+                            IntOffset(
+                                x = (localOffset.x - beadDiameterPx * 0.5f).roundToInt(),
+                                y = (localOffset.y - beadDiameterPx * 0.5f).roundToInt()
+                            )
+                        }
+                        .size(36.dp)
+                        .shadow(10.dp, CircleShape, ambientColor = Color(0xAA000000))
+                        .clip(CircleShape)
+                        .background(Color(drag.argb))
+                        .border(2.2.dp, Color.White, CircleShape)
+                        .testTag("mixer_floating_drag_bead")
+                )
+            }
         }
     }
 }
