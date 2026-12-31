@@ -928,7 +928,7 @@ class PaperNoteListDragReorderTest {
     fun inlineEditor_perLineHorizontalSwipe_cyclesSwipedRowStyleLeftAndRightAndPreservesTopHandle() {
         val initialNote = CanvasTextNote(
             id = "nt_inline_row_swipe",
-            text = "第一行正文\n第二行正文",
+            text = "第一行正文\n• 第二行要点",
             x = 0.12f,
             y = 0.22f,
             fontStyle = NoteFontStyle.SANS.name,
@@ -969,7 +969,7 @@ class PaperNoteListDragReorderTest {
         }
         composeRule.waitForIdle()
 
-        // Fast swipe left on row 1: BODY -> CHECKLIST
+        // Fast swipe left on row 1: BULLET -> HEADING (non-wrapping hierarchy)
         composeRule.onNodeWithTag("inline_note_row_container_1").performTouchInput {
             swipeLeft(
                 startX = centerRight.x - 8f,
@@ -982,7 +982,7 @@ class PaperNoteListDragReorderTest {
         composeRule.onNodeWithTag("inline_note_backdrop").performClick()
         composeRule.waitForIdle()
 
-        assertEquals("# 第一行正文\n- [ ] 第二行正文", savedText)
+        assertEquals("# 第一行正文\n# 第二行要点", savedText)
     }
 
     @Test

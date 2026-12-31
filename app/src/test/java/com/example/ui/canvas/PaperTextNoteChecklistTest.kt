@@ -1,10 +1,12 @@
 package com.example.ui.canvas
 
+import android.app.Application
 import android.content.Context
 import android.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -39,9 +41,11 @@ import com.example.data.model.PaperTemplate
 import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
 import com.example.ui.CanvasToolState
+import com.example.ui.InkPaperViewModel
 import com.example.ui.theme.InkPaperTheme
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -924,5 +928,241 @@ class PaperTextNoteChecklistTest {
         composeRule.onNodeWithTag("inline_note_done_button").performClick()
         composeRule.waitForIdle()
         assertEquals("Horizontal swipe on dedicated top handle should cycle style to BULLET", NoteBlockStyle.BULLET, savedStyle)
+    }
+
+    @Test
+    fun canvasScreen_checklistSwipeRightChecksWithoutDeletingCheckboxAndLeftUnchecksThenDowngrades() {
+        var content by mutableStateOf(
+            PageContent(
+                notes = listOf(
+                    CanvasTextNote(
+                        id = "todo_swipe",
+                        text = "- [ ] 准备颜料",
+                        x = 0.14f,
+                        y = 0.22f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.CHECKLIST.name
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1 / 1",
+                    content = content,
+                    toolState = CanvasToolState(),
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { true },
+                    onRedo = { true },
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> },
+                    onSaveTextNoteWithStyle = { id, text, style, color, sizeSp, bg, blockStyle ->
+                        content = content.copy(
+                            notes = content.notes.map { n ->
+                                if (n.id == id) {
+                                    n.copy(
+                                        text = text,
+                                        fontStyle = style.name,
+                                        colorArgb = color,
+                                        fontSizeSp = sizeSp,
+                                        backgroundTintArgb = bg,
+                                        blockStyle = blockStyle.name
+                                    )
+                                } else n
+                            }
+                        )
+                    }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // 1. Swipe right on unchecked checklist -> marks checked (keeps CHECKLIST)
+        composeRule.onNodeWithTag("floating_text_note_todo_swipe").performTouchInput {
+            swipeRight(startX = centerX, endX = centerX + 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals("- [x] 准备颜料", content.notes.first().text)
+        assertEquals(NoteBlockStyle.CHECKLIST.name, content.notes.first().blockStyle)
+
+        // 2. Swipe right again on checked checklist -> stays checked, does NOT wrap to BODY
+        composeRule.onNodeWithTag("floating_text_note_todo_swipe").performTouchInput {
+            swipeRight(startX = centerX, endX = centerX + 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals("- [x] 准备颜料", content.notes.first().text)
+        assertEquals(NoteBlockStyle.CHECKLIST.name, content.notes.first().blockStyle)
+
+        // 3. Swipe left on checked checklist -> unchecks (keeps CHECKLIST)
+        composeRule.onNodeWithTag("floating_text_note_todo_swipe").performTouchInput {
+            swipeLeft(startX = centerX, endX = centerX - 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals("- [ ] 准备颜料", content.notes.first().text)
+        assertEquals(NoteBlockStyle.CHECKLIST.name, content.notes.first().blockStyle)
+
+        // 4. Swipe left again on unchecked checklist -> downgrades to BULLET
+        composeRule.onNodeWithTag("floating_text_note_todo_swipe").performTouchInput {
+            swipeLeft(startX = centerX, endX = centerX - 240f)
+        }
+        composeRule.waitForIdle()
+        assertEquals("• 准备颜料", content.notes.first().text)
+        assertEquals(NoteBlockStyle.BULLET.name, content.notes.first().blockStyle)
+    }
+
+    @Test
+    fun inlineEditorAndViewModel_persistCustomNewNoteAnchorWithinSafeBounds() {
+        var capturedAnchorX: Float? = null
+        var capturedAnchorY: Float? = null
+        var capturedText: String? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = null,
+                    defaultColorArgb = 0xFF1F1C19L,
+                    colorOptions = listOf(0xFF1F1C19L),
+                    containerWidthPx = 1000f,
+                    containerHeightPx = 1600f,
+                    viewportState = CanvasViewportState(),
+                    defaultAnchorNormX = 0.16f,
+                    defaultAnchorNormY = 0.24f,
+                    onDismiss = {},
+                    onSave = { _, _, _, _, _, _ -> },
+                    onDelete = null,
+                    onSaveWithAnchor = { text, _, _, _, _, _, anchorX, anchorY ->
+                        capturedText = text
+                        capturedAnchorX = anchorX
+                        capturedAnchorY = anchorY
+                    }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Drag the top anchor handle to reposition the new note
+        composeRule.onNodeWithTag("inline_note_anchor_drag_handle").performTouchInput {
+            down(center)
+            advanceEventTime(20L)
+            moveBy(Offset(320f, 400f))
+            advanceEventTime(20L)
+            up()
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_text_input").performTextInput("自定义落点便签")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("自定义落点便签", capturedText)
+        assertNotNull(capturedAnchorX)
+        assertNotNull(capturedAnchorY)
+        assertTrue(
+            "Expected dragged anchorX > 0.30f, got $capturedAnchorX",
+            capturedAnchorX!! > 0.30f
+        )
+        assertTrue(
+            "Expected dragged anchorY > 0.35f, got $capturedAnchorY",
+            capturedAnchorY!! > 0.35f
+        )
+
+        // Verify InkPaperViewModel.addOrUpdateTextNote persists custom anchor (and clamps out-of-bounds)
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = InkPaperViewModel(app, autoSeed = false, parseDispatcher = Dispatchers.Unconfined).apply {
+            lastLocationSaver = { _, _ -> }
+        }
+        runBlocking {
+            val journal = vm.repository.createJournal("锚点测试本", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+            val page = vm.repository.getPagesOnce(journal.id).first()
+            vm.openPageCanvas(journal.id, page.id)
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                if (!vm.isPageLoading.value) {
+                    vm.addOrUpdateTextNote(
+                        existingId = null,
+                        text = "自定义坐标便签",
+                        fontStyle = NoteFontStyle.SANS,
+                        colorArgb = 0xFF1F1C19L,
+                        fontSizeSp = 22f,
+                        backgroundTintArgb = 0x00000000L,
+                        blockStyle = NoteBlockStyle.BODY,
+                        anchorX = 0.62f,
+                        anchorY = 0.54f
+                    )
+                    if (vm.livePageContent.value.notes.isNotEmpty()) break
+                }
+                Thread.sleep(10)
+            }
+        }
+        val customNote = vm.livePageContent.value.notes.last()
+        assertEquals(0.62f, customNote.x, 0.001f)
+        assertEquals(0.54f, customNote.y, 0.001f)
+
+        // Out-of-bounds coordinates are clamped safely
+        vm.addOrUpdateTextNote(
+            existingId = null,
+            text = "边界钳制便签",
+            fontStyle = NoteFontStyle.SANS,
+            colorArgb = 0xFF1F1C19L,
+            fontSizeSp = 22f,
+            backgroundTintArgb = 0x00000000L,
+            blockStyle = NoteBlockStyle.BODY,
+            anchorX = 0.99f,
+            anchorY = 0.01f
+        )
+        val clampedNote = vm.livePageContent.value.notes.last()
+        assertEquals(com.example.data.model.PaperNoteLayoutSpec.MAX_NOTE_ANCHOR_X, clampedNote.x, 0.001f)
+        assertEquals(com.example.data.model.PaperNoteLayoutSpec.MIN_NOTE_ANCHOR_Y, clampedNote.y, 0.001f)
+
+        // Omitted coordinates fall back to computeNextNotePlacement
+        val beforeFallbackNotes = vm.livePageContent.value.notes
+        val expectedFallback = com.example.data.model.PaperNoteLayoutSpec.computeNextNotePlacement(beforeFallbackNotes)
+        vm.addOrUpdateTextNote(
+            existingId = null,
+            text = "默认落点便签",
+            fontStyle = NoteFontStyle.SANS,
+            colorArgb = 0xFF1F1C19L,
+            fontSizeSp = 22f,
+            backgroundTintArgb = 0x00000000L,
+            blockStyle = NoteBlockStyle.BODY
+        )
+        val fallbackNote = vm.livePageContent.value.notes.last()
+        assertEquals(expectedFallback.first, fallbackNote.x, 0.001f)
+        assertEquals(expectedFallback.second, fallbackNote.y, 0.001f)
     }
 }

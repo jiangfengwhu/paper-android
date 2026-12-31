@@ -652,4 +652,107 @@ class PaperNoteFormatterTest {
         assertEquals(charcoalInk, backOnLight)
         assertEquals(charcoalInk, note.colorArgb)
     }
+
+    @Test
+    fun applyRowHorizontalSwipe_checksChecklistWithoutWrapAndDowngradesOnLeftSwipe() {
+        val initial = listOf(
+            NoteEditableListRow(id = 1L, text = "标题或正文", checked = false, style = NoteBlockStyle.BODY),
+            NoteEditableListRow(id = 2L, text = "待办事项", checked = false, style = NoteBlockStyle.CHECKLIST),
+            NoteEditableListRow(id = 3L, text = "", checked = false, style = NoteBlockStyle.BODY)
+        )
+
+        // Checklist unchecked -> swipe right -> checked (stays CHECKLIST)
+        val checkedOnce = PaperNoteListEditorModel.applyRowHorizontalSwipe(initial, rowIndex = 1, swipeRight = true)
+        assertEquals(NoteBlockStyle.CHECKLIST, checkedOnce[1].style)
+        assertTrue(checkedOnce[1].checked)
+        assertEquals(initial[0], checkedOnce[0])
+
+        // Checklist already checked -> swipe right again -> stays checked, never wraps to BODY
+        val checkedTwice = PaperNoteListEditorModel.applyRowHorizontalSwipe(checkedOnce, rowIndex = 1, swipeRight = true)
+        assertTrue("Second right swipe on checked checklist should be a no-op", checkedTwice === checkedOnce)
+        assertEquals(NoteBlockStyle.CHECKLIST, checkedTwice[1].style)
+        assertTrue(checkedTwice[1].checked)
+
+        // Checklist checked -> swipe left -> unchecked (stays CHECKLIST)
+        val unchecked = PaperNoteListEditorModel.applyRowHorizontalSwipe(checkedTwice, rowIndex = 1, swipeRight = false)
+        assertEquals(NoteBlockStyle.CHECKLIST, unchecked[1].style)
+        assertFalse(unchecked[1].checked)
+
+        // Checklist unchecked -> swipe left -> downgrades to BULLET
+        val toBullet = PaperNoteListEditorModel.applyRowHorizontalSwipe(unchecked, rowIndex = 1, swipeRight = false)
+        assertEquals(NoteBlockStyle.BULLET, toBullet[1].style)
+        assertFalse(toBullet[1].checked)
+
+        // Non-checklist non-wrapping hierarchy: BODY -> HEADING -> BULLET -> CHECKLIST (unchecked) -> CHECKLIST (checked)
+        val bodyToHeading = PaperNoteListEditorModel.applyRowHorizontalSwipe(initial, rowIndex = 0, swipeRight = true)
+        assertEquals(NoteBlockStyle.HEADING, bodyToHeading[0].style)
+        val headingToBullet = PaperNoteListEditorModel.applyRowHorizontalSwipe(bodyToHeading, rowIndex = 0, swipeRight = true)
+        assertEquals(NoteBlockStyle.BULLET, headingToBullet[0].style)
+        val bulletToChecklist = PaperNoteListEditorModel.applyRowHorizontalSwipe(headingToBullet, rowIndex = 0, swipeRight = true)
+        assertEquals(NoteBlockStyle.CHECKLIST, bulletToChecklist[0].style)
+        assertFalse(bulletToChecklist[0].checked)
+
+        // Swipe left at BODY is non-wrapping (stays BODY, no-op)
+        val bodyLeft = PaperNoteListEditorModel.applyRowHorizontalSwipe(initial, rowIndex = 0, swipeRight = false)
+        assertTrue("Left swipe on BODY should not wrap around to CHECKLIST", bodyLeft === initial)
+
+        // Blank separator row is untouched
+        val blankRight = PaperNoteListEditorModel.applyRowHorizontalSwipe(initial, rowIndex = 2, swipeRight = true)
+        assertTrue(blankRight === initial)
+    }
+
+    @Test
+    fun applyLineHorizontalSwipeLossless_preservesSiblingLinesAndBlankLines() {
+        val mixed = "# 标题\n\n- [ ] 完成横滑修复\n普通正文"
+
+        val (checkedText, checkedSummary) = PaperNoteListEditorModel.applyLineHorizontalSwipeLossless(
+            text = mixed,
+            lineIndex = 2,
+            swipeRight = true
+        )
+        assertEquals("# 标题\n\n- [x] 完成横滑修复\n普通正文", checkedText)
+        assertEquals(NoteBlockStyle.BODY, checkedSummary)
+
+        // Second swipe right keeps checked without deleting checkbox
+        val (stillChecked, _) = PaperNoteListEditorModel.applyLineHorizontalSwipeLossless(
+            text = checkedText,
+            lineIndex = 2,
+            swipeRight = true
+        )
+        assertEquals(checkedText, stillChecked)
+
+        // Swipe left unchecks, second swipe left downgrades to BULLET
+        val (uncheckedText, _) = PaperNoteListEditorModel.applyLineHorizontalSwipeLossless(
+            text = stillChecked,
+            lineIndex = 2,
+            swipeRight = false
+        )
+        assertEquals(mixed, uncheckedText)
+
+        val (bulletText, _) = PaperNoteListEditorModel.applyLineHorizontalSwipeLossless(
+            text = uncheckedText,
+            lineIndex = 2,
+            swipeRight = false
+        )
+        assertEquals("# 标题\n\n• 完成横滑修复\n普通正文", bulletText)
+    }
+
+    @Test
+    fun clampNoteAnchor_enforcesSafeCanvasBoundsAndHandlesNonFiniteInputs() {
+        val (minX, minY) = PaperNoteLayoutSpec.clampNoteAnchor(-0.5f, -0.2f)
+        assertEquals(PaperNoteLayoutSpec.MIN_NOTE_ANCHOR_X, minX, 0.0001f)
+        assertEquals(PaperNoteLayoutSpec.MIN_NOTE_ANCHOR_Y, minY, 0.0001f)
+
+        val (maxX, maxY) = PaperNoteLayoutSpec.clampNoteAnchor(1.5f, 1.2f)
+        assertEquals(PaperNoteLayoutSpec.MAX_NOTE_ANCHOR_X, maxX, 0.0001f)
+        assertEquals(PaperNoteLayoutSpec.MAX_NOTE_ANCHOR_Y, maxY, 0.0001f)
+
+        val (midX, midY) = PaperNoteLayoutSpec.clampNoteAnchor(0.42f, 0.58f)
+        assertEquals(0.42f, midX, 0.0001f)
+        assertEquals(0.58f, midY, 0.0001f)
+
+        val (nanX, nanY) = PaperNoteLayoutSpec.clampNoteAnchor(Float.NaN, Float.POSITIVE_INFINITY)
+        assertEquals(0.16f, nanX, 0.0001f)
+        assertEquals(0.24f, nanY, 0.0001f)
+    }
 }

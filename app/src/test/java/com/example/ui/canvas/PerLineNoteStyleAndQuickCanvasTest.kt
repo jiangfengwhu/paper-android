@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -16,6 +17,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -649,5 +651,213 @@ class PerLineNoteStyleAndQuickCanvasTest {
         // At 780f width, scale = 2.0 -> BODY = 4px, CHECKLIST = 12px (ratio ~3x)
         val ratio = checkGapDp.value / bodyGapDp.value.coerceAtLeast(0.001f)
         assertEquals(3.0f, ratio, 0.35f)
+    }
+
+    @Test
+    fun floatingTextNoteItem_rowHorizontalSwipePreviewsOnlyTargetRowWithZeroCardDisplacement() {
+        val note = CanvasTextNote(
+            id = "row_swipe_iso",
+            text = "- [ ] 第一条待办\n- [ ] 第二条待办",
+            x = 0.14f,
+            y = 0.20f,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 20f,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        val swipedLines = mutableListOf<Pair<Int, Boolean>>()
+        val movedPositions = mutableListOf<Pair<Float, Float>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    FloatingTextNoteItem(
+                        note = note,
+                        containerWidthPx = 1080f,
+                        containerHeightPx = 1920f,
+                        viewportState = CanvasViewportState(),
+                        onEdit = {},
+                        onMove = { nx, ny -> movedPositions += nx to ny },
+                        onToggleChecklistItem = {},
+                        onCycleLineStyle = { lineIdx, forward -> swipedLines += lineIdx to forward }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val cardBefore = composeRule.onNodeWithTag("floating_text_note_row_swipe_iso").getUnclippedBoundsInRoot()
+        val row0Before = composeRule.onNodeWithTag("checklist_row_row_swipe_iso_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val row1Before = composeRule.onNodeWithTag("checklist_row_row_swipe_iso_1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+
+        // Hold mid-swipe horizontally on row 0 without lifting yet
+        composeRule.onNodeWithTag("floating_text_note_row_swipe_iso").performTouchInput {
+            down(Offset(left + 60f, top + 24f))
+            advanceEventTime(30L)
+            moveBy(Offset(140f, 0f))
+            advanceEventTime(30L)
+        }
+        composeRule.waitForIdle()
+
+        val cardMidSwipe = composeRule.onNodeWithTag("floating_text_note_row_swipe_iso").getUnclippedBoundsInRoot()
+        val row0MidSwipe = composeRule.onNodeWithTag("checklist_row_row_swipe_iso_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val row1MidSwipe = composeRule.onNodeWithTag("checklist_row_row_swipe_iso_1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+
+        assertEquals(
+            "Whole card X must not move during row horizontal swipe",
+            cardBefore.left.value,
+            cardMidSwipe.left.value,
+            0.5f
+        )
+        assertEquals(
+            "Whole card Y must not move during row horizontal swipe",
+            cardBefore.top.value,
+            cardMidSwipe.top.value,
+            0.5f
+        )
+        assertTrue(
+            "Target row 0 should show damped positive horizontal preview (before=${row0Before.left}, mid=${row0MidSwipe.left})",
+            row0MidSwipe.left > row0Before.left
+        )
+        assertEquals(
+            "Sibling row 1 must remain stationary during row 0 swipe",
+            row1Before.left.value,
+            row1MidSwipe.left.value,
+            0.5f
+        )
+
+        // Release pointer -> preview resets to 0 and triggers row swipe callback (never card move)
+        composeRule.onNodeWithTag("floating_text_note_row_swipe_iso").performTouchInput {
+            up()
+        }
+        composeRule.waitForIdle()
+
+        val row0AfterUp = composeRule.onNodeWithTag("checklist_row_row_swipe_iso_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals("Row 0 preview offset must reset to 0 on pointer up", row0Before.left.value, row0AfterUp.left.value, 0.5f)
+        assertEquals(listOf(0 to true), swipedLines)
+        assertTrue("Row swipe must not invoke onMove", movedPositions.isEmpty())
+    }
+
+    @Test
+    fun floatingTextNoteItem_rowHorizontalSwipeTurningVerticalAbortsAndZeroesOffset() {
+        val note = CanvasTextNote(
+            id = "row_swipe_abort",
+            text = "- [ ] 取消横滑测试",
+            x = 0.14f,
+            y = 0.20f,
+            fontStyle = NoteFontStyle.SANS.name,
+            fontSizeSp = 20f,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        val swipedLines = mutableListOf<Pair<Int, Boolean>>()
+        val movedPositions = mutableListOf<Pair<Float, Float>>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    FloatingTextNoteItem(
+                        note = note,
+                        containerWidthPx = 1080f,
+                        containerHeightPx = 1920f,
+                        viewportState = CanvasViewportState(),
+                        onEdit = {},
+                        onMove = { nx, ny -> movedPositions += nx to ny },
+                        onToggleChecklistItem = {},
+                        onCycleLineStyle = { lineIdx, forward -> swipedLines += lineIdx to forward }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val rowBefore = composeRule.onNodeWithTag("checklist_row_row_swipe_abort_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+
+        // Start horizontally, then veer strongly vertically before lifting
+        composeRule.onNodeWithTag("floating_text_note_row_swipe_abort").performTouchInput {
+            down(Offset(left + 60f, top + 24f))
+            advanceEventTime(30L)
+            moveBy(Offset(70f, 0f))
+            advanceEventTime(30L)
+            moveBy(Offset(0f, 150f))
+            advanceEventTime(30L)
+        }
+        composeRule.waitForIdle()
+
+        val rowMidAbort = composeRule.onNodeWithTag("checklist_row_row_swipe_abort_0", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals(
+            "Aborted row swipe must immediately zero row preview offset",
+            rowBefore.left.value,
+            rowMidAbort.left.value,
+            0.5f
+        )
+
+        composeRule.onNodeWithTag("floating_text_note_row_swipe_abort").performTouchInput {
+            up()
+        }
+        composeRule.waitForIdle()
+
+        assertTrue("Aborted swipe must not trigger style change", swipedLines.isEmpty())
+        assertTrue("Aborted swipe must not move the card", movedPositions.isEmpty())
+    }
+
+    @Test
+    fun inlineCanvasTextNoteEditor_checklistRowSwipeChecksUnchecksAndDowngradesWithoutWrapping() {
+        var savedText: String? = null
+        var savedStyle: NoteBlockStyle? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = CanvasTextNote(
+                        id = "inline_checklist_swipe",
+                        text = "- [ ] 待办一\n- [x] 待办二\n- [x] 待办三\n- [ ] 待办四",
+                        x = 0.08f,
+                        y = 0.16f,
+                        fontStyle = NoteFontStyle.SANS.name,
+                        blockStyle = NoteBlockStyle.CHECKLIST.name
+                    ),
+                    defaultColorArgb = 0xFF1F2329L,
+                    colorOptions = listOf(0xFF1F2329L),
+                    containerWidthPx = 320f,
+                    containerHeightPx = 470f,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { text, _, _, _, _, blockStyle ->
+                        savedText = text
+                        savedStyle = blockStyle
+                    },
+                    onDelete = null
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // 1. Row 0: unchecked checklist swipe right -> checked (stays CHECKLIST)
+        composeRule.onNodeWithTag("inline_note_row_container_0").performTouchInput {
+            swipeRight(startX = left + 60f, endX = left + 180f, durationMillis = 120L)
+        }
+        composeRule.waitForIdle()
+
+        // 2. Row 1: checked checklist swipe right -> remains checked, does NOT wrap to BODY
+        composeRule.onNodeWithTag("inline_note_row_container_1").performTouchInput {
+            swipeRight(startX = left + 60f, endX = left + 180f, durationMillis = 120L)
+        }
+        composeRule.waitForIdle()
+
+        // 3. Row 2: checked checklist swipe left -> unchecked (stays CHECKLIST)
+        composeRule.onNodeWithTag("inline_note_row_container_2").performTouchInput {
+            swipeLeft(startX = right - 8f, endX = right - 128f, durationMillis = 120L)
+        }
+        composeRule.waitForIdle()
+
+        // 4. Row 3: unchecked checklist swipe left -> downgrades to BULLET
+        composeRule.onNodeWithTag("inline_note_row_container_3").performTouchInput {
+            swipeLeft(startX = right - 8f, endX = right - 128f, durationMillis = 120L)
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals("- [x] 待办一\n- [x] 待办二\n- [ ] 待办三\n• 待办四", savedText)
+        assertEquals(NoteBlockStyle.BODY, savedStyle)
     }
 }

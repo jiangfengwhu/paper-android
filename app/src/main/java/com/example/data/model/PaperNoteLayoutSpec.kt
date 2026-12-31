@@ -496,6 +496,21 @@ object PaperNoteLayoutSpec {
         }
     }
 
+    const val MIN_NOTE_ANCHOR_X = 0.04f
+    const val MAX_NOTE_ANCHOR_X = 0.80f
+    const val MIN_NOTE_ANCHOR_Y = 0.08f
+    const val MAX_NOTE_ANCHOR_Y = 0.84f
+
+    /**
+     * Clamps user-selected normalized note landing coordinates within safe canvas bounds
+     * so newly placed or repositioned notes stay visible and clear of top/bottom chrome.
+     */
+    fun clampNoteAnchor(normX: Float, normY: Float): Pair<Float, Float> {
+        val safeX = if (normX.isFinite()) normX.coerceIn(MIN_NOTE_ANCHOR_X, MAX_NOTE_ANCHOR_X) else 0.16f
+        val safeY = if (normY.isFinite()) normY.coerceIn(MIN_NOTE_ANCHOR_Y, MAX_NOTE_ANCHOR_Y) else 0.24f
+        return safeX to safeY
+    }
+
     /**
      * Computes staggered, non-overlapping normalized landing coordinates for a newly created
      * text note on a page that already contains [existingNotes]. Steps diagonally by
@@ -721,6 +736,83 @@ object PaperNoteListEditorModel {
         if (rowIndex !in rows.indices) return rows
         val nextStyle = PaperNoteFormatter.cycleBlockStyle(rows[rowIndex].style, forward)
         return setRowStyle(rows, rowIndex, nextStyle)
+    }
+
+    /**
+     * Applies unified Paper 3.0 horizontal swipe semantics to a single row without wrap-around:
+     * - Swipe right (`swipeRight = true`):
+     *   - `BODY` -> `HEADING` -> `BULLET` -> `CHECKLIST (unchecked)` -> `CHECKLIST (checked)`
+     *   - Already-checked `CHECKLIST` stays checked (never wraps around to `BODY` or strips checkbox).
+     * - Swipe left (`swipeRight = false`):
+     *   - `CHECKLIST (checked)` -> `CHECKLIST (unchecked)` -> `BULLET` -> `HEADING` -> `BODY`
+     *   - `BODY` stays `BODY` (non-wrapping).
+     * Blank separator rows and out-of-bounds indices are returned unchanged.
+     */
+    fun applyRowHorizontalSwipe(
+        rows: List<NoteEditableListRow>,
+        rowIndex: Int,
+        swipeRight: Boolean
+    ): List<NoteEditableListRow> {
+        if (rowIndex !in rows.indices) return rows
+        val target = rows[rowIndex]
+        if (PaperNoteLayoutSpec.isBlankRow(target)) return rows
+
+        val (nextStyle, nextChecked) = if (swipeRight) {
+            when (target.style) {
+                NoteBlockStyle.BODY -> NoteBlockStyle.HEADING to false
+                NoteBlockStyle.HEADING -> NoteBlockStyle.BULLET to false
+                NoteBlockStyle.BULLET -> NoteBlockStyle.CHECKLIST to false
+                NoteBlockStyle.CHECKLIST -> NoteBlockStyle.CHECKLIST to true
+            }
+        } else {
+            when (target.style) {
+                NoteBlockStyle.CHECKLIST -> if (target.checked) {
+                    NoteBlockStyle.CHECKLIST to false
+                } else {
+                    NoteBlockStyle.BULLET to false
+                }
+                NoteBlockStyle.BULLET -> NoteBlockStyle.HEADING to false
+                NoteBlockStyle.HEADING -> NoteBlockStyle.BODY to false
+                NoteBlockStyle.BODY -> NoteBlockStyle.BODY to false
+            }
+        }
+
+        if (nextStyle == target.style && nextChecked == target.checked) {
+            return rows
+        }
+
+        return rows.mapIndexed { idx, row ->
+            if (idx == rowIndex) {
+                row.copy(style = nextStyle, checked = nextChecked)
+            } else {
+                row
+            }
+        }
+    }
+
+    /**
+     * Applies [applyRowHorizontalSwipe] to a persisted note string at [lineIndex],
+     * preserving escaped literal BODY prefixes and intermediate blank separator lines.
+     */
+    fun applyLineHorizontalSwipeLossless(
+        text: String,
+        lineIndex: Int,
+        swipeRight: Boolean,
+        fallbackBlockStyle: NoteBlockStyle = NoteBlockStyle.BODY
+    ): Pair<String, NoteBlockStyle> {
+        if (text.isEmpty()) return "" to NoteBlockStyle.BODY
+        val rows = parseEditableMixedRows(text, fallbackBlockStyle)
+        if (lineIndex !in rows.indices) {
+            return text to PaperNoteFormatter.resolveNoteSummaryBlockStyle(text, fallbackBlockStyle)
+        }
+        if (PaperNoteLayoutSpec.isBlankRow(rows[lineIndex])) {
+            return text to PaperNoteFormatter.resolveNoteSummaryBlockStyle(text, fallbackBlockStyle)
+        }
+        val updated = applyRowHorizontalSwipe(rows, lineIndex, swipeRight)
+        if (updated === rows) {
+            return text to PaperNoteFormatter.resolveNoteSummaryBlockStyle(text, fallbackBlockStyle)
+        }
+        return serializeMixedRows(updated)
     }
 
     /**
