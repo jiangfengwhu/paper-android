@@ -612,11 +612,11 @@ class LassoVisibleClipAndTapStampTest {
     }
 
     // =========================================================================
-    // 3. Tap-Anywhere Continuous Stamp + Independent Undo/Redo + Gesture Priority
+    // 3. Outside-Tap Drop, Inside-Tap Keep Floating, Hold + Secondary-Tap Stamp & Gesture Priority
     // =========================================================================
 
     @Test
-    fun floatingLassoSelection_threeConsecutiveTapsAnywhere_createsThreeIndependentCopiesWithStepByStepUndo() = runTest(testDispatcher) {
+    fun floatingLassoSelection_outsideTapDropsSelectionAndInsideTapKeepsFloatingWithoutStamp() = runTest(testDispatcher) {
         val vm = createViewModel()
         val orig = CanvasStroke(
             id = "orig_star",
@@ -628,9 +628,9 @@ class LassoVisibleClipAndTapStampTest {
                 StrokePoint(0.25f, 0.25f)
             )
         )
-        val page = pageEntity(vm, "page_tap_stamp", listOf(orig))
-        vm.pageLoader = { if (it == "page_tap_stamp") page else null }
-        vm.openPageCanvas("j_lasso_clip", "page_tap_stamp")
+        val page = pageEntity(vm, "page_tap_drop", listOf(orig))
+        vm.pageLoader = { if (it == "page_tap_drop") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_tap_drop")
         advanceUntilIdle()
         vm.selectTool(BrushTool.CUT_LASSO)
         vm.setLassoSelection(setOf("orig_star"))
@@ -642,51 +642,149 @@ class LassoVisibleClipAndTapStampTest {
             tool = BrushTool.CUT_LASSO,
             selectedLassoIds = vm.toolState.value.selectedLassoStrokeIds
         )
+        var tapStampCount = 0
+        var selectionClearedCount = 0
+        view.onLassoTapStampRequested = { nx, ny ->
+            tapStampCount++
+            vm.stampSelectedStrokesAt(nx, ny)
+            syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
+        }
+        view.onLassoSelectionChanged = { ids ->
+            if (ids.isEmpty()) selectionClearedCount++
+            vm.setLassoSelection(ids)
+            syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
+        }
+
+        // 1. Single-finger tap INSIDE floating selection without drag -> stays floating, NO stamp
+        val tInside = 1000L
+        view.onTouchEvent(singleTouch(tInside, tInside, MotionEvent.ACTION_DOWN, 200f, 200f))
+        view.onTouchEvent(singleTouch(tInside, tInside + 20, MotionEvent.ACTION_MOVE, 202f, 199f))
+        view.onTouchEvent(singleTouch(tInside, tInside + 50, MotionEvent.ACTION_UP, 202f, 199f))
+        advanceUntilIdle()
+
+        assertEquals("Inside stationary tap must not stamp", 0, tapStampCount)
+        assertEquals("Inside stationary tap must keep stroke count unchanged", 1, vm.livePageContent.value.strokes.size)
+        assertEquals("Inside stationary tap must keep selection floating", setOf("orig_star"), vm.toolState.value.selectedLassoStrokeIds)
+        assertEquals(0, selectionClearedCount)
+
+        // 2. Single-finger tap OUTSIDE floating selection -> drops & exits selection, NO stamp
+        val tOutside = 2000L
+        view.onTouchEvent(singleTouch(tOutside, tOutside, MotionEvent.ACTION_DOWN, 720f, 680f))
+        view.onTouchEvent(singleTouch(tOutside, tOutside + 20, MotionEvent.ACTION_MOVE, 722f, 681f))
+        view.onTouchEvent(singleTouch(tOutside, tOutside + 50, MotionEvent.ACTION_UP, 722f, 681f))
+        advanceUntilIdle()
+
+        assertEquals("Outside tap must not stamp", 0, tapStampCount)
+        assertEquals("Outside tap must keep stroke count unchanged", 1, vm.livePageContent.value.strokes.size)
+        assertTrue("Outside tap must clear active lasso selection", vm.toolState.value.selectedLassoStrokeIds.isEmpty())
+        assertEquals(1, selectionClearedCount)
+    }
+
+    @Test
+    fun floatingLassoSelection_holdAndSecondaryFingerQuickTaps_stampsConsecutiveCopiesWithStepByStepUndo() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val orig = CanvasStroke(
+            id = "orig_star",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFC85D3EL,
+            baseSize = 8f,
+            points = listOf(
+                StrokePoint(0.15f, 0.15f),
+                StrokePoint(0.25f, 0.25f)
+            )
+        )
+        val page = pageEntity(vm, "page_hold_stamp", listOf(orig))
+        vm.pageLoader = { if (it == "page_hold_stamp") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_hold_stamp")
+        advanceUntilIdle()
+        vm.selectTool(BrushTool.CUT_LASSO)
+        vm.setLassoSelection(setOf("orig_star"))
+
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = vm.livePageContent.value.strokes,
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = vm.toolState.value.selectedLassoStrokeIds
+        )
+        var undoGestureCount = 0
+        view.onUndoRequested = { undoGestureCount++; true }
         view.onLassoTapStampRequested = { nx, ny ->
             vm.stampSelectedStrokesAt(nx, ny)
             syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
         }
-        view.onLassoPolygonCommitted = { poly, w, h, noteTopSafeOffsetsNormY ->
-            vm.selectStrokesByLassoPolygon(poly, w, h, noteTopSafeOffsetsNormY)
+        view.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspect ->
+            vm.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspect)
             syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
         }
 
-        val tapTargets = listOf(
+        // Primary finger holds selection at center (200, 200), drags to 3 targets and quick-taps finger 2 at each
+        val t0 = 2000L
+        view.onTouchEvent(multiTouch(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 200f, 200f)))
+
+        val stampTargets = listOf(
             400f to 300f,
             750f to 250f,
             650f to 780f
         )
 
-        tapTargets.forEachIndexed { idx, (tx, ty) ->
-            val t = 2000L + idx * 500L
-            val down = singleTouch(t, t, MotionEvent.ACTION_DOWN, tx, ty)
-            val microMove = singleTouch(t, t + 20, MotionEvent.ACTION_MOVE, tx + 2f, ty - 1f)
-            val up = singleTouch(t, t + 50, MotionEvent.ACTION_UP, tx + 2f, ty - 1f)
-            view.onTouchEvent(down)
-            view.onTouchEvent(microMove)
-            view.onTouchEvent(up)
-            down.recycle()
-            microMove.recycle()
-            up.recycle()
+        var currentTime = t0
+        stampTargets.forEach { (tx, ty) ->
+            currentTime += 100L
+            view.onTouchEvent(multiTouch(t0, currentTime, MotionEvent.ACTION_MOVE, Triple(0, tx, ty)))
+            currentTime += 30L
+            view.onTouchEvent(
+                multiTouch(
+                    t0, currentTime,
+                    MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    Triple(0, tx, ty),
+                    Triple(1, 100f, 900f)
+                )
+            )
+            currentTime += 25L
+            view.onTouchEvent(
+                multiTouch(
+                    t0, currentTime,
+                    MotionEvent.ACTION_MOVE,
+                    Triple(0, tx, ty),
+                    Triple(1, 102f, 899f)
+                )
+            )
+            currentTime += 30L
+            view.onTouchEvent(
+                multiTouch(
+                    t0, currentTime,
+                    MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    Triple(0, tx, ty),
+                    Triple(1, 102f, 899f)
+                )
+            )
         }
+        // Release primary finger at final position
+        currentTime += 50L
+        view.onTouchEvent(multiTouch(t0, currentTime, MotionEvent.ACTION_UP, Triple(0, 650f, 780f)))
         advanceUntilIdle()
 
-        val strokesAfter3Taps = vm.livePageContent.value.strokes
-        assertEquals("Original + 3 stamped copies = 4 strokes", 4, strokesAfter3Taps.size)
-        assertEquals("All 4 strokes must have unique IDs", 4, strokesAfter3Taps.map { it.id }.toSet().size)
-        // Original floating selection remains active for further consecutive taps
+        assertEquals("Hold+secondary-tap must not trigger two-finger undo", 0, undoGestureCount)
+        val strokesAfter3Stamps = vm.livePageContent.value.strokes
+        assertEquals("Original + 3 stamped copies = 4 strokes", 4, strokesAfter3Stamps.size)
+        assertEquals("All 4 strokes must have unique IDs", 4, strokesAfter3Stamps.map { it.id }.toSet().size)
         assertEquals(setOf("orig_star"), vm.toolState.value.selectedLassoStrokeIds)
 
-        // Verify each copy is centered accurately at its tapped target
-        tapTargets.forEachIndexed { idx, (tx, ty) ->
-            val copy = strokesAfter3Taps[idx + 1]
+        // Verify each copy was stamped at the floating selection's position at the moment finger 2 tapped
+        stampTargets.forEachIndexed { idx, (tx, ty) ->
+            val copy = strokesAfter3Stamps[idx + 1]
             val cx = (copy.points.minOf { it.x } + copy.points.maxOf { it.x }) * 0.5f
             val cy = (copy.points.minOf { it.y } + copy.points.maxOf { it.y }) * 0.5f
-            assertEquals("Copy $idx center X", (tx + 2f) / 1000f, cx, 0.005f)
-            assertEquals("Copy $idx center Y", (ty - 1f) / 1000f, cy, 0.005f)
+            assertEquals("Copy $idx center X", tx / 1000f, cx, 0.005f)
+            assertEquals("Copy $idx center Y", ty / 1000f, cy, 0.005f)
         }
 
-        // Undo 3 times one-by-one: removes 3rd, 2nd, 1st copy while keeping original selection active
+        // Undo final move + 3 stamps one-by-one
+        assertTrue(vm.undo()) // undoes primary finger's final transform
+        advanceUntilIdle()
+        assertEquals(4, vm.livePageContent.value.strokes.size)
+
         assertTrue(vm.undo())
         advanceUntilIdle()
         assertEquals(3, vm.livePageContent.value.strokes.size)
@@ -705,6 +803,69 @@ class LassoVisibleClipAndTapStampTest {
         assertTrue(vm.redo())
         advanceUntilIdle()
         assertEquals(2, vm.livePageContent.value.strokes.size)
+    }
+
+    @Test
+    fun floatingLassoSelection_holdThenTwoFingerPinchRotate_promotesToTransformWithoutStamping() {
+        val orig = CanvasStroke(
+            id = "orig_1",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 6f,
+            points = listOf(StrokePoint(0.40f, 0.40f), StrokePoint(0.60f, 0.60f))
+        )
+        val view = createDrawingView(
+            width = 1000,
+            height = 1000,
+            strokes = listOf(orig),
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = setOf("orig_1")
+        )
+        var tapStampCount = 0
+        var committedScale = 1f
+        var committedRot = 0f
+        var transformCount = 0
+        view.onLassoTapStampRequested = { _, _ -> tapStampCount++ }
+        view.onLassoTransformCommitted = { _, _, _, scale, rot, _, _, _ ->
+            transformCount++
+            committedScale = scale
+            committedRot = rot
+        }
+
+        val t0 = 5000L
+        // Primary finger holds inside selection for 120ms (past hold threshold -> arms secondary stamp candidate)
+        view.onTouchEvent(multiTouch(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 450f, 500f)))
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 120,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 450f, 500f),
+                Triple(1, 550f, 500f)
+            )
+        )
+        // Secondary finger pinches out & rotates instead of tapping -> promotes to two-finger transform
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 160,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 400f, 450f),
+                Triple(1, 600f, 550f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 190,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 400f, 450f),
+                Triple(1, 600f, 550f)
+            )
+        )
+        view.onTouchEvent(multiTouch(t0, t0 + 210, MotionEvent.ACTION_UP, Triple(0, 400f, 450f)))
+
+        assertEquals("Pinch/rotate must not trigger accidental stamp", 0, tapStampCount)
+        assertEquals("Pinch/rotate must commit transform", 1, transformCount)
+        assertTrue("Expected scale > 1.5x, got $committedScale", committedScale > 1.5f)
+        assertTrue("Expected non-zero rotation, got $committedRot", abs(committedRot) > 0.3f)
     }
 
     @Test

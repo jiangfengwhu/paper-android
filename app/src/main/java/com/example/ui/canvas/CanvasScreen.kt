@@ -77,6 +77,7 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ControlPointDuplicate
 import androidx.compose.material.icons.rounded.Crop
@@ -633,6 +634,7 @@ fun CanvasScreen(
     onAddCameraPhoto: ((android.net.Uri, () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
     lassoClipboardCount: Int = 0,
+    onCutLassoToClipboard: (() -> Unit)? = null,
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
     onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null,
@@ -705,6 +707,7 @@ fun CanvasScreen(
         onAddCameraPhoto = onAddCameraPhoto,
         onShowUserMessage = onShowUserMessage,
         lassoClipboardCount = lassoClipboardCount,
+        onCutLassoToClipboard = onCutLassoToClipboard,
         onCopyLassoToClipboard = onCopyLassoToClipboard,
         onPasteLassoFromClipboard = onPasteLassoFromClipboard,
         onLassoPolygonCommitted = onLassoPolygonCommitted,
@@ -779,6 +782,7 @@ fun CanvasScreen(
     onAddCameraPhoto: ((android.net.Uri, () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
     lassoClipboardCount: Int = 0,
+    onCutLassoToClipboard: (() -> Unit)? = null,
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
     onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null,
@@ -1628,7 +1632,7 @@ fun CanvasScreen(
             )
         }
 
-        // Lasso Selection Floating Action Pill (48dp accessible targets: Stamp, Copy, Delete, Done)
+        // Lasso Selection Floating Action Pill (48dp accessible targets: Stamp, Cut, Copy, Delete, Done)
         AnimatedVisibility(
             visible = showLassoBanner,
             enter = fadeIn(),
@@ -1636,7 +1640,7 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 56.dp)
+                .padding(top = 56.dp, start = 8.dp, end = 8.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -1645,9 +1649,11 @@ fun CanvasScreen(
                 modifier = Modifier.testTag("lasso_action_banner")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     val strokeSelCount = toolState.selectedLassoStrokeIds.size
                     val photoSelCount = toolState.selectedLassoPhotoIds.size
@@ -1689,6 +1695,8 @@ fun CanvasScreen(
                         text = selectionLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(start = 8.dp, end = 4.dp)
                     )
                     IconButton(
@@ -1703,6 +1711,20 @@ fun CanvasScreen(
                             contentDescription = stringResource(R.string.cd_canvas_lasso_stamp),
                             tint = Color(0xFFFFD6A5),
                             modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { onCutLassoToClipboard?.invoke() },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("lasso_cut_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCut,
+                            contentDescription = stringResource(R.string.cd_canvas_lasso_cut),
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                     IconButton(

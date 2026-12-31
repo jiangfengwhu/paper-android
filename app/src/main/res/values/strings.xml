@@ -254,6 +254,7 @@
     <string name="canvas_bg_color_short">底色</string>
     <string name="canvas_note_edit_title">编辑便签文字</string>
     <string name="cd_canvas_lasso_stamp">盖章复制</string>
+    <string name="cd_canvas_lasso_cut">剪切到剪贴板</string>
     <string name="cd_canvas_lasso_copy">复制到剪贴板</string>
     <string name="cd_canvas_lasso_delete_mixed">删除所选内容</string>
     <string name="cd_canvas_lasso_delete_photos">删除所选照片</string>
