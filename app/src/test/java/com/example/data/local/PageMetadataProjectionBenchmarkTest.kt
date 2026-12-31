@@ -509,4 +509,112 @@ class PageMetadataProjectionBenchmarkTest {
             scalarJournalIdNs < legacySinglePageNs
         )
     }
+
+    private fun assertNoFullJournalSelectStar(operationName: String) {
+        flushSqlLog()
+        val selectQueries = executedSql
+            .map { it.trim() }
+            .filter { it.uppercase().startsWith("SELECT") }
+        val offending = selectQueries.filter { sql ->
+            val upper = sql.uppercase()
+            val touchesPages = upper.contains("FROM PAGES") || upper.contains("FROM `PAGES`")
+            touchesPages && (upper.contains("SELECT *") || upper.contains("CONTENTJSON")) && upper.contains("JOURNALID")
+        }
+        assertTrue(
+            "$operationName must not execute full-journal SELECT * FROM pages WHERE journalId; offending=$offending, allSelects=$selectQueries",
+            offending.isEmpty()
+        )
+    }
+
+    @Test
+    fun duplicateDeleteRestoreAndMovePageToIndex_avoidFullJournalSelectStarOnHeavyLibrary() = runBlocking {
+        val (_, allPages) = seedHeavyLibrary(journalCount = 2, pagesPerJournal = 30)
+        val j0Pages = allPages.filter { it.journalId == "j_0" }
+
+        // 1. duplicatePages (2 selected out of 30 heavy pages)
+        clearSqlLog()
+        val created = repo.duplicatePages(listOf(j0Pages[3], j0Pages[18]))
+        assertNoFullJournalSelectStar("duplicatePages")
+        assertEquals(2, created.size)
+        assertEquals(32, dao.getPageIdsForJournalOnce("j_0").size)
+
+        // 2. deletePagesWithSnapshot (2 selected out of 32 heavy pages)
+        clearSqlLog()
+        val partialSnapshot = repo.deletePagesWithSnapshot(created)
+        assertNoFullJournalSelectStar("deletePagesWithSnapshot")
+        assertEquals(2, partialSnapshot.deletedPages.size)
+        assertEquals(30, dao.getPageIdsForJournalOnce("j_0").size)
+
+        // 3. restoreDeletedPages (partial restore -> zero SELECT * / contentJson reads at all)
+        clearSqlLog()
+        repo.restoreDeletedPages(partialSnapshot)
+        assertNoPageContentSelects("restoreDeletedPages(partial)")
+        assertEquals(32, dao.getPageIdsForJournalOnce("j_0").size)
+
+        // 4. restoreDeletedPages after full delete -> single-row getPageById check, zero full-journal SELECT *
+        val j1Pages = allPages.filter { it.journalId == "j_1" }
+        val fullDeleteSnapshot = repo.deletePagesWithSnapshot(j1Pages)
+        assertNotNull(fullDeleteSnapshot.autoCreatedReplacementPageId)
+        clearSqlLog()
+        repo.restoreDeletedPages(fullDeleteSnapshot)
+        assertNoFullJournalSelectStar("restoreDeletedPages(fullDeleteWithReplacement)")
+        assertEquals(j1Pages.map { it.id }, dao.getPageIdsForJournalOnce("j_1"))
+
+        // 5. InkPaperViewModel.movePageToIndex fallback path (when targetJournalPages is empty)
+        val vm = InkPaperViewModel(app, autoSeed = false, parseDispatcher = Dispatchers.Unconfined)
+        val vmJournal = vm.repository.createJournal("重排兜底测试", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val p1 = vm.repository.getPageIdsOnce(vmJournal.id).first()
+        val p2 = vm.repository.createPage(vmJournal.id).id
+        val p3 = vm.repository.createPage(vmJournal.id).id
+        assertTrue(vm.targetJournalPages.value.isEmpty())
+
+        vm.movePageToIndex(vmJournal.id, p3, 0)
+        withTimeout(3_000L) {
+            while (vm.repository.getPageIdsOnce(vmJournal.id).firstOrNull() != p3) {
+                delay(10)
+            }
+        }
+        assertEquals(listOf(p3, p1, p2), vm.repository.getPageIdsOnce(vmJournal.id))
+    }
+
+    @Test
+    fun benchmark_projectionPlusBatchGetPagesByIdsOutperformsFullJournalReadOnHeavyJournal() = runBlocking {
+        seedHeavyLibrary(journalCount = 1, pagesPerJournal = 80) // 80 heavy-stroke pages (~1.5 MB+ total JSON)
+        val selectedIds = listOf("p_0_5", "p_0_42")
+        val iterations = 15
+
+        // Warm-up
+        dao.getPagesForJournalOnce("j_0")
+        dao.getPageIndexProjectionsForJournalOnce("j_0")
+        dao.getPagesByIds(selectedIds)
+
+        val legacyFullJournalNs = measureNanoTime {
+            repeat(iterations) {
+                val all = dao.getPagesForJournalOnce("j_0")
+                val selected = all.filter { it.id in selectedIds }
+                assertEquals(80, all.size)
+                assertEquals(2, selected.size)
+            }
+        }
+
+        val projectionPlusBatchIdsNs = measureNanoTime {
+            repeat(iterations) {
+                val projections = dao.getPageIndexProjectionsForJournalOnce("j_0")
+                val selected = dao.getPagesByIds(selectedIds)
+                assertEquals(80, projections.size)
+                assertEquals(2, selected.size)
+            }
+        }
+
+        println(
+            "[BENCHMARK 1 journal / 80 heavy pages, 2 selected x$iterations] " +
+                "legacy getPagesForJournalOnce=${legacyFullJournalNs / 1_000}us vs " +
+                "projection+getPagesByIds=${projectionPlusBatchIdsNs / 1_000}us"
+        )
+
+        assertTrue(
+            "Projection + getPagesByIds (${projectionPlusBatchIdsNs}ns) should be faster than full-journal getPagesForJournalOnce (${legacyFullJournalNs}ns)",
+            projectionPlusBatchIdsNs < legacyFullJournalNs
+        )
+    }
 }
