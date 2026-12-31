@@ -11,6 +11,8 @@ import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.engine.ExportEngine
 import com.squareup.moshi.JsonClass
+import com.squareup.moshi.JsonReader
+import com.squareup.moshi.JsonWriter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
@@ -31,10 +33,11 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import okio.buffer
+import okio.sink
 import okio.source
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -113,12 +116,13 @@ data class BackupApplyResult(
 
 data class StagedBackupRestore(
     val stagingDir: File,
-    val payload: InkPaperBackupPayload,
+    val payload: InkPaperBackupPayload? = null,
     val stagedAssetsByRelPath: Map<String, File>,
     val summary: BackupRestoreSummary,
     val sourceLabel: String = "本地备份",
     val remoteTargetUrl: String? = null,
-    val remoteSyncToken: String? = null
+    val remoteSyncToken: String? = null,
+    val stagedLibraryFile: File? = null
 )
 
 sealed class WebDavUploadOutcome {
@@ -190,6 +194,8 @@ class InkPaperRepository(
         internal const val SQLITE_DELETE_CHUNK_SIZE = 500
         internal const val SQLITE_BATCH_CASE_UPDATE_CHUNK_SIZE = 250
         internal const val ORPHAN_MEDIA_PAGE_QUERY_CHUNK_SIZE = 50
+        internal const val BACKUP_PAGE_BATCH_SIZE = 32
+        internal const val STAGED_LIBRARY_JSON_FILE_NAME = "library.json"
         internal const val WEBDAV_UPLOAD_TEMP_FILE_NAME = "inkpaper_webdav_upload.inkpaper"
         internal const val WEBDAV_DOWNLOAD_TEMP_PREFIX = "inkpaper_webdav_download_"
         internal const val DEFAULT_ORPHAN_MEDIA_GRACE_WINDOW_MS = 10L * 60L * 1000L
@@ -439,7 +445,8 @@ class InkPaperRepository(
         .build()
 
     private val pageContentAdapter = moshi.adapter(PageContent::class.java)
-    private val backupAdapter = moshi.adapter(InkPaperBackupPayload::class.java)
+    private val backupJournalAdapter = moshi.adapter(BackupJournalDto::class.java)
+    private val backupPageAdapter = moshi.adapter(BackupPageDto::class.java)
 
     val activeJournals: Flow<List<JournalEntity>> = dao.observeActiveJournals()
     val trashedJournals: Flow<List<JournalEntity>> = dao.observeTrashedJournals()
@@ -1479,54 +1486,95 @@ class InkPaperRepository(
     /**
      * Builds a self-contained `.inkpaper` ZIP backup archive containing all journals, pages,
      * and only the custom covers and collage photos still referenced in the database.
+     *
+     * Streams `library.json` directly into the [ZipOutputStream] using cursor-paginated DB queries
+     * and Moshi [JsonWriter] so heap usage stays bounded by a single page batch.
      */
     suspend fun exportBackupToStream(outputStream: OutputStream): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            coroutineContext.ensureActive()
             val journals = dao.getAllJournalsOnce()
-            val pages = dao.getAllPagesOnce()
-            val referencedMedia = collectReferencedMediaFiles(journals, pages)
-            val payload = InkPaperBackupPayload(
-                exportedAt = clock(),
-                journals = journals.map {
-                    BackupJournalDto(
-                        id = it.id,
-                        title = it.title,
-                        coverType = it.coverType,
-                        coverValue = it.coverValue,
-                        defaultTemplate = it.defaultTemplate,
-                        sortOrder = it.sortOrder,
-                        createdAt = it.createdAt,
-                        updatedAt = it.updatedAt,
-                        deletedAt = it.deletedAt
-                    )
-                },
-                pages = pages.map {
-                    BackupPageDto(
-                        id = it.id,
-                        journalId = it.journalId,
-                        pageIndex = it.pageIndex,
-                        title = it.title,
-                        paperTemplate = it.paperTemplate,
-                        paperGrainEnabled = it.paperGrainEnabled,
-                        contentJson = it.contentJson,
-                        updatedAt = it.updatedAt
-                    )
+            val referencedCovers = linkedSetOf<String>()
+            journals.forEach { journal ->
+                if (journal.coverType == "CUSTOM_PHOTO") {
+                    extractCanonicalMediaFileName(journal.coverValue, "covers")
+                        ?.let { referencedCovers.add(it) }
                 }
-            )
-            val jsonBytes = backupAdapter.toJson(payload).toByteArray(Charsets.UTF_8)
+            }
+            val referencedCollages = linkedSetOf<String>()
 
             val zos = ZipOutputStream(BufferedOutputStream(outputStream))
             var primaryError: Throwable? = null
             try {
                 coroutineContext.ensureActive()
-                zos.putNextEntry(ZipEntry("library.json"))
-                zos.write(jsonBytes)
+                zos.putNextEntry(ZipEntry(STAGED_LIBRARY_JSON_FILE_NAME))
+                val sink = zos.sink().buffer()
+                val writer = JsonWriter.of(sink)
+                writer.beginObject()
+                writer.name("formatVersion").value(1)
+                writer.name("exportedAt").value(clock())
+                writer.name("journals")
+                writer.beginArray()
+                journals.forEach { journal ->
+                    coroutineContext.ensureActive()
+                    backupJournalAdapter.toJson(
+                        writer,
+                        BackupJournalDto(
+                            id = journal.id,
+                            title = journal.title,
+                            coverType = journal.coverType,
+                            coverValue = journal.coverValue,
+                            defaultTemplate = journal.defaultTemplate,
+                            sortOrder = journal.sortOrder,
+                            createdAt = journal.createdAt,
+                            updatedAt = journal.updatedAt,
+                            deletedAt = journal.deletedAt
+                        )
+                    )
+                }
+                writer.endArray()
+                writer.name("pages")
+                writer.beginArray()
+                var lastPageId = ""
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val pageBatch = dao.getPagesBatchAfterId(lastPageId, BACKUP_PAGE_BATCH_SIZE)
+                    if (pageBatch.isEmpty()) break
+                    pageBatch.forEach { page ->
+                        coroutineContext.ensureActive()
+                        PagePhotoPathExtractor.extractPhotoFilePaths(page.contentJson).forEach { filePath ->
+                            extractCanonicalMediaFileName(filePath, "collage")
+                                ?.let { referencedCollages.add(it) }
+                        }
+                        backupPageAdapter.toJson(
+                            writer,
+                            BackupPageDto(
+                                id = page.id,
+                                journalId = page.journalId,
+                                pageIndex = page.pageIndex,
+                                title = page.title,
+                                paperTemplate = page.paperTemplate,
+                                paperGrainEnabled = page.paperGrainEnabled,
+                                contentJson = page.contentJson,
+                                updatedAt = page.updatedAt
+                            )
+                        )
+                    }
+                    writer.flush()
+                    sink.flush()
+                    if (pageBatch.size < BACKUP_PAGE_BATCH_SIZE) break
+                    lastPageId = pageBatch.last().id
+                }
+                writer.endArray()
+                writer.endObject()
+                writer.flush()
+                sink.flush()
                 zos.closeEntry()
 
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 listOf(
-                    "covers" to referencedMedia.coverFileNames,
-                    "collage" to referencedMedia.collageFileNames
+                    "covers" to referencedCovers,
+                    "collage" to referencedCollages
                 ).forEach { (dirName, referencedNames) ->
                     val dir = File(context.filesDir, dirName)
                     if (!dir.isDirectory || referencedNames.isEmpty()) return@forEach
@@ -1631,11 +1679,289 @@ class InkPaperRepository(
         return totalBytes
     }
 
+    private fun ensureNonNullTokenAndSkip(reader: JsonReader) {
+        if (reader.peek() == JsonReader.Token.NULL) {
+            error("备份数据解析失败")
+        }
+        reader.skipValue()
+    }
+
+    private fun scanStagedLibrarySummary(
+        libraryFile: File,
+        localJournalsById: Map<String, JournalEntity>,
+        localPagesById: Map<String, PageTimestampProjection>,
+        checkActive: () -> Unit
+    ): BackupRestoreSummary {
+        var exportedAt = 0L
+        var hasExportedAt = false
+        var hasJournals = false
+        var hasPages = false
+        var journalCount = 0
+        var conflictJournals = 0
+        var localNewerJournals = 0
+        var pageCount = 0
+        var conflictPages = 0
+        var localNewerPages = 0
+
+        FileInputStream(libraryFile).source().buffer().use { source ->
+            val reader = JsonReader.of(source)
+            reader.beginObject()
+            while (reader.hasNext()) {
+                checkActive()
+                when (reader.nextName()) {
+                    "formatVersion" -> {
+                        reader.nextInt()
+                    }
+                    "exportedAt" -> {
+                        exportedAt = reader.nextLong()
+                        hasExportedAt = true
+                    }
+                    "journals" -> {
+                        hasJournals = true
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            checkActive()
+                            val dto = backupJournalAdapter.fromJson(reader) ?: error("备份数据解析失败")
+                            journalCount++
+                            val local = localJournalsById[dto.id]
+                            if (local != null) {
+                                conflictJournals++
+                                if (local.updatedAt > dto.updatedAt) {
+                                    localNewerJournals++
+                                }
+                            }
+                        }
+                        reader.endArray()
+                    }
+                    "pages" -> {
+                        hasPages = true
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            checkActive()
+                            reader.beginObject()
+                            var pageId: String? = null
+                            var updatedAt = 0L
+                            var hasUpdatedAt = false
+                            var hasJournalId = false
+                            var hasPageIndex = false
+                            var hasTitle = false
+                            var hasPaperTemplate = false
+                            var hasPaperGrainEnabled = false
+                            var hasContentJson = false
+                            while (reader.hasNext()) {
+                                when (reader.nextName()) {
+                                    "id" -> pageId = reader.nextString()
+                                    "updatedAt" -> {
+                                        updatedAt = reader.nextLong()
+                                        hasUpdatedAt = true
+                                    }
+                                    "journalId" -> {
+                                        ensureNonNullTokenAndSkip(reader)
+                                        hasJournalId = true
+                                    }
+                                    "pageIndex" -> {
+                                        ensureNonNullTokenAndSkip(reader)
+                                        hasPageIndex = true
+                                    }
+                                    "title" -> {
+                                        ensureNonNullTokenAndSkip(reader)
+                                        hasTitle = true
+                                    }
+                                    "paperTemplate" -> {
+                                        ensureNonNullTokenAndSkip(reader)
+                                        hasPaperTemplate = true
+                                    }
+                                    "paperGrainEnabled" -> {
+                                        ensureNonNullTokenAndSkip(reader)
+                                        hasPaperGrainEnabled = true
+                                    }
+                                    "contentJson" -> {
+                                        if (reader.peek() != JsonReader.Token.STRING) {
+                                            error("备份数据解析失败")
+                                        }
+                                        reader.skipValue()
+                                        hasContentJson = true
+                                    }
+                                    else -> reader.skipValue()
+                                }
+                            }
+                            reader.endObject()
+                            val validPageId = pageId
+                            if (validPageId == null ||
+                                !hasUpdatedAt ||
+                                !hasJournalId ||
+                                !hasPageIndex ||
+                                !hasTitle ||
+                                !hasPaperTemplate ||
+                                !hasPaperGrainEnabled ||
+                                !hasContentJson
+                            ) {
+                                error("备份数据解析失败")
+                            }
+                            pageCount++
+                            val local = localPagesById[validPageId]
+                            if (local != null) {
+                                conflictPages++
+                                if (local.updatedAt > updatedAt) {
+                                    localNewerPages++
+                                }
+                            }
+                        }
+                        reader.endArray()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            if (reader.peek() != JsonReader.Token.END_DOCUMENT) {
+                error("备份数据解析失败")
+            }
+        }
+
+        if (!hasExportedAt || !hasJournals || !hasPages) {
+            error("备份数据解析失败")
+        }
+
+        return BackupRestoreSummary(
+            journalCount = journalCount,
+            pageCount = pageCount,
+            conflictJournalCount = conflictJournals,
+            conflictPageCount = conflictPages,
+            localNewerJournalCount = localNewerJournals,
+            localNewerPageCount = localNewerPages,
+            exportedAt = exportedAt
+        )
+    }
+
+    private fun readJournalsFromStagedLibraryFile(
+        libraryFile: File,
+        checkActive: () -> Unit
+    ): List<BackupJournalDto> {
+        val journals = ArrayList<BackupJournalDto>()
+        var hasJournals = false
+        FileInputStream(libraryFile).source().buffer().use { source ->
+            val reader = JsonReader.of(source)
+            reader.beginObject()
+            while (reader.hasNext()) {
+                checkActive()
+                when (reader.nextName()) {
+                    "journals" -> {
+                        hasJournals = true
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            checkActive()
+                            val dto = backupJournalAdapter.fromJson(reader) ?: error("备份数据解析失败")
+                            journals.add(dto)
+                        }
+                        reader.endArray()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+        }
+        if (!hasJournals) {
+            error("备份数据解析失败")
+        }
+        return journals
+    }
+
+    private suspend fun forEachPageInStagedLibraryFile(
+        libraryFile: File,
+        checkActive: () -> Unit,
+        onPage: suspend (BackupPageDto) -> Unit
+    ) {
+        var hasPages = false
+        FileInputStream(libraryFile).source().buffer().use { source ->
+            val reader = JsonReader.of(source)
+            reader.beginObject()
+            while (reader.hasNext()) {
+                checkActive()
+                when (reader.nextName()) {
+                    "pages" -> {
+                        hasPages = true
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            checkActive()
+                            val dto = backupPageAdapter.fromJson(reader) ?: error("备份数据解析失败")
+                            onPage(dto)
+                        }
+                        reader.endArray()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+        }
+        if (!hasPages) {
+            error("备份数据解析失败")
+        }
+    }
+
+    private fun preparePageEntityForRestore(
+        dto: BackupPageDto,
+        hasCollageAssets: Boolean,
+        destByRelPath: Map<String, File>
+    ): PageEntity {
+        var needsJsonRewrite = false
+        if (hasCollageAssets) {
+            val photoPaths = PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson)
+            photoPaths.forEach { rawPath ->
+                val fileName = extractCanonicalMediaFileName(rawPath, "collage")
+                val relPath = fileName?.let { "collage/$it" }
+                val destFile = relPath?.let { destByRelPath[it] }
+                if (relPath != null && destFile != null && rawPath != destFile.absolutePath) {
+                    needsJsonRewrite = true
+                }
+            }
+        }
+
+        val finalContentJson: String
+        val noteSearchText: String
+        if (needsJsonRewrite) {
+            val parsed = parsePageContent(dto.contentJson)
+            var anyPhotoChanged = false
+            val updatedPhotos = parsed.photos.map { photo ->
+                val fileName = extractCanonicalMediaFileName(photo.filePath, "collage")
+                val relPath = fileName?.let { "collage/$it" }
+                val destFile = relPath?.let { destByRelPath[it] }
+                if (relPath != null && destFile != null && photo.filePath != destFile.absolutePath) {
+                    anyPhotoChanged = true
+                    photo.copy(filePath = destFile.absolutePath)
+                } else {
+                    photo
+                }
+            }
+            finalContentJson = if (anyPhotoChanged) {
+                serializePageContent(parsed.copy(photos = updatedPhotos))
+            } else {
+                dto.contentJson
+            }
+            noteSearchText = PageNoteTextExtractor.buildSearchText(parsed.notes)
+        } else {
+            finalContentJson = dto.contentJson
+            noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(dto.contentJson)
+        }
+
+        return PageEntity(
+            id = dto.id,
+            journalId = dto.journalId,
+            pageIndex = dto.pageIndex,
+            title = dto.title,
+            paperTemplate = dto.paperTemplate,
+            paperGrainEnabled = dto.paperGrainEnabled,
+            contentJson = finalContentJson,
+            noteSearchText = noteSearchText,
+            updatedAt = dto.updatedAt
+        )
+    }
+
     /**
      * Phase 1 of safe restore: extracts the `.inkpaper` ZIP archive into an isolated directory under
      * `cacheDir` with strict media directory whitelist validation and streaming decompression quotas,
-     * parses `library.json`, and computes a conflict summary against local journals and pages
-     * without modifying DB or filesDir.
+     * stages `library.json` on disk without buffering it in heap memory, and streams `library.json`
+     * with Moshi [JsonReader] (skipping `contentJson`) to compute a conflict summary against local
+     * journals and pages without modifying DB or filesDir.
      */
     suspend fun stageBackupForRestore(
         inputStream: InputStream,
@@ -1650,7 +1976,7 @@ class InkPaperRepository(
             }
             val canonicalStageRoot = stagingDir.canonicalFile
 
-            var jsonString: String? = null
+            var stagedLibraryFile: File? = null
             var entryCount = 0
             var totalUncompressedBytes = 0L
             val seenEntryNames = hashSetOf<String>()
@@ -1679,22 +2005,27 @@ class InkPaperRepository(
                                 throw SecurityException("备份文件包含不允许的目录路径")
                             }
                         }
-                        name == "library.json" -> {
-                            if (jsonString != null) {
+                        name == STAGED_LIBRARY_JSON_FILE_NAME -> {
+                            if (stagedLibraryFile != null) {
                                 throw SecurityException("备份文件包含重复条目")
                             }
-                            val baos = ByteArrayOutputStream()
-                            totalUncompressedBytes = copyStreamWithLimits(
-                                input = zis,
-                                output = baos,
-                                maxEntryBytes = backupRestoreLimits.maxLibraryJsonBytes,
-                                maxTotalBytes = backupRestoreLimits.maxTotalUncompressedBytes,
-                                totalBytesBeforeEntry = totalUncompressedBytes,
-                                entryLimitErrorMessage = "备份索引文件过大，已中止恢复",
-                                totalLimitErrorMessage = "备份文件解压后体积超过上限，已中止恢复",
-                                checkActive = { coroutineContext.ensureActive() }
-                            )
-                            jsonString = baos.toString(Charsets.UTF_8.name())
+                            val targetLibraryFile = File(canonicalStageRoot, STAGED_LIBRARY_JSON_FILE_NAME).canonicalFile
+                            if (targetLibraryFile.parentFile != canonicalStageRoot) {
+                                throw SecurityException("检测到路径遍历风险，已阻止解压")
+                            }
+                            BufferedOutputStream(FileOutputStream(targetLibraryFile), BACKUP_STREAM_BUFFER_SIZE).use { fos ->
+                                totalUncompressedBytes = copyStreamWithLimits(
+                                    input = zis,
+                                    output = fos,
+                                    maxEntryBytes = backupRestoreLimits.maxLibraryJsonBytes,
+                                    maxTotalBytes = backupRestoreLimits.maxTotalUncompressedBytes,
+                                    totalBytesBeforeEntry = totalUncompressedBytes,
+                                    entryLimitErrorMessage = "备份索引文件过大，已中止恢复",
+                                    totalLimitErrorMessage = "备份文件解压后体积超过上限，已中止恢复",
+                                    checkActive = { coroutineContext.ensureActive() }
+                                )
+                            }
+                            stagedLibraryFile = targetLibraryFile
                         }
                         name.startsWith("assets/") -> {
                             val validated = validateAllowedMediaRelativePath(name.removePrefix("assets/"))
@@ -1733,53 +2064,26 @@ class InkPaperRepository(
             }
 
             coroutineContext.ensureActive()
-            val raw = jsonString ?: error("备份文件损坏：未找到 library.json")
-            val payload = backupAdapter.fromJson(raw) ?: error("备份数据解析失败")
-
+            val libraryFile = stagedLibraryFile ?: error("备份文件损坏：未找到 library.json")
             val localJournalsById = dao.getAllJournalsOnce().associateBy { it.id }
             val localPagesById = dao.getAllPageTimestampsOnce().associateBy { it.id }
-
-            var conflictJournals = 0
-            var localNewerJournals = 0
-            payload.journals.forEach { dto ->
-                val local = localJournalsById[dto.id]
-                if (local != null) {
-                    conflictJournals++
-                    if (local.updatedAt > dto.updatedAt) {
-                        localNewerJournals++
-                    }
-                }
-            }
-
-            var conflictPages = 0
-            var localNewerPages = 0
-            payload.pages.forEach { dto ->
-                val local = localPagesById[dto.id]
-                if (local != null) {
-                    conflictPages++
-                    if (local.updatedAt > dto.updatedAt) {
-                        localNewerPages++
-                    }
-                }
-            }
+            val summary = scanStagedLibrarySummary(
+                libraryFile = libraryFile,
+                localJournalsById = localJournalsById,
+                localPagesById = localPagesById,
+                checkActive = { coroutineContext.ensureActive() }
+            )
 
             Result.success(
                 StagedBackupRestore(
                     stagingDir = stagingDir,
-                    payload = payload,
+                    payload = null,
                     stagedAssetsByRelPath = stagedAssetsByRelPath,
-                    summary = BackupRestoreSummary(
-                        journalCount = payload.journals.size,
-                        pageCount = payload.pages.size,
-                        conflictJournalCount = conflictJournals,
-                        conflictPageCount = conflictPages,
-                        localNewerJournalCount = localNewerJournals,
-                        localNewerPageCount = localNewerPages,
-                        exportedAt = payload.exportedAt
-                    ),
+                    summary = summary,
                     sourceLabel = sourceLabel,
                     remoteTargetUrl = remoteTargetUrl,
-                    remoteSyncToken = remoteSyncToken
+                    remoteSyncToken = remoteSyncToken,
+                    stagedLibraryFile = libraryFile
                 )
             )
         } catch (ce: CancellationException) {
@@ -1885,6 +2189,21 @@ class InkPaperRepository(
                 destByRelPath[validated.relativePath] = destFile
             }
 
+            val validatedStagedLibraryFile = staged.stagedLibraryFile?.let { file ->
+                val canonicalLibraryFile = file.canonicalFile
+                if (!canonicalLibraryFile.path.startsWith(stageRootPrefix)) {
+                    throw SecurityException("检测到暂存文件路径异常")
+                }
+                if (!canonicalLibraryFile.exists() || !canonicalLibraryFile.isFile) {
+                    error("恢复暂存文件已失效，请重新选择备份")
+                }
+                canonicalLibraryFile
+            }
+            val legacyPayload = staged.payload
+            if (validatedStagedLibraryFile == null && legacyPayload == null) {
+                error("恢复暂存文件已失效，请重新选择备份")
+            }
+
             val hasCollageAssets = destByRelPath.keys.any { it.startsWith("collage/") }
 
             val initialLocalJournals = if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
@@ -1902,20 +2221,20 @@ class InkPaperRepository(
                 initialLocalPageUpdatedAt = emptyMap()
             }
 
-            val candidateJournalDtos = staged.payload.journals.filter { dto ->
+            val allJournalDtos = if (validatedStagedLibraryFile != null) {
+                readJournalsFromStagedLibraryFile(
+                    libraryFile = validatedStagedLibraryFile,
+                    checkActive = { coroutineContext.ensureActive() }
+                )
+            } else {
+                legacyPayload!!.journals
+            }
+
+            val candidateJournalDtos = allJournalDtos.filter { dto ->
                 when (strategy) {
                     RestoreConflictStrategy.OVERWRITE_ALL -> true
                     RestoreConflictStrategy.KEEP_NEWER -> {
                         val localUpdatedAt = initialLocalJournalUpdatedAt[dto.id]
-                        localUpdatedAt == null || dto.updatedAt > localUpdatedAt
-                    }
-                }
-            }
-            val candidatePageDtos = staged.payload.pages.filter { dto ->
-                when (strategy) {
-                    RestoreConflictStrategy.OVERWRITE_ALL -> true
-                    RestoreConflictStrategy.KEEP_NEWER -> {
-                        val localUpdatedAt = initialLocalPageUpdatedAt[dto.id]
                         localUpdatedAt == null || dto.updatedAt > localUpdatedAt
                     }
                 }
@@ -1949,69 +2268,6 @@ class InkPaperRepository(
                 ) to referencedCoverRelPath
             }
 
-            val preparedPages = candidatePageDtos.map { dto ->
-                val pageReferencedRelPaths = linkedSetOf<String>()
-                var needsJsonRewrite = false
-                if (hasCollageAssets) {
-                    val photoPaths = PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson)
-                    photoPaths.forEach { rawPath ->
-                        val fileName = extractCanonicalMediaFileName(rawPath, "collage")
-                        val relPath = fileName?.let { "collage/$it" }
-                        val destFile = relPath?.let { destByRelPath[it] }
-                        if (relPath != null && destFile != null) {
-                            pageReferencedRelPaths.add(relPath)
-                            if (rawPath != destFile.absolutePath) {
-                                needsJsonRewrite = true
-                            }
-                        }
-                    }
-                }
-
-                val finalContentJson: String
-                val noteSearchText: String
-                if (needsJsonRewrite) {
-                    val parsed = parsePageContent(dto.contentJson)
-                    var anyPhotoChanged = false
-                    val updatedPhotos = parsed.photos.map { photo ->
-                        val fileName = extractCanonicalMediaFileName(photo.filePath, "collage")
-                        val relPath = fileName?.let { "collage/$it" }
-                        val destFile = relPath?.let { destByRelPath[it] }
-                        if (relPath != null && destFile != null) {
-                            pageReferencedRelPaths.add(relPath)
-                            if (photo.filePath != destFile.absolutePath) {
-                                anyPhotoChanged = true
-                                photo.copy(filePath = destFile.absolutePath)
-                            } else {
-                                photo
-                            }
-                        } else {
-                            photo
-                        }
-                    }
-                    finalContentJson = if (anyPhotoChanged) {
-                        serializePageContent(parsed.copy(photos = updatedPhotos))
-                    } else {
-                        dto.contentJson
-                    }
-                    noteSearchText = PageNoteTextExtractor.buildSearchText(parsed.notes)
-                } else {
-                    finalContentJson = dto.contentJson
-                    noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(dto.contentJson)
-                }
-
-                PageEntity(
-                    id = dto.id,
-                    journalId = dto.journalId,
-                    pageIndex = dto.pageIndex,
-                    title = dto.title,
-                    paperTemplate = dto.paperTemplate,
-                    paperGrainEnabled = dto.paperGrainEnabled,
-                    contentJson = finalContentJson,
-                    noteSearchText = noteSearchText,
-                    updatedAt = dto.updatedAt
-                ) to pageReferencedRelPaths
-            }
-
             val plannedRelPathsToMigrate = if (strategy == RestoreConflictStrategy.OVERWRITE_ALL) {
                 destByRelPath.keys.toList()
             } else {
@@ -2019,22 +2275,43 @@ class InkPaperRepository(
                     initialLocalJournals.forEach { add(it.id) }
                     preparedJournals.forEach { (entity, _) -> add(entity.id) }
                 }
-                buildSet {
-                    preparedJournals.forEach { (_, coverRel) ->
-                        if (coverRel != null) add(coverRel)
-                    }
-                    preparedPages.forEach { (entity, collageRels) ->
-                        if (entity.journalId in plannedValidJournalIds) {
-                            addAll(collageRels)
+                val plannedSet = linkedSetOf<String>()
+                preparedJournals.forEach { (_, coverRel) ->
+                    if (coverRel != null) plannedSet.add(coverRel)
+                }
+                if (hasCollageAssets) {
+                    val inspectPageForCollages: suspend (BackupPageDto) -> Unit = { dto ->
+                        coroutineContext.ensureActive()
+                        val localUpdatedAt = initialLocalPageUpdatedAt[dto.id]
+                        val isNewerOrNew = localUpdatedAt == null || dto.updatedAt > localUpdatedAt
+                        if (isNewerOrNew && dto.journalId in plannedValidJournalIds) {
+                            PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson).forEach { rawPath ->
+                                val fileName = extractCanonicalMediaFileName(rawPath, "collage")
+                                val relPath = fileName?.let { "collage/$it" }
+                                if (relPath != null && destByRelPath.containsKey(relPath)) {
+                                    plannedSet.add(relPath)
+                                }
+                            }
                         }
                     }
-                }.toList()
+                    if (validatedStagedLibraryFile != null) {
+                        forEachPageInStagedLibraryFile(
+                            libraryFile = validatedStagedLibraryFile,
+                            checkActive = { coroutineContext.ensureActive() },
+                            onPage = inspectPageForCollages
+                        )
+                    } else {
+                        legacyPayload!!.pages.forEach { inspectPageForCollages(it) }
+                    }
+                }
+                plannedSet.toList()
             }
 
             val rollbackBackupDir = File(canonicalStageRoot, ".restore_rollback_backup")
             val applyResult = try {
                 // Step 1: Migrate and verify all required media files BEFORE committing DB metadata.
                 plannedRelPathsToMigrate.forEach { rel ->
+                    coroutineContext.ensureActive()
                     val stagedFile = validatedStagedAssetsByRelPath[rel] ?: return@forEach
                     val destFile = destByRelPath[rel] ?: return@forEach
                     if (!stagedFile.exists() || !stagedFile.isFile) return@forEach
@@ -2064,26 +2341,24 @@ class InkPaperRepository(
                     }
                 }
 
-                // Step 2: Commit journals and pages atomically in Room only after media files are safely on disk.
+                // Step 2: Commit journals and pages atomically in Room in bounded batches only after media files are safely on disk.
                 inTransaction {
                     val existingLocalJournals = dao.getAllJournalsOnce()
                     val existingLocalJournalIds = existingLocalJournals.mapTo(HashSet()) { it.id }
+                    val latestLocalJournalUpdatedAt: Map<String, Long>
+                    val latestLocalPageUpdatedAt: Map<String, Long>
                     val survivingJournals: List<Pair<JournalEntity, String?>>
-                    val survivingPages: List<Pair<PageEntity, Set<String>>>
                     if (strategy == RestoreConflictStrategy.KEEP_NEWER) {
-                        val latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
-                        val latestLocalPageUpdatedAt = dao.getAllPageTimestampsOnce().associate { it.id to it.updatedAt }
+                        latestLocalJournalUpdatedAt = existingLocalJournals.associate { it.id to it.updatedAt }
+                        latestLocalPageUpdatedAt = dao.getAllPageTimestampsOnce().associate { it.id to it.updatedAt }
                         survivingJournals = preparedJournals.filter { (entity, _) ->
                             val localUpdatedAt = latestLocalJournalUpdatedAt[entity.id]
                             localUpdatedAt == null || entity.updatedAt > localUpdatedAt
                         }
-                        survivingPages = preparedPages.filter { (entity, _) ->
-                            val localUpdatedAt = latestLocalPageUpdatedAt[entity.id]
-                            localUpdatedAt == null || entity.updatedAt > localUpdatedAt
-                        }
                     } else {
+                        latestLocalJournalUpdatedAt = emptyMap()
+                        latestLocalPageUpdatedAt = emptyMap()
                         survivingJournals = preparedJournals
-                        survivingPages = preparedPages
                     }
 
                     val journalsToUpsert = survivingJournals.map { it.first }
@@ -2091,31 +2366,68 @@ class InkPaperRepository(
                         addAll(existingLocalJournalIds)
                         journalsToUpsert.forEach { add(it.id) }
                     }
-                    val validSurvivingPages = ArrayList<Pair<PageEntity, Set<String>>>(survivingPages.size)
-                    var skippedOrphanPageCount = 0
-                    survivingPages.forEach { pair ->
-                        if (pair.first.journalId in validJournalIds) {
-                            validSurvivingPages.add(pair)
-                        } else {
-                            skippedOrphanPageCount++
-                        }
-                    }
-                    val pagesToUpsert = validSurvivingPages.map { it.first }
                     if (journalsToUpsert.isNotEmpty()) {
                         dao.upsertJournals(journalsToUpsert)
                     }
-                    if (pagesToUpsert.isNotEmpty()) {
-                        dao.upsertPages(pagesToUpsert)
+
+                    val affectedJournalIds = LinkedHashSet<String>()
+                    journalsToUpsert.forEach { affectedJournalIds.add(it.id) }
+                    val affectedPageIds = LinkedHashSet<String>()
+                    var appliedPageCount = 0
+                    var skippedOrphanPageCount = 0
+                    val pageBatch = ArrayList<PageEntity>(BACKUP_PAGE_BATCH_SIZE)
+
+                    suspend fun flushPageBatch() {
+                        if (pageBatch.isNotEmpty()) {
+                            coroutineContext.ensureActive()
+                            dao.upsertPages(pageBatch)
+                            pageBatch.clear()
+                        }
                     }
 
-                    val affectedJournalIds = buildSet {
-                        journalsToUpsert.forEach { add(it.id) }
-                        pagesToUpsert.forEach { add(it.journalId) }
+                    val processPageDto: suspend (BackupPageDto) -> Unit = { dto ->
+                        coroutineContext.ensureActive()
+                        val shouldApply = when (strategy) {
+                            RestoreConflictStrategy.OVERWRITE_ALL -> true
+                            RestoreConflictStrategy.KEEP_NEWER -> {
+                                val localUpdatedAt = latestLocalPageUpdatedAt[dto.id]
+                                localUpdatedAt == null || dto.updatedAt > localUpdatedAt
+                            }
+                        }
+                        if (shouldApply) {
+                            if (dto.journalId in validJournalIds) {
+                                val entity = preparePageEntityForRestore(
+                                    dto = dto,
+                                    hasCollageAssets = hasCollageAssets,
+                                    destByRelPath = destByRelPath
+                                )
+                                pageBatch.add(entity)
+                                appliedPageCount++
+                                affectedJournalIds.add(entity.journalId)
+                                affectedPageIds.add(entity.id)
+                                if (pageBatch.size >= BACKUP_PAGE_BATCH_SIZE) {
+                                    flushPageBatch()
+                                }
+                            } else {
+                                skippedOrphanPageCount++
+                            }
+                        }
                     }
-                    val affectedPageIds = pagesToUpsert.mapTo(LinkedHashSet()) { it.id }
+
+                    if (validatedStagedLibraryFile != null) {
+                        forEachPageInStagedLibraryFile(
+                            libraryFile = validatedStagedLibraryFile,
+                            checkActive = { coroutineContext.ensureActive() },
+                            onPage = processPageDto
+                        )
+                    } else {
+                        legacyPayload!!.pages.forEach { processPageDto(it) }
+                    }
+                    flushPageBatch()
+
                     BackupApplyResult(
                         appliedJournalCount = journalsToUpsert.size,
-                        appliedPageCount = pagesToUpsert.size,
+                        appliedPageCount = appliedPageCount,
                         skippedOrphanPageCount = skippedOrphanPageCount,
                         affectedJournalCount = affectedJournalIds.size,
                         affectedJournalIds = affectedJournalIds,
