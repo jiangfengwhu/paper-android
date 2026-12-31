@@ -2,6 +2,7 @@ package com.example.ui.canvas
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -26,7 +27,10 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.NoteBlockStyle
+import com.example.data.model.NoteEditableListRow
 import com.example.data.model.NoteFontStyle
+import com.example.data.model.PaperNoteLayoutSpec
+import com.example.ui.LocalHudRecompositionTracker
 import com.example.ui.theme.InkPaperTheme
 import com.example.ui.theme.StudioCardSurface
 import com.example.ui.theme.TerracottaPrimary
@@ -1103,5 +1107,292 @@ class PaperNoteListDragReorderTest {
 
         assertEquals(NoteBlockStyle.BODY, savedStyle)
         assertEquals("选择文字时不切样式", savedText)
+    }
+
+    @Test
+    fun resolveNoteRowDragDirection_respectsExactFourPxThreshold() {
+        assertEquals(NoteRowDragDirection.UP, resolveNoteRowDragDirection(-12f))
+        assertEquals(NoteRowDragDirection.UP, resolveNoteRowDragDirection(-4.01f))
+        assertEquals(NoteRowDragDirection.NONE, resolveNoteRowDragDirection(-4f))
+        assertEquals(NoteRowDragDirection.NONE, resolveNoteRowDragDirection(0f))
+        assertEquals(NoteRowDragDirection.NONE, resolveNoteRowDragDirection(4f))
+        assertEquals(NoteRowDragDirection.DOWN, resolveNoteRowDragDirection(4.01f))
+        assertEquals(NoteRowDragDirection.DOWN, resolveNoteRowDragDirection(18f))
+    }
+
+    @Test
+    fun computeNoteNonBlankRowBounds_matchesTakeDropSemanticsAcrossEdgeCases() {
+        val cases = listOf(
+            emptyList(),
+            listOf(
+                NoteEditableListRow(1L, "", false, NoteBlockStyle.BODY),
+                NoteEditableListRow(2L, "   ", false, NoteBlockStyle.BODY)
+            ),
+            listOf(
+                NoteEditableListRow(1L, "", false, NoteBlockStyle.BODY),
+                NoteEditableListRow(2L, "唯一非空行", false, NoteBlockStyle.CHECKLIST),
+                NoteEditableListRow(3L, "", false, NoteBlockStyle.BODY)
+            ),
+            listOf(
+                NoteEditableListRow(1L, "", false, NoteBlockStyle.BODY),
+                NoteEditableListRow(2L, "第一项", false, NoteBlockStyle.CHECKLIST),
+                NoteEditableListRow(3L, "", false, NoteBlockStyle.BODY),
+                NoteEditableListRow(4L, "", false, NoteBlockStyle.BODY),
+                NoteEditableListRow(5L, "第二项", true, NoteBlockStyle.CHECKLIST),
+                NoteEditableListRow(6L, "第三项", false, NoteBlockStyle.BULLET),
+                NoteEditableListRow(7L, "", false, NoteBlockStyle.BODY)
+            )
+        )
+
+        for (rows in cases) {
+            val bounds = computeNoteNonBlankRowBounds(rows)
+            for (rowIndex in rows.indices) {
+                val expectedAbove = rows.take(rowIndex).any { !PaperNoteLayoutSpec.isBlankRow(it) }
+                val expectedBelow = rows.drop(rowIndex + 1).any { !PaperNoteLayoutSpec.isBlankRow(it) }
+                assertEquals(
+                    "hasNonBlankAbove mismatch at index=$rowIndex for rows=$rows",
+                    expectedAbove,
+                    bounds.hasNonBlankAbove(rowIndex)
+                )
+                assertEquals(
+                    "hasNonBlankBelow mismatch at index=$rowIndex for rows=$rows",
+                    expectedBelow,
+                    bounds.hasNonBlankBelow(rowIndex)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun buildNoteRowReorderActions_usesPreloadedLabelsWithoutResourceLookup() {
+        var movedUp = false
+        var movedDown = false
+
+        val none = buildNoteRowReorderActions(
+            canMoveUp = false,
+            canMoveDown = false,
+            moveUpLabel = "上移测试",
+            moveDownLabel = "下移测试",
+            onMoveUp = { movedUp = true; true },
+            onMoveDown = { movedDown = true; true }
+        )
+        assertTrue(none.isEmpty())
+
+        val both = buildNoteRowReorderActions(
+            canMoveUp = true,
+            canMoveDown = true,
+            moveUpLabel = "上移测试",
+            moveDownLabel = "下移测试",
+            onMoveUp = { movedUp = true; true },
+            onMoveDown = { movedDown = true; true }
+        )
+        assertEquals(listOf("上移测试", "下移测试"), both.map { it.label })
+        assertTrue(both[0].action())
+        assertTrue(both[1].action())
+        assertTrue(movedUp)
+        assertTrue(movedDown)
+    }
+
+    @Test
+    fun floatingTextNoteItem_32RowsVerticalDragWithoutSwap_causesZeroRowRecompositionsAndShowsInsertionIndicator() {
+        val rowCount = 32
+        val note = CanvasTextNote(
+            id = "nt_float_32_perf",
+            text = (0 until rowCount).joinToString("\n") { "- [ ] 展示态待办事项 ${it + 1}" },
+            x = 0.08f,
+            y = 0.05f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        val recompositionCounts = LinkedHashMap<String, Int>()
+        var reorderCommitted: String? = null
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            CompositionLocalProvider(
+                LocalHudRecompositionTracker provides { tag ->
+                    recompositionCounts[tag] = (recompositionCounts[tag] ?: 0) + 1
+                }
+            ) {
+                InkPaperTheme {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        FloatingTextNoteItem(
+                            note = note,
+                            containerWidthPx = widthPx,
+                            containerHeightPx = heightPx,
+                            viewportState = CanvasViewportState(),
+                            interactive = true,
+                            onEdit = {},
+                            onMove = { _, _ -> },
+                            onToggleChecklistItem = {},
+                            onCycleBlockStyle = {},
+                            onReorderListText = { reorderCommitted = it }
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Start long-press drag on row 1 so both top and bottom insertion indicators are eligible
+        val row1Node = composeRule.onNodeWithTag("checklist_row_nt_float_32_perf_1", useUnmergedTree = true)
+        row1Node.performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 80L)
+            // Tiny move (1px <= 4f) to enter active drag loop without crossing direction threshold
+            moveBy(Offset(0f, 1f))
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("floating_note_drag_insertion_indicator", useUnmergedTree = true)
+            .assertDoesNotExist()
+
+        val baselineItemCount = recompositionCounts["FloatingTextNoteItem"] ?: 0
+        val baselineRowCounts = (1L..rowCount.toLong()).associateWith { id ->
+            recompositionCounts["FloatingTextNoteRow_$id"] ?: 0
+        }
+
+        // Multiple small vertical movements downward (crossing +4f threshold, staying below row swap threshold)
+        repeat(6) {
+            row1Node.performTouchInput {
+                moveBy(Offset(0f, 2f))
+            }
+            composeRule.waitForIdle()
+        }
+        composeRule.onNodeWithTag("floating_note_drag_insertion_indicator", useUnmergedTree = true)
+            .assertIsDisplayed()
+
+        // Reverse direction upward (crossing 0f and -4f threshold, still without swapping rows)
+        repeat(10) {
+            row1Node.performTouchInput {
+                moveBy(Offset(0f, -2f))
+            }
+            composeRule.waitForIdle()
+        }
+        composeRule.onNodeWithTag("floating_note_drag_insertion_indicator", useUnmergedTree = true)
+            .assertIsDisplayed()
+
+        val itemDelta = (recompositionCounts["FloatingTextNoteItem"] ?: 0) - baselineItemCount
+        val nonZeroRowDeltas = baselineRowCounts.mapNotNull { (id, before) ->
+            val delta = (recompositionCounts["FloatingTextNoteRow_$id"] ?: 0) - before
+            if (delta != 0) id to delta else null
+        }
+
+        assertEquals(
+            "FloatingTextNoteItem must not recompose during non-swapping vertical drag frames",
+            0,
+            itemDelta
+        )
+        assertTrue(
+            "Expected 0 row recompositions across all $rowCount rows during non-swapping vertical drag, got $nonZeroRowDeltas",
+            nonZeroRowDeltas.isEmpty()
+        )
+
+        row1Node.performTouchInput { up() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("floating_note_drag_insertion_indicator", useUnmergedTree = true)
+            .assertDoesNotExist()
+        assertNull("Small non-swapping drag must not commit a reorder", reorderCommitted)
+    }
+
+    @Test
+    fun inlineEditor_32RowsVerticalDragWithoutSwap_causesZeroRowAndTextFieldRecompositionsAndShowsInsertionIndicator() {
+        val rowCount = 32
+        val initialNote = CanvasTextNote(
+            id = "nt_inline_32_perf",
+            text = (0 until rowCount).joinToString("\n") { "- [ ] 编辑态任务 ${it + 1}" },
+            x = 0.08f,
+            y = 0.05f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.CHECKLIST.name
+        )
+        val recompositionCounts = LinkedHashMap<String, Int>()
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 411.dp.toPx() }
+            val heightPx = with(density) { 891.dp.toPx() }
+            CompositionLocalProvider(
+                LocalHudRecompositionTracker provides { tag ->
+                    recompositionCounts[tag] = (recompositionCounts[tag] ?: 0) + 1
+                }
+            ) {
+                InkPaperTheme {
+                    InlineCanvasTextNoteEditor(
+                        initial = initialNote,
+                        defaultColorArgb = 0xFF1F1C19L,
+                        colorOptions = listOf(0xFF1F1C19L),
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        viewportState = CanvasViewportState(),
+                        onDismiss = {},
+                        onSave = { _, _, _, _, _, _ -> },
+                        onDelete = null
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val handle1Node = composeRule.onNodeWithTag("inline_note_row_drag_handle_1")
+        handle1Node.assertIsDisplayed()
+
+        // Cross vertical touch slop so detectVerticalDragGestures invokes onDragStart (draggingRowId = row 1, offset = 0f)
+        handle1Node.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, viewConfiguration.touchSlop + 1f))
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inline_note_drag_insertion_indicator")
+            .assertDoesNotExist()
+
+        val baselineEditorCount = recompositionCounts["InlineCanvasTextNoteEditor"] ?: 0
+        val baselineRowCounts = (1L..rowCount.toLong()).associateWith { id ->
+            recompositionCounts["InlineNoteEditorRow_$id"] ?: 0
+        }
+
+        // Multiple small vertical movements downward (crossing +4f threshold without triggering a swap)
+        repeat(6) {
+            handle1Node.performTouchInput {
+                moveBy(Offset(0f, 2f))
+            }
+            composeRule.waitForIdle()
+        }
+        composeRule.onNodeWithTag("inline_note_drag_insertion_indicator")
+            .assertIsDisplayed()
+
+        // Reverse direction upward (crossing 0f and -4f threshold without triggering a swap)
+        repeat(10) {
+            handle1Node.performTouchInput {
+                moveBy(Offset(0f, -2f))
+            }
+            composeRule.waitForIdle()
+        }
+        composeRule.onNodeWithTag("inline_note_drag_insertion_indicator")
+            .assertIsDisplayed()
+
+        val editorDelta = (recompositionCounts["InlineCanvasTextNoteEditor"] ?: 0) - baselineEditorCount
+        val nonZeroRowDeltas = baselineRowCounts.mapNotNull { (id, before) ->
+            val delta = (recompositionCounts["InlineNoteEditorRow_$id"] ?: 0) - before
+            if (delta != 0) id to delta else null
+        }
+
+        assertEquals(
+            "InlineCanvasTextNoteEditor must not recompose during non-swapping vertical drag frames",
+            0,
+            editorDelta
+        )
+        assertTrue(
+            "Expected 0 row/BasicTextField recompositions across all $rowCount rows during non-swapping vertical drag, got $nonZeroRowDeltas",
+            nonZeroRowDeltas.isEmpty()
+        )
+
+        handle1Node.performTouchInput { up() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_note_drag_insertion_indicator")
+            .assertDoesNotExist()
     }
 }

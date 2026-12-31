@@ -3960,19 +3960,83 @@ internal fun resolveNoteReorderSurfaceStyle(
     }
 }
 
-private fun buildNoteRowReorderActions(
+internal enum class NoteRowDragDirection {
+    UP,
+    NONE,
+    DOWN
+}
+
+internal fun resolveNoteRowDragDirection(dragOffsetY: Float): NoteRowDragDirection = when {
+    dragOffsetY < -4f -> NoteRowDragDirection.UP
+    dragOffsetY > 4f -> NoteRowDragDirection.DOWN
+    else -> NoteRowDragDirection.NONE
+}
+
+internal data class NoteNonBlankRowBounds(
+    val firstNonBlankIndex: Int,
+    val lastNonBlankIndex: Int
+) {
+    fun hasNonBlankAbove(rowIndex: Int): Boolean =
+        firstNonBlankIndex in 0 until rowIndex
+
+    fun hasNonBlankBelow(rowIndex: Int): Boolean =
+        lastNonBlankIndex > rowIndex
+}
+
+internal fun computeNoteNonBlankRowBounds(rows: List<NoteEditableListRow>): NoteNonBlankRowBounds {
+    var first = -1
+    var last = -1
+    for (idx in rows.indices) {
+        if (!PaperNoteLayoutSpec.isBlankRow(rows[idx])) {
+            if (first == -1) first = idx
+            last = idx
+        }
+    }
+    return NoteNonBlankRowBounds(
+        firstNonBlankIndex = first,
+        lastNonBlankIndex = last
+    )
+}
+
+@Composable
+private fun NoteRowDragInsertionIndicatorSlot(
+    isRowDragging: Boolean,
+    canShow: Boolean,
+    expectedDirection: NoteRowDragDirection,
+    dragDirectionProvider: () -> NoteRowDragDirection,
+    topPadding: Dp = 0.dp,
+    bottomPadding: Dp = 0.dp,
+    testTag: String
+) {
+    if (!isRowDragging || !canShow) return
+    if (dragDirectionProvider() == expectedDirection) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = topPadding, bottom = bottomPadding)
+                .height(2.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(TerracottaPrimary)
+                .testTag(testTag)
+        )
+    }
+}
+
+internal fun buildNoteRowReorderActions(
     canMoveUp: Boolean,
     canMoveDown: Boolean,
+    moveUpLabel: String,
+    moveDownLabel: String,
     onMoveUp: () -> Boolean,
     onMoveDown: () -> Boolean
 ): List<CustomAccessibilityAction> {
-    val context = InkPaperApplication.requireAppContext()
-    val actions = mutableListOf<CustomAccessibilityAction>()
+    if (!canMoveUp && !canMoveDown) return emptyList()
+    val actions = ArrayList<CustomAccessibilityAction>(2)
     if (canMoveUp) {
-        actions.add(CustomAccessibilityAction(context.getString(R.string.cd_canvas_note_move_up), onMoveUp))
+        actions.add(CustomAccessibilityAction(moveUpLabel, onMoveUp))
     }
     if (canMoveDown) {
-        actions.add(CustomAccessibilityAction(context.getString(R.string.cd_canvas_note_move_down), onMoveDown))
+        actions.add(CustomAccessibilityAction(moveDownLabel, onMoveDown))
     }
     return actions
 }
@@ -4052,6 +4116,9 @@ internal fun FloatingTextNoteItem(
     var dragPreviewDy by remember(note.id) { mutableFloatStateOf(0f) }
     var draggingRowId by remember(note.id) { mutableStateOf<Long?>(null) }
     var rowDragOffsetY by remember(note.id) { mutableFloatStateOf(0f) }
+    val rowDragDirectionState = remember(note.id) {
+        derivedStateOf { resolveNoteRowDragDirection(rowDragOffsetY) }
+    }
     var draggingRows by remember(note.id) { mutableStateOf<List<NoteEditableListRow>?>(null) }
     val rowHeightsPx = remember(note.id) { mutableStateMapOf<Long, Int>() }
 
@@ -4247,8 +4314,13 @@ internal fun FloatingTextNoteItem(
     }
 
     val displayedRows = draggingRows ?: baseRows
+    val displayedRowBounds = remember(displayedRows) {
+        computeNoteNonBlankRowBounds(displayedRows)
+    }
     val nonBlankRowCount = baseRows.count { !PaperNoteLayoutSpec.isBlankRow(it) }
     val canReorder = interactive && nonBlankRowCount > 1 && onReorderListText != null
+    val moveUpActionLabel = if (canReorder) stringResource(R.string.cd_canvas_note_move_up) else ""
+    val moveDownActionLabel = if (canReorder) stringResource(R.string.cd_canvas_note_move_down) else ""
     val liftShadowPx = with(density) { 8.dp.toPx() }
 
     Box(
@@ -4318,9 +4390,8 @@ internal fun FloatingTextNoteItem(
                     )
                     val lineFontSize = with(density) { lineLayoutSpec.effectiveFontSizePx.toSp() }
                     val lineMaxTextWidthDp = with(density) { lineLayoutSpec.maxTextWidthPx.toDp() }
+                    LocalHudRecompositionTracker.current?.let { it("FloatingTextNoteRow_${row.id}") }
                     val isRowDragging = draggingRowId == row.id
-                    val showTopIndicator = isRowDragging && rowDragOffsetY < -4f && rowIndex > 0
-                    val showBottomIndicator = isRowDragging && rowDragOffsetY > 4f && rowIndex < displayedRows.lastIndex
                     val rowTag = when (row.style) {
                         NoteBlockStyle.CHECKLIST -> "checklist_row_${note.id}_$lineIndex"
                         NoteBlockStyle.BULLET -> "bullet_row_${note.id}_$lineIndex"
@@ -4445,11 +4516,13 @@ internal fun FloatingTextNoteItem(
                         Modifier
                     }
                     val rowA11yModifier = if (canReorder) {
-                        val hasNonBlankAbove = displayedRows.take(rowIndex).any { !PaperNoteLayoutSpec.isBlankRow(it) }
-                        val hasNonBlankBelow = displayedRows.drop(rowIndex + 1).any { !PaperNoteLayoutSpec.isBlankRow(it) }
+                        val hasNonBlankAbove = displayedRowBounds.hasNonBlankAbove(rowIndex)
+                        val hasNonBlankBelow = displayedRowBounds.hasNonBlankBelow(rowIndex)
                         val reorderActions = buildNoteRowReorderActions(
                             canMoveUp = hasNonBlankAbove,
                             canMoveDown = hasNonBlankBelow,
+                            moveUpLabel = moveUpActionLabel,
+                            moveDownLabel = moveDownActionLabel,
                             onMoveUp = {
                                 val snapshotRows = currentBaseRows
                                 val currentIdx = snapshotRows.indexOfFirst { it.id == row.id }
@@ -4529,17 +4602,14 @@ internal fun FloatingTextNoteItem(
                             )
                             .testTag(rowTag)
                     ) {
-                        if (showTopIndicator) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 3.dp)
-                                    .height(2.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(TerracottaPrimary)
-                                    .testTag("floating_note_drag_insertion_indicator")
-                            )
-                        }
+                        NoteRowDragInsertionIndicatorSlot(
+                            isRowDragging = isRowDragging,
+                            canShow = rowIndex > 0,
+                            expectedDirection = NoteRowDragDirection.UP,
+                            dragDirectionProvider = { rowDragDirectionState.value },
+                            bottomPadding = 3.dp,
+                            testTag = "floating_note_drag_insertion_indicator"
+                        )
                         when (row.style) {
                             NoteBlockStyle.CHECKLIST -> {
                                 val circleDiameterPx = lineLayoutSpec.checklistCircleDiameterPx
@@ -4708,17 +4778,14 @@ internal fun FloatingTextNoteItem(
                                 )
                             }
                         }
-                        if (showBottomIndicator) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 3.dp)
-                                    .height(2.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(TerracottaPrimary)
-                                    .testTag("floating_note_drag_insertion_indicator")
-                            )
-                        }
+                        NoteRowDragInsertionIndicatorSlot(
+                            isRowDragging = isRowDragging,
+                            canShow = rowIndex < displayedRows.lastIndex,
+                            expectedDirection = NoteRowDragDirection.DOWN,
+                            dragDirectionProvider = { rowDragDirectionState.value },
+                            topPadding = 3.dp,
+                            testTag = "floating_note_drag_insertion_indicator"
+                        )
                     }
                     }
                     if (rowSpacingAfterPx > 0f) {
@@ -4801,6 +4868,7 @@ internal fun InlineCanvasTextNoteEditor(
     onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
     onDelete: (() -> Unit)?
 ) {
+    LocalHudRecompositionTracker.current?.invoke("InlineCanvasTextNoteEditor")
     val initialBlockStyle = remember(initial?.id) {
         PaperNoteFormatter.resolveBlockStyle(initial?.blockStyle)
     }
@@ -4824,6 +4892,9 @@ internal fun InlineCanvasTextNoteEditor(
     var pendingFocusRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
     var draggingRowId by remember(initial?.id) { mutableStateOf<Long?>(null) }
     var rowDragOffsetY by remember(initial?.id) { mutableFloatStateOf(0f) }
+    val rowDragDirectionState = remember(initial?.id) {
+        derivedStateOf { resolveNoteRowDragDirection(rowDragOffsetY) }
+    }
     var preDragRows by remember(initial?.id) { mutableStateOf<List<NoteEditableListRow>?>(null) }
     val rowHeightsPx = remember(initial?.id) { mutableStateMapOf<Long, Int>() }
 
@@ -5194,6 +5265,12 @@ internal fun InlineCanvasTextNoteEditor(
             ) {
                 val nonBlankEditableCount = editableRows.count { !PaperNoteLayoutSpec.isBlankRow(it) }
                 val canReorder = nonBlankEditableCount > 1
+                val editableRowBounds = remember(editableRows) {
+                    computeNoteNonBlankRowBounds(editableRows)
+                }
+                val moveUpActionLabel = if (canReorder) stringResource(R.string.cd_canvas_note_move_up) else ""
+                val moveDownActionLabel = if (canReorder) stringResource(R.string.cd_canvas_note_move_down) else ""
+                val dragReorderDesc = if (canReorder) stringResource(R.string.cd_canvas_note_drag_reorder) else ""
                 val rowSpacingPx = layoutSpec.checklistRowSpacingPx.coerceAtLeast(layoutSpec.bulletRowSpacingPx)
                 val dragHandleReserveDp = if (canReorder) 28.dp else 0.dp
                 val fallbackRowHeightPx = (layoutSpec.effectiveFontSizePx * layoutSpec.composeLineHeightMultiplier)
@@ -5254,9 +5331,8 @@ internal fun InlineCanvasTextNoteEditor(
                                     maxEditorWidthDp - boxPadX * 2 - with(density) { rowLayoutSpec.leadingDecorationWidthPx.toDp() } - dragHandleReserveDp
                                 )
                             )
+                            LocalHudRecompositionTracker.current?.let { it("InlineNoteEditorRow_${row.id}") }
                             val isRowDragging = draggingRowId == row.id
-                            val showTopIndicator = isRowDragging && rowDragOffsetY < -4f && rowIndex > 0
-                            val showBottomIndicator = isRowDragging && rowDragOffsetY > 4f && rowIndex < editableRows.lastIndex
                             val inputTestTag = if (isSinglePlainRow) {
                                 "inline_note_text_input"
                             } else {
@@ -5382,17 +5458,14 @@ internal fun InlineCanvasTextNoteEditor(
                                     )
                                     .testTag("inline_note_row_container_$rowIndex")
                             ) {
-                                if (showTopIndicator) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(bottom = 3.dp)
-                                            .height(2.dp)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(TerracottaPrimary)
-                                            .testTag("inline_note_drag_insertion_indicator")
-                                    )
-                                }
+                                NoteRowDragInsertionIndicatorSlot(
+                                    isRowDragging = isRowDragging,
+                                    canShow = rowIndex > 0,
+                                    expectedDirection = NoteRowDragDirection.UP,
+                                    dragDirectionProvider = { rowDragDirectionState.value },
+                                    bottomPadding = 3.dp,
+                                    testTag = "inline_note_drag_insertion_indicator"
+                                )
                                 Row(
                                     verticalAlignment = Alignment.Top,
                                     horizontalArrangement = Arrangement.spacedBy(prefixGapDp)
@@ -5571,11 +5644,13 @@ internal fun InlineCanvasTextNoteEditor(
                                     )
 
                                     if (canReorder && !isBlankRow) {
-                                        val hasNonBlankAbove = editableRows.take(rowIndex).any { !PaperNoteLayoutSpec.isBlankRow(it) }
-                                        val hasNonBlankBelow = editableRows.drop(rowIndex + 1).any { !PaperNoteLayoutSpec.isBlankRow(it) }
+                                        val hasNonBlankAbove = editableRowBounds.hasNonBlankAbove(rowIndex)
+                                        val hasNonBlankBelow = editableRowBounds.hasNonBlankBelow(rowIndex)
                                         val handleReorderActions = buildNoteRowReorderActions(
                                             canMoveUp = hasNonBlankAbove,
                                             canMoveDown = hasNonBlankBelow,
+                                            moveUpLabel = moveUpActionLabel,
+                                            moveDownLabel = moveDownActionLabel,
                                             onMoveUp = {
                                                 val currentIdx = editableRows.indexOfFirst { it.id == row.id }
                                                 if (currentIdx > 0) {
@@ -5605,7 +5680,6 @@ internal fun InlineCanvasTextNoteEditor(
                                                 }
                                             }
                                         )
-                                        val dragReorderDesc = stringResource(R.string.cd_canvas_note_drag_reorder)
                                         Box(
                                             modifier = Modifier
                                                 .layout { measurable, _ ->
@@ -5706,17 +5780,14 @@ internal fun InlineCanvasTextNoteEditor(
                                         }
                                     }
                                 }
-                                if (showBottomIndicator) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 3.dp)
-                                            .height(2.dp)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(TerracottaPrimary)
-                                            .testTag("inline_note_drag_insertion_indicator")
-                                    )
-                                }
+                                NoteRowDragInsertionIndicatorSlot(
+                                    isRowDragging = isRowDragging,
+                                    canShow = rowIndex < editableRows.lastIndex,
+                                    expectedDirection = NoteRowDragDirection.DOWN,
+                                    dragDirectionProvider = { rowDragDirectionState.value },
+                                    topPadding = 3.dp,
+                                    testTag = "inline_note_drag_insertion_indicator"
+                                )
                             }
                             if (rowSpacingAfterPx > 0f) {
                                 Spacer(modifier = Modifier.height(rowSpacingAfterDp))
