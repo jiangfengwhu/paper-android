@@ -127,6 +127,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -411,6 +413,59 @@ internal class CanvasLoupeOverlayState(
         centerYNorm = 0.42f
         radiusPx = 0f
     }
+}
+
+@Stable
+internal class PhotoEditPreviewState {
+    var previewPhoto by mutableStateOf<CollagePhotoItem?>(null)
+
+    fun update(photo: CollagePhotoItem?) {
+        previewPhoto = photo
+    }
+
+    fun clear() {
+        previewPhoto = null
+    }
+
+    fun resolve(basePhoto: CollagePhotoItem): CollagePhotoItem {
+        val preview = previewPhoto
+        return if (preview != null && preview.id == basePhoto.id) preview else basePhoto
+    }
+}
+
+internal var freehandSelectionShapeBuildCountForTest: Int = 0
+
+internal fun buildPhotoEditSelectionShape(
+    item: CollagePhotoItem,
+    borderPx: Float,
+    cornerRadiusPx: Float,
+    density: Density
+): Shape = when {
+    CollagePhotoRenderer.hasValidFreehandPolygon(item) -> {
+        freehandSelectionShapeBuildCountForTest++
+        GenericShape { size, _ ->
+            val innerW = (size.width - borderPx * 2f).coerceAtLeast(1f)
+            val innerH = (size.height - borderPx * 2f).coerceAtLeast(1f)
+            val outlinePath = android.graphics.Path()
+            if (CollagePhotoRenderer.buildFreehandOutlinePath(
+                    item = item,
+                    photoW = innerW,
+                    photoH = innerH,
+                    outsetPx = borderPx,
+                    outPath = outlinePath,
+                    originX = borderPx,
+                    originY = borderPx
+                )
+            ) {
+                addPath(outlinePath.asComposePath())
+            }
+        }
+    }
+    item.cropShape == "FREEHAND_OVAL" -> GenericShape { size, _ ->
+        addOval(Rect(0f, 0f, size.width, size.height))
+    }
+    item.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { cornerRadiusPx.toDp() })
+    else -> RoundedCornerShape(with(density) { cornerRadiusPx.toDp() })
 }
 
 internal class FloatingNotesLayerClipPathBuffer {
@@ -763,7 +818,7 @@ fun CanvasScreen(
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var isPhotoEditMode by remember { mutableStateOf(false) }
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
-    var previewPhotoOverride by remember(pageId) { mutableStateOf<CollagePhotoItem?>(null) }
+    val photoEditPreviewState = remember(pageId) { PhotoEditPreviewState() }
     var knownPhotoIds by remember(pageId) { mutableStateOf<Set<String>>(emptySet()) }
     var hasSyncedInitialPhotos by remember(pageId) { mutableStateOf(false) }
     var isEyedropperActive by remember { mutableStateOf(false) }
@@ -775,6 +830,18 @@ fun CanvasScreen(
     var isRewindingBack by remember { mutableStateOf(true) }
     var rewindBoundaryState by remember { mutableStateOf(RewindBoundaryState.NONE) }
     var isLivePinchExiting by remember(pageId) { mutableStateOf(false) }
+
+    val drawingSurfaceViewRef = remember { arrayOfNulls<DrawingSurfaceView>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            drawingSurfaceViewRef[0] = null
+        }
+    }
+
+    fun clearPhotoEditPreview() {
+        photoEditPreviewState.clear()
+        drawingSurfaceViewRef[0]?.setLivePreviewPhoto(null)
+    }
 
     fun enterPhotoEditMode(targetPhotoId: String? = null) {
         if (content.photos.isEmpty()) return
@@ -790,7 +857,7 @@ fun CanvasScreen(
     fun exitPhotoEditMode() {
         isPhotoEditMode = false
         selectedPhotoId = null
-        previewPhotoOverride = null
+        clearPhotoEditPreview()
     }
 
     val latestOnPhotoLongPressed by rememberUpdatedState<(String) -> Unit> { targetPhotoId ->
@@ -836,13 +903,6 @@ fun CanvasScreen(
     val viewportState = remember { CanvasViewportState() }
     val loupeOverlayState = remember { CanvasLoupeOverlayState() }
 
-    val drawingSurfaceViewRef = remember { arrayOfNulls<DrawingSurfaceView>(1) }
-    DisposableEffect(Unit) {
-        onDispose {
-            drawingSurfaceViewRef[0] = null
-        }
-    }
-
     LaunchedEffect(pageId) {
         drawingSurfaceViewRef[0]?.resetViewport()
         viewportState.reset()
@@ -872,7 +932,7 @@ fun CanvasScreen(
 
     LaunchedEffect(isPhotoEditMode) {
         if (!isPhotoEditMode) {
-            previewPhotoOverride = null
+            clearPhotoEditPreview()
         }
     }
 
@@ -893,8 +953,9 @@ fun CanvasScreen(
 
     LaunchedEffect(pageId, isPageLoading, content.photos, autoEditPhotoId) {
         val currentIds = content.photos.map { it.id }.toSet()
-        if (previewPhotoOverride != null && previewPhotoOverride?.id !in currentIds) {
-            previewPhotoOverride = null
+        val currentPreview = photoEditPreviewState.previewPhoto
+        if (currentPreview != null && currentPreview.id !in currentIds) {
+            clearPhotoEditPreview()
         }
         if (isPageLoading) {
             hasSyncedInitialPhotos = false
@@ -933,15 +994,6 @@ fun CanvasScreen(
         }
         if (currentIds.isNotEmpty()) {
             knownPhotoIds = knownPhotoIds + currentIds
-        }
-    }
-
-    val displayPhotos = remember(content.photos, previewPhotoOverride) {
-        val preview = previewPhotoOverride
-        if (preview == null) {
-            content.photos
-        } else {
-            content.photos.map { if (it.id == preview.id) preview else it }
         }
     }
 
@@ -1150,7 +1202,7 @@ fun CanvasScreen(
             update = { view ->
                 view.updateState(
                     strokes = content.strokes,
-                    photos = displayPhotos,
+                    photos = content.photos,
                     notes = content.notes,
                     editingNoteId = editingNote?.id,
                     noteTopSafeBottomPx = noteTopSafeBottomPx,
@@ -1306,19 +1358,22 @@ fun CanvasScreen(
                         containerHeightPx = containerHeightPx,
                         viewportStateProvider = { viewportState },
                         onSelect = { selectedPhotoId = photo.id },
-                        onPreviewChange = { preview -> previewPhotoOverride = preview },
+                        onPreviewChange = { preview ->
+                            photoEditPreviewState.update(preview)
+                            drawingSurfaceViewRef[0]?.setLivePreviewPhoto(preview)
+                        },
                         onUpdate = { updated ->
-                            previewPhotoOverride = null
+                            clearPhotoEditPreview()
                             onUpdateCollagePhoto(updated)
                         }
                     )
                 }
 
-                val selectedDisplayPhoto = displayPhotos.firstOrNull { it.id == selectedPhotoId }
-                if (selectedDisplayPhoto != null) {
-                    val selectedIndex = displayPhotos.indexOfFirst { it.id == selectedDisplayPhoto.id }
-                    val showLayerOrderControls = displayPhotos.size >= 2
-                    val canBringToFront = showLayerOrderControls && selectedIndex in 0 until displayPhotos.lastIndex
+                val selectedPhoto = content.photos.firstOrNull { it.id == selectedPhotoId }
+                if (selectedPhoto != null) {
+                    val selectedIndex = content.photos.indexOfFirst { it.id == selectedPhoto.id }
+                    val showLayerOrderControls = content.photos.size >= 2
+                    val canBringToFront = showLayerOrderControls && selectedIndex in 0 until content.photos.lastIndex
                     val canSendToBack = showLayerOrderControls && selectedIndex > 0
                     val photoEditBannerVisible = !(isEyedropperActive || isQuickEyedropperActive) &&
                         isPhotoEditMode && content.photos.isNotEmpty()
@@ -1343,39 +1398,40 @@ fun CanvasScreen(
                         fallbackBottomOccupiedPx
                     }
                     PhotoEditFloatingCapsule(
-                        item = selectedDisplayPhoto,
+                        item = selectedPhoto,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
                         viewportStateProvider = { viewportState },
+                        previewStateProvider = { photoEditPreviewState },
                         topOccupiedPx = effectiveTopOccupiedPx,
                         bottomOccupiedPx = effectiveBottomOccupiedPx,
                         showLayerOrderControls = showLayerOrderControls,
                         canBringToFront = canBringToFront,
                         canSendToBack = canSendToBack,
                         onBringToFront = {
-                            previewPhotoOverride = null
-                            onBringCollagePhotoToFront?.invoke(selectedDisplayPhoto.id)
+                            clearPhotoEditPreview()
+                            onBringCollagePhotoToFront?.invoke(selectedPhoto.id)
                         },
                         onSendToBack = {
-                            previewPhotoOverride = null
-                            onSendCollagePhotoToBack?.invoke(selectedDisplayPhoto.id)
+                            clearPhotoEditPreview()
+                            onSendCollagePhotoToBack?.invoke(selectedPhoto.id)
                         },
                         onCycleCropShape = {
-                            previewPhotoOverride = null
+                            clearPhotoEditPreview()
                             onUpdateCollagePhoto(
-                                CollagePhotoRenderer.cycleCropShape(selectedDisplayPhoto)
+                                CollagePhotoRenderer.cycleCropShape(selectedPhoto)
                             )
                         },
                         onToggleBorderStyle = {
-                            previewPhotoOverride = null
+                            clearPhotoEditPreview()
                             onUpdateCollagePhoto(
-                                CollagePhotoRenderer.toggleBorderStyle(selectedDisplayPhoto)
+                                CollagePhotoRenderer.toggleBorderStyle(selectedPhoto)
                             )
                         },
                         onDelete = {
-                            previewPhotoOverride = null
-                            if (selectedPhotoId == selectedDisplayPhoto.id) selectedPhotoId = null
-                            onDeleteCollagePhoto(selectedDisplayPhoto.id)
+                            clearPhotoEditPreview()
+                            if (selectedPhotoId == selectedPhoto.id) selectedPhotoId = null
+                            onDeleteCollagePhoto(selectedPhoto.id)
                         }
                     )
                 }
@@ -1683,14 +1739,8 @@ fun CanvasScreen(
         }
 
         // Photo Edit Mode Floating Action Bar (always visible inside viewport even when photo fills page)
-        val activeEditPhoto = displayPhotos.firstOrNull { it.id == selectedPhotoId }
-            ?: displayPhotos.lastOrNull()
-        val isActivePhotoFilled = activeEditPhoto != null &&
-            CollagePhotoRenderer.isPhotoCoveringPage(
-                item = activeEditPhoto,
-                canvasWidth = containerWidthPx,
-                canvasHeight = containerHeightPx
-            )
+        val activeEditPhoto = content.photos.firstOrNull { it.id == selectedPhotoId }
+            ?: content.photos.lastOrNull()
         AnimatedVisibility(
             visible = showPhotoEditBanner,
             enter = fadeIn(),
@@ -1759,13 +1809,13 @@ fun CanvasScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            PhotoEditActionChip(
-                                icon = Icons.Rounded.Fullscreen,
-                                label = stringResource(R.string.canvas_photo_fill_page),
-                                highlighted = isActivePhotoFilled,
-                                accent = TerracottaPrimary,
-                                testTag = "photo_edit_fill_page_button",
+                            PhotoEditFillPageActionChip(
+                                item = activeEditPhoto,
+                                previewStateProvider = { photoEditPreviewState },
+                                containerWidthPx = containerWidthPx,
+                                containerHeightPx = containerHeightPx,
                                 onClick = {
+                                    clearPhotoEditPreview()
                                     selectedPhotoId = activeEditPhoto.id
                                     onUpdateCollagePhoto(
                                         CollagePhotoRenderer.computeFillPageItem(
@@ -1783,6 +1833,7 @@ fun CanvasScreen(
                                 accent = Color.White,
                                 testTag = "photo_edit_fit_page_button",
                                 onClick = {
+                                    clearPhotoEditPreview()
                                     selectedPhotoId = activeEditPhoto.id
                                     onUpdateCollagePhoto(
                                         CollagePhotoRenderer.computeFitPageItem(
@@ -1800,6 +1851,7 @@ fun CanvasScreen(
                                 accent = Color.White,
                                 testTag = "photo_edit_rotate_button",
                                 onClick = {
+                                    clearPhotoEditPreview()
                                     selectedPhotoId = activeEditPhoto.id
                                     val nextRot = ((activeEditPhoto.rotationDeg + 90f) % 360f + 360f) % 360f
                                     onUpdateCollagePhoto(activeEditPhoto.copy(rotationDeg = nextRot))
@@ -2338,6 +2390,7 @@ private fun CanvasTopBar(
     onRedo: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    LocalHudRecompositionTracker.current?.invoke("CanvasTopBar")
     val isPinchedOut by remember(viewportState) {
         derivedStateOf { viewportState.scale < 0.98f }
     }
@@ -2864,6 +2917,34 @@ private fun PhotoEditActionChip(
     }
 }
 
+@Composable
+private fun PhotoEditFillPageActionChip(
+    item: CollagePhotoItem,
+    previewStateProvider: () -> PhotoEditPreviewState,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    onClick: () -> Unit
+) {
+    val isActivePhotoFilled by remember(item, previewStateProvider, containerWidthPx, containerHeightPx) {
+        derivedStateOf {
+            val activeItem = previewStateProvider().resolve(item)
+            CollagePhotoRenderer.isPhotoCoveringPage(
+                item = activeItem,
+                canvasWidth = containerWidthPx,
+                canvasHeight = containerHeightPx
+            )
+        }
+    }
+    PhotoEditActionChip(
+        icon = Icons.Rounded.Fullscreen,
+        label = stringResource(R.string.canvas_photo_fill_page),
+        highlighted = isActivePhotoFilled,
+        accent = TerracottaPrimary,
+        testTag = "photo_edit_fill_page_button",
+        onClick = onClick
+    )
+}
+
 private fun hasPhotoGeometryChanged(before: CollagePhotoItem, after: CollagePhotoItem): Boolean {
     return abs(before.centerX - after.centerX) > 1e-4f ||
         abs(before.centerY - after.centerY) > 1e-4f ||
@@ -2883,6 +2964,7 @@ private fun PhotoEditSelectionOverlay(
     onUpdate: (CollagePhotoItem) -> Unit
 ) {
     LocalHudRecompositionTracker.current?.invoke("PhotoEditSelectionOverlay")
+    LocalHudRecompositionTracker.current?.invoke("PhotoEditSelectionOverlay_${item.id}")
     var localCx by remember(item.id, item.centerX) { mutableFloatStateOf(item.centerX) }
     var localCy by remember(item.id, item.centerY) { mutableFloatStateOf(item.centerY) }
     var localWidth by remember(item.id, item.widthNorm) { mutableFloatStateOf(item.widthNorm) }
@@ -2913,30 +2995,23 @@ private fun PhotoEditSelectionOverlay(
         viewOffsetY = 0f
     )
 
-    val shape = when {
-        CollagePhotoRenderer.hasValidFreehandPolygon(previewItem) -> GenericShape { size, _ ->
-            val borderPx = baseTransform.borderPx
-            val innerW = (size.width - borderPx * 2f).coerceAtLeast(1f)
-            val innerH = (size.height - borderPx * 2f).coerceAtLeast(1f)
-            val outlinePath = android.graphics.Path()
-            if (CollagePhotoRenderer.buildFreehandOutlinePath(
-                    item = previewItem,
-                    photoW = innerW,
-                    photoH = innerH,
-                    outsetPx = borderPx,
-                    outPath = outlinePath,
-                    originX = borderPx,
-                    originY = borderPx
-                )
-            ) {
-                addPath(outlinePath.asComposePath())
-            }
-        }
-        previewItem.cropShape == "FREEHAND_OVAL" -> GenericShape { size, _ ->
-            addOval(Rect(0f, 0f, size.width, size.height))
-        }
-        previewItem.cropShape == "ROUNDED" -> RoundedCornerShape(with(density) { baseTransform.cornerRadiusPx.toDp() })
-        else -> RoundedCornerShape(with(density) { baseTransform.cornerRadiusPx.toDp() })
+    val borderPxKey = (baseTransform.borderPx * 10f).roundToInt()
+    val cornerRadiusPxKey = (baseTransform.cornerRadiusPx * 10f).roundToInt()
+    val shape = remember(
+        previewItem.id,
+        previewItem.cropShape,
+        previewItem.cropPolygon,
+        previewItem.preservePolygonInactive,
+        borderPxKey,
+        cornerRadiusPxKey,
+        density
+    ) {
+        buildPhotoEditSelectionShape(
+            item = previewItem,
+            borderPx = baseTransform.borderPx,
+            cornerRadiusPx = baseTransform.cornerRadiusPx,
+            density = density
+        )
     }
 
     val collagePhotoLabel = stringResource(R.string.cd_collage_photo)
@@ -3270,6 +3345,7 @@ private fun PhotoEditFloatingCapsule(
     containerWidthPx: Float,
     containerHeightPx: Float,
     viewportStateProvider: () -> CanvasViewportState,
+    previewStateProvider: () -> PhotoEditPreviewState,
     topOccupiedPx: Float = 0f,
     bottomOccupiedPx: Float = 0f,
     showLayerOrderControls: Boolean,
@@ -3324,10 +3400,11 @@ private fun PhotoEditFloatingCapsule(
         modifier = Modifier
             .offset {
                 val viewport = viewportStateProvider()
+                val activeItem = previewStateProvider().resolve(item)
                 val capsuleW = if (capsuleSize.width > 0) capsuleSize.width.toFloat() else fallbackCapsuleW
                 val capsuleH = if (capsuleSize.height > 0) capsuleSize.height.toFloat() else fallbackCapsuleH
                 val bounds = CollagePhotoRenderer.computeScreenBounds(
-                    item = item,
+                    item = activeItem,
                     containerWidth = containerWidthPx,
                     containerHeight = containerHeightPx,
                     viewScale = viewport.scale,
@@ -3392,36 +3469,13 @@ private fun PhotoEditFloatingCapsule(
                     modifier = Modifier.size(18.dp)
                 )
             }
-            val isCoveringPage = CollagePhotoRenderer.isPhotoCoveringPage(
+            PhotoEditBorderToggleButton(
                 item = item,
-                canvasWidth = containerWidthPx,
-                canvasHeight = containerHeightPx
+                previewStateProvider = previewStateProvider,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                onToggleBorderStyle = onToggleBorderStyle
             )
-            val hasEffectivePolaroidBorder = CollagePhotoRenderer.hasPolaroidBorder(
-                item = item,
-                canvasWidth = containerWidthPx,
-                canvasHeight = containerHeightPx
-            )
-            IconButton(
-                onClick = onToggleBorderStyle,
-                enabled = !isCoveringPage,
-                modifier = Modifier.testTag("photo_edit_border_${item.id}")
-            ) {
-                Icon(
-                    Icons.Rounded.FilterFrames,
-                    contentDescription = if (hasEffectivePolaroidBorder) {
-                        stringResource(R.string.cd_canvas_photo_border_off)
-                    } else {
-                        stringResource(R.string.cd_canvas_photo_border_on)
-                    },
-                    tint = when {
-                        isCoveringPage -> Color.White.copy(alpha = 0.34f)
-                        hasEffectivePolaroidBorder -> TerracottaPrimary
-                        else -> Color.White
-                    },
-                    modifier = Modifier.size(18.dp)
-                )
-            }
             IconButton(
                 onClick = onDelete,
                 modifier = Modifier.testTag("photo_edit_delete_${item.id}")
@@ -3434,6 +3488,54 @@ private fun PhotoEditFloatingCapsule(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PhotoEditBorderToggleButton(
+    item: CollagePhotoItem,
+    previewStateProvider: () -> PhotoEditPreviewState,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    onToggleBorderStyle: () -> Unit
+) {
+    val isCoveringPage by remember(item, previewStateProvider, containerWidthPx, containerHeightPx) {
+        derivedStateOf {
+            CollagePhotoRenderer.isPhotoCoveringPage(
+                item = previewStateProvider().resolve(item),
+                canvasWidth = containerWidthPx,
+                canvasHeight = containerHeightPx
+            )
+        }
+    }
+    val hasEffectivePolaroidBorder by remember(item, previewStateProvider, containerWidthPx, containerHeightPx) {
+        derivedStateOf {
+            CollagePhotoRenderer.hasPolaroidBorder(
+                item = previewStateProvider().resolve(item),
+                canvasWidth = containerWidthPx,
+                canvasHeight = containerHeightPx
+            )
+        }
+    }
+    IconButton(
+        onClick = onToggleBorderStyle,
+        enabled = !isCoveringPage,
+        modifier = Modifier.testTag("photo_edit_border_${item.id}")
+    ) {
+        Icon(
+            Icons.Rounded.FilterFrames,
+            contentDescription = if (hasEffectivePolaroidBorder) {
+                stringResource(R.string.cd_canvas_photo_border_off)
+            } else {
+                stringResource(R.string.cd_canvas_photo_border_on)
+            },
+            tint = when {
+                isCoveringPage -> Color.White.copy(alpha = 0.34f)
+                hasEffectivePolaroidBorder -> TerracottaPrimary
+                else -> Color.White
+            },
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 
