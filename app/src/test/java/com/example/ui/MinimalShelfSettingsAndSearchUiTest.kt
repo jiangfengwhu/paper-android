@@ -26,6 +26,8 @@ import com.example.data.model.PaperTemplate
 import com.example.engine3d.SceneHudSnapshot
 import com.example.engine3d.SceneMode
 import com.example.ui.components.GlobalSearchDialog
+import com.example.ui.components.SettingsSyncFeedback
+import com.example.ui.components.SettingsSyncFeedbackType
 import com.example.ui.components.StudioSettingsSheet
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
@@ -341,6 +343,121 @@ class MinimalShelfSettingsAndSearchUiTest {
             .assertIsDisplayed()
         composeRule.onNodeWithText("已保存密码解密失败，请重新输入并测试连接")
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun studioSettingsSheet_disablesBackupAndWebDavButtonsWhileSyncBusy_andReenablesWhenIdle() {
+        var isSyncBusy by mutableStateOf(true)
+        composeRule.setContent {
+            InkPaperTheme {
+                StudioSettingsSheet(
+                    settings = StudioSettings(
+                        webDavUrl = "https://dav.example.com/dav",
+                        webDavUser = "alice",
+                        webDavPass = "secret"
+                    ),
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> },
+                    onDismiss = {},
+                    isSyncBusy = isSyncBusy
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("settings_tab_backup").performClick()
+        composeRule.waitForIdle()
+
+        val actionTags = listOf(
+            "settings_backup_export_button",
+            "settings_backup_import_button",
+            "settings_webdav_test_button",
+            "settings_webdav_upload_button",
+            "settings_webdav_download_button"
+        )
+        for (tag in actionTags) {
+            composeRule.onNodeWithTag(tag).performScrollTo().assertIsNotEnabled()
+        }
+
+        isSyncBusy = false
+        composeRule.waitForIdle()
+
+        for (tag in actionTags) {
+            composeRule.onNodeWithTag(tag).performScrollTo().assertIsEnabled()
+        }
+    }
+
+    @Test
+    fun studioSettingsSheet_inlineFeedbackBanner_clearsErrorOnWebDavEditAndSupportsManualDismiss() {
+        var feedback by mutableStateOf<SettingsSyncFeedback?>(
+            SettingsSyncFeedback(
+                type = SettingsSyncFeedbackType.ERROR,
+                message = "WebDAV 鉴权失败（HTTP 401）",
+                id = 1L
+            )
+        )
+        var dismissCount = 0
+
+        composeRule.setContent {
+            InkPaperTheme {
+                StudioSettingsSheet(
+                    settings = StudioSettings(
+                        webDavUrl = "https://dav.example.com/dav",
+                        webDavUser = "alice",
+                        webDavPass = "wrong-pass"
+                    ),
+                    onTogglePalmRejection = {},
+                    onToggleRewind = {},
+                    onToggleSmartShape = {},
+                    onToggleBarrelEraser = {},
+                    onSelectStylusPreset = {},
+                    onTriggerBackupExport = {},
+                    onTriggerBackupImport = {},
+                    onUploadWebDav = { _, _, _ -> },
+                    onDownloadWebDav = { _, _, _ -> },
+                    onDismiss = {},
+                    syncFeedback = feedback,
+                    onDismissSyncFeedback = {
+                        dismissCount++
+                        feedback = null
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("settings_tab_backup").performClick()
+        composeRule.waitForIdle()
+
+        // Error feedback banner is visible inline
+        composeRule.onNodeWithTag("settings_sync_feedback_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("WebDAV 鉴权失败（HTTP 401）").assertIsDisplayed()
+
+        // Editing WebDAV URL automatically clears the old error banner
+        composeRule.onNodeWithTag("settings_webdav_url_input").performScrollTo().performTextInput("/v2")
+        composeRule.waitForIdle()
+        assertEquals(1, dismissCount)
+        composeRule.onNodeWithTag("settings_sync_feedback_banner").assertDoesNotExist()
+
+        // Success feedback banner stays visible across edits and can be manually dismissed
+        feedback = SettingsSyncFeedback(
+            type = SettingsSyncFeedbackType.SUCCESS,
+            message = "WebDAV 连接成功，凭据已加密保存",
+            id = 2L
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_sync_feedback_banner").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("WebDAV 连接成功，凭据已加密保存").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("settings_sync_feedback_dismiss").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, dismissCount)
+        composeRule.onNodeWithTag("settings_sync_feedback_banner").assertDoesNotExist()
     }
 
     @Test
