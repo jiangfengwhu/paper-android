@@ -385,7 +385,11 @@ object ExportEngine {
                 }
             }
 
-            // 2.5. Spotlight dimming & cutout overlay above paper, photos, and ink (zero overhead when absent)
+            // 3. Text note boxes (preserve actual paper base color so light notes on dark paper
+            //    keep consistent checked-item contrast even when exported with transparent background)
+            drawTextNotes(context, canvas, content.notes, wF, hF, actualPaperBaseColorArgb)
+
+            // 3.5. Page-level Spotlight dimming & cutout overlay above paper, photos, ink, and text notes (zero overhead when absent).
             // Skip full-screen 55% black dimming mask on transparent PNG export so uncovered pixels stay alpha == 0.
             if (!transparentBackground && StrokeRenderer.hasSpotlightStrokes(content.strokes)) {
                 StrokeRenderer.renderSpotlightOverlay(
@@ -395,10 +399,6 @@ object ExportEngine {
                     height = hF
                 )
             }
-
-            // 3. Text note boxes on top (preserve actual paper base color so light notes on dark paper
-            //    keep consistent checked-item contrast even when exported with transparent background)
-            drawTextNotes(context, canvas, content.notes, wF, hF, actualPaperBaseColorArgb)
 
             return RenderedPageBitmap(bitmap = result, report = photoReport)
         } catch (t: Throwable) {

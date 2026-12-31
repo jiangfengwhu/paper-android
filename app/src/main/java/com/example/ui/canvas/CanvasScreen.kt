@@ -121,6 +121,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -157,7 +158,9 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -221,6 +224,7 @@ import com.example.data.model.StrokePoint
 import com.example.engine.CollagePhotoRenderer
 import com.example.engine.ExportEngine
 import com.example.engine.PaperRenderer
+import com.example.engine.StrokeRenderer
 import com.example.ui.ActivePageMetadata
 import com.example.ui.CanvasToolState
 import com.example.ui.ExportAction
@@ -962,6 +966,13 @@ fun CanvasScreen(
 
     val viewportState = remember { CanvasViewportState() }
     val loupeOverlayState = remember { CanvasLoupeOverlayState() }
+    val spotlightOverlayRenderTick = remember { mutableIntStateOf(0) }
+    val spotlightOverlayTickCounter = remember { intArrayOf(0) }
+    val hasSpotlightStrokes = remember(content.strokes) {
+        StrokeRenderer.hasSpotlightStrokes(content.strokes)
+    }
+    val shouldComposeTopLevelSpotlightOverlay = content.notes.isNotEmpty() &&
+        (hasSpotlightStrokes || toolState.activeTool == BrushTool.SPOTLIGHT)
 
     LaunchedEffect(pageId) {
         drawingSurfaceViewRef[0]?.resetViewport()
@@ -1262,9 +1273,15 @@ fun CanvasScreen(
                     this.onRequestExpandTray = {
                         latestOnSetTrayExpanded(true)
                     }
+                    this.onSpotlightOverlayInvalidated = {
+                        val next = spotlightOverlayTickCounter[0] + 1
+                        spotlightOverlayTickCounter[0] = next
+                        spotlightOverlayRenderTick.intValue = next
+                    }
                 }
             },
             update = { view ->
+                view.deferSpotlightOverlayToTopLayer = shouldComposeTopLevelSpotlightOverlay
                 view.updateState(
                     strokes = content.strokes,
                     photos = content.photos,
@@ -1352,6 +1369,21 @@ fun CanvasScreen(
                 onToggleChecklistItem = onToggleChecklistItem,
                 onSaveTextNote = onSaveTextNote,
                 onSaveTextNoteWithStyle = onSaveTextNoteWithStyle
+            )
+        }
+
+        // Read-only, touch-passthrough Page-Level Spotlight Overlay above FloatingTextNotesLayer
+        // so unfocused notes dim 1:1 with paper/photos/ink while InlineCanvasTextNoteEditor and
+        // Photo Edit / Crop overlays stay unobstructed above it. Zero composition/bitmap overhead when absent.
+        if (shouldComposeTopLevelSpotlightOverlay) {
+            TopLevelSpotlightOverlay(
+                drawingSurfaceViewProvider = { drawingSurfaceViewRef[0] },
+                renderTickProvider = { spotlightOverlayRenderTick.intValue },
+                viewportState = viewportState,
+                loupeOverlayState = loupeOverlayState,
+                live3DPinchHandoffActive = live3DPinchHandoffActive,
+                isLoupeActive = isLoupeActive,
+                editingNoteId = editingNote?.id
             )
         }
 
@@ -4349,6 +4381,71 @@ private class NoteTopSafeOffsetCache {
             lastBottomSafeLimitPx = bottomSafeLimitPx
         }
         return offsets[noteId] ?: 0f
+    }
+}
+
+@Composable
+internal fun TopLevelSpotlightOverlay(
+    drawingSurfaceViewProvider: () -> DrawingSurfaceView?,
+    renderTickProvider: () -> Int,
+    viewportState: CanvasViewportState,
+    loupeOverlayState: CanvasLoupeOverlayState,
+    live3DPinchHandoffActive: Boolean,
+    isLoupeActive: Boolean,
+    editingNoteId: String?
+) {
+    val overlayDensity = LocalDensity.current
+    val clipPathBuffer = remember { FloatingNotesLayerClipPathBuffer() }
+    val loupeCutoutActive = isLoupeActive && editingNoteId == null
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .graphicsLayer {
+                alpha = if (live3DPinchHandoffActive) {
+                    ((viewportState.scale - 0.96f) / 0.04f).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+            }
+            .testTag("top_level_spotlight_overlay")
+    ) {
+        // Subscribe strictly in the Draw phase so live spotlight/lasso/eraser invalidations
+        // redraw this overlay without triggering any Compose recomposition.
+        renderTickProvider()
+        val surfaceView = drawingSurfaceViewProvider() ?: return@Canvas
+        if (!surfaceView.hasActiveSpotlightOverlay()) return@Canvas
+
+        val drawOverlay: androidx.compose.ui.graphics.drawscope.DrawScope.() -> Unit = {
+            drawIntoCanvas { composeCanvas ->
+                val nativeCanvas = composeCanvas.nativeCanvas
+                nativeCanvas.save()
+                nativeCanvas.translate(viewportState.offsetX, viewportState.offsetY)
+                nativeCanvas.scale(viewportState.scale, viewportState.scale)
+                surfaceView.drawSpotlightOverlayToExternalCanvas(nativeCanvas, size.width, size.height)
+                nativeCanvas.restore()
+            }
+        }
+
+        val hasClipPath = fillFloatingNotesLayerClipPath(
+            size = size,
+            viewScale = viewportState.scale,
+            viewOffsetX = viewportState.offsetX,
+            viewOffsetY = viewportState.offsetY,
+            density = overlayDensity.density,
+            loupeCutoutActive = loupeCutoutActive,
+            loupeCenterXNorm = loupeOverlayState.centerXNorm,
+            loupeCenterYNorm = loupeOverlayState.centerYNorm,
+            loupeRadiusPx = loupeOverlayState.radiusPx,
+            buffer = clipPathBuffer
+        )
+        if (hasClipPath) {
+            clipPath(clipPathBuffer.resultPath) {
+                drawOverlay()
+            }
+        } else {
+            drawOverlay()
+        }
     }
 }
 
