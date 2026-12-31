@@ -5,8 +5,17 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.view.MotionEvent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.PageEntity
+import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.CanvasTextNote
@@ -20,7 +29,9 @@ import com.example.data.model.PaperTemplate
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
 import com.example.engine.StrokeRenderer
+import com.example.ui.CanvasToolState
 import com.example.ui.InkPaperViewModel
+import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -32,8 +43,10 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -46,6 +59,9 @@ import kotlin.math.abs
 @Config(sdk = [36])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class LassoMultiplyFillClipAndNotesTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
 
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var application: Application
@@ -105,12 +121,16 @@ class LassoMultiplyFillClipAndNotesTest {
         selectedLassoPhotoIds: Set<String> = emptySet(),
         selectedLassoNoteIds: Set<String> = emptySet(),
         selectedLassoPolygon: List<NormalizedPoint> = emptyList(),
-        pageBackgroundArgb: Long? = 0xFFFFFFFFL
+        pageBackgroundArgb: Long? = 0xFFFFFFFFL,
+        noteTopSafeBottomPx: Float = 0f,
+        noteBottomSafeLimitPx: Float = 0f
     ) {
         view.updateState(
             strokes = strokes,
             photos = photos,
             notes = notes,
+            noteTopSafeBottomPx = noteTopSafeBottomPx,
+            noteBottomSafeLimitPx = noteBottomSafeLimitPx,
             template = PaperTemplate.PURE_WHITE,
             grainEnabled = false,
             spreadGutter = false,
@@ -626,5 +646,304 @@ class LassoMultiplyFillClipAndNotesTest {
             lightBmp.recycle()
             darkBmp.recycle()
         }
+    }
+
+    // =========================================================================
+    // 4. Top Safe-Area Offset for Lasso Note Hit-Testing, Preview, Bounds & Banner Copy
+    // =========================================================================
+
+    @Test
+    fun topSafeAreaNote_lassoHitTest_hitsShiftedVisualPositionAndFallsBackWhenSafeOffsetIsZero() = runTest(testDispatcher) {
+        val topNote = CanvasTextNote(
+            id = "note_top_safe",
+            text = "顶部安全区便签",
+            x = 0.25f,
+            y = 0.02f,
+            fontSizeSp = 22f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.BODY.name
+        )
+        val canvasWidth = 1000f
+        val canvasHeight = 1000f
+        val topSafeBottomPx = 180f
+        val bottomSafeLimitPx = 900f
+
+        val offsetsPx = computeCanvasNoteTopSafeOffsetsPx(
+            notes = listOf(topNote),
+            containerHeightPx = canvasHeight,
+            viewScale = 1f,
+            viewOffsetY = 0f,
+            topBarSafeBottomPx = topSafeBottomPx,
+            bottomSafeLimitPx = bottomSafeLimitPx
+        )
+        val expectedOffsetPx = topSafeBottomPx - topNote.y * canvasHeight
+        assertEquals(expectedOffsetPx, offsetsPx["note_top_safe"] ?: 0f, 0.5f)
+        val offsetNormY = (offsetsPx["note_top_safe"] ?: 0f) / canvasHeight
+
+        // Lasso drawn around the visually shifted position [0.20..0.60] x [0.17..0.30],
+        // completely below the raw unshifted note box around y=0.02..0.07.
+        val visualLasso = rectStrokePoints(0.20f, 0.17f, 0.60f, 0.30f)
+
+        // Without top safe-area offset (default emptyMap), falls back to raw note.y and misses.
+        val hitWithoutOffset = LassoStrokeGeometry.selectNotesForLassoPolygon(
+            notes = listOf(topNote),
+            lassoPolygon = visualLasso,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight
+        )
+        assertTrue("Without top safe offset, shifted lasso must miss raw top note", hitWithoutOffset.isEmpty())
+
+        // With top safe-area offset, hits the visually shifted note.
+        val hitWithOffset = LassoStrokeGeometry.selectNotesForLassoPolygon(
+            notes = listOf(topNote),
+            lassoPolygon = visualLasso,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight,
+            noteTopSafeOffsetsNormY = mapOf("note_top_safe" to offsetNormY)
+        )
+        assertEquals(setOf("note_top_safe"), hitWithOffset)
+
+        // End-to-end check: DrawingSurfaceView gesture -> onLassoPolygonCommitted -> InkPaperViewModel
+        val vm = createViewModel()
+        val page = pageEntity(vm, "page_top_safe_hit", PageContent(notes = listOf(topNote)))
+        vm.pageLoader = { if (it == "page_top_safe_hit") page else null }
+        vm.openPageCanvas("j_lasso_full", "page_top_safe_hit")
+        advanceUntilIdle()
+        vm.selectTool(BrushTool.CUT_LASSO)
+
+        val view = DrawingSurfaceView(application)
+        view.layout(0, 0, canvasWidth.toInt(), canvasHeight.toInt())
+        syncView(
+            view = view,
+            notes = listOf(topNote),
+            noteTopSafeBottomPx = topSafeBottomPx,
+            noteBottomSafeLimitPx = bottomSafeLimitPx
+        )
+        var capturedOffsets: Map<String, Float> = emptyMap()
+        view.onLassoPolygonCommitted = { poly, wF, hF, noteTopSafeOffsetsNormY ->
+            capturedOffsets = noteTopSafeOffsetsNormY
+            vm.selectStrokesByLassoPolygon(poly, wF, hF, noteTopSafeOffsetsNormY)
+        }
+
+        val pts = listOf(
+            200f to 170f,
+            600f to 170f,
+            600f to 300f,
+            200f to 300f,
+            200f to 170f
+        )
+        val down = MotionEvent.obtain(1000L, 1000L, MotionEvent.ACTION_DOWN, pts.first().first, pts.first().second, 0)
+        view.onTouchEvent(down)
+        down.recycle()
+        pts.drop(1).forEachIndexed { idx, (px, py) ->
+            val move = MotionEvent.obtain(1000L, 1010L + idx * 10L, MotionEvent.ACTION_MOVE, px, py, 0)
+            view.onTouchEvent(move)
+            move.recycle()
+        }
+        val up = MotionEvent.obtain(1000L, 1100L, MotionEvent.ACTION_UP, pts.last().first, pts.last().second, 0)
+        view.onTouchEvent(up)
+        up.recycle()
+        advanceUntilIdle()
+
+        assertEquals(offsetNormY, capturedOffsets["note_top_safe"] ?: 0f, 1e-3f)
+        assertEquals(setOf("note_top_safe"), vm.toolState.value.selectedLassoNoteIds)
+    }
+
+    @Test
+    fun topSafeAreaNote_liftedPreviewAndSelectedBounds_preserveTopSafeOffsetAndFallbackWhenZero() {
+        val topNote = CanvasTextNote(
+            id = "note_top_preview",
+            text = "TOP",
+            x = 0.30f,
+            y = 0.02f,
+            colorArgb = 0xFF1F1C19L,
+            fontSizeSp = 28f,
+            fontStyle = NoteFontStyle.SANS.name,
+            blockStyle = NoteBlockStyle.HEADING.name
+        )
+        val viewSize = 600
+        val topSafeBottomPx = 180f
+        val bottomSafeLimitPx = 540f
+        val view = DrawingSurfaceView(application)
+        view.layout(0, 0, viewSize, viewSize)
+
+        // 1. Safe-area offset = 0 -> falls back to raw note.y (0.02f -> y = 12px)
+        syncView(
+            view = view,
+            notes = listOf(topNote),
+            selectedLassoNoteIds = setOf("note_top_preview"),
+            selectedLassoPolygon = emptyList(),
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            noteTopSafeBottomPx = 0f,
+            noteBottomSafeLimitPx = 0f
+        )
+        val unshiftedBounds = view.computeSelectedLassoBounds()
+        assertNotNull(unshiftedBounds)
+        assertEquals(topNote.y, unshiftedBounds!!.top, 1e-4f)
+
+        val unshiftedBmp = Bitmap.createBitmap(viewSize, viewSize, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(unshiftedBmp))
+
+        // 2. Safe-area offset > 0 -> shifted down to topSafeBottomPx (180px -> 0.30f)
+        syncView(
+            view = view,
+            notes = listOf(topNote),
+            selectedLassoNoteIds = setOf("note_top_preview"),
+            selectedLassoPolygon = emptyList(),
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            noteTopSafeBottomPx = topSafeBottomPx,
+            noteBottomSafeLimitPx = bottomSafeLimitPx
+        )
+        val shiftedBounds = view.computeSelectedLassoBounds()
+        assertNotNull(shiftedBounds)
+        assertEquals(topSafeBottomPx / viewSize.toFloat(), shiftedBounds!!.top, 1e-3f)
+        assertEquals(
+            shiftedBounds.bottom - shiftedBounds.top,
+            unshiftedBounds.bottom - unshiftedBounds.top,
+            1e-4f
+        )
+
+        val shiftedBmp = Bitmap.createBitmap(viewSize, viewSize, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(shiftedBmp))
+
+        try {
+            fun countDarkPixels(bmp: Bitmap, yStart: Int, yEnd: Int): Int {
+                var count = 0
+                for (y in yStart..yEnd) {
+                    for (x in 175..320) {
+                        val p = bmp.getPixel(x, y)
+                        if (Color.red(p) < 120 && Color.green(p) < 120 && Color.blue(p) < 120) {
+                            count++
+                        }
+                    }
+                }
+                return count
+            }
+
+            val unshiftedRawBand = countDarkPixels(unshiftedBmp, 10, 75)
+            val unshiftedSafeBand = countDarkPixels(unshiftedBmp, 178, 245)
+            assertTrue("Expected unshifted lifted note glyphs in raw top band, got $unshiftedRawBand px", unshiftedRawBand > 20)
+            assertEquals("Expected no unshifted glyphs in shifted safe band", 0, unshiftedSafeBand)
+
+            val shiftedRawBand = countDarkPixels(shiftedBmp, 10, 75)
+            val shiftedSafeBand = countDarkPixels(shiftedBmp, 178, 245)
+            assertEquals("Expected shifted lifted note to move out of raw top bar band", 0, shiftedRawBand)
+            assertTrue("Expected shifted lifted note glyphs in safe-area band, got $shiftedSafeBand px", shiftedSafeBand > 20)
+        } finally {
+            unshiftedBmp.recycle()
+            shiftedBmp.recycle()
+        }
+    }
+
+    @Test
+    fun lassoActionBanner_displaysAccurateChineseCopyForNotesOnlyAndMixedSelections() {
+        var toolState by mutableStateOf(
+            CanvasToolState(
+                activeTool = BrushTool.CUT_LASSO,
+                selectedLassoNoteIds = setOf("n1", "n2")
+            )
+        )
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = PageContent(),
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { true },
+                    onRedo = { true },
+                    onClearCanvas = {},
+                    onSelectTool = {},
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = {},
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = {},
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> }
+                )
+            }
+        }
+
+        // 1. Notes only
+        composeRule.onNodeWithTag("lasso_action_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("已圈选 2 条便签").assertIsDisplayed()
+
+        // 2. Strokes + notes
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = setOf("s1", "s2", "s3"),
+            selectedLassoNoteIds = setOf("n1", "n2"),
+            selectedLassoPhotoIds = emptySet()
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("已圈选 3 笔 · 2 便签").assertIsDisplayed()
+
+        // 3. Notes + photos
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = emptySet(),
+            selectedLassoNoteIds = setOf("n1", "n2"),
+            selectedLassoPhotoIds = setOf("p1")
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("已圈选 2 便签 · 1 图").assertIsDisplayed()
+
+        // 4. Strokes + notes + photos
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = setOf("s1", "s2", "s3"),
+            selectedLassoNoteIds = setOf("n1", "n2"),
+            selectedLassoPhotoIds = setOf("p1")
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("已圈选 3 笔 · 2 便签 · 1 图").assertIsDisplayed()
+
+        // 5. Regression: strokes only, photos only, strokes + photos
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = setOf("s1", "s2"),
+            selectedLassoNoteIds = emptySet(),
+            selectedLassoPhotoIds = emptySet()
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("已圈选 2 笔").assertIsDisplayed()
+
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = emptySet(),
+            selectedLassoNoteIds = emptySet(),
+            selectedLassoPhotoIds = setOf("p1")
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("已剪裁 1 张照片").assertIsDisplayed()
+
+        toolState = toolState.copy(
+            selectedLassoStrokeIds = setOf("s1", "s2"),
+            selectedLassoNoteIds = emptySet(),
+            selectedLassoPhotoIds = setOf("p1")
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("已圈选 2 笔 · 1 图").assertIsDisplayed()
     }
 }

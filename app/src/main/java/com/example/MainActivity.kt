@@ -1371,8 +1371,8 @@ internal fun CanvasLayerHost(
         onSmartShapeBanner = { viewModel.showSmartShapeFeedback(it) },
         onRewindDelta = { viewModel.updateRewindIndicator(it) },
         onLassoSelectionChanged = { viewModel.setLassoSelection(it) },
-        onLassoPolygonCommitted = { polygon, wF, hF ->
-            viewModel.selectStrokesByLassoPolygon(polygon, wF, hF)
+        onLassoPolygonCommitted = { polygon, wF, hF, noteTopSafeOffsetsNormY ->
+            viewModel.selectStrokesByLassoPolygon(polygon, wF, hF, noteTopSafeOffsetsNormY)
         },
         onTapStampLassoAt = { nx, ny ->
             viewModel.stampSelectedStrokesAt(nx, ny)

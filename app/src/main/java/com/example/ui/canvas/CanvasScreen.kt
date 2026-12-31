@@ -577,7 +577,7 @@ fun CanvasScreen(
     lassoClipboardCount: Int = 0,
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
-    onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null,
+    onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null,
     onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
     onPinchExitStart: (() -> Unit)? = null,
     onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
@@ -721,7 +721,7 @@ fun CanvasScreen(
     lassoClipboardCount: Int = 0,
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
-    onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null,
+    onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null,
     onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
     onPinchExitStart: (() -> Unit)? = null,
     onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
@@ -1107,10 +1107,10 @@ fun CanvasScreen(
                         onLassoSelectionChanged(ids)
                     }
                     this.onLassoPolygonCommitted = onLassoPolygonCommitted?.let { handler ->
-                        { polygon, wF, hF ->
+                        { polygon, wF, hF, noteTopSafeOffsetsNormY ->
                             exitPhotoEditMode()
                             isEyedropperActive = false
-                            handler(polygon, wF, hF)
+                            handler(polygon, wF, hF, noteTopSafeOffsetsNormY)
                         }
                     }
                     this.onLassoTapStampRequested = onTapStampLassoAt?.let { handler ->
@@ -1578,14 +1578,38 @@ fun CanvasScreen(
                     val strokeSelCount = toolState.selectedLassoStrokeIds.size
                     val photoSelCount = toolState.selectedLassoPhotoIds.size
                     val noteSelCount = toolState.selectedLassoNoteIds.size
-                    val nonPhotoSelCount = strokeSelCount + noteSelCount
                     val selectionLabel = when {
-                        nonPhotoSelCount > 0 && photoSelCount > 0 ->
-                            stringResource(R.string.canvas_lasso_selected_mixed, nonPhotoSelCount, photoSelCount)
+                        strokeSelCount > 0 && noteSelCount > 0 && photoSelCount > 0 ->
+                            stringResource(
+                                R.string.canvas_lasso_selected_mixed_all,
+                                strokeSelCount,
+                                noteSelCount,
+                                photoSelCount
+                            )
+                        strokeSelCount > 0 && noteSelCount > 0 ->
+                            stringResource(
+                                R.string.canvas_lasso_selected_mixed_strokes_notes,
+                                strokeSelCount,
+                                noteSelCount
+                            )
+                        noteSelCount > 0 && photoSelCount > 0 ->
+                            stringResource(
+                                R.string.canvas_lasso_selected_mixed_notes_photos,
+                                noteSelCount,
+                                photoSelCount
+                            )
+                        strokeSelCount > 0 && photoSelCount > 0 ->
+                            stringResource(
+                                R.string.canvas_lasso_selected_mixed,
+                                strokeSelCount,
+                                photoSelCount
+                            )
+                        noteSelCount > 0 ->
+                            stringResource(R.string.canvas_lasso_selected_notes, noteSelCount)
                         photoSelCount > 0 ->
                             stringResource(R.string.canvas_lasso_selected_photos, photoSelCount)
                         else ->
-                            stringResource(R.string.canvas_lasso_selected_strokes, nonPhotoSelCount)
+                            stringResource(R.string.canvas_lasso_selected_strokes, strokeSelCount)
                     }
                     Text(
                         text = selectionLabel,

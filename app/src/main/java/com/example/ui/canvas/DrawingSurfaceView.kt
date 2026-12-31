@@ -103,7 +103,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onQuickEyedropperActiveChanged: ((Boolean) -> Unit)? = null
     var onPhotoLongPressed: ((String) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
-    var onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float) -> Unit)? = null
+    var onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null
     var onLassoTapStampRequested: ((Float, Float) -> Unit)? = null
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
@@ -3628,6 +3628,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     ) {
         if (liftedNotes.isEmpty() || wF <= 0f || hF <= 0f) return
         val safeViewScale = viewScale.coerceAtLeast(0.01f)
+        val topSafeOffsetsPx = computeNoteTopSafeOffsetsPx(hF)
         val rawRenderScale = safeViewScale.coerceIn(1f, 6f)
         val renderScaleQuantized = (rawRenderScale * 100f).roundToInt().coerceIn(100, 600)
         val renderScale = renderScaleQuantized / 100f
@@ -3656,7 +3657,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             ) ?: continue
 
             val boxLeft = note.x * wF
-            val boxTop = note.y * hF
+            val topSafeOffsetCanvasPx = (topSafeOffsetsPx[note.id] ?: 0f) / safeViewScale
+            val boxTop = note.y * hF + topSafeOffsetCanvasPx
             val scale = layoutSpec.scale
             val padX = layoutSpec.padXPx
             val padY = layoutSpec.padYPx
@@ -5854,18 +5856,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         val paperBaseColorArgb = PaperRenderer.getPaperBaseColor(paperTemplate, pageBackgroundArgb)
         val safeViewScale = viewScale.coerceAtLeast(0.01f)
-        val topSafeOffsetsPx = if (noteTopSafeBottomPx > 0f && noteBottomSafeLimitPx > 0f) {
-            computeCanvasNoteTopSafeOffsetsPx(
-                notes = notes,
-                containerHeightPx = hF,
-                viewScale = viewScale,
-                viewOffsetY = offsetY,
-                topBarSafeBottomPx = noteTopSafeBottomPx,
-                bottomSafeLimitPx = noteBottomSafeLimitPx
-            )
-        } else {
-            emptyMap()
-        }
+        val topSafeOffsetsPx = computeNoteTopSafeOffsetsPx(hF)
         val rawRenderScale = effectiveScale.coerceIn(1f, 6f)
         val renderScaleQuantized = (rawRenderScale * 100f).roundToInt().coerceIn(100, 600)
         val renderScale = renderScaleQuantized / 100f
@@ -8353,7 +8344,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             val hF = height.toFloat().coerceAtLeast(1f)
             val polygonHandler = onLassoPolygonCommitted
             if (polygonHandler != null) {
-                polygonHandler.invoke(finalPts, wF, hF)
+                val noteTopSafeOffsetsNormY = computeNoteTopSafeOffsetsNormY(hF)
+                polygonHandler.invoke(finalPts, wF, hF, noteTopSafeOffsetsNormY)
             } else {
                 val clipResult = LassoStrokeGeometry.clipStrokesForLassoPolygon(
                     strokes = strokes,
@@ -8787,7 +8779,29 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
-    private fun computeSelectedLassoBounds(): RectF? {
+    private fun computeNoteTopSafeOffsetsPx(hF: Float): Map<String, Float> {
+        if (notes.isEmpty() || hF <= 0f || noteTopSafeBottomPx <= 0f || noteBottomSafeLimitPx <= 0f) {
+            return emptyMap()
+        }
+        return computeCanvasNoteTopSafeOffsetsPx(
+            notes = notes,
+            containerHeightPx = hF,
+            viewScale = viewScale,
+            viewOffsetY = offsetY,
+            topBarSafeBottomPx = noteTopSafeBottomPx,
+            bottomSafeLimitPx = noteBottomSafeLimitPx
+        )
+    }
+
+    private fun computeNoteTopSafeOffsetsNormY(hF: Float): Map<String, Float> {
+        val offsetsPx = computeNoteTopSafeOffsetsPx(hF)
+        if (offsetsPx.isEmpty() || hF <= 0f) return emptyMap()
+        val safeViewScale = viewScale.coerceAtLeast(0.01f)
+        val denom = safeViewScale * hF
+        return offsetsPx.mapValues { (_, offsetPx) -> offsetPx / denom }
+    }
+
+    internal fun computeSelectedLassoBounds(): RectF? {
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE
@@ -8839,9 +8853,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (selectedLassoNoteIds.isNotEmpty()) {
             val wF = width.toFloat().coerceAtLeast(1f)
             val hF = height.toFloat().coerceAtLeast(1f)
+            val noteTopSafeOffsetsNormY = computeNoteTopSafeOffsetsNormY(hF)
             for (note in notes) {
                 if (note.id !in selectedLassoNoteIds) continue
-                val b = LassoStrokeGeometry.estimateNoteNormalizedBounds(note, wF, hF)
+                val b = LassoStrokeGeometry.estimateNoteNormalizedBounds(
+                    note = note,
+                    canvasWidth = wF,
+                    canvasHeight = hF,
+                    topSafeOffsetNormY = noteTopSafeOffsetsNormY[note.id] ?: 0f
+                )
                 if (b[0] < minX) minX = b[0]
                 if (b[1] < minY) minY = b[1]
                 if (b[2] > maxX) maxX = b[2]

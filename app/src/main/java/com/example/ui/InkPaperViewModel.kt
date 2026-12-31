@@ -2632,7 +2632,8 @@ class InkPaperViewModel internal constructor(
     fun selectStrokesByLassoPolygon(
         polygon: List<StrokePoint>,
         canvasWidth: Float,
-        canvasHeight: Float
+        canvasHeight: Float,
+        noteTopSafeOffsetsNormY: Map<String, Float> = emptyMap()
     ): Set<String> {
         val current = _livePageContent.value
         val strokeClipResult = LassoStrokeGeometry.clipStrokesForLassoPolygon(
@@ -2651,7 +2652,8 @@ class InkPaperViewModel internal constructor(
             notes = current.notes,
             lassoPolygon = polygon,
             canvasWidth = canvasWidth,
-            canvasHeight = canvasHeight
+            canvasHeight = canvasHeight,
+            noteTopSafeOffsetsNormY = noteTopSafeOffsetsNormY
         )
         if (strokeClipResult.didModifyStrokes || photoClipResult.didModifyPhotos) {
             val nextContent = current.copy(
