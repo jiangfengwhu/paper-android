@@ -7,9 +7,13 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.media.ExifInterface
 import com.example.data.model.CollagePhotoItem
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Shared collage photo layout & Canvas renderer used by both live [com.example.ui.canvas.DrawingSurfaceView]
@@ -29,8 +33,33 @@ object CollagePhotoRenderer {
     const val MAX_ASPECT_RATIO = 10.0f
     const val MIN_PHOTO_WIDTH_NORM = 0.16f
     const val MIN_FIT_WIDTH_NORM = 0.05f
+    const val MIN_CROPPED_WIDTH_NORM = 0.015f
     const val MAX_BASE_PHOTO_WIDTH_NORM = 2.0f
     const val MAX_PHOTO_WIDTH_NORM = 12.0f
+    const val MIN_CROP_SPAN = 0.10f
+
+    enum class RectCropHandle {
+        LEFT,
+        TOP,
+        RIGHT,
+        BOTTOM,
+        TOP_LEFT,
+        TOP_RIGHT,
+        BOTTOM_LEFT,
+        BOTTOM_RIGHT
+    }
+
+    data class NormalizedCropRect(
+        val left: Float = 0f,
+        val top: Float = 0f,
+        val right: Float = 1f,
+        val bottom: Float = 1f
+    ) {
+        val width: Float get() = right - left
+        val height: Float get() = bottom - top
+        val isCropped: Boolean
+            get() = left > 1e-4f || top > 1e-4f || right < 1f - 1e-4f || bottom < 1f - 1e-4f
+    }
 
     data class PhotoGeometry(
         val cx: Float,
@@ -78,9 +107,215 @@ object CollagePhotoRenderer {
             strokeCap = Paint.Cap.ROUND
         }
         val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val ghostScrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(136, 18, 16, 14)
+            style = Paint.Style.FILL
+        }
         val clipPath = Path()
         val outerRect = RectF()
         val innerRect = RectF()
+        val fullRect = RectF()
+        val srcRect = Rect()
+    }
+
+    fun sanitizeCropRect(item: CollagePhotoItem): NormalizedCropRect {
+        val rawL = item.cropLeft
+        val rawT = item.cropTop
+        val rawR = item.cropRight
+        val rawB = item.cropBottom
+        if (!rawL.isFinite() || !rawT.isFinite() || !rawR.isFinite() || !rawB.isFinite()) {
+            return NormalizedCropRect()
+        }
+        var l = rawL.coerceIn(0f, 1f - MIN_CROP_SPAN)
+        var r = rawR.coerceIn(MIN_CROP_SPAN, 1f)
+        if (r - l < MIN_CROP_SPAN) {
+            val mid = ((l + r) * 0.5f).coerceIn(MIN_CROP_SPAN * 0.5f, 1f - MIN_CROP_SPAN * 0.5f)
+            l = mid - MIN_CROP_SPAN * 0.5f
+            r = mid + MIN_CROP_SPAN * 0.5f
+        }
+        var t = rawT.coerceIn(0f, 1f - MIN_CROP_SPAN)
+        var b = rawB.coerceIn(MIN_CROP_SPAN, 1f)
+        if (b - t < MIN_CROP_SPAN) {
+            val mid = ((t + b) * 0.5f).coerceIn(MIN_CROP_SPAN * 0.5f, 1f - MIN_CROP_SPAN * 0.5f)
+            t = mid - MIN_CROP_SPAN * 0.5f
+            b = mid + MIN_CROP_SPAN * 0.5f
+        }
+        return NormalizedCropRect(left = l, top = t, right = r, bottom = b)
+    }
+
+    fun hasRectCrop(item: CollagePhotoItem): Boolean = sanitizeCropRect(item).isCropped
+
+    fun effectiveAspectRatio(item: CollagePhotoItem): Float {
+        val baseAspect = sanitizeAspectRatio(item.aspectRatio)
+        val crop = sanitizeCropRect(item)
+        if (!crop.isCropped) return baseAspect
+        return sanitizeAspectRatio(baseAspect * (crop.width / crop.height))
+    }
+
+    fun computeSourceBitmapRect(
+        item: CollagePhotoItem,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        outRect: Rect
+    ): Boolean {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0) return false
+        val crop = sanitizeCropRect(item)
+        if (!crop.isCropped) return false
+        val left = (crop.left * bitmapWidth).roundToInt().coerceIn(0, (bitmapWidth - 1).coerceAtLeast(0))
+        val top = (crop.top * bitmapHeight).roundToInt().coerceIn(0, (bitmapHeight - 1).coerceAtLeast(0))
+        val right = (crop.right * bitmapWidth).roundToInt().coerceIn(left + 1, bitmapWidth)
+        val bottom = (crop.bottom * bitmapHeight).roundToInt().coerceIn(top + 1, bitmapHeight)
+        outRect.set(left, top, right, bottom)
+        return true
+    }
+
+    fun computeFullImageLocalRect(
+        item: CollagePhotoItem,
+        photoW: Float,
+        photoH: Float,
+        outRect: RectF
+    ) {
+        val crop = sanitizeCropRect(item)
+        val fullW = photoW / crop.width
+        val fullH = photoH / crop.height
+        val fullLeft = -photoW * 0.5f - crop.left * fullW
+        val fullTop = -photoH * 0.5f - crop.top * fullH
+        outRect.set(fullLeft, fullTop, fullLeft + fullW, fullTop + fullH)
+    }
+
+    /**
+     * Applies a screen-space drag delta `(screenDeltaX, screenDeltaY)` on [handle] to [startItem]
+     * under viewport zoom [viewScale], keeping the uncropped source image anchored in place on
+     * the canvas while updating `cropLeft/Top/Right/Bottom`, `centerX/Y`, and `widthNorm`.
+     */
+    fun applyRectCropDrag(
+        startItem: CollagePhotoItem,
+        handle: RectCropHandle,
+        screenDeltaX: Float,
+        screenDeltaY: Float,
+        canvasWidth: Float,
+        canvasHeight: Float,
+        viewScale: Float = 1f
+    ): CollagePhotoItem {
+        if (!screenDeltaX.isFinite() || !screenDeltaY.isFinite() ||
+            !canvasWidth.isFinite() || !canvasHeight.isFinite() ||
+            canvasWidth <= 0f || canvasHeight <= 0f ||
+            !viewScale.isFinite() || viewScale <= 0f
+        ) {
+            return startItem
+        }
+        val canvasDx = screenDeltaX / viewScale
+        val canvasDy = screenDeltaY / viewScale
+        val rad = Math.toRadians(startItem.rotationDeg.toDouble())
+        val cosR = cos(rad).toFloat()
+        val sinR = sin(rad).toFloat()
+        val localDx = canvasDx * cosR + canvasDy * sinR
+        val localDy = -canvasDx * sinR + canvasDy * cosR
+
+        val startCrop = sanitizeCropRect(startItem)
+        val startGeom = computePhotoGeometry(startItem, canvasWidth, canvasHeight)
+        val fullW = (startGeom.photoW / startCrop.width).coerceAtLeast(1f)
+        val fullH = (startGeom.photoH / startCrop.height).coerceAtLeast(1f)
+        val dNormX = localDx / fullW
+        val dNormY = localDy / fullH
+
+        var nextL = startCrop.left
+        var nextT = startCrop.top
+        var nextR = startCrop.right
+        var nextB = startCrop.bottom
+
+        when (handle) {
+            RectCropHandle.LEFT -> {
+                nextL = (startCrop.left + dNormX).coerceIn(0f, startCrop.right - MIN_CROP_SPAN)
+            }
+            RectCropHandle.RIGHT -> {
+                nextR = (startCrop.right + dNormX).coerceIn(startCrop.left + MIN_CROP_SPAN, 1f)
+            }
+            RectCropHandle.TOP -> {
+                nextT = (startCrop.top + dNormY).coerceIn(0f, startCrop.bottom - MIN_CROP_SPAN)
+            }
+            RectCropHandle.BOTTOM -> {
+                nextB = (startCrop.bottom + dNormY).coerceIn(startCrop.top + MIN_CROP_SPAN, 1f)
+            }
+            RectCropHandle.TOP_LEFT -> {
+                nextL = (startCrop.left + dNormX).coerceIn(0f, startCrop.right - MIN_CROP_SPAN)
+                nextT = (startCrop.top + dNormY).coerceIn(0f, startCrop.bottom - MIN_CROP_SPAN)
+            }
+            RectCropHandle.TOP_RIGHT -> {
+                nextR = (startCrop.right + dNormX).coerceIn(startCrop.left + MIN_CROP_SPAN, 1f)
+                nextT = (startCrop.top + dNormY).coerceIn(0f, startCrop.bottom - MIN_CROP_SPAN)
+            }
+            RectCropHandle.BOTTOM_LEFT -> {
+                nextL = (startCrop.left + dNormX).coerceIn(0f, startCrop.right - MIN_CROP_SPAN)
+                nextB = (startCrop.bottom + dNormY).coerceIn(startCrop.top + MIN_CROP_SPAN, 1f)
+            }
+            RectCropHandle.BOTTOM_RIGHT -> {
+                nextR = (startCrop.right + dNormX).coerceIn(startCrop.left + MIN_CROP_SPAN, 1f)
+                nextB = (startCrop.bottom + dNormY).coerceIn(startCrop.top + MIN_CROP_SPAN, 1f)
+            }
+        }
+
+        val nextPhotoW = fullW * (nextR - nextL)
+        val nextWidthNorm = (nextPhotoW / canvasWidth).coerceIn(MIN_CROPPED_WIDTH_NORM, MAX_PHOTO_WIDTH_NORM)
+        val localCenterShiftX = ((nextL + nextR) - (startCrop.left + startCrop.right)) * 0.5f * fullW
+        val localCenterShiftY = ((nextT + nextB) - (startCrop.top + startCrop.bottom)) * 0.5f * fullH
+        val canvasShiftX = localCenterShiftX * cosR - localCenterShiftY * sinR
+        val canvasShiftY = localCenterShiftX * sinR + localCenterShiftY * cosR
+        val nextCx = startItem.centerX + canvasShiftX / canvasWidth
+        val nextCy = startItem.centerY + canvasShiftY / canvasHeight
+
+        return startItem.copy(
+            centerX = nextCx,
+            centerY = nextCy,
+            widthNorm = nextWidthNorm,
+            cropLeft = nextL,
+            cropTop = nextT,
+            cropRight = nextR,
+            cropBottom = nextB
+        )
+    }
+
+    /**
+     * Restores [item] to full uncropped bounds `(0, 0, 1, 1)` while expanding its frame in place
+     * back to the original uncropped footprint on the canvas.
+     */
+    fun resetRectCrop(
+        item: CollagePhotoItem,
+        canvasWidth: Float,
+        canvasHeight: Float
+    ): CollagePhotoItem {
+        val crop = sanitizeCropRect(item)
+        if (!crop.isCropped) {
+            return item.copy(cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f)
+        }
+        if (!canvasWidth.isFinite() || !canvasHeight.isFinite() || canvasWidth <= 0f || canvasHeight <= 0f) {
+            return item.copy(cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f)
+        }
+        val geom = computePhotoGeometry(item, canvasWidth, canvasHeight)
+        val fullW = geom.photoW / crop.width
+        val fullH = geom.photoH / crop.height
+        val localShiftX = (0.5f - (crop.left + crop.right) * 0.5f) * fullW
+        val localShiftY = (0.5f - (crop.top + crop.bottom) * 0.5f) * fullH
+        val rad = Math.toRadians(item.rotationDeg.toDouble())
+        val cosR = cos(rad).toFloat()
+        val sinR = sin(rad).toFloat()
+        val canvasShiftX = localShiftX * cosR - localShiftY * sinR
+        val canvasShiftY = localShiftX * sinR + localShiftY * cosR
+
+        val maxWidthNorm = computeMaxWidthNorm(item.aspectRatio, canvasWidth, canvasHeight)
+        val restoredWidthNorm = (fullW / canvasWidth).coerceIn(MIN_FIT_WIDTH_NORM, maxWidthNorm)
+        val bounds = computeCenterBounds(restoredWidthNorm, item.aspectRatio, canvasWidth, canvasHeight)
+        val restoredCx = (item.centerX + canvasShiftX / canvasWidth).coerceIn(bounds.left, bounds.right)
+        val restoredCy = (item.centerY + canvasShiftY / canvasHeight).coerceIn(bounds.top, bounds.bottom)
+        return item.copy(
+            centerX = restoredCx,
+            centerY = restoredCy,
+            widthNorm = restoredWidthNorm,
+            cropLeft = 0f,
+            cropTop = 0f,
+            cropRight = 1f,
+            cropBottom = 1f
+        )
     }
 
     fun hasValidCropPolygonData(item: CollagePhotoItem): Boolean {
@@ -449,7 +684,7 @@ object CollagePhotoRenderer {
         canvasWidth: Float,
         canvasHeight: Float
     ): CollagePhotoItem {
-        val fillWidthNorm = computeFillPageWidthNorm(item.aspectRatio, canvasWidth, canvasHeight)
+        val fillWidthNorm = computeFillPageWidthNorm(effectiveAspectRatio(item), canvasWidth, canvasHeight)
         return item.copy(
             centerX = 0.5f,
             centerY = 0.5f,
@@ -469,7 +704,7 @@ object CollagePhotoRenderer {
         canvasWidth: Float,
         canvasHeight: Float
     ): CollagePhotoItem {
-        val fitWidthNorm = computeFitPageWidthNorm(item.aspectRatio, canvasWidth, canvasHeight)
+        val fitWidthNorm = computeFitPageWidthNorm(effectiveAspectRatio(item), canvasWidth, canvasHeight)
         return item.copy(
             centerX = 0.5f,
             centerY = 0.5f,
@@ -541,7 +776,7 @@ object CollagePhotoRenderer {
         if (!is0Or180 && !is90Or270) return false
 
         val photoW = item.widthNorm * canvasWidth
-        val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
+        val photoH = photoW / effectiveAspectRatio(item)
         val cx = item.centerX * canvasWidth
         val cy = item.centerY * canvasHeight
         val halfW = if (is0Or180) photoW * 0.5f else photoH * 0.5f
@@ -562,7 +797,7 @@ object CollagePhotoRenderer {
         canvasHeight: Float
     ): PhotoGeometry {
         val photoW = item.widthNorm * canvasWidth
-        val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
+        val photoH = photoW / effectiveAspectRatio(item)
         val cx = item.centerX * canvasWidth
         val cy = item.centerY * canvasHeight
         val isPolaroid = hasPolaroidBorder(item, canvasWidth, canvasHeight)
@@ -692,6 +927,7 @@ object CollagePhotoRenderer {
         drawShadow: Boolean = true,
         recycleAfterDraw: Boolean = false,
         scratch: RenderScratch? = null,
+        cropGhostPhotoId: String? = null,
         bitmapProvider: (CollagePhotoItem) -> Bitmap?
     ) {
         if (photos.isEmpty() || width <= 0f || height <= 0f) return
@@ -721,13 +957,15 @@ object CollagePhotoRenderer {
                 if (bmp.isRecycled) continue
 
                 val photoW = item.widthNorm * width
-                val photoH = photoW / sanitizeAspectRatio(item.aspectRatio)
+                val photoH = photoW / effectiveAspectRatio(item)
                 val cx = item.centerX * width
                 val cy = item.centerY * height
                 val isPolaroid = hasPolaroidBorder(item, width, height)
                 val border = if (isPolaroid) photoW * 0.032f else 0f
                 val isFreehand = hasValidFreehandPolygon(item)
                 val bottomBorder = if (isFreehand) border else border * 2.0f
+                val hasCropSrc = computeSourceBitmapRect(item, bmp.width, bmp.height, state.srcRect)
+                val srcRectOrNull = if (hasCropSrc) state.srcRect else null
 
                 state.outerRect.set(
                     -photoW * 0.5f - border,
@@ -746,6 +984,12 @@ object CollagePhotoRenderer {
                 canvas.translate(cx, cy)
                 canvas.rotate(item.rotationDeg)
 
+                if (cropGhostPhotoId != null && cropGhostPhotoId == item.id && hasCropSrc) {
+                    computeFullImageLocalRect(item, photoW, photoH, state.fullRect)
+                    canvas.drawBitmap(bmp, null, state.fullRect, bitmapPaint)
+                    canvas.drawRect(state.fullRect, state.ghostScrimPaint)
+                }
+
                 when {
                     isFreehand && buildFreehandClipPath(item, photoW, photoH, state.clipPath) -> {
                         if (isPolaroid) {
@@ -753,7 +997,7 @@ object CollagePhotoRenderer {
                             canvas.drawPath(state.clipPath, stickerFramePaint)
                         }
                         canvas.clipPath(state.clipPath)
-                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                        canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                     item.cropShape == CROP_SHAPE_FREEHAND_OVAL -> {
                         if (isPolaroid) {
@@ -762,7 +1006,7 @@ object CollagePhotoRenderer {
                         state.clipPath.reset()
                         state.clipPath.addOval(state.innerRect, Path.Direction.CW)
                         canvas.clipPath(state.clipPath)
-                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                        canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                     item.cropShape == CROP_SHAPE_ROUNDED -> {
                         val r = photoW * 0.08f
@@ -772,13 +1016,13 @@ object CollagePhotoRenderer {
                         state.clipPath.reset()
                         state.clipPath.addRoundRect(state.innerRect, r * 0.8f, r * 0.8f, Path.Direction.CW)
                         canvas.clipPath(state.clipPath)
-                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                        canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                     else -> {
                         if (isPolaroid) {
                             canvas.drawRoundRect(state.outerRect, width * 0.006f, width * 0.006f, framePaint)
                         }
-                        canvas.drawBitmap(bmp, null, state.innerRect, bitmapPaint)
+                        canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                 }
 

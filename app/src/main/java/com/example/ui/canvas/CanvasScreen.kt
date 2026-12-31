@@ -90,6 +90,8 @@ import androidx.compose.material.icons.rounded.FlipToFront
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.RoundedCorner
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -839,6 +841,7 @@ fun CanvasScreen(
         }
     }
     var isPhotoEditMode by remember { mutableStateOf(false) }
+    var isPhotoCropMode by remember { mutableStateOf(false) }
     var selectedPhotoId by remember { mutableStateOf<String?>(null) }
     val photoEditPreviewState = remember(pageId) { PhotoEditPreviewState() }
     var knownPhotoIds by remember(pageId) { mutableStateOf<Set<String>>(emptySet()) }
@@ -872,14 +875,47 @@ fun CanvasScreen(
         }
         isEyedropperActive = false
         isLoupeActive = false
+        isPhotoCropMode = false
+        drawingSurfaceViewRef[0]?.setCropGhostPhotoId(null)
         isPhotoEditMode = true
         selectedPhotoId = targetPhotoId ?: selectedPhotoId ?: content.photos.lastOrNull()?.id
     }
 
+    fun enterPhotoCropMode(targetPhotoId: String? = null) {
+        val resolvedId = targetPhotoId ?: selectedPhotoId ?: content.photos.lastOrNull()?.id ?: return
+        if (content.photos.none { it.id == resolvedId }) return
+        if (toolState.hasLassoSelection) {
+            onLassoSelectionChanged(emptySet())
+        }
+        isEyedropperActive = false
+        isLoupeActive = false
+        isPhotoEditMode = true
+        selectedPhotoId = resolvedId
+        clearPhotoEditPreview()
+        isPhotoCropMode = true
+        drawingSurfaceViewRef[0]?.setCropGhostPhotoId(resolvedId)
+    }
+
+    fun exitPhotoCropMode() {
+        isPhotoCropMode = false
+        clearPhotoEditPreview()
+        drawingSurfaceViewRef[0]?.setCropGhostPhotoId(null)
+    }
+
     fun exitPhotoEditMode() {
+        isPhotoCropMode = false
         isPhotoEditMode = false
         selectedPhotoId = null
         clearPhotoEditPreview()
+        drawingSurfaceViewRef[0]?.setCropGhostPhotoId(null)
+    }
+
+    fun switchFromPhotoEditToScissors() {
+        isEyedropperActive = false
+        isLoupeActive = false
+        exitPhotoEditMode()
+        onSelectTool(BrushTool.CUT_LASSO)
+        gestureHintController.onEditCompleted()
     }
 
     val latestOnPhotoLongPressed by rememberUpdatedState<(String) -> Unit> { targetPhotoId ->
@@ -911,6 +947,8 @@ fun CanvasScreen(
             isEyedropperActive = false
         } else if (isLoupeActive) {
             isLoupeActive = false
+        } else if (isPhotoCropMode) {
+            exitPhotoCropMode()
         } else if (isPhotoEditMode) {
             exitPhotoEditMode()
         } else if (toolState.hasLassoSelection) {
@@ -952,9 +990,14 @@ fun CanvasScreen(
         }
     }
 
-    LaunchedEffect(isPhotoEditMode) {
+    LaunchedEffect(isPhotoEditMode, isPhotoCropMode, selectedPhotoId) {
         if (!isPhotoEditMode) {
+            isPhotoCropMode = false
             clearPhotoEditPreview()
+            drawingSurfaceViewRef[0]?.setCropGhostPhotoId(null)
+        } else {
+            val ghostId = if (isPhotoCropMode) selectedPhotoId else null
+            drawingSurfaceViewRef[0]?.setCropGhostPhotoId(ghostId)
         }
     }
 
@@ -1368,18 +1411,24 @@ fun CanvasScreen(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = { exitPhotoEditMode() }
+                            onClick = {
+                                if (isPhotoCropMode) {
+                                    exitPhotoCropMode()
+                                } else {
+                                    exitPhotoEditMode()
+                                }
+                            }
                         )
                 )
 
-                content.photos.forEach { photo ->
-                    PhotoEditSelectionOverlay(
-                        item = photo,
-                        isSelected = selectedPhotoId == photo.id,
+                val selectedPhoto = content.photos.firstOrNull { it.id == selectedPhotoId }
+                if (isPhotoCropMode && selectedPhoto != null) {
+                    PhotoRectCropOverlay(
+                        item = selectedPhoto,
                         containerWidthPx = containerWidthPx,
                         containerHeightPx = containerHeightPx,
                         viewportStateProvider = { viewportState },
-                        onSelect = { selectedPhotoId = photo.id },
+                        previewStateProvider = { photoEditPreviewState },
                         onPreviewChange = { preview ->
                             photoEditPreviewState.update(preview)
                             drawingSurfaceViewRef[0]?.setLivePreviewPhoto(preview)
@@ -1389,73 +1438,97 @@ fun CanvasScreen(
                             onUpdateCollagePhoto(updated)
                         }
                     )
-                }
+                } else {
+                    content.photos.forEach { photo ->
+                        PhotoEditSelectionOverlay(
+                            item = photo,
+                            isSelected = selectedPhotoId == photo.id,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            viewportStateProvider = { viewportState },
+                            onSelect = { selectedPhotoId = photo.id },
+                            onPreviewChange = { preview ->
+                                photoEditPreviewState.update(preview)
+                                drawingSurfaceViewRef[0]?.setLivePreviewPhoto(preview)
+                            },
+                            onUpdate = { updated ->
+                                clearPhotoEditPreview()
+                                onUpdateCollagePhoto(updated)
+                            }
+                        )
+                    }
 
-                val selectedPhoto = content.photos.firstOrNull { it.id == selectedPhotoId }
-                if (selectedPhoto != null) {
-                    val selectedIndex = content.photos.indexOfFirst { it.id == selectedPhoto.id }
-                    val showLayerOrderControls = content.photos.size >= 2
-                    val canBringToFront = showLayerOrderControls && selectedIndex in 0 until content.photos.lastIndex
-                    val canSendToBack = showLayerOrderControls && selectedIndex > 0
-                    val photoEditBannerVisible = !(isEyedropperActive || isQuickEyedropperActive) &&
-                        isPhotoEditMode && content.photos.isNotEmpty()
-                    val fallbackTopOccupiedPx = statusBarTopPx + with(density) {
-                        (if (photoEditBannerVisible) 140.dp else 64.dp).toPx()
-                    }
-                    val measuredTopOccupiedPx = maxOf(
-                        measuredTopBarBottomPx,
-                        if (photoEditBannerVisible) measuredPhotoEditBannerBottomPx else 0f
-                    )
-                    val effectiveTopOccupiedPx = if (measuredTopOccupiedPx > 0f) {
-                        measuredTopOccupiedPx
-                    } else {
-                        fallbackTopOccupiedPx
-                    }
-                    val fallbackBottomOccupiedPx = bottomEdgeInsetPx + with(density) {
-                        (if (toolState.trayExpanded) 108.dp else 44.dp).toPx()
-                    }
-                    val effectiveBottomOccupiedPx = if (measuredToolTrayHeightPx > 0f) {
-                        maxOf(bottomEdgeInsetPx, measuredToolTrayHeightPx)
-                    } else {
-                        fallbackBottomOccupiedPx
-                    }
-                    PhotoEditFloatingCapsule(
-                        item = selectedPhoto,
-                        containerWidthPx = containerWidthPx,
-                        containerHeightPx = containerHeightPx,
-                        viewportStateProvider = { viewportState },
-                        previewStateProvider = { photoEditPreviewState },
-                        topOccupiedPx = effectiveTopOccupiedPx,
-                        bottomOccupiedPx = effectiveBottomOccupiedPx,
-                        showLayerOrderControls = showLayerOrderControls,
-                        canBringToFront = canBringToFront,
-                        canSendToBack = canSendToBack,
-                        onBringToFront = {
-                            clearPhotoEditPreview()
-                            onBringCollagePhotoToFront?.invoke(selectedPhoto.id)
-                        },
-                        onSendToBack = {
-                            clearPhotoEditPreview()
-                            onSendCollagePhotoToBack?.invoke(selectedPhoto.id)
-                        },
-                        onCycleCropShape = {
-                            clearPhotoEditPreview()
-                            onUpdateCollagePhoto(
-                                CollagePhotoRenderer.cycleCropShape(selectedPhoto)
-                            )
-                        },
-                        onToggleBorderStyle = {
-                            clearPhotoEditPreview()
-                            onUpdateCollagePhoto(
-                                CollagePhotoRenderer.toggleBorderStyle(selectedPhoto)
-                            )
-                        },
-                        onDelete = {
-                            clearPhotoEditPreview()
-                            if (selectedPhotoId == selectedPhoto.id) selectedPhotoId = null
-                            onDeleteCollagePhoto(selectedPhoto.id)
+                    if (selectedPhoto != null) {
+                        val selectedIndex = content.photos.indexOfFirst { it.id == selectedPhoto.id }
+                        val showLayerOrderControls = content.photos.size >= 2
+                        val canBringToFront = showLayerOrderControls && selectedIndex in 0 until content.photos.lastIndex
+                        val canSendToBack = showLayerOrderControls && selectedIndex > 0
+                        val photoEditBannerVisible = !(isEyedropperActive || isQuickEyedropperActive) &&
+                            isPhotoEditMode && content.photos.isNotEmpty()
+                        val fallbackTopOccupiedPx = statusBarTopPx + with(density) {
+                            (if (photoEditBannerVisible) 140.dp else 64.dp).toPx()
                         }
-                    )
+                        val measuredTopOccupiedPx = maxOf(
+                            measuredTopBarBottomPx,
+                            if (photoEditBannerVisible) measuredPhotoEditBannerBottomPx else 0f
+                        )
+                        val effectiveTopOccupiedPx = if (measuredTopOccupiedPx > 0f) {
+                            measuredTopOccupiedPx
+                        } else {
+                            fallbackTopOccupiedPx
+                        }
+                        val fallbackBottomOccupiedPx = bottomEdgeInsetPx + with(density) {
+                            (if (toolState.trayExpanded) 108.dp else 44.dp).toPx()
+                        }
+                        val effectiveBottomOccupiedPx = if (measuredToolTrayHeightPx > 0f) {
+                            maxOf(bottomEdgeInsetPx, measuredToolTrayHeightPx)
+                        } else {
+                            fallbackBottomOccupiedPx
+                        }
+                        PhotoEditFloatingCapsule(
+                            item = selectedPhoto,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            viewportStateProvider = { viewportState },
+                            previewStateProvider = { photoEditPreviewState },
+                            topOccupiedPx = effectiveTopOccupiedPx,
+                            bottomOccupiedPx = effectiveBottomOccupiedPx,
+                            showLayerOrderControls = showLayerOrderControls,
+                            canBringToFront = canBringToFront,
+                            canSendToBack = canSendToBack,
+                            onBringToFront = {
+                                clearPhotoEditPreview()
+                                onBringCollagePhotoToFront?.invoke(selectedPhoto.id)
+                            },
+                            onSendToBack = {
+                                clearPhotoEditPreview()
+                                onSendCollagePhotoToBack?.invoke(selectedPhoto.id)
+                            },
+                            onEnterRectCrop = {
+                                enterPhotoCropMode(selectedPhoto.id)
+                            },
+                            onCycleCropShape = {
+                                clearPhotoEditPreview()
+                                onUpdateCollagePhoto(
+                                    CollagePhotoRenderer.cycleCropShape(selectedPhoto)
+                                )
+                            },
+                            onSwitchToScissors = {
+                                switchFromPhotoEditToScissors()
+                            },
+                            onToggleBorderStyle = {
+                                clearPhotoEditPreview()
+                                onUpdateCollagePhoto(
+                                    CollagePhotoRenderer.toggleBorderStyle(selectedPhoto)
+                                )
+                            },
+                            onDelete = {
+                                clearPhotoEditPreview()
+                                if (selectedPhotoId == selectedPhoto.id) selectedPhotoId = null
+                                onDeleteCollagePhoto(selectedPhoto.id)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1812,7 +1885,11 @@ fun CanvasScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = stringResource(R.string.canvas_photo_edit_hint),
+                            text = if (isPhotoCropMode) {
+                                stringResource(R.string.canvas_photo_crop_hint)
+                            } else {
+                                stringResource(R.string.canvas_photo_edit_hint)
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White.copy(alpha = 0.92f)
                         )
@@ -1823,20 +1900,32 @@ fun CanvasScreen(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color(0xFF34C759).copy(alpha = 0.24f))
                                 .clickable {
-                                    exitPhotoEditMode()
-                                    gestureHintController.onEditCompleted()
+                                    if (isPhotoCropMode) {
+                                        exitPhotoCropMode()
+                                    } else {
+                                        exitPhotoEditMode()
+                                        gestureHintController.onEditCompleted()
+                                    }
                                 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
-                                .testTag("photo_edit_done_button")
+                                .testTag(if (isPhotoCropMode) "photo_edit_crop_done_button" else "photo_edit_done_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
-                                contentDescription = stringResource(R.string.cd_canvas_photo_edit_done),
+                                contentDescription = if (isPhotoCropMode) {
+                                    stringResource(R.string.cd_canvas_photo_crop_done)
+                                } else {
+                                    stringResource(R.string.cd_canvas_photo_edit_done)
+                                },
                                 tint = Color(0xFF9DE0AD),
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = stringResource(R.string.common_done),
+                                text = if (isPhotoCropMode) {
+                                    stringResource(R.string.canvas_photo_crop_done)
+                                } else {
+                                    stringResource(R.string.common_done)
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = Color(0xFF9DE0AD)
                             )
@@ -1849,54 +1938,102 @@ fun CanvasScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            PhotoEditFillPageActionChip(
-                                item = activeEditPhoto,
-                                previewStateProvider = { photoEditPreviewState },
-                                containerWidthPx = containerWidthPx,
-                                containerHeightPx = containerHeightPx,
-                                onClick = {
-                                    clearPhotoEditPreview()
-                                    selectedPhotoId = activeEditPhoto.id
-                                    onUpdateCollagePhoto(
-                                        CollagePhotoRenderer.computeFillPageItem(
-                                            item = activeEditPhoto,
-                                            canvasWidth = containerWidthPx,
-                                            canvasHeight = containerHeightPx
+                            if (isPhotoCropMode) {
+                                PhotoEditResetCropActionChip(
+                                    item = activeEditPhoto,
+                                    previewStateProvider = { photoEditPreviewState },
+                                    onClick = {
+                                        clearPhotoEditPreview()
+                                        selectedPhotoId = activeEditPhoto.id
+                                        onUpdateCollagePhoto(
+                                            CollagePhotoRenderer.resetRectCrop(
+                                                item = activeEditPhoto,
+                                                canvasWidth = containerWidthPx,
+                                                canvasHeight = containerHeightPx
+                                            )
                                         )
-                                    )
-                                }
-                            )
-                            PhotoEditActionChip(
-                                icon = Icons.Rounded.FitScreen,
-                                label = stringResource(R.string.canvas_photo_fit_page),
-                                highlighted = false,
-                                accent = Color.White,
-                                testTag = "photo_edit_fit_page_button",
-                                onClick = {
-                                    clearPhotoEditPreview()
-                                    selectedPhotoId = activeEditPhoto.id
-                                    onUpdateCollagePhoto(
-                                        CollagePhotoRenderer.computeFitPageItem(
-                                            item = activeEditPhoto,
-                                            canvasWidth = containerWidthPx,
-                                            canvasHeight = containerHeightPx
+                                    }
+                                )
+                                PhotoEditActionChip(
+                                    icon = Icons.Rounded.ContentCut,
+                                    label = stringResource(R.string.canvas_photo_scissors_cut),
+                                    highlighted = false,
+                                    accent = Color.White,
+                                    testTag = "photo_edit_scissors_banner_button",
+                                    onClick = {
+                                        switchFromPhotoEditToScissors()
+                                    }
+                                )
+                            } else {
+                                PhotoEditFillPageActionChip(
+                                    item = activeEditPhoto,
+                                    previewStateProvider = { photoEditPreviewState },
+                                    containerWidthPx = containerWidthPx,
+                                    containerHeightPx = containerHeightPx,
+                                    onClick = {
+                                        clearPhotoEditPreview()
+                                        selectedPhotoId = activeEditPhoto.id
+                                        onUpdateCollagePhoto(
+                                            CollagePhotoRenderer.computeFillPageItem(
+                                                item = activeEditPhoto,
+                                                canvasWidth = containerWidthPx,
+                                                canvasHeight = containerHeightPx
+                                            )
                                         )
-                                    )
-                                }
-                            )
-                            PhotoEditActionChip(
-                                icon = Icons.AutoMirrored.Rounded.RotateRight,
-                                label = stringResource(R.string.canvas_photo_rotate_90),
-                                highlighted = false,
-                                accent = Color.White,
-                                testTag = "photo_edit_rotate_button",
-                                onClick = {
-                                    clearPhotoEditPreview()
-                                    selectedPhotoId = activeEditPhoto.id
-                                    val nextRot = ((activeEditPhoto.rotationDeg + 90f) % 360f + 360f) % 360f
-                                    onUpdateCollagePhoto(activeEditPhoto.copy(rotationDeg = nextRot))
-                                }
-                            )
+                                    }
+                                )
+                                PhotoEditActionChip(
+                                    icon = Icons.Rounded.FitScreen,
+                                    label = stringResource(R.string.canvas_photo_fit_page),
+                                    highlighted = false,
+                                    accent = Color.White,
+                                    testTag = "photo_edit_fit_page_button",
+                                    onClick = {
+                                        clearPhotoEditPreview()
+                                        selectedPhotoId = activeEditPhoto.id
+                                        onUpdateCollagePhoto(
+                                            CollagePhotoRenderer.computeFitPageItem(
+                                                item = activeEditPhoto,
+                                                canvasWidth = containerWidthPx,
+                                                canvasHeight = containerHeightPx
+                                            )
+                                        )
+                                    }
+                                )
+                                PhotoEditActionChip(
+                                    icon = Icons.AutoMirrored.Rounded.RotateRight,
+                                    label = stringResource(R.string.canvas_photo_rotate_90),
+                                    highlighted = false,
+                                    accent = Color.White,
+                                    testTag = "photo_edit_rotate_button",
+                                    onClick = {
+                                        clearPhotoEditPreview()
+                                        selectedPhotoId = activeEditPhoto.id
+                                        val nextRot = ((activeEditPhoto.rotationDeg + 90f) % 360f + 360f) % 360f
+                                        onUpdateCollagePhoto(activeEditPhoto.copy(rotationDeg = nextRot))
+                                    }
+                                )
+                                PhotoEditActionChip(
+                                    icon = Icons.Rounded.Crop,
+                                    label = stringResource(R.string.canvas_photo_rect_crop),
+                                    highlighted = CollagePhotoRenderer.hasRectCrop(activeEditPhoto),
+                                    accent = TerracottaPrimary,
+                                    testTag = "photo_edit_rect_crop_banner_button",
+                                    onClick = {
+                                        enterPhotoCropMode(activeEditPhoto.id)
+                                    }
+                                )
+                                PhotoEditActionChip(
+                                    icon = Icons.Rounded.ContentCut,
+                                    label = stringResource(R.string.canvas_photo_scissors_cut),
+                                    highlighted = false,
+                                    accent = Color.White,
+                                    testTag = "photo_edit_scissors_banner_button",
+                                    onClick = {
+                                        switchFromPhotoEditToScissors()
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -3045,11 +3182,36 @@ private fun PhotoEditFillPageActionChip(
     )
 }
 
+@Composable
+private fun PhotoEditResetCropActionChip(
+    item: CollagePhotoItem,
+    previewStateProvider: () -> PhotoEditPreviewState,
+    onClick: () -> Unit
+) {
+    val isCropped by remember(item, previewStateProvider) {
+        derivedStateOf {
+            CollagePhotoRenderer.hasRectCrop(previewStateProvider().resolve(item))
+        }
+    }
+    PhotoEditActionChip(
+        icon = Icons.Rounded.RestartAlt,
+        label = stringResource(R.string.canvas_photo_reset_crop),
+        highlighted = isCropped,
+        accent = TerracottaPrimary,
+        testTag = "photo_edit_reset_crop_button",
+        onClick = onClick
+    )
+}
+
 private fun hasPhotoGeometryChanged(before: CollagePhotoItem, after: CollagePhotoItem): Boolean {
     return abs(before.centerX - after.centerX) > 1e-4f ||
         abs(before.centerY - after.centerY) > 1e-4f ||
         abs(before.widthNorm - after.widthNorm) > 1e-4f ||
-        abs(before.rotationDeg - after.rotationDeg) > 1e-3f
+        abs(before.rotationDeg - after.rotationDeg) > 1e-3f ||
+        abs(before.cropLeft - after.cropLeft) > 1e-4f ||
+        abs(before.cropTop - after.cropTop) > 1e-4f ||
+        abs(before.cropRight - after.cropRight) > 1e-4f ||
+        abs(before.cropBottom - after.cropBottom) > 1e-4f
 }
 
 @Composable
@@ -3205,18 +3367,23 @@ private fun PhotoEditSelectionOverlay(
                                     val screenDy = (panChange.x * sinR + panChange.y * cosR) * activeViewScale
                                     val denomW = (latestContainerWidthPx * activeViewScale).coerceAtLeast(1f)
                                     val denomH = (latestContainerHeightPx * activeViewScale).coerceAtLeast(1f)
+                                    val effectiveAspect = CollagePhotoRenderer.effectiveAspectRatio(startItem)
                                     val maxWidthNorm = CollagePhotoRenderer.computeMaxWidthNorm(
-                                        photoAspectRatio = startItem.aspectRatio,
+                                        photoAspectRatio = effectiveAspect,
                                         canvasWidth = latestContainerWidthPx,
                                         canvasHeight = latestContainerHeightPx
                                     )
-                                    currentWidth = (currentWidth * zoomChange).coerceIn(
+                                    val minAllowedWidthNorm = minOf(
                                         CollagePhotoRenderer.MIN_PHOTO_WIDTH_NORM,
+                                        startItem.widthNorm
+                                    ).coerceAtLeast(CollagePhotoRenderer.MIN_CROPPED_WIDTH_NORM)
+                                    currentWidth = (currentWidth * zoomChange).coerceIn(
+                                        minAllowedWidthNorm,
                                         maxWidthNorm
                                     )
                                     val centerBounds = CollagePhotoRenderer.computeCenterBounds(
                                         widthNorm = currentWidth,
-                                        photoAspectRatio = startItem.aspectRatio,
+                                        photoAspectRatio = effectiveAspect,
                                         canvasWidth = latestContainerWidthPx,
                                         canvasHeight = latestContainerHeightPx
                                     )
@@ -3272,6 +3439,314 @@ private fun PhotoEditSelectionOverlay(
             }
             .testTag("photo_edit_frame_${item.id}")
     )
+}
+
+private data class PhotoCropScreenQuad(
+    val topLeft: Offset,
+    val topRight: Offset,
+    val bottomRight: Offset,
+    val bottomLeft: Offset
+) {
+    val leftMid: Offset get() = Offset((topLeft.x + bottomLeft.x) * 0.5f, (topLeft.y + bottomLeft.y) * 0.5f)
+    val topMid: Offset get() = Offset((topLeft.x + topRight.x) * 0.5f, (topLeft.y + topRight.y) * 0.5f)
+    val rightMid: Offset get() = Offset((topRight.x + bottomRight.x) * 0.5f, (topRight.y + bottomRight.y) * 0.5f)
+    val bottomMid: Offset get() = Offset((bottomLeft.x + bottomRight.x) * 0.5f, (bottomLeft.y + bottomRight.y) * 0.5f)
+
+    fun positionFor(handle: CollagePhotoRenderer.RectCropHandle): Offset = when (handle) {
+        CollagePhotoRenderer.RectCropHandle.LEFT -> leftMid
+        CollagePhotoRenderer.RectCropHandle.TOP -> topMid
+        CollagePhotoRenderer.RectCropHandle.RIGHT -> rightMid
+        CollagePhotoRenderer.RectCropHandle.BOTTOM -> bottomMid
+        CollagePhotoRenderer.RectCropHandle.TOP_LEFT -> topLeft
+        CollagePhotoRenderer.RectCropHandle.TOP_RIGHT -> topRight
+        CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT -> bottomLeft
+        CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT -> bottomRight
+    }
+}
+
+private fun computePhotoCropScreenQuad(
+    item: CollagePhotoItem,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    viewScale: Float,
+    viewOffsetX: Float,
+    viewOffsetY: Float
+): PhotoCropScreenQuad {
+    val geom = CollagePhotoRenderer.computePhotoGeometry(item, containerWidthPx, containerHeightPx)
+    val rad = Math.toRadians(item.rotationDeg.toDouble())
+    val cosR = cos(rad).toFloat()
+    val sinR = sin(rad).toFloat()
+    fun toScreen(lx: Float, ly: Float): Offset {
+        val cx = geom.cx + lx * cosR - ly * sinR
+        val cy = geom.cy + lx * sinR + ly * cosR
+        return Offset(cx * viewScale + viewOffsetX, cy * viewScale + viewOffsetY)
+    }
+    return PhotoCropScreenQuad(
+        topLeft = toScreen(geom.innerRect.left, geom.innerRect.top),
+        topRight = toScreen(geom.innerRect.right, geom.innerRect.top),
+        bottomRight = toScreen(geom.innerRect.right, geom.innerRect.bottom),
+        bottomLeft = toScreen(geom.innerRect.left, geom.innerRect.bottom)
+    )
+}
+
+@Composable
+private fun PhotoRectCropOverlay(
+    item: CollagePhotoItem,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    viewportStateProvider: () -> CanvasViewportState,
+    previewStateProvider: () -> PhotoEditPreviewState,
+    onPreviewChange: (CollagePhotoItem?) -> Unit,
+    onUpdate: (CollagePhotoItem) -> Unit
+) {
+    val density = LocalDensity.current
+    val latestItem by rememberUpdatedState(item)
+    val latestContainerWidthPx by rememberUpdatedState(containerWidthPx)
+    val latestContainerHeightPx by rememberUpdatedState(containerHeightPx)
+    val latestViewportStateProvider by rememberUpdatedState(viewportStateProvider)
+    val latestPreviewStateProvider by rememberUpdatedState(previewStateProvider)
+    val latestOnPreviewChange by rememberUpdatedState(onPreviewChange)
+    val latestOnUpdate by rememberUpdatedState(onUpdate)
+
+    val handleHitRadiusPx = with(density) { 28.dp.toPx() }
+    val handleSizeDp = 48.dp
+    val halfHandlePx = with(density) { (handleSizeDp * 0.5f).toPx() }
+    val cornerArmLenPx = with(density) { 18.dp.toPx() }
+    val edgeBarHalfLenPx = with(density) { 14.dp.toPx() }
+    val handleStrokePx = with(density) { 3.5.dp.toPx() }
+    val shadowStrokePx = with(density) { 5.5.dp.toPx() }
+    val borderStrokePx = with(density) { 1.8.dp.toPx() }
+    val gridStrokePx = with(density) { 0.85.dp.toPx() }
+
+    val activeItem = previewStateProvider().resolve(item)
+    val viewport = viewportStateProvider()
+    val quad = computePhotoCropScreenQuad(
+        item = activeItem,
+        containerWidthPx = containerWidthPx,
+        containerHeightPx = containerHeightPx,
+        viewScale = viewport.scale,
+        viewOffsetX = viewport.offsetX,
+        viewOffsetY = viewport.offsetY
+    )
+
+    val handleOrderForHitTest = remember {
+        listOf(
+            CollagePhotoRenderer.RectCropHandle.TOP_LEFT,
+            CollagePhotoRenderer.RectCropHandle.TOP_RIGHT,
+            CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT,
+            CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT,
+            CollagePhotoRenderer.RectCropHandle.LEFT,
+            CollagePhotoRenderer.RectCropHandle.TOP,
+            CollagePhotoRenderer.RectCropHandle.RIGHT,
+            CollagePhotoRenderer.RectCropHandle.BOTTOM
+        )
+    }
+    val cropHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(item.id) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startItem = latestPreviewStateProvider().resolve(latestItem)
+                    val vp = latestViewportStateProvider()
+                    val startQuad = computePhotoCropScreenQuad(
+                        item = startItem,
+                        containerWidthPx = latestContainerWidthPx,
+                        containerHeightPx = latestContainerHeightPx,
+                        viewScale = vp.scale,
+                        viewOffsetX = vp.offsetX,
+                        viewOffsetY = vp.offsetY
+                    )
+                    var hitHandle: CollagePhotoRenderer.RectCropHandle? = null
+                    var bestDist = handleHitRadiusPx
+                    for (candidate in handleOrderForHitTest) {
+                        val pos = startQuad.positionFor(candidate)
+                        val dist = hypot(down.position.x - pos.x, down.position.y - pos.y)
+                        val isCorner = candidate == CollagePhotoRenderer.RectCropHandle.TOP_LEFT ||
+                            candidate == CollagePhotoRenderer.RectCropHandle.TOP_RIGHT ||
+                            candidate == CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT ||
+                            candidate == CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT
+                        if (dist <= bestDist) {
+                            bestDist = dist
+                            hitHandle = candidate
+                            if (isCorner && dist <= handleHitRadiusPx * 0.85f) {
+                                break
+                            }
+                        }
+                    }
+                    val activeHandle = hitHandle ?: return@awaitEachGesture
+                    down.consume()
+
+                    val downPos = down.position
+                    var latestPreview = startItem
+                    var gestureCanceled = false
+                    var committed = false
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount > 1) {
+                                gestureCanceled = true
+                                break
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null || !change.pressed) {
+                                break
+                            }
+                            val activeScale = latestViewportStateProvider().scale.coerceAtLeast(0.1f)
+                            val screenDx = change.position.x - downPos.x
+                            val screenDy = change.position.y - downPos.y
+                            val updated = CollagePhotoRenderer.applyRectCropDrag(
+                                startItem = startItem,
+                                handle = activeHandle,
+                                screenDeltaX = screenDx,
+                                screenDeltaY = screenDy,
+                                canvasWidth = latestContainerWidthPx,
+                                canvasHeight = latestContainerHeightPx,
+                                viewScale = activeScale
+                            )
+                            latestPreview = updated
+                            latestOnPreviewChange(updated)
+                            change.consume()
+                        }
+
+                        if (!gestureCanceled && hasPhotoGeometryChanged(startItem, latestPreview)) {
+                            latestOnPreviewChange(null)
+                            committed = true
+                            latestOnUpdate(latestPreview)
+                        }
+                    } finally {
+                        if (!committed) {
+                            latestOnPreviewChange(null)
+                        }
+                    }
+                }
+            }
+            .testTag("photo_rect_crop_overlay_${item.id}")
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val borderPath = Path().apply {
+                moveTo(quad.topLeft.x, quad.topLeft.y)
+                lineTo(quad.topRight.x, quad.topRight.y)
+                lineTo(quad.bottomRight.x, quad.bottomRight.y)
+                lineTo(quad.bottomLeft.x, quad.bottomLeft.y)
+                close()
+            }
+            drawPath(
+                path = borderPath,
+                color = Color.Black.copy(alpha = 0.35f),
+                style = Stroke(width = borderStrokePx + 1.5f)
+            )
+            drawPath(
+                path = borderPath,
+                color = Color.White,
+                style = Stroke(width = borderStrokePx)
+            )
+
+            // Subtle rule-of-thirds grid inside the rotated crop frame
+            fun lerpOffset(a: Offset, b: Offset, t: Float): Offset =
+                Offset(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            for (t in listOf(1f / 3f, 2f / 3f)) {
+                drawLine(
+                    color = Color.White.copy(alpha = 0.38f),
+                    start = lerpOffset(quad.topLeft, quad.topRight, t),
+                    end = lerpOffset(quad.bottomLeft, quad.bottomRight, t),
+                    strokeWidth = gridStrokePx
+                )
+                drawLine(
+                    color = Color.White.copy(alpha = 0.38f),
+                    start = lerpOffset(quad.topLeft, quad.bottomLeft, t),
+                    end = lerpOffset(quad.topRight, quad.bottomRight, t),
+                    strokeWidth = gridStrokePx
+                )
+            }
+
+            fun unitVec(from: Offset, to: Offset): Offset {
+                val dx = to.x - from.x
+                val dy = to.y - from.y
+                val len = hypot(dx, dy).coerceAtLeast(1e-3f)
+                return Offset(dx / len, dy / len)
+            }
+            val ux = unitVec(quad.topLeft, quad.topRight)
+            val uy = unitVec(quad.topLeft, quad.bottomLeft)
+            val segW = hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y)
+            val segH = hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y)
+            val armX = minOf(cornerArmLenPx, segW * 0.32f)
+            val armY = minOf(cornerArmLenPx, segH * 0.32f)
+            val edgeBarX = minOf(edgeBarHalfLenPx, segW * 0.22f)
+            val edgeBarY = minOf(edgeBarHalfLenPx, segH * 0.22f)
+
+            fun drawHandleSegment(start: Offset, end: Offset) {
+                drawLine(
+                    color = Color.Black.copy(alpha = 0.42f),
+                    start = start,
+                    end = end,
+                    strokeWidth = shadowStrokePx,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = Color.White,
+                    start = start,
+                    end = end,
+                    strokeWidth = handleStrokePx,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // 4 L-shaped corner handles
+            drawHandleSegment(quad.topLeft, Offset(quad.topLeft.x + ux.x * armX, quad.topLeft.y + ux.y * armX))
+            drawHandleSegment(quad.topLeft, Offset(quad.topLeft.x + uy.x * armY, quad.topLeft.y + uy.y * armY))
+
+            drawHandleSegment(quad.topRight, Offset(quad.topRight.x - ux.x * armX, quad.topRight.y - ux.y * armX))
+            drawHandleSegment(quad.topRight, Offset(quad.topRight.x + uy.x * armY, quad.topRight.y + uy.y * armY))
+
+            drawHandleSegment(quad.bottomLeft, Offset(quad.bottomLeft.x + ux.x * armX, quad.bottomLeft.y + ux.y * armX))
+            drawHandleSegment(quad.bottomLeft, Offset(quad.bottomLeft.x - uy.x * armY, quad.bottomLeft.y - uy.y * armY))
+
+            drawHandleSegment(quad.bottomRight, Offset(quad.bottomRight.x - ux.x * armX, quad.bottomRight.y - ux.y * armX))
+            drawHandleSegment(quad.bottomRight, Offset(quad.bottomRight.x - uy.x * armY, quad.bottomRight.y - uy.y * armY))
+
+            // 4 edge midpoint pill handles
+            drawHandleSegment(
+                Offset(quad.topMid.x - ux.x * edgeBarX, quad.topMid.y - ux.y * edgeBarX),
+                Offset(quad.topMid.x + ux.x * edgeBarX, quad.topMid.y + ux.y * edgeBarX)
+            )
+            drawHandleSegment(
+                Offset(quad.bottomMid.x - ux.x * edgeBarX, quad.bottomMid.y - ux.y * edgeBarX),
+                Offset(quad.bottomMid.x + ux.x * edgeBarX, quad.bottomMid.y + ux.y * edgeBarX)
+            )
+            drawHandleSegment(
+                Offset(quad.leftMid.x - uy.x * edgeBarY, quad.leftMid.y - uy.y * edgeBarY),
+                Offset(quad.leftMid.x + uy.x * edgeBarY, quad.leftMid.y + uy.y * edgeBarY)
+            )
+            drawHandleSegment(
+                Offset(quad.rightMid.x - uy.x * edgeBarY, quad.rightMid.y - uy.y * edgeBarY),
+                Offset(quad.rightMid.x + uy.x * edgeBarY, quad.rightMid.y + uy.y * edgeBarY)
+            )
+        }
+
+        // Semantic 48dp handle anchors aligned to each screen handle position for accessibility & UI testing
+        for (handle in CollagePhotoRenderer.RectCropHandle.entries) {
+            val pos = quad.positionFor(handle)
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            (pos.x - halfHandlePx).roundToInt(),
+                            (pos.y - halfHandlePx).roundToInt()
+                        )
+                    }
+                    .size(handleSizeDp)
+                    .semantics {
+                        contentDescription = cropHandleLabel
+                    }
+                    .testTag("photo_crop_handle_${handle.name.lowercase()}")
+            )
+        }
+    }
 }
 
 internal fun createCameraTempPhotoFile(context: Context): File =
@@ -3453,14 +3928,16 @@ private fun PhotoEditFloatingCapsule(
     canSendToBack: Boolean,
     onBringToFront: () -> Unit,
     onSendToBack: () -> Unit,
+    onEnterRectCrop: () -> Unit,
     onCycleCropShape: () -> Unit,
+    onSwitchToScissors: () -> Unit,
     onToggleBorderStyle: () -> Unit,
     onDelete: () -> Unit
 ) {
     LocalHudRecompositionTracker.current?.invoke("PhotoEditFloatingCapsule")
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
-    val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 240.dp else 144.dp).toPx() }
+    val fallbackCapsuleW = with(density) { (if (showLayerOrderControls) 336.dp else 240.dp).toPx() }
     val fallbackCapsuleH = with(density) { 48.dp.toPx() }
     var capsuleSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -3530,13 +4007,17 @@ private fun PhotoEditFloatingCapsule(
             .testTag("photo_edit_capsule_${item.id}")
     ) {
         Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (showLayerOrderControls) {
                 IconButton(
                     onClick = onBringToFront,
                     enabled = canBringToFront,
-                    modifier = Modifier.testTag("photo_edit_bring_front_${item.id}")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("photo_edit_bring_front_${item.id}")
                 ) {
                     Icon(
                         Icons.Rounded.FlipToFront,
@@ -3548,7 +4029,10 @@ private fun PhotoEditFloatingCapsule(
                 IconButton(
                     onClick = onSendToBack,
                     enabled = canSendToBack,
-                    modifier = Modifier.testTag("photo_edit_send_back_${item.id}")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("photo_edit_send_back_${item.id}")
                 ) {
                     Icon(
                         Icons.Rounded.FlipToBack,
@@ -3559,12 +4043,43 @@ private fun PhotoEditFloatingCapsule(
                 }
             }
             IconButton(
-                onClick = onCycleCropShape,
-                modifier = Modifier.testTag("photo_edit_crop_${item.id}")
+                onClick = onEnterRectCrop,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("photo_edit_rect_crop_${item.id}")
             ) {
                 Icon(
                     Icons.Rounded.Crop,
+                    contentDescription = stringResource(R.string.cd_canvas_photo_rect_crop),
+                    tint = if (CollagePhotoRenderer.hasRectCrop(item)) TerracottaPrimary else Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(
+                onClick = onCycleCropShape,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("photo_edit_crop_${item.id}")
+            ) {
+                Icon(
+                    Icons.Rounded.RoundedCorner,
                     contentDescription = stringResource(R.string.cd_canvas_photo_cycle_crop),
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(
+                onClick = onSwitchToScissors,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("photo_edit_scissors_${item.id}")
+            ) {
+                Icon(
+                    Icons.Rounded.ContentCut,
+                    contentDescription = stringResource(R.string.cd_canvas_photo_scissors_cut),
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
                 )
@@ -3578,7 +4093,10 @@ private fun PhotoEditFloatingCapsule(
             )
             IconButton(
                 onClick = onDelete,
-                modifier = Modifier.testTag("photo_edit_delete_${item.id}")
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("photo_edit_delete_${item.id}")
             ) {
                 Icon(
                     Icons.Rounded.DeleteOutline,
