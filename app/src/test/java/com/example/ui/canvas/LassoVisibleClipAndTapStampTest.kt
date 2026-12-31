@@ -1053,4 +1053,156 @@ class LassoVisibleClipAndTapStampTest {
         assertTrue(vm.redo())
         assertTrue(vm.toolState.value.selectedLassoPolygon.isEmpty())
     }
+
+    @Test
+    fun tapStampOnNonSquareCanvas_rectCroppedPhotoWithStroke_hasZeroVerticalDriftAndAccurateEdgeClamping() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        // Landscape 16:10 canvas (aspect = 1.6)
+        val canvasAspect = 1.6f
+        val canvasW = 1600f
+        val canvasH = 1000f
+        vm.updateActiveCanvasAspectRatio(canvasAspect)
+
+        // Photo with original aspect = 2.0, rect-cropped to narrow tall strip (cropW=0.25, cropH=1.0)
+        // -> effectiveAspectRatio = 0.5.
+        // widthNorm = 0.10 -> halfW = 0.05.
+        // True normalized halfH = halfW * canvasAspect / effectiveAspectRatio = 0.05 * 1.6 / 0.5 = 0.16!
+        // (Old buggy formula without effectiveAspectRatio & canvasAspect gave 0.05 / 2.0 = 0.025 -> 6.4x too small!)
+        val photo = com.example.data.model.CollagePhotoItem(
+            id = "ph_rect_stamp",
+            filePath = "/tmp/rect_stamp.png",
+            centerX = 0.30f,
+            centerY = 0.35f,
+            widthNorm = 0.10f,
+            aspectRatio = 2.0f,
+            rotationDeg = 0f,
+            cropShape = "RECT",
+            cropLeft = 0.25f,
+            cropTop = 0.0f,
+            cropRight = 0.50f,
+            cropBottom = 1.0f
+        )
+        // Stroke placed below the photo center at y = 0.65 so the combined selection bounds are:
+        // minY = photo.centerY - halfH = 0.35 - 0.16 = 0.19
+        // maxY = 0.65
+        // True combined vertical center = (0.19 + 0.65) * 0.5 = 0.42
+        val anchorStroke = CanvasStroke(
+            id = "s_anchor",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 6f,
+            points = listOf(
+                StrokePoint(0.28f, 0.65f, 0.6f, 0f),
+                StrokePoint(0.32f, 0.65f, 0.6f, 0f)
+            )
+        )
+        val entity = PageEntity(
+            id = "p_rect_stamp_nonsq",
+            journalId = "j_lasso_clip",
+            pageIndex = 0,
+            title = "Rect Crop Non-Square Stamp",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(
+                PageContent(strokes = listOf(anchorStroke), photos = listOf(photo))
+            ),
+            updatedAt = 1000L
+        )
+        vm.pageLoader = { entity }
+        vm.openPageCanvas("j_lasso_clip", "p_rect_stamp_nonsq")
+        advanceUntilIdle()
+
+        // Enclose both the rect-cropped photo and anchor stroke
+        val selectedIds = vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.10f, 0.05f, 0.50f, 0.80f),
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(setOf("s_anchor"), selectedIds)
+        assertEquals(setOf("ph_rect_stamp"), vm.toolState.value.selectedLassoPhotoIds)
+
+        // Tap-stamp centered at (0.70, 0.55)
+        val targetX = 0.70f
+        val targetY = 0.55f
+        assertTrue(vm.stampSelectedStrokesAt(targetX, targetY))
+        advanceUntilIdle()
+
+        val stampedPhoto = vm.livePageContent.value.photos.last()
+        val stampedStroke = vm.livePageContent.value.strokes.last()
+        val expectedHalfH = 0.05f * canvasAspect / 0.5f // 0.16f
+        val stampedMinY = stampedPhoto.centerY - expectedHalfH
+        val stampedMaxY = stampedStroke.points.maxOf { it.y }
+        val stampedGroupCenterY = (stampedMinY + stampedMaxY) * 0.5f
+        assertEquals(
+            "Stamped group vertical center must match targetY with zero vertical drift on non-square canvas",
+            targetY,
+            stampedGroupCenterY,
+            1e-3f
+        )
+
+        // Verify near-bottom edge clamping on non-square canvas uses true effective halfH (0.16):
+        // Select only the tall rect-cropped photo and stamp near bottom (y = 0.95).
+        // LASSO_BOUNDS_MAX = 0.98f -> stamped photo centerY must clamp to 0.98 - 0.16 = 0.82f!
+        val singlePhotoEntity = PageEntity(
+            id = "p_rect_stamp_clamp",
+            journalId = "j_lasso_clip",
+            pageIndex = 1,
+            title = "Rect Crop Clamp",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(PageContent(photos = listOf(photo))),
+            updatedAt = 1000L
+        )
+        vm.pageLoader = { singlePhotoEntity }
+        vm.openPageCanvas("j_lasso_clip", "p_rect_stamp_clamp")
+        advanceUntilIdle()
+
+        vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.10f, 0.05f, 0.50f, 0.70f),
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(setOf("ph_rect_stamp"), vm.toolState.value.selectedLassoPhotoIds)
+
+        assertTrue(vm.stampSelectedStrokesAt(0.70f, 0.95f))
+        advanceUntilIdle()
+
+        val clampedPhoto = vm.livePageContent.value.photos.last()
+        assertEquals(
+            "Near-bottom tap-stamp must clamp using effective halfH on non-square canvas",
+            0.98f - expectedHalfH,
+            clampedPhoto.centerY,
+            1e-3f
+        )
+
+        // Also verify computeUniformSelectionGroupOffset via stampSelectedStrokes() when a tall
+        // rect-cropped photo is positioned near the bottom edge (centerY = 0.81 -> maxY = 0.97,
+        // so desiredDy = +0.035 would exceed 0.98 and must flip to -0.035).
+        val bottomPhoto = photo.copy(id = "ph_bottom_offset", centerY = 0.81f)
+        val bottomEntity = PageEntity(
+            id = "p_rect_offset_clamp",
+            journalId = "j_lasso_clip",
+            pageIndex = 2,
+            title = "Rect Crop Offset Clamp",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(PageContent(photos = listOf(bottomPhoto))),
+            updatedAt = 1000L
+        )
+        vm.pageLoader = { bottomEntity }
+        vm.openPageCanvas("j_lasso_clip", "p_rect_offset_clamp")
+        advanceUntilIdle()
+
+        vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.10f, 0.55f, 0.50f, 0.99f),
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(setOf("ph_bottom_offset"), vm.toolState.value.selectedLassoPhotoIds)
+        assertTrue(vm.stampSelectedStrokes())
+        advanceUntilIdle()
+
+        val offsetStamped = vm.livePageContent.value.photos.last()
+        assertTrue(
+            "Uniform offset stamp near bottom must flip upward when effective halfH exceeds LASSO_BOUNDS_MAX, got centerY=${offsetStamped.centerY}",
+            offsetStamped.centerY < bottomPhoto.centerY
+        )
+    }
 }
