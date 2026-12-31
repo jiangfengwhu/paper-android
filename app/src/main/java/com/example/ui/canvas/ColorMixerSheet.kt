@@ -558,6 +558,8 @@ fun InlineColorMixerPanel(
             pendingEmittedArgbs.clear()
         } else if (pendingEmittedArgbs.remove(initialColorArgb)) {
             // In-flight self-emitted color arriving asynchronously; ignore to avoid resetting mixRatio
+        } else if (isSwirlDragging) {
+            // Active swirl drag in progress; ignore stale async echo to avoid resetting targetColorB/mixRatio
         } else {
             pendingEmittedArgbs.clear()
             lastEmittedArgb = initialColorArgb
@@ -637,7 +639,7 @@ fun InlineColorMixerPanel(
     fun commitMixedColor(argb: Long) {
         if (argb != lastEmittedArgb) {
             lastEmittedArgb = argb
-            if (pendingEmittedArgbs.size >= 16) {
+            if (pendingEmittedArgbs.size >= 256) {
                 pendingEmittedArgbs.removeFirst()
             }
             pendingEmittedArgbs.addLast(argb)
@@ -645,14 +647,12 @@ fun InlineColorMixerPanel(
         }
     }
 
-    // Commit discrete changes immediately, defer continuous swirl drags until gesture end/cancel/dispose
+    // Commit both discrete changes and continuous swirl drags in real time so tool tray & nib stay in sync
     LaunchedEffect(Unit) {
-        snapshotFlow { if (isSwirlDragging) null else mixedArgbState.value }
+        snapshotFlow { mixedArgbState.value }
             .distinctUntilChanged()
             .collect { argb ->
-                if (argb != null && !isSwirlDragging) {
-                    commitMixedColor(argb)
-                }
+                commitMixedColor(argb)
             }
     }
 
@@ -1302,7 +1302,7 @@ fun InlineColorMixerPanel(
                                     swirlAngleDeg += Math.toDegrees(delta.toDouble()).toFloat()
                                     val absDelta = abs(delta)
                                     if (targetColorB != null) {
-                                        val nextRatio = (mixRatio + absDelta * 0.14f).coerceIn(0f, 1f)
+                                        val nextRatio = (mixRatio + delta * 0.14f).coerceIn(0f, 1f)
                                         val ratioChanged = abs(nextRatio - mixRatio) > 1e-4f
                                         if (ratioChanged) {
                                             if (!dragSnapshotPushed) {
@@ -1316,6 +1316,12 @@ fun InlineColorMixerPanel(
                                                     tickAccum = 0f
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 }
+                                            } else if (nextRatio <= 1e-4f) {
+                                                if (hitBoundaryDirection != -1) {
+                                                    hitBoundaryDirection = -1
+                                                    tickAccum = 0f
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                }
                                             } else {
                                                 hitBoundaryDirection = 0
                                                 tickAccum += absDelta
@@ -1324,9 +1330,15 @@ fun InlineColorMixerPanel(
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 }
                                             }
-                                        } else if (mixRatio >= 1f - 1e-4f && absDelta > 1e-5f) {
+                                        } else if (mixRatio >= 1f - 1e-4f && delta > 1e-5f) {
                                             if (hitBoundaryDirection != 1) {
                                                 hitBoundaryDirection = 1
+                                                tickAccum = 0f
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
+                                        } else if (mixRatio <= 1e-4f && delta < -1e-5f) {
+                                            if (hitBoundaryDirection != -1) {
+                                                hitBoundaryDirection = -1
                                                 tickAccum = 0f
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                             }
