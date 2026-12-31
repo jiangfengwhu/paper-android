@@ -71,6 +71,9 @@ interface InkPaperDao {
     @Query("SELECT * FROM pages")
     suspend fun getAllPagesOnce(): List<PageEntity>
 
+    @Query("SELECT * FROM pages WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getPagesBatchAfterId(lastId: String, limit: Int): List<PageEntity>
+
     @Query("SELECT id, updatedAt FROM pages")
     suspend fun getAllPageTimestampsOnce(): List<PageTimestampProjection>
 
