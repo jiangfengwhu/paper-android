@@ -280,9 +280,10 @@ object LassoStrokeGeometry {
                 }
             }
 
-            // Special handling for FILL silhouette strokes: exact 2D polygon boolean clipping
-            // (subtract chronologically subsequent erasers, then intersect & subtract lassoPolygon).
-            if (stroke.tool == BrushTool.FILL.name) {
+            // Special handling for FILL silhouette strokes and closed SPOTLIGHT loops:
+            // exact 2D polygon boolean clipping (subtract chronologically subsequent erasers,
+            // then intersect & subtract lassoPolygon so both selected & remaining regions stay closed).
+            if (stroke.tool == BrushTool.FILL.name || isClosedSpotlightStroke(stroke, wF, hF)) {
                 val fillResult = clipFillStrokeForLassoPolygon(
                     stroke = stroke,
                     lassoPolygon = lassoPolygon,
@@ -1222,6 +1223,24 @@ object LassoStrokeGeometry {
         val remainingPolygons: List<List<StrokePoint>> = emptyList()
     )
 
+    internal fun isClosedSpotlightStroke(
+        stroke: CanvasStroke,
+        wF: Float,
+        hF: Float
+    ): Boolean {
+        if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.points.size < 4) return false
+        if (!wF.isFinite() || !hF.isFinite() || wF <= 0f || hF <= 0f) return false
+        val smoothed = StrokeRenderer.smoothPoints(stroke.points)
+        if (smoothed.size < 4) return false
+        val scale = (wF / 1000f).coerceAtLeast(0.001f)
+        val avgPressure = smoothed.map { StrokeRenderer.sanitizePressure(it.pressure) }
+            .average()
+            .toFloat()
+            .coerceIn(0.15f, 1f)
+        val widthPx = StrokeRenderer.computeSpotlightWidthPx(stroke.baseSize, scale, avgPressure)
+        return StrokeRenderer.isClosedSpotlightLoop(smoothed, wF, hF, widthPx)
+    }
+
     private fun clipFillStrokeForLassoPolygon(
         stroke: CanvasStroke,
         lassoPolygon: List<StrokePoint>,
@@ -1317,7 +1336,14 @@ object LassoStrokeGeometry {
         }
 
         val samplePoint = stroke.points.firstOrNull()
-        val pressure = samplePoint?.pressure ?: 0.5f
+        val pressure = if (stroke.tool == BrushTool.SPOTLIGHT.name && stroke.points.isNotEmpty()) {
+            stroke.points.map { StrokeRenderer.sanitizePressure(it.pressure) }
+                .average()
+                .toFloat()
+                .coerceIn(0.15f, 1f)
+        } else {
+            samplePoint?.pressure ?: 0.5f
+        }
         val timestamp = samplePoint?.timestamp ?: 0L
         val selectedStrokePolys = selectedPolysPx.mapNotNull { poly ->
             pixelPolygonToStrokePoints(poly, wF, hF, pressure, timestamp)

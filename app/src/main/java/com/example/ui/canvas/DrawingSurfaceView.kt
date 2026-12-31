@@ -113,6 +113,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onLoupeGeometryChanged: ((active: Boolean, centerXNorm: Float, centerYNorm: Float, radiusPx: Float) -> Unit)? = null
     var onCanvasAspectRatioChanged: ((Float) -> Unit)? = null
     var onRequestExpandTray: (() -> Unit)? = null
+    internal var onSpotlightOverlayInvalidated: (() -> Unit)? = null
+    internal var deferSpotlightOverlayToTopLayer: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+    private var lastNotifiedSpotlightOverlayActive: Boolean = false
 
     // Render state synced from Compose
     private var strokes: List<CanvasStroke> = emptyList()
@@ -967,6 +976,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 smartShapeAdjustBaseAngle = 0f
             }
             rebuildWetInkLayer(recognized.points, isSmartShape = true)
+            notifySpotlightOverlayChangedIfNeeded()
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             onSmartShapeRecognized?.invoke(recognized.shapeLabel)
             invalidate()
@@ -1124,7 +1134,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         canRedo: Boolean = canRedoHistory
     ) {
         updateStateCallCountForTest++
-        if (strokes !== this.strokes) {
+        val strokesChanged = strokes !== this.strokes
+        if (strokesChanged) {
             this.strokes = strokes
             this.strokesVersion++
             clearConnectorSnapTargetsCache()
@@ -1330,6 +1341,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         ) {
             invalidate()
         }
+        if (strokesChanged || lassoChanged) {
+            notifySpotlightOverlayChangedIfNeeded()
+        }
     }
 
     /**
@@ -1484,6 +1498,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         dryInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         dryInkCanvas = Canvas(dryInkBitmap!!)
         dryInkDirty = true
+        notifySpotlightOverlayChangedIfNeeded()
         dryInkBitmapSyncedWithStrokes = false
         wetInkBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         wetInkCanvas = Canvas(wetInkBitmap!!)
@@ -1564,6 +1579,25 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getPaperBitmapForTest(): Bitmap? = paperBitmap
 
     internal fun getDryInkBitmapForTest(): Bitmap? = dryInkBitmap
+
+    private fun notifySpotlightOverlayChangedIfNeeded() {
+        if (!deferSpotlightOverlayToTopLayer) return
+        val active = hasActiveSpotlightOverlay()
+        if (active || lastNotifiedSpotlightOverlayActive) {
+            lastNotifiedSpotlightOverlayActive = active
+            onSpotlightOverlayInvalidated?.invoke()
+        }
+    }
+
+    internal fun hasActiveSpotlightOverlay(): Boolean {
+        if (hasSpotlightStrokes) return true
+        return isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()
+    }
+
+    internal fun drawSpotlightOverlayToExternalCanvas(canvas: Canvas, wF: Float, hF: Float) {
+        if (!hasActiveSpotlightOverlay()) return
+        drawSpotlightOverlayLayer(canvas, wF, hF)
+    }
 
     internal fun getSpotlightMaskBitmapForTest(): Bitmap? = spotlightMaskBitmap
 
@@ -3156,7 +3190,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.save()
             canvas.translate(offsetX, offsetY)
             canvas.scale(viewScale, viewScale)
-            drawCanvasContent(canvas, wF, hF)
+            drawCanvasContent(canvas, wF, hF, includeSpotlightOverlay = !deferSpotlightOverlayToTopLayer)
             canvas.restore()
             canvas.restoreToCount(layerId)
             return
@@ -3191,7 +3225,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.clipPath(sheetClipPath)
         }
 
-        drawCanvasContent(canvas, wF, hF)
+        drawCanvasContent(canvas, wF, hF, includeSpotlightOverlay = !deferSpotlightOverlayToTopLayer)
 
         // Layer 5: Stylus Hover preview ring
         hoverPoint?.let { hp ->
@@ -4660,7 +4694,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
     }
 
-    private fun drawCanvasContent(canvas: Canvas, wF: Float, hF: Float) {
+    private fun drawCanvasContent(
+        canvas: Canvas,
+        wF: Float,
+        hF: Float,
+        includeSpotlightOverlay: Boolean = true,
+        includeAssistantHuds: Boolean = true
+    ) {
         // Flush any queued high-frequency touch geometry onto wetInkBitmap once per frame before compositing.
         flushPendingWetInkIfNeeded()
 
@@ -4738,11 +4778,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         // Layer 4.5: Spotlight dimming & cutout overlay above paper, photos, dry ink, and live ink
-        // (below assistant HUDs & text notes; zero saveLayer/bitmap overhead when absent).
-        drawSpotlightOverlayLayer(canvas, wF, hF)
+        // (skipped when deferred to top-level Compose overlay above FloatingTextNotesLayer; zero overhead when absent).
+        if (includeSpotlightOverlay) {
+            drawSpotlightOverlayLayer(canvas, wF, hF)
+        }
 
         // Layer 5: Live assistant HUDs (lasso selection outline, cut-lasso/fill previews, tool cursors, snap anchors)
-        drawAssistantHudsLayer(canvas, wF, hF)
+        if (includeAssistantHuds) {
+            drawAssistantHudsLayer(canvas, wF, hF)
+        }
     }
 
     private fun clearConnectorSnapTargetsCache() {
@@ -6452,11 +6496,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
         // Layer 3: Physical lifted Lasso paper cutout (photos + ink in original layer order)
         drawLiftedLassoCutoutLayer(canvas, wF, hF)
 
-        // Layer 4.5: Spotlight dimming & cutout overlay (preserves PR #88 stacking order)
-        drawSpotlightOverlayLayer(canvas, wF, hF)
-
-        // Layer 4.8: Text notes rendered as native-resolution vectors inside the loupe optical matrix
+        // Layer 4.5: Text notes rendered as native-resolution vectors inside the loupe optical matrix
+        // (drawn before page-level Spotlight overlay so unfocused notes are dimmed consistently with canvas/export/eyedropper)
         drawLoupeTextNotesLayer(canvas, wF, hF, loupeViewportBounds, effectiveScale)
+
+        // Layer 4.8: Page-level Spotlight dimming & cutout overlay above paper, photos, ink, and text notes
+        drawSpotlightOverlayLayer(canvas, wF, hF)
 
         // Layer 5: Assistant HUDs
         drawAssistantHudsLayer(canvas, wF, hF)
@@ -6869,8 +6914,16 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             lastLoupeHdVisibleStrokeCountForTest = 0
             lastLoupeHdUsedCacheBitmapForTest = false
-            drawCanvasContent(canvas, wF, hF)
+            drawCanvasContent(
+                canvas = canvas,
+                wF = wF,
+                hF = hF,
+                includeSpotlightOverlay = false,
+                includeAssistantHuds = false
+            )
             drawLoupeTextNotesLayer(canvas, wF, hF, loupeViewportBounds, effectiveScale)
+            drawSpotlightOverlayLayer(canvas, wF, hF)
+            drawAssistantHudsLayer(canvas, wF, hF)
         }
         hoverPoint?.let { hp ->
             val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
@@ -7155,6 +7208,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        return try {
+            handleTouchEvent(event)
+        } finally {
+            notifySpotlightOverlayChangedIfNeeded()
+        }
+    }
+
+    private fun handleTouchEvent(event: MotionEvent): Boolean {
         // Dedicated Live Canvas Eyedropper sampling mode
         if (isEyedropperActive) {
             when (event.actionMasked) {
