@@ -513,8 +513,373 @@ class CanvasInteractionAndRenderingFixTest {
     }
 
     // -------------------------------------------------------------------------
+    // 7. Deferred top-level spotlight lifts assistant HUDs & stylus hover ring
+    //    above spotlight dimming without double-drawing in base layer
+    // -------------------------------------------------------------------------
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun deferredSpotlightOverlay_skipsBaseHudAndHoverAndDrawsAboveDimmingInOrder() {
+        val w = 400
+        val h = 400
+        val surface = createLaidOutSurfaceView(w, h)
+        surface.deferSpotlightOverlayToTopLayer = true
+
+        // Spotlight loop only in bottom-right quadrant so top-left (x in 0..200, y in 0..200) is dimmed.
+        val spotlightStroke = CanvasStroke(
+            id = "spot_br",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 36f,
+            opacity = 1f,
+            points = listOf(
+                StrokePoint(0.75f, 0.75f, 0.7f, timestamp = 0L),
+                StrokePoint(0.85f, 0.75f, 0.7f, timestamp = 10L),
+                StrokePoint(0.85f, 0.85f, 0.7f, timestamp = 20L),
+                StrokePoint(0.75f, 0.85f, 0.7f, timestamp = 30L),
+                StrokePoint(0.75f, 0.75f, 0.7f, timestamp = 40L)
+            )
+        )
+        surface.updateState(
+            strokes = listOf(spotlightStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.CUT_LASSO,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        assertTrue(surface.hasActiveSpotlightOverlay())
+
+        // Start a live CUT_LASSO stroke along y=60 (x=40..180) inside the dimmed region,
+        // and place stylus hover ring at (110, 140) inside the dimmed region.
+        val t0 = SystemClock.uptimeMillis()
+        dispatchPointer(surface, t0, t0, MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_STYLUS, 40f, 60f)
+        dispatchPointer(surface, t0, t0 + 16, MotionEvent.ACTION_MOVE, MotionEvent.TOOL_TYPE_STYLUS, 180f, 60f)
+        dispatchHover(surface, t0 + 24, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.TOOL_TYPE_STYLUS, 110f, 140f)
+
+        // 1. Base DrawingSurfaceView must skip spotlight, assistant HUDs, and hover ring (no double-draw).
+        val baseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val baseCanvas = Canvas(baseBmp)
+        surface.draw(baseCanvas)
+
+        var baseFoundTerracottaLassoPixel = false
+        for (x in 50..170) {
+            val px = baseBmp.getPixel(x, 60)
+            if (Color.red(px) - Color.blue(px) > 30) {
+                baseFoundTerracottaLassoPixel = true
+                break
+            }
+        }
+        assertFalse("Base canvas must not draw assistant HUD lasso outline when top-level spotlight is active", baseFoundTerracottaLassoPixel)
+
+        var baseMinHoverBandLuma = 255
+        for (dx in 4..36) {
+            val px = baseBmp.getPixel(110 + dx, 140)
+            baseMinHoverBandLuma = minOf(baseMinHoverBandLuma, Color.red(px))
+        }
+        assertTrue(
+            "Base canvas must not draw stylus hover ring when top-level spotlight is active, minR=$baseMinHoverBandLuma",
+            baseMinHoverBandLuma >= 245
+        )
+
+        // 2. External top-level canvas must draw strictly in order: spotlight -> assistant_huds -> hover_cursor,
+        //    and assistant HUD / hover cursor must remain un-dimmed above the spotlight curtain.
+        val recordedStages = mutableListOf<String>()
+        surface.onExternalOverlayDrawStageForTest = { stage -> recordedStages.add(stage) }
+        surface.drawSpotlightOverlayToExternalCanvas(baseCanvas, w.toFloat(), h.toFloat())
+        surface.onExternalOverlayDrawStageForTest = null
+
+        assertEquals(
+            "External top-level overlay must render spotlight -> assistant_huds -> hover_cursor in Z-order",
+            listOf("spotlight", "assistant_huds", "hover_cursor"),
+            recordedStages
+        )
+
+        val dimmedBg = baseBmp.getPixel(16, 16)
+        assertTrue(
+            "Dimmed background pixel should be darkened by spotlight curtain (~115), got R=${Color.red(dimmedBg)}",
+            Color.red(dimmedBg) in 90..145
+        )
+
+        var maxLassoRed = 0
+        var maxLassoRedMinusBlue = 0
+        for (x in 50..170) {
+            val px = baseBmp.getPixel(x, 60)
+            val r = Color.red(px)
+            val b = Color.blue(px)
+            if (r - b > maxLassoRedMinusBlue) {
+                maxLassoRedMinusBlue = r - b
+                maxLassoRed = r
+            }
+        }
+        assertTrue(
+            "Lasso outline above spotlight must retain full un-dimmed terracotta clarity (R>=185, R-B>=100), got R=$maxLassoRed, R-B=$maxLassoRedMinusBlue",
+            maxLassoRed >= 185 && maxLassoRedMinusBlue >= 100
+        )
+
+        var minTopHoverRingRed = 255
+        for (dx in 4..36) {
+            val px = baseBmp.getPixel(110 + dx, 140)
+            minTopHoverRingRed = minOf(minTopHoverRingRed, Color.red(px))
+        }
+        assertTrue(
+            "Stylus hover ring must be drawn above spotlight dimming (darker than dimmed background ${Color.red(dimmedBg)}), minR=$minTopHoverRingRed",
+            minTopHoverRingRed < Color.red(dimmedBg) - 20
+        )
+
+        baseBmp.recycle()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun deferredSpotlightOverlay_withoutActiveSpotlight_drawsHudAndHoverInBaseLayer() {
+        val w = 400
+        val h = 400
+        val surface = createLaidOutSurfaceView(w, h)
+        surface.deferSpotlightOverlayToTopLayer = true
+
+        // Edge case: page has text notes & user selected SPOTLIGHT tool, but no spotlight stroke exists yet.
+        surface.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.SPOTLIGHT,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        assertFalse(surface.hasActiveSpotlightOverlay())
+
+        val t0 = SystemClock.uptimeMillis()
+        dispatchHover(surface, t0, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.TOOL_TYPE_STYLUS, 120f, 120f)
+
+        val hoverBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        surface.draw(Canvas(hoverBmp))
+        var minHoverRingRed = 255
+        for (dx in 4..36) {
+            val px = hoverBmp.getPixel(120 + dx, 120)
+            minHoverRingRed = minOf(minHoverRingRed, Color.red(px))
+        }
+        assertTrue(
+            "Stylus hover ring must still render in base layer when no spotlight stroke is active, minR=$minHoverRingRed",
+            minHoverRingRed < 200
+        )
+        hoverBmp.recycle()
+
+        // Also verify assistant HUD (CUT_LASSO) still renders in base layer when deferSpotlightOverlayToTopLayer=true
+        // and !hasActiveSpotlightOverlay().
+        surface.updateState(
+            strokes = emptyList(),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.CUT_LASSO,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        dispatchPointer(surface, t0 + 50, t0 + 50, MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 60f, 80f)
+        dispatchPointer(surface, t0 + 50, t0 + 66, MotionEvent.ACTION_MOVE, MotionEvent.TOOL_TYPE_FINGER, 200f, 80f)
+
+        val lassoBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        surface.draw(Canvas(lassoBmp))
+        var foundLassoInBase = false
+        for (x in 70..190) {
+            val px = lassoBmp.getPixel(x, 80)
+            if (Color.red(px) >= 180 && Color.red(px) - Color.blue(px) >= 90) {
+                foundLassoInBase = true
+                break
+            }
+        }
+        assertTrue("Assistant HUD must still render in base layer when no spotlight is active", foundLassoInBase)
+        lassoBmp.recycle()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun deferredSpotlightOverlay_hudAndHoverStateChangesTriggerTopLevelInvalidation() {
+        val w = 400
+        val h = 400
+        val surface = createLaidOutSurfaceView(w, h)
+        surface.deferSpotlightOverlayToTopLayer = true
+
+        var invalidations = 0
+        surface.onSpotlightOverlayInvalidated = { invalidations++ }
+
+        val spotlightStroke = CanvasStroke(
+            id = "spot_active",
+            tool = BrushTool.SPOTLIGHT.name,
+            colorArgb = 0xFFFFFFFFL,
+            baseSize = 34f,
+            opacity = 1f,
+            points = listOf(StrokePoint(0.8f, 0.8f, 0.7f), StrokePoint(0.85f, 0.85f, 0.7f))
+        )
+        surface.updateState(
+            strokes = listOf(spotlightStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.FOUNTAIN_PEN,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        assertTrue(invalidations > 0)
+
+        val t0 = SystemClock.uptimeMillis()
+        val beforeHoverEnter = invalidations
+        dispatchHover(surface, t0, MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_STYLUS, 90f, 90f)
+        assertTrue("ACTION_HOVER_ENTER must notify top-level spotlight overlay", invalidations > beforeHoverEnter)
+
+        val beforeHoverMove = invalidations
+        dispatchHover(surface, t0 + 16, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.TOOL_TYPE_STYLUS, 120f, 120f)
+        assertTrue("ACTION_HOVER_MOVE must notify top-level spotlight overlay", invalidations > beforeHoverMove)
+
+        // Switching tool while hovering updates hover ring radius and must notify top-level overlay.
+        val beforeToolChange = invalidations
+        surface.updateState(
+            strokes = listOf(spotlightStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.CUT_LASSO,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false
+        )
+        assertTrue("Tool change while hovering must notify top-level spotlight overlay", invalidations > beforeToolChange)
+
+        val beforeHoverExit = invalidations
+        dispatchHover(surface, t0 + 32, MotionEvent.ACTION_HOVER_EXIT, MotionEvent.TOOL_TYPE_STYLUS, 120f, 120f)
+        assertTrue("ACTION_HOVER_EXIT must notify top-level spotlight overlay", invalidations > beforeHoverExit)
+
+        // Verify hover ring is cleared from external overlay after ACTION_HOVER_EXIT
+        val afterExitBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val afterExitCanvas = Canvas(afterExitBmp)
+        afterExitCanvas.drawColor(Color.WHITE)
+        surface.drawSpotlightOverlayToExternalCanvas(afterExitCanvas, w.toFloat(), h.toFloat())
+        val bgRed = Color.red(afterExitBmp.getPixel(16, 16))
+        var minAfterExitRed = 255
+        for (dx in 4..36) {
+            minAfterExitRed = minOf(minAfterExitRed, Color.red(afterExitBmp.getPixel(120 + dx, 120)))
+        }
+        assertTrue(
+            "After ACTION_HOVER_EXIT, external overlay must not draw stale hover ring (bgRed=$bgRed, minRed=$minAfterExitRed)",
+            kotlin.math.abs(minAfterExitRed - bgRed) <= 4
+        )
+        afterExitBmp.recycle()
+
+        // Start a CUT_LASSO stroke and cancel it via photoEditMode = true (cancelActiveStroke path)
+        val beforeLassoTouch = invalidations
+        dispatchPointer(surface, t0 + 48, t0 + 48, MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 50f, 50f)
+        dispatchPointer(surface, t0 + 48, t0 + 64, MotionEvent.ACTION_MOVE, MotionEvent.TOOL_TYPE_FINGER, 150f, 50f)
+        assertTrue("CUT_LASSO drag must notify top-level spotlight overlay", invalidations > beforeLassoTouch)
+
+        val beforeCancelStroke = invalidations
+        surface.updateState(
+            strokes = listOf(spotlightStroke),
+            template = PaperTemplate.PURE_WHITE,
+            grainEnabled = false,
+            spreadGutter = false,
+            pageBackgroundArgb = 0xFFFFFFFFL,
+            tool = BrushTool.CUT_LASSO,
+            colorArgb = 0xFF1F1C19L,
+            eraserSoftness = EraserSoftness.SOFT,
+            palmRejection = false,
+            rewindEnabled = true,
+            smartShape = false,
+            barrelEraser = true,
+            preset = StylusPreset.STANDARD,
+            selectedLassoIds = emptySet(),
+            eyedropperActive = false,
+            photoEditMode = true
+        )
+        assertTrue("cancelActiveStroke must notify top-level spotlight overlay to clear stale HUD", invalidations > beforeCancelStroke)
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
+
+    private fun dispatchHover(
+        view: DrawingSurfaceView,
+        eventTime: Long,
+        action: Int,
+        toolType: Int,
+        x: Float,
+        y: Float
+    ) {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                this.toolType = toolType
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0f
+                size = 0.2f
+            }
+        )
+        val ev = MotionEvent.obtain(
+            eventTime,
+            eventTime,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            0,
+            0
+        )
+        view.onHoverEvent(ev)
+        ev.recycle()
+    }
 
     private fun createLaidOutSurfaceView(width: Int, height: Int): DrawingSurfaceView {
         val context: Context = ApplicationProvider.getApplicationContext()
