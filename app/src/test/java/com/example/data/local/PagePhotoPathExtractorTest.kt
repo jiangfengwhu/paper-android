@@ -105,6 +105,88 @@ class PagePhotoPathExtractorTest {
                 "Malformed JSON should safely degrade to empty list: $badJson",
                 PagePhotoPathExtractor.extractPhotoFilePaths(badJson).isEmpty()
             )
+            assertEquals(
+                "Malformed JSON should safely degrade to empty summary: $badJson",
+                "",
+                PagePhotoPathExtractor.buildPhotoFileNamesFromJson(badJson)
+            )
         }
+    }
+
+    @Test
+    fun extractCanonicalMediaFileName_handlesFastPathRelativeAbsoluteAndRejectsTraversal() {
+        val canonicalCollageDir = java.io.File("/tmp/test_app/files/collage").canonicalFile
+
+        assertEquals(
+            "single.jpg",
+            PagePhotoPathExtractor.extractCanonicalMediaFileName("single.jpg", "collage", canonicalCollageDir)
+        )
+        assertEquals(
+            "single.jpg",
+            PagePhotoPathExtractor.extractCanonicalMediaFileName("./single.jpg", "collage", canonicalCollageDir)
+        )
+        assertEquals(
+            "rel.png",
+            PagePhotoPathExtractor.extractCanonicalMediaFileName("collage/rel.png", "collage", canonicalCollageDir)
+        )
+        assertEquals(
+            "win.jpg",
+            PagePhotoPathExtractor.extractCanonicalMediaFileName("collage\\win.jpg", "collage", canonicalCollageDir)
+        )
+        assertEquals(
+            "abs.webp",
+            PagePhotoPathExtractor.extractCanonicalMediaFileName(
+                "/tmp/test_app/files/collage/abs.webp",
+                "collage",
+                canonicalCollageDir
+            )
+        )
+        assertEquals(
+            "abs_no_dir.jpg",
+            PagePhotoPathExtractor.extractCanonicalMediaFileName(
+                "/data/user/0/pkg/files/collage/abs_no_dir.jpg",
+                "collage",
+                null
+            )
+        )
+
+        // Rejected inputs: blank, dot segments, nested subdirs, wrong dir, path traversal
+        val invalidInputs = listOf(
+            "",
+            "   ",
+            ".",
+            "..",
+            "collage/",
+            "collage/.",
+            "collage/..",
+            "collage/nested/a.jpg",
+            "covers/a.jpg",
+            "/tmp/test_app/files/collage/../covers/secret.jpg",
+            "/storage/emulated/0/DCIM/external.jpg"
+        )
+        invalidInputs.forEach { raw ->
+            assertEquals(
+                "Expected null for invalid path: $raw",
+                null,
+                PagePhotoPathExtractor.extractCanonicalMediaFileName(raw, "collage", canonicalCollageDir)
+            )
+        }
+    }
+
+    @Test
+    fun buildAndParsePhotoFileNames_deduplicatesSortsAndFiltersInvalidEntries() {
+        val photos = listOf(
+            CollagePhotoItem(id = "1", filePath = "collage/z_last.jpg", centerX = 0.2f, centerY = 0.2f),
+            CollagePhotoItem(id = "2", filePath = "/data/user/0/app/files/collage/a_first.png", centerX = 0.5f, centerY = 0.5f),
+            CollagePhotoItem(id = "3", filePath = "a_first.png", centerX = 0.6f, centerY = 0.6f),
+            CollagePhotoItem(id = "4", filePath = "/storage/emulated/0/DCIM/ignored.jpg", centerX = 0.8f, centerY = 0.8f)
+        )
+        val summary = PagePhotoPathExtractor.buildPhotoFileNames(photos)
+        assertEquals("a_first.png\nz_last.jpg", summary)
+        assertEquals(listOf("a_first.png", "z_last.jpg"), PagePhotoPathExtractor.parsePhotoFileNames(summary))
+        assertEquals(
+            listOf("ok.jpg"),
+            PagePhotoPathExtractor.parsePhotoFileNames("  ok.jpg \n..\n.\ncollage/bad.jpg\n\n")
+        )
     }
 }

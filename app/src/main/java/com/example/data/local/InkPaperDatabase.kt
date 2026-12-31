@@ -15,7 +15,7 @@ import com.squareup.moshi.Moshi
 
 @Database(
     entities = [JournalEntity::class, PageEntity::class, PageSearchIndexEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class InkPaperDatabase : RoomDatabase() {
@@ -182,6 +182,73 @@ abstract class InkPaperDatabase : RoomDatabase() {
             }
         }
 
+        internal const val MIGRATION_4_5_BACKFILL_BATCH_SIZE = 32
+
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `pages` ADD COLUMN `hasPhotos` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `pages` ADD COLUMN `photoFileNames` TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pages_hasPhotos` ON `pages` (`hasPhotos`)"
+                )
+
+                val updateStmt = db.compileStatement(
+                    "UPDATE `pages` SET `hasPhotos` = 1, `photoFileNames` = ? WHERE `id` = ?"
+                )
+                try {
+                    var lastId: String? = null
+                    while (true) {
+                        val updates = mutableListOf<Pair<String, String>>()
+                        var batchCount = 0
+                        var batchLastId: String? = null
+                        val cursor = if (lastId == null) {
+                            db.query(
+                                "SELECT `id`, `contentJson` FROM `pages` ORDER BY `id` ASC LIMIT ?",
+                                arrayOf<Any>(MIGRATION_4_5_BACKFILL_BATCH_SIZE)
+                            )
+                        } else {
+                            db.query(
+                                "SELECT `id`, `contentJson` FROM `pages` WHERE `id` > ? ORDER BY `id` ASC LIMIT ?",
+                                arrayOf<Any>(lastId, MIGRATION_4_5_BACKFILL_BATCH_SIZE)
+                            )
+                        }
+                        cursor.use { c ->
+                            val idCol = c.getColumnIndexOrThrow("id")
+                            val contentCol = c.getColumnIndexOrThrow("contentJson")
+                            while (c.moveToNext()) {
+                                batchCount++
+                                val pageId = c.getString(idCol)
+                                batchLastId = pageId
+                                val contentJson = c.getString(contentCol)
+                                val photoFileNames = PagePhotoPathExtractor.buildPhotoFileNamesFromJson(contentJson)
+                                if (photoFileNames.isNotEmpty()) {
+                                    updates.add(pageId to photoFileNames)
+                                }
+                            }
+                        }
+                        if (updates.isNotEmpty()) {
+                            for ((pageId, photoFileNames) in updates) {
+                                updateStmt.clearBindings()
+                                updateStmt.bindString(1, photoFileNames)
+                                updateStmt.bindString(2, pageId)
+                                updateStmt.executeUpdateDelete()
+                            }
+                        }
+                        if (batchCount < MIGRATION_4_5_BACKFILL_BATCH_SIZE || batchLastId == null) {
+                            break
+                        }
+                        lastId = batchLastId
+                    }
+                } finally {
+                    updateStmt.close()
+                }
+            }
+        }
+
         @Volatile
         private var INSTANCE: InkPaperDatabase? = null
 
@@ -192,7 +259,7 @@ abstract class InkPaperDatabase : RoomDatabase() {
                     InkPaperDatabase::class.java,
                     "inkpaper_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .addCallback(SEARCH_INDEX_CALLBACK)
                     .build()
                     .also { INSTANCE = it }
@@ -312,6 +379,7 @@ object SeedContentFactory {
                 lightText = lightText,
                 asset = asset
             )
+            val photoFileNames = PagePhotoPathExtractor.buildPhotoFileNames(content.photos)
             pages += PageEntity(
                 id = id,
                 journalId = journalId,
@@ -321,6 +389,8 @@ object SeedContentFactory {
                 paperGrainEnabled = false,
                 contentJson = adapter.toJson(content),
                 noteSearchText = PageNoteTextExtractor.buildSearchText(content.notes),
+                hasPhotos = photoFileNames.isNotEmpty(),
+                photoFileNames = photoFileNames,
                 updatedAt = updatedAt
             )
         }

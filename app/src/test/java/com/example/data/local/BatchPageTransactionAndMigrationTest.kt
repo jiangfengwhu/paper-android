@@ -512,12 +512,13 @@ class BatchPageTransactionAndMigrationTest {
         }
         v1Helper.close()
 
-        // 2. Open with Room at latest version (4) using MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4 (without destructive fallback)
+        // 2. Open with Room at latest version (5) using MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4 + MIGRATION_4_5 (without destructive fallback)
         val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
             .addMigrations(
                 InkPaperDatabase.MIGRATION_1_2,
                 InkPaperDatabase.MIGRATION_2_3,
-                InkPaperDatabase.MIGRATION_3_4
+                InkPaperDatabase.MIGRATION_3_4,
+                InkPaperDatabase.MIGRATION_4_5
             )
             .allowMainThreadQueries()
             .build()
@@ -548,6 +549,7 @@ class BatchPageTransactionAndMigrationTest {
                 }
             }
             assertTrue("Composite index must exist after migration", "index_pages_journalId_pageIndex" in indexNames)
+            assertTrue("Photo index must exist after migration", "index_pages_hasPhotos" in indexNames)
             assertFalse("Legacy single-column index must be dropped", "index_pages_journalId" in indexNames)
 
             val plan = readExplainQueryPlan(
@@ -679,7 +681,8 @@ class BatchPageTransactionAndMigrationTest {
             .addMigrations(
                 InkPaperDatabase.MIGRATION_1_2,
                 InkPaperDatabase.MIGRATION_2_3,
-                InkPaperDatabase.MIGRATION_3_4
+                InkPaperDatabase.MIGRATION_3_4,
+                InkPaperDatabase.MIGRATION_4_5
             )
             .allowMainThreadQueries()
             .build()
@@ -798,7 +801,8 @@ class BatchPageTransactionAndMigrationTest {
             .addMigrations(
                 InkPaperDatabase.MIGRATION_1_2,
                 InkPaperDatabase.MIGRATION_2_3,
-                InkPaperDatabase.MIGRATION_3_4
+                InkPaperDatabase.MIGRATION_3_4,
+                InkPaperDatabase.MIGRATION_4_5
             )
             .allowMainThreadQueries()
             .build()
@@ -870,6 +874,240 @@ class BatchPageTransactionAndMigrationTest {
                 assertTrue(c.moveToFirst())
                 assertEquals(0, c.getInt(0))
             }
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun migration4To5_backfillsLargeLibraryInBatchesAndHandlesRelativeAbsoluteAndMalformedJson() = runBlocking {
+        val dbName = "migration_v4_v5_${UUID.randomUUID()}.db"
+        context.deleteDatabase(dbName)
+
+        val totalPages = InkPaperDatabase.MIGRATION_4_5_BACKFILL_BATCH_SIZE * 3 + 11 // spans 4 batches
+        val strokeOnlyJson = buildRealisticContentJson(1, strokeCount = 12, pointsPerStroke = 24)
+        val absPhotoJson = repo.serializePageContent(
+            PageContent(
+                photos = listOf(
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_abs",
+                        filePath = "/data/user/0/com.example/files/collage/abs_photo.jpg",
+                        centerX = 0.5f,
+                        centerY = 0.5f
+                    )
+                )
+            )
+        )
+        val multiMixedPhotoJson = repo.serializePageContent(
+            PageContent(
+                photos = listOf(
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_1",
+                        filePath = "collage/zeta.png",
+                        centerX = 0.2f,
+                        centerY = 0.2f
+                    ),
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_2",
+                        filePath = "/data/user/0/com.example/files/collage/alpha.jpg",
+                        centerX = 0.5f,
+                        centerY = 0.5f
+                    ),
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_dup",
+                        filePath = "collage/zeta.png",
+                        centerX = 0.8f,
+                        centerY = 0.8f
+                    ),
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_traversal",
+                        filePath = "/data/user/0/com.example/files/collage/../covers/evil.jpg",
+                        centerX = 0.4f,
+                        centerY = 0.4f
+                    )
+                )
+            )
+        )
+        val externalOnlyJson = repo.serializePageContent(
+            PageContent(
+                photos = listOf(
+                    com.example.data.model.CollagePhotoItem(
+                        id = "ph_ext",
+                        filePath = "/storage/emulated/0/DCIM/outside.png",
+                        centerX = 0.5f,
+                        centerY = 0.5f
+                    )
+                )
+            )
+        )
+
+        val v4Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(4) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `journals` (
+                                `id` TEXT NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `coverType` TEXT NOT NULL,
+                                `coverValue` TEXT NOT NULL,
+                                `defaultTemplate` TEXT NOT NULL,
+                                `sortOrder` INTEGER NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                `deletedAt` INTEGER,
+                                PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_journals_deletedAt` ON `journals` (`deletedAt`)"
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `pages` (
+                                `id` TEXT NOT NULL,
+                                `journalId` TEXT NOT NULL,
+                                `pageIndex` INTEGER NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `paperTemplate` TEXT NOT NULL,
+                                `paperGrainEnabled` INTEGER NOT NULL,
+                                `contentJson` TEXT NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                `noteSearchText` TEXT NOT NULL DEFAULT '',
+                                PRIMARY KEY(`id`),
+                                FOREIGN KEY(`journalId`) REFERENCES `journals`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_pages_journalId_pageIndex` ON `pages` (`journalId`, `pageIndex`)"
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `page_search_index` (
+                                `pageId` TEXT NOT NULL,
+                                `journalId` TEXT NOT NULL,
+                                `pageIndex` INTEGER NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `noteSearchText` TEXT NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`pageId`),
+                                FOREIGN KEY(`pageId`) REFERENCES `pages`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_page_search_index_updatedAt` ON `page_search_index` (`updatedAt`)"
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_page_search_index_journalId` ON `page_search_index` (`journalId`)"
+                        )
+                        InkPaperDatabase.installSearchIndexTriggers(db)
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+
+        v4Helper.writableDatabase.apply {
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v4_batch', '大库迁移手账', 'BUILTIN', 'cloth_espresso', 'PURE_WHITE', 0, 1000, 2000, NULL)"
+            )
+            for (i in 0 until totalPages) {
+                val pageId = "p_v4_%04d".format(i)
+                val json = when (i) {
+                    0 -> absPhotoJson
+                    InkPaperDatabase.MIGRATION_4_5_BACKFILL_BATCH_SIZE -> multiMixedPhotoJson
+                    InkPaperDatabase.MIGRATION_4_5_BACKFILL_BATCH_SIZE * 2 + 3 -> externalOnlyJson
+                    totalPages - 2 -> "{malformed \"photos\" \"filePath\""
+                    totalPages - 1 -> absPhotoJson.replace("abs_photo.jpg", "tail_photo.webp")
+                    else -> strokeOnlyJson
+                }
+                execSQL(
+                    "INSERT INTO pages VALUES (?, 'j_v4_batch', ?, ?, 'PURE_WHITE', 1, ?, ?, ?)",
+                    arrayOf<Any>(pageId, i, "第 ${i + 1} 页", json, 3000L + i, "索引词_$i")
+                )
+            }
+        }
+        v4Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
+            .addMigrations(
+                InkPaperDatabase.MIGRATION_1_2,
+                InkPaperDatabase.MIGRATION_2_3,
+                InkPaperDatabase.MIGRATION_3_4,
+                InkPaperDatabase.MIGRATION_4_5
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val readable = migratedDb.openHelper.readableDatabase
+
+            // 1. Verify index_pages_hasPhotos exists and is used by EXPLAIN QUERY PLAN
+            val pageIndexes = mutableSetOf<String>()
+            readable.query("PRAGMA index_list(`pages`)").use { c ->
+                val nameCol = c.getColumnIndexOrThrow("name")
+                while (c.moveToNext()) pageIndexes.add(c.getString(nameCol))
+            }
+            assertTrue("index_pages_hasPhotos must exist after MIGRATION_4_5", "index_pages_hasPhotos" in pageIndexes)
+
+            val queryPlan = readExplainQueryPlan(
+                readable,
+                "SELECT photoFileNames FROM pages WHERE hasPhotos = 1",
+                emptyArray()
+            ).joinToString(" | ")
+            assertTrue(
+                "Expected query plan to use index_pages_hasPhotos, got: $queryPlan",
+                queryPlan.contains("index_pages_hasPhotos")
+            )
+
+            // 2. Verify backfilled values across batch boundaries
+            val pAbs = migratedDb.dao().getPageById("p_v4_0000")!!
+            assertTrue(pAbs.hasPhotos)
+            assertEquals("abs_photo.jpg", pAbs.photoFileNames)
+
+            val pMixed = migratedDb.dao().getPageById(
+                "p_v4_%04d".format(InkPaperDatabase.MIGRATION_4_5_BACKFILL_BATCH_SIZE)
+            )!!
+            assertTrue(pMixed.hasPhotos)
+            assertEquals("alpha.jpg\nzeta.png", pMixed.photoFileNames)
+
+            val pExternal = migratedDb.dao().getPageById(
+                "p_v4_%04d".format(InkPaperDatabase.MIGRATION_4_5_BACKFILL_BATCH_SIZE * 2 + 3)
+            )!!
+            assertFalse(pExternal.hasPhotos)
+            assertEquals("", pExternal.photoFileNames)
+
+            val pMalformed = migratedDb.dao().getPageById("p_v4_%04d".format(totalPages - 2))!!
+            assertFalse(pMalformed.hasPhotos)
+            assertEquals("", pMalformed.photoFileNames)
+
+            val pTail = migratedDb.dao().getPageById("p_v4_%04d".format(totalPages - 1))!!
+            assertTrue(pTail.hasPhotos)
+            assertEquals("tail_photo.webp", pTail.photoFileNames)
+
+            val indexedSummaries = migratedDb.dao().getPhotoFileNamesForPagesWithPhotos()
+            assertEquals(3, indexedSummaries.size)
+            assertEquals(
+                setOf("abs_photo.jpg", "alpha.jpg", "zeta.png", "tail_photo.webp"),
+                indexedSummaries.flatMap { PagePhotoPathExtractor.parsePhotoFileNames(it) }.toSet()
+            )
+
+            // 3. Verify MIGRATION_3_4 search index table & triggers remained intact
+            readable.query("SELECT COUNT(*) FROM page_search_index").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(totalPages, c.getInt(0))
+            }
+            val migratedRepo = InkPaperRepository(context, migratedDb.dao(), prefs, migratedDb)
+            val searchHit = migratedRepo.searchPagesPaged("索引词_0")
+            assertEquals(1, searchHit.totalCount)
+            assertEquals("p_v4_0000", searchHit.items.single().id)
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)

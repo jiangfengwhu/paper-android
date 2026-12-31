@@ -1098,13 +1098,29 @@ class InkPaperRepository(
                 }
                 val json = serializePageContent(content)
                 val noteSearchText = PageNoteTextExtractor.buildSearchText(content.notes)
+                val canonicalCollageDir = if (content.photos.isNotEmpty()) {
+                    runCatching { File(context.filesDir, "collage").canonicalFile }.getOrNull()
+                } else {
+                    null
+                }
+                val photoFileNames = PagePhotoPathExtractor.buildPhotoFileNames(
+                    photos = content.photos,
+                    canonicalCollageDir = canonicalCollageDir
+                )
                 pageSavePostSerializeHookForTest?.invoke(pageId, sequence)
                 if (sequence < state.latestSequence.get()) {
                     return@withLock
                 }
                 val now = clock()
                 inTransaction {
-                    dao.updatePageContent(pageId, json, noteSearchText, now)
+                    dao.updatePageContent(
+                        pageId = pageId,
+                        contentJson = json,
+                        noteSearchText = noteSearchText,
+                        hasPhotos = photoFileNames.isNotEmpty(),
+                        photoFileNames = photoFileNames,
+                        updatedAt = now
+                    )
                     dao.getPageJournalId(pageId)?.let { jId ->
                         dao.getJournalById(jId)?.let { journal ->
                             dao.updateJournal(journal.copy(updatedAt = now))
@@ -1376,32 +1392,30 @@ class InkPaperRepository(
     private val mediaCleanupMutex = Mutex()
     internal var protectedMediaPathsProvider: () -> Set<String> = { emptySet() }
 
-    private fun extractCanonicalMediaFileName(rawPath: String, expectedDirName: String): String? {
+    private fun resolveCanonicalMediaDir(dirName: String): File? {
+        return runCatching { File(context.filesDir, dirName).canonicalFile }.getOrNull()
+    }
+
+    internal fun extractCanonicalMediaFileName(
+        rawPath: String,
+        expectedDirName: String,
+        canonicalExpectedDir: File? = null
+    ): String? {
         val trimmed = rawPath.trim()
         if (trimmed.isEmpty()) return null
-        val normalized = trimmed.replace('\\', '/').removePrefix("./")
-        val file = File(normalized)
-        val candidateName = if (file.isAbsolute) {
-            val canonical = runCatching { file.canonicalFile }.getOrElse { return null }
-            val expectedDir = runCatching { File(context.filesDir, expectedDirName).canonicalFile }
-                .getOrElse { return null }
-            if (canonical.parentFile == expectedDir || canonical.parentFile?.name == expectedDirName) {
-                canonical.name
+        val resolvedExpectedDir = canonicalExpectedDir ?: run {
+            val normalized = trimmed.replace('\\', '/').removePrefix("./")
+            if (normalized.startsWith('/')) {
+                resolveCanonicalMediaDir(expectedDirName) ?: return null
             } else {
                 null
             }
-        } else {
-            val prefix = "$expectedDirName/"
-            when {
-                normalized.startsWith(prefix) -> {
-                    val remainder = normalized.removePrefix(prefix)
-                    if ('/' !in remainder) remainder else null
-                }
-                '/' !in normalized -> normalized
-                else -> null
-            }
         }
-        return candidateName?.takeIf { it.isNotBlank() && it != "." && it != ".." }
+        return PagePhotoPathExtractor.extractCanonicalMediaFileName(
+            rawPath = trimmed,
+            expectedDirName = expectedDirName,
+            canonicalExpectedDir = resolvedExpectedDir
+        )
     }
 
     /**
@@ -1412,19 +1426,35 @@ class InkPaperRepository(
         journals: List<JournalEntity>,
         pages: List<PageEntity>
     ): ReferencedMediaFiles {
+        val canonicalCoversDir = if (journals.any { it.coverType == "CUSTOM_PHOTO" }) {
+            resolveCanonicalMediaDir("covers")
+        } else {
+            null
+        }
         val referencedCovers = linkedSetOf<String>()
         journals.forEach { journal ->
             if (journal.coverType == "CUSTOM_PHOTO") {
-                extractCanonicalMediaFileName(journal.coverValue, "covers")
+                extractCanonicalMediaFileName(journal.coverValue, "covers", canonicalCoversDir)
                     ?.let { referencedCovers.add(it) }
             }
         }
 
+        val canonicalCollageDir = if (pages.isNotEmpty()) {
+            resolveCanonicalMediaDir("collage")
+        } else {
+            null
+        }
         val referencedCollages = linkedSetOf<String>()
         pages.forEach { page ->
-            PagePhotoPathExtractor.extractPhotoFilePaths(page.contentJson).forEach { filePath ->
-                extractCanonicalMediaFileName(filePath, "collage")
-                    ?.let { referencedCollages.add(it) }
+            if (page.hasPhotos && page.photoFileNames.isNotBlank()) {
+                PagePhotoPathExtractor.parsePhotoFileNames(page.photoFileNames).forEach { fileName ->
+                    referencedCollages.add(fileName)
+                }
+            } else {
+                PagePhotoPathExtractor.extractPhotoFilePaths(page.contentJson).forEach { filePath ->
+                    extractCanonicalMediaFileName(filePath, "collage", canonicalCollageDir)
+                        ?.let { referencedCollages.add(it) }
+                }
             }
         }
 
@@ -1459,23 +1489,31 @@ class InkPaperRepository(
                     emptyList()
                 }
 
+                val canonicalCoversDir = if (coverCandidateFiles.isNotEmpty()) {
+                    runCatching { coversDir.canonicalFile }.getOrNull()
+                } else {
+                    null
+                }
+                val canonicalCollageDir = if (collageCandidateFiles.isNotEmpty()) {
+                    runCatching { collageDir.canonicalFile }.getOrNull()
+                } else {
+                    null
+                }
+
                 val referencedCovers = linkedSetOf<String>()
                 if (coverCandidateFiles.isNotEmpty()) {
                     dao.getCustomPhotoCoverValues().forEach { coverValue ->
-                        extractCanonicalMediaFileName(coverValue, "covers")
+                        extractCanonicalMediaFileName(coverValue, "covers", canonicalCoversDir)
                             ?.let { referencedCovers.add(it) }
                     }
                 }
 
                 val referencedCollages = linkedSetOf<String>()
                 if (collageCandidateFiles.isNotEmpty()) {
-                    val photoPageIds = dao.getPageIdsWithPhotos()
-                    photoPageIds.chunked(ORPHAN_MEDIA_PAGE_QUERY_CHUNK_SIZE).forEach { chunk ->
-                        dao.getPageContentsByIds(chunk).forEach { row ->
-                            PagePhotoPathExtractor.extractPhotoFilePaths(row.contentJson).forEach { filePath ->
-                                extractCanonicalMediaFileName(filePath, "collage")
-                                    ?.let { referencedCollages.add(it) }
-                            }
+                    dao.getPhotoFileNamesForPagesWithPhotos().forEach { summary ->
+                        PagePhotoPathExtractor.parsePhotoFileNames(summary).forEach { fileName ->
+                            extractCanonicalMediaFileName(fileName, "collage", canonicalCollageDir)
+                                ?.let { referencedCollages.add(it) }
                         }
                     }
                 }
@@ -1484,28 +1522,39 @@ class InkPaperRepository(
                     addAll(protectedPaths)
                     addAll(protectedMediaPathsProvider())
                 }
-                val protectedCoverNames = allProtectedPaths
-                    .mapNotNull { extractCanonicalMediaFileName(it, "covers") }
-                    .toSet()
-                val protectedCollageNames = allProtectedPaths
-                    .mapNotNull { extractCanonicalMediaFileName(it, "collage") }
-                    .toSet()
-                val canonicalProtectedPaths = allProtectedPaths
-                    .mapNotNull { raw ->
-                        val trimmed = raw.trim()
-                        if (trimmed.isEmpty()) null
-                        else runCatching { File(trimmed).canonicalFile.absolutePath }.getOrNull()
-                    }
-                    .toSet()
+                val protectedCoverNames = if (coverCandidateFiles.isNotEmpty() && allProtectedPaths.isNotEmpty()) {
+                    allProtectedPaths
+                        .mapNotNull { extractCanonicalMediaFileName(it, "covers", canonicalCoversDir) }
+                        .toSet()
+                } else {
+                    emptySet()
+                }
+                val protectedCollageNames = if (collageCandidateFiles.isNotEmpty() && allProtectedPaths.isNotEmpty()) {
+                    allProtectedPaths
+                        .mapNotNull { extractCanonicalMediaFileName(it, "collage", canonicalCollageDir) }
+                        .toSet()
+                } else {
+                    emptySet()
+                }
+                val canonicalProtectedPaths = if (allProtectedPaths.isNotEmpty()) {
+                    allProtectedPaths
+                        .mapNotNull { raw ->
+                            val trimmed = raw.trim()
+                            if (trimmed.isEmpty()) null
+                            else runCatching { File(trimmed).canonicalFile.absolutePath }.getOrNull()
+                        }
+                        .toSet()
+                } else {
+                    emptySet()
+                }
                 val cutoffMillis = clock() - graceWindowMs.coerceAtLeast(0L)
 
                 var deletedCount = 0
                 listOf(
-                    Triple(coversDir, coverCandidateFiles, referencedCovers + protectedCoverNames),
-                    Triple(collageDir, collageCandidateFiles, referencedCollages + protectedCollageNames)
-                ).forEach { (dir, candidateFiles, referencedNames) ->
-                    if (candidateFiles.isEmpty()) return@forEach
-                    val canonicalDir = dir.canonicalFile
+                    Triple(canonicalCoversDir, coverCandidateFiles, referencedCovers + protectedCoverNames),
+                    Triple(canonicalCollageDir, collageCandidateFiles, referencedCollages + protectedCollageNames)
+                ).forEach { (canonicalDir, candidateFiles, referencedNames) ->
+                    if (candidateFiles.isEmpty() || canonicalDir == null) return@forEach
                     candidateFiles.forEach { file ->
                         val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
                         if (canonicalFile.parentFile != canonicalDir) return@forEach
@@ -1552,10 +1601,12 @@ class InkPaperRepository(
         runCatching {
             coroutineContext.ensureActive()
             val journals = dao.getAllJournalsOnce()
+            val canonicalCoversDir = resolveCanonicalMediaDir("covers")
+            val canonicalCollageDir = resolveCanonicalMediaDir("collage")
             val referencedCovers = linkedSetOf<String>()
             journals.forEach { journal ->
                 if (journal.coverType == "CUSTOM_PHOTO") {
-                    extractCanonicalMediaFileName(journal.coverValue, "covers")
+                    extractCanonicalMediaFileName(journal.coverValue, "covers", canonicalCoversDir)
                         ?.let { referencedCovers.add(it) }
                 }
             }
@@ -1600,9 +1651,15 @@ class InkPaperRepository(
                     if (pageBatch.isEmpty()) break
                     pageBatch.forEach { page ->
                         coroutineContext.ensureActive()
-                        PagePhotoPathExtractor.extractPhotoFilePaths(page.contentJson).forEach { filePath ->
-                            extractCanonicalMediaFileName(filePath, "collage")
-                                ?.let { referencedCollages.add(it) }
+                        if (page.hasPhotos && page.photoFileNames.isNotBlank()) {
+                            PagePhotoPathExtractor.parsePhotoFileNames(page.photoFileNames).forEach { fileName ->
+                                referencedCollages.add(fileName)
+                            }
+                        } else {
+                            PagePhotoPathExtractor.extractPhotoFilePaths(page.contentJson).forEach { filePath ->
+                                extractCanonicalMediaFileName(filePath, "collage", canonicalCollageDir)
+                                    ?.let { referencedCollages.add(it) }
+                            }
                         }
                         backupPageAdapter.toJson(
                             writer,
@@ -1959,13 +2016,18 @@ class InkPaperRepository(
     private fun preparePageEntityForRestore(
         dto: BackupPageDto,
         hasCollageAssets: Boolean,
-        destByRelPath: Map<String, File>
+        destByRelPath: Map<String, File>,
+        canonicalCollageDir: File? = null
     ): PageEntity {
+        val extractedPhotoPaths = if (hasCollageAssets) {
+            PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson)
+        } else {
+            null
+        }
         var needsJsonRewrite = false
-        if (hasCollageAssets) {
-            val photoPaths = PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson)
-            photoPaths.forEach { rawPath ->
-                val fileName = extractCanonicalMediaFileName(rawPath, "collage")
+        if (extractedPhotoPaths != null) {
+            extractedPhotoPaths.forEach { rawPath ->
+                val fileName = extractCanonicalMediaFileName(rawPath, "collage", canonicalCollageDir)
                 val relPath = fileName?.let { "collage/$it" }
                 val destFile = relPath?.let { destByRelPath[it] }
                 if (relPath != null && destFile != null && rawPath != destFile.absolutePath) {
@@ -1976,11 +2038,12 @@ class InkPaperRepository(
 
         val finalContentJson: String
         val noteSearchText: String
+        val photoFileNames: String
         if (needsJsonRewrite) {
             val parsed = parsePageContent(dto.contentJson)
             var anyPhotoChanged = false
             val updatedPhotos = parsed.photos.map { photo ->
-                val fileName = extractCanonicalMediaFileName(photo.filePath, "collage")
+                val fileName = extractCanonicalMediaFileName(photo.filePath, "collage", canonicalCollageDir)
                 val relPath = fileName?.let { "collage/$it" }
                 val destFile = relPath?.let { destByRelPath[it] }
                 if (relPath != null && destFile != null && photo.filePath != destFile.absolutePath) {
@@ -1996,9 +2059,15 @@ class InkPaperRepository(
                 dto.contentJson
             }
             noteSearchText = PageNoteTextExtractor.buildSearchText(parsed.notes)
+            photoFileNames = PagePhotoPathExtractor.buildPhotoFileNames(updatedPhotos, canonicalCollageDir)
         } else {
             finalContentJson = dto.contentJson
             noteSearchText = PageNoteTextExtractor.buildSearchTextFromJson(dto.contentJson)
+            photoFileNames = if (extractedPhotoPaths != null) {
+                PagePhotoPathExtractor.buildPhotoFileNamesFromPaths(extractedPhotoPaths, canonicalCollageDir)
+            } else {
+                PagePhotoPathExtractor.buildPhotoFileNamesFromJson(dto.contentJson, canonicalCollageDir)
+            }
         }
 
         return PageEntity(
@@ -2010,6 +2079,8 @@ class InkPaperRepository(
             paperGrainEnabled = dto.paperGrainEnabled,
             contentJson = finalContentJson,
             noteSearchText = noteSearchText,
+            hasPhotos = photoFileNames.isNotEmpty(),
+            photoFileNames = photoFileNames,
             updatedAt = dto.updatedAt
         )
     }
@@ -2298,10 +2369,12 @@ class InkPaperRepository(
                 }
             }
 
+            val canonicalCoversDir = resolveCanonicalMediaDir("covers")
+            val canonicalCollageDir = resolveCanonicalMediaDir("collage")
             val preparedJournals = candidateJournalDtos.map { dto ->
                 var referencedCoverRelPath: String? = null
                 val resolvedCover = if (dto.coverType == "CUSTOM_PHOTO") {
-                    val fileName = extractCanonicalMediaFileName(dto.coverValue, "covers")
+                    val fileName = extractCanonicalMediaFileName(dto.coverValue, "covers", canonicalCoversDir)
                     val relPath = fileName?.let { "covers/$it" }
                     val destFile = relPath?.let { destByRelPath[it] }
                     if (relPath != null && destFile != null) {
@@ -2344,7 +2417,7 @@ class InkPaperRepository(
                         val isNewerOrNew = localUpdatedAt == null || dto.updatedAt > localUpdatedAt
                         if (isNewerOrNew && dto.journalId in plannedValidJournalIds) {
                             PagePhotoPathExtractor.extractPhotoFilePaths(dto.contentJson).forEach { rawPath ->
-                                val fileName = extractCanonicalMediaFileName(rawPath, "collage")
+                                val fileName = extractCanonicalMediaFileName(rawPath, "collage", canonicalCollageDir)
                                 val relPath = fileName?.let { "collage/$it" }
                                 if (relPath != null && destByRelPath.containsKey(relPath)) {
                                     plannedSet.add(relPath)
@@ -2457,7 +2530,8 @@ class InkPaperRepository(
                                 val entity = preparePageEntityForRestore(
                                     dto = dto,
                                     hasCollageAssets = hasCollageAssets,
-                                    destByRelPath = destByRelPath
+                                    destByRelPath = destByRelPath,
+                                    canonicalCollageDir = canonicalCollageDir
                                 )
                                 pageBatch.add(entity)
                                 appliedPageCount++

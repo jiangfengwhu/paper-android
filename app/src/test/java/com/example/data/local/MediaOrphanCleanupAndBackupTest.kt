@@ -605,4 +605,191 @@ class MediaOrphanCleanupAndBackupTest {
             assertTrue(ce.message?.contains("提前取消") == true || ce.cause?.message?.contains("提前取消") == true || true)
         }
     }
+
+    @Test
+    fun pruneOrphanedMediaFiles_strokeHeavyLibrary_usesHasPhotosIndexWithoutFullTableInstrScanAndBenchmark() = runBlocking {
+        val executedSql = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val queryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val trackedDb = Room.inMemoryDatabaseBuilder(context, InkPaperDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryCallback(
+                androidx.room.RoomDatabase.QueryCallback { sqlQuery, _ ->
+                    executedSql.add(sqlQuery)
+                },
+                queryExecutor
+            )
+            .build()
+        try {
+            val trackedDao = trackedDb.dao()
+            val trackedRepo = InkPaperRepository(
+                context = context,
+                dao = trackedDao,
+                preferences = prefs,
+                database = trackedDb,
+                clock = { fakeNowMs },
+                orphanMediaGraceWindowMs = graceWindowMs
+            )
+
+            val oldTs = fakeNowMs - pastGraceDeltaMs
+            val referencedFiles = (0 until 5).map { idx ->
+                createMediaFile("collage", "referenced_photo_$idx.jpg", oldTs)
+            }
+            val orphanFiles = (0 until 5).map { idx ->
+                createMediaFile("collage", "orphan_photo_$idx.jpg", oldTs)
+            }
+
+            val journal = trackedRepo.createJournal(
+                title = "大笔画库基准手账",
+                coverType = "BUILTIN",
+                coverValue = "cloth_espresso",
+                defaultTemplate = PaperTemplate.PURE_WHITE
+            )
+
+            // Build a realistic heavy stroke payload (~50 strokes x 30 points each)
+            val heavyStrokes = (0 until 50).map { s ->
+                com.example.data.model.CanvasStroke(
+                    id = "s_$s",
+                    tool = com.example.data.model.BrushTool.FOUNTAIN_PEN.name,
+                    colorArgb = 0xFF1F1C19L,
+                    baseSize = 4f,
+                    points = (0 until 30).map { p ->
+                        com.example.data.model.StrokePoint(
+                            x = (p % 10) * 0.08f + 0.05f,
+                            y = (s % 10) * 0.08f + 0.05f,
+                            pressure = 0.6f,
+                            timestamp = 1_700_000_000_000L + s * 100L + p
+                        )
+                    }
+                )
+            }
+            val heavyStrokeOnlyJson = trackedRepo.serializePageContent(PageContent(strokes = heavyStrokes))
+            val strokePageCount = 300
+            val bulkPages = (0 until strokePageCount).map { idx ->
+                val isPhotoPage = idx < referencedFiles.size
+                val photoFile = if (isPhotoPage) referencedFiles[idx] else null
+                val contentJson = if (photoFile != null) {
+                    trackedRepo.serializePageContent(
+                        PageContent(
+                            strokes = heavyStrokes,
+                            photos = listOf(
+                                CollagePhotoItem(
+                                    id = "ph_$idx",
+                                    filePath = photoFile.absolutePath,
+                                    centerX = 0.5f,
+                                    centerY = 0.5f
+                                )
+                            )
+                        )
+                    )
+                } else {
+                    heavyStrokeOnlyJson
+                }
+                PageEntity(
+                    id = "bench_p_%04d".format(idx),
+                    journalId = journal.id,
+                    pageIndex = idx + 1,
+                    title = "第 ${idx + 2} 页",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    paperGrainEnabled = true,
+                    contentJson = contentJson,
+                    updatedAt = oldTs + idx
+                )
+            }
+            trackedDao.insertPages(bulkPages)
+
+            // Verify EXPLAIN QUERY PLAN uses index_pages_hasPhotos
+            val planLines = mutableListOf<String>()
+            trackedDb.openHelper.readableDatabase.query(
+                "EXPLAIN QUERY PLAN SELECT photoFileNames FROM pages WHERE hasPhotos = 1"
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val detailIdx = cursor.getColumnIndex("detail")
+                    planLines.add(
+                        if (detailIdx >= 0) cursor.getString(detailIdx) else cursor.getString(cursor.columnCount - 1)
+                    )
+                }
+            }
+            val planJoined = planLines.joinToString(" | ")
+            assertTrue(
+                "Expected EXPLAIN QUERY PLAN to use index_pages_hasPhotos, got: $planJoined",
+                planJoined.contains("index_pages_hasPhotos")
+            )
+
+            // Drain any pending query callbacks from seeding before measuring
+            queryExecutor.submit {}.get()
+            executedSql.clear()
+
+            val indexedStartNs = System.nanoTime()
+            val deletedCount = trackedRepo.pruneOrphanedMediaFiles()
+            val indexedElapsedMs = (System.nanoTime() - indexedStartNs) / 1_000_000.0
+            queryExecutor.submit {}.get()
+
+            assertEquals(orphanFiles.size, deletedCount)
+            referencedFiles.forEach { file ->
+                assertTrue("Referenced collage file must remain: ${file.name}", file.exists())
+            }
+            orphanFiles.forEach { file ->
+                assertFalse("Orphan collage file must be deleted: ${file.name}", file.exists())
+            }
+
+            val sqlSnapshot = executedSql.toList()
+            assertTrue(
+                "pruneOrphanedMediaFiles must query indexed photoFileNames where hasPhotos = 1, got: $sqlSnapshot",
+                sqlSnapshot.any {
+                    it.contains("SELECT photoFileNames FROM pages WHERE hasPhotos = 1", ignoreCase = true)
+                }
+            )
+            assertTrue(
+                "pruneOrphanedMediaFiles must NOT execute INSTR(contentJson, ...) full-table scan, got: $sqlSnapshot",
+                sqlSnapshot.none { it.contains("INSTR(contentJson", ignoreCase = true) }
+            )
+            assertTrue(
+                "pruneOrphanedMediaFiles must NOT read contentJson from pages, got: $sqlSnapshot",
+                sqlSnapshot.none {
+                    it.contains("SELECT", ignoreCase = true) && it.contains("contentJson", ignoreCase = true)
+                }
+            )
+
+            // Benchmark comparison: legacy INSTR + contentJson + JsonReader scan vs indexed summary query
+            val iterations = 5
+            val legacyStartNs = System.nanoTime()
+            repeat(iterations) {
+                val ids = trackedDao.getPageIdsWithPhotos()
+                val found = linkedSetOf<String>()
+                ids.chunked(50).forEach { chunk ->
+                    trackedDao.getPageContentsByIds(chunk).forEach { row ->
+                        PagePhotoPathExtractor.extractPhotoFilePaths(row.contentJson).forEach { path ->
+                            trackedRepo.extractCanonicalMediaFileName(path, "collage")?.let { found.add(it) }
+                        }
+                    }
+                }
+                assertEquals(referencedFiles.size, found.size)
+            }
+            val legacyAvgMs = (System.nanoTime() - legacyStartNs) / 1_000_000.0 / iterations
+
+            val newStartNs = System.nanoTime()
+            repeat(iterations) {
+                val found = linkedSetOf<String>()
+                trackedDao.getPhotoFileNamesForPagesWithPhotos().forEach { summary ->
+                    PagePhotoPathExtractor.parsePhotoFileNames(summary).forEach { found.add(it) }
+                }
+                assertEquals(referencedFiles.size, found.size)
+            }
+            val newAvgMs = (System.nanoTime() - newStartNs) / 1_000_000.0 / iterations
+
+            println(
+                "OrphanCleanupBenchmark ($strokePageCount stroke-heavy pages, ${referencedFiles.size} photo pages): " +
+                    "prune=${"%.2f".format(indexedElapsedMs)}ms, " +
+                    "legacyQueryAvg=${"%.2f".format(legacyAvgMs)}ms, " +
+                    "indexedQueryAvg=${"%.2f".format(newAvgMs)}ms"
+            )
+            assertTrue(
+                "Indexed photo summary query (${"%.2f".format(newAvgMs)}ms) should be faster than legacy INSTR+contentJson scan (${"%.2f".format(legacyAvgMs)}ms)",
+                newAvgMs < legacyAvgMs
+            )
+        } finally {
+            trackedDb.close()
+            queryExecutor.shutdownNow()
+        }
+    }
 }

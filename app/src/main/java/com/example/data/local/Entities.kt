@@ -31,7 +31,10 @@ data class JournalEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index(value = ["journalId", "pageIndex"])]
+    indices = [
+        Index(value = ["journalId", "pageIndex"]),
+        Index(value = ["hasPhotos"])
+    ]
 )
 data class PageEntity(
     @PrimaryKey val id: String,
@@ -42,7 +45,9 @@ data class PageEntity(
     val paperGrainEnabled: Boolean = true,
     val contentJson: String = "{\"strokes\":[],\"photos\":[],\"notes\":[]}",
     val updatedAt: Long,
-    val noteSearchText: String = ""
+    val noteSearchText: String = "",
+    val hasPhotos: Boolean = false,
+    val photoFileNames: String = ""
 )
 
 @Entity(
