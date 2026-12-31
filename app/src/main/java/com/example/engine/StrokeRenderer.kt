@@ -52,6 +52,8 @@ object StrokeRenderer {
     internal const val SPOTLIGHT_DIM_ALPHA = 140 // ~55% black dimming mask
     private const val SMOOTH_PENCIL_ALPHA_FACTOR = 0.68f
     internal const val PENCIL_MAX_SEGMENT_STEPS = 160
+    internal const val ERASER_INITIAL_SPEED = 0.35f
+    internal const val ERASER_MAX_SPEED = 6f
 
     // Shared watercolor multi-pass capillary ring geometry & pigment constants (unified across dry, wet, and live tail)
     internal const val WC_HALO_RADIUS_RATIO = 1.28f
@@ -707,26 +709,27 @@ object StrokeRenderer {
     ) {
         if (rawPoints.isEmpty()) return
         val pts = smoothPoints(rawPoints)
+        if (pts.isEmpty()) return
         val avgPressure = pts.map { sanitizePressure(it.pressure) }.average().toFloat().coerceIn(0.25f, 1f)
-        val widthPx = computeEraserWidthPx(baseSize, scale, avgPressure)
+        val blurBaseWidthPx = computeEraserWidthPx(baseSize, scale, avgPressure)
+        val radiiPx = computeEraserPointRadiiPx(pts, baseSize, scale, width, height)
+        val minDiameterPx = (radiiPx.minOrNull() ?: (blurBaseWidthPx * 0.5f)) * 2f
         restorePaint.maskFilter = if (isSoftEraser && allowBlur) {
-            BlurMaskFilter(max(2f, widthPx * 0.25f), BlurMaskFilter.Blur.NORMAL)
+            BlurMaskFilter(computeSoftEraserBlurRadiusPx(blurBaseWidthPx, minDiameterPx), BlurMaskFilter.Blur.NORMAL)
         } else {
             null
         }
+        restorePaint.style = Paint.Style.FILL
         if (pts.size == 1) {
-            restorePaint.style = Paint.Style.FILL
             canvas.drawCircle(
                 sanitizeCoord(pts[0].x) * width,
                 sanitizeCoord(pts[0].y) * height,
-                widthPx * 0.5f,
+                radiiPx[0],
                 restorePaint
             )
             return
         }
-        val path = buildSmoothPath(pts, width, height)
-        restorePaint.style = Paint.Style.STROKE
-        restorePaint.strokeWidth = widthPx
+        val path = buildEraserCapsulePath(pts, radiiPx, width, height)
         canvas.drawPath(path, restorePaint)
     }
 
@@ -882,6 +885,109 @@ object StrokeRenderer {
         val safeBase = if (baseSize.isFinite()) baseSize.coerceAtLeast(1f) else 26f
         val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
         return (safeBase * safeScale * (0.65f + avgPressure * 0.75f)).coerceAtLeast(8f)
+    }
+
+    internal fun computeSoftEraserBlurRadiusPx(blurBaseWidthPx: Float, referenceDiameterPx: Float): Float {
+        val safeBase = if (blurBaseWidthPx.isFinite()) blurBaseWidthPx.coerceAtLeast(4f) else 8f
+        val safeRef = if (referenceDiameterPx.isFinite() && referenceDiameterPx > 0f) referenceDiameterPx else safeBase
+        return max(1.2f, min(safeBase, safeRef) * 0.20f)
+    }
+
+    /**
+     * Per-segment speed + pressure responsive eraser width following iOS Paper's
+     * "slow-precise, fast-wide" physics.
+     * Shared 1:1 across dry-ink [drawEraser], [restoreSpotlightMaskStroke],
+     * [LiveStrokeSession], and [com.example.ui.canvas.LassoStrokeGeometry].
+     */
+    internal fun computeEraserSegmentWidthPx(
+        baseSize: Float,
+        scale: Float,
+        speed: Float,
+        pressure: Float
+    ): Float {
+        val safeBase = if (baseSize.isFinite()) baseSize.coerceAtLeast(1f) else 26f
+        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+        val safeSpeed = if (speed.isFinite()) speed.coerceIn(0f, ERASER_MAX_SPEED) else 0f
+        // Monotonically increasing smooth S-curve: slow = ~0.45x fine trim, fast = up to ~1.85x broad wipe
+        val speedPow = (safeSpeed * 1.25f).pow(1.65f)
+        val sCurve = speedPow / (1f + speedPow)
+        val speedFactor = (0.45f + 1.40f * sCurve).coerceIn(0.45f, 1.85f)
+        val p = sanitizePressure(pressure).coerceIn(0.25f, 1f)
+        val pressureFactor = 0.65f + p * 0.75f
+        val minW = (safeBase * safeScale * 0.38f).coerceAtLeast(6f)
+        val maxW = (safeBase * safeScale * 2.60f).coerceAtLeast(minW + 4f)
+        return (safeBase * safeScale * speedFactor * pressureFactor).coerceIn(minW, maxW)
+    }
+
+    /**
+     * Computes low-pass filtered per-point eraser radii (in pixels) for a smoothed point sequence.
+     * Guarantees identical width dynamics across dry-ink rendering, spotlight mask restoration,
+     * and lasso eraser collision geometry.
+     */
+    internal fun computeEraserPointRadiiPx(
+        smoothedPoints: List<StrokePoint>,
+        baseSize: Float,
+        scale: Float,
+        width: Float,
+        height: Float
+    ): FloatArray {
+        val n = smoothedPoints.size
+        if (n == 0) return FloatArray(0)
+        val safeScale = if (scale.isFinite()) scale.coerceAtLeast(0.001f) else 1f
+        val radii = FloatArray(n)
+        var prevWidth = computeEraserSegmentWidthPx(
+            baseSize = baseSize,
+            scale = safeScale,
+            speed = ERASER_INITIAL_SPEED,
+            pressure = smoothedPoints[0].pressure
+        )
+        radii[0] = prevWidth * 0.5f
+        for (i in 0 until n - 1) {
+            val p0 = smoothedPoints[i]
+            val p1 = smoothedPoints[i + 1]
+            val x0 = sanitizeCoord(p0.x) * width
+            val y0 = sanitizeCoord(p0.y) * height
+            val x1 = sanitizeCoord(p1.x) * width
+            val y1 = sanitizeCoord(p1.y) * height
+            val dist = hypot(x1 - x0, y1 - y0)
+            val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+            val speed = ((dist / safeScale) / dt).coerceIn(0f, ERASER_MAX_SPEED)
+            val targetWidth = computeEraserSegmentWidthPx(baseSize, safeScale, speed, p1.pressure)
+            val w1 = prevWidth * 0.45f + targetWidth * 0.55f
+            radii[i + 1] = w1 * 0.5f
+            prevWidth = w1
+        }
+        return radii
+    }
+
+    private fun buildEraserCapsulePath(
+        pts: List<StrokePoint>,
+        radiiPx: FloatArray,
+        width: Float,
+        height: Float
+    ): Path {
+        val path = Path()
+        if (pts.isEmpty() || radiiPx.isEmpty()) return path
+        val xStart = sanitizeCoord(pts[0].x) * width
+        val yStart = sanitizeCoord(pts[0].y) * height
+        path.addCircle(xStart, yStart, radiiPx[0].coerceAtLeast(0.5f), Path.Direction.CW)
+        for (i in 0 until pts.size - 1) {
+            val x0 = sanitizeCoord(pts[i].x) * width
+            val y0 = sanitizeCoord(pts[i].y) * height
+            val x1 = sanitizeCoord(pts[i + 1].x) * width
+            val y1 = sanitizeCoord(pts[i + 1].y) * height
+            appendVariableWidthCapsule(
+                path = path,
+                x0 = x0,
+                y0 = y0,
+                r0 = radiiPx[i],
+                x1 = x1,
+                y1 = y1,
+                r1 = radiiPx[i + 1],
+                includeStartCap = false
+            )
+        }
+        return path
     }
 
     internal fun computeWatercolorWashAlpha(avgPressureRaw: Float, opacity: Float): Int {
@@ -3004,27 +3110,25 @@ object StrokeRenderer {
         val pts = smoothPoints(stroke.points)
         if (pts.isEmpty()) return
         val avgPressure = pts.map { sanitizePressure(it.pressure) }.average().toFloat().coerceIn(0.25f, 1f)
-        val widthPx = computeEraserWidthPx(stroke.baseSize, scale, avgPressure)
-        val path = buildSmoothPath(pts, width, height)
+        val blurBaseWidthPx = computeEraserWidthPx(stroke.baseSize, scale, avgPressure)
+        val radiiPx = computeEraserPointRadiiPx(pts, stroke.baseSize, scale, width, height)
+        val minDiameterPx = (radiiPx.minOrNull() ?: (blurBaseWidthPx * 0.5f)) * 2f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-            style = Paint.Style.STROKE
-            strokeWidth = widthPx
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            if (stroke.isSoftEraser) {
-                maskFilter = BlurMaskFilter(max(2f, widthPx * 0.25f), BlurMaskFilter.Blur.NORMAL)
+            style = Paint.Style.FILL
+            if (stroke.isSoftEraser && isBlurMaskFilterSupported(canvas)) {
+                maskFilter = BlurMaskFilter(computeSoftEraserBlurRadiusPx(blurBaseWidthPx, minDiameterPx), BlurMaskFilter.Blur.NORMAL)
             }
         }
         if (pts.size == 1) {
-            paint.style = Paint.Style.FILL
             canvas.drawCircle(
                 sanitizeCoord(pts[0].x) * width,
                 sanitizeCoord(pts[0].y) * height,
-                widthPx * 0.5f,
+                radiiPx[0],
                 paint
             )
         } else {
+            val path = buildEraserCapsulePath(pts, radiiPx, width, height)
             canvas.drawPath(path, paint)
         }
     }
@@ -3312,8 +3416,9 @@ object StrokeRenderer {
         private var smudgeRadius: Float = 12f
         internal val smudgePatchKernel = SmudgePatchKernel()
 
-        // Eraser incremental mask state
-        private var eraserNextQuadIndex: Int = 1
+        // Eraser incremental variable-width capsule mask state
+        private var eraserPrevWidthPx: Float = 8f
+        private var eraserMaxWidthPx: Float = 8f
         private var eraserLastX: Float = 0f
         private var eraserLastY: Float = 0f
         private var eraserStrokeWidthPx: Float = 8f
@@ -3394,15 +3499,11 @@ object StrokeRenderer {
         }
         private val eraserMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
+            style = Paint.Style.FILL
         }
         private val eraserTailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
+            style = Paint.Style.FILL
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
         }
 
@@ -3423,16 +3524,20 @@ object StrokeRenderer {
         }
 
         /**
-         * Returns the live eraser radius in view pixels matching the active pressure-averaged stroke width.
+         * Returns the live eraser radius in view pixels matching the active speed + pressure dynamic width.
          */
         fun getCurrentEraserRadiusPx(viewWidth: Float): Float {
+            val safeViewWidth = if (viewWidth.isFinite()) viewWidth.coerceAtLeast(1f) else 1f
+            if (isActive && tool == BrushTool.ERASER && width > 0f && eraserPrevWidthPx > 0f) {
+                return (eraserPrevWidthPx * (safeViewWidth / width)) * 0.5f
+            }
             val avgPressure = if (pressureCount > 0) {
                 (pressureSum / pressureCount).coerceIn(0.25f, 1f)
             } else {
                 0.5f
             }
-            val vScale = (if (viewWidth.isFinite()) viewWidth.coerceAtLeast(1f) else 1f) / 1000f
-            return computeEraserWidthPx(baseSize, vScale, avgPressure) * 0.5f
+            val vScale = safeViewWidth / 1000f
+            return computeEraserSegmentWidthPx(baseSize, vScale, speed = ERASER_INITIAL_SPEED, pressure = avgPressure) * 0.5f
         }
 
         fun begin(
@@ -3587,7 +3692,13 @@ object StrokeRenderer {
                 BrushTool.ERASER -> {
                     pressureSum = 0f
                     pressureCount = 0
-                    eraserNextQuadIndex = 1
+                    eraserPrevWidthPx = computeEraserSegmentWidthPx(
+                        baseSize = this.baseSize,
+                        scale = scale,
+                        speed = ERASER_INITIAL_SPEED,
+                        pressure = 0.5f
+                    )
+                    eraserMaxWidthPx = eraserPrevWidthPx
                     eraserLastX = 0f
                     eraserLastY = 0f
                     eraserCachedWidthPx = -1f
@@ -3597,11 +3708,11 @@ object StrokeRenderer {
                     compositeAlpha = 255
                     eraserMaskPaint.color = Color.BLACK
                     eraserMaskPaint.alpha = 255
-                    eraserMaskPaint.style = Paint.Style.STROKE
+                    eraserMaskPaint.style = Paint.Style.FILL
                     eraserMaskPaint.maskFilter = null
                     eraserTailPaint.color = Color.BLACK
                     eraserTailPaint.alpha = 255
-                    eraserTailPaint.style = Paint.Style.STROKE
+                    eraserTailPaint.style = Paint.Style.FILL
                     eraserTailPaint.maskFilter = null
                     updateEraserWidth(0.5f)
                 }
@@ -3763,7 +3874,8 @@ object StrokeRenderer {
             markerStrokeBounds.setEmpty()
             markerPrevDirtyRect.setEmpty()
             markerHasBounds = false
-            eraserNextQuadIndex = 1
+            eraserPrevWidthPx = 8f
+            eraserMaxWidthPx = 8f
             eraserLastX = 0f
             eraserLastY = 0f
             eraserCachedWidthPx = -1f
@@ -4084,6 +4196,20 @@ object StrokeRenderer {
                 }
                 BrushTool.MARKER -> {
                     val padBmp = markerNibW * 2.2f + 2f
+                    padX = padBmp * ratioX
+                    padY = padBmp * ratioY
+                }
+                BrushTool.ERASER -> {
+                    val bx0 = sanitizeCoord(p0.x) * width
+                    val by0 = sanitizeCoord(p0.y) * height
+                    val bx1 = sanitizeCoord(p1.x) * width
+                    val by1 = sanitizeCoord(p1.y) * height
+                    val bDist = hypot(bx1 - bx0, by1 - by0)
+                    val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+                    val speed = ((bDist / scale) / dt).coerceIn(0f, ERASER_MAX_SPEED)
+                    val targetW = computeEraserSegmentWidthPx(baseSize, scale, speed, p1.pressure)
+                    val w1 = eraserPrevWidthPx * 0.45f + targetW * 0.55f
+                    val padBmp = max(eraserPrevWidthPx, w1) * 0.7f + eraserBlurRadius * 2.5f + 2f
                     padX = padBmp * ratioX
                     padY = padBmp * ratioY
                 }
@@ -4548,30 +4674,38 @@ object StrokeRenderer {
                 }
                 BrushTool.ERASER -> {
                     val ratioX = viewWidth / width.coerceAtLeast(1f)
-                    val ratioY = viewHeight / height.coerceAtLeast(1f)
-                    val startX = if (initialDotDrawn) eraserLastX * ratioX else x0
-                    val startY = if (initialDotDrawn) eraserLastY * ratioY else y0
-                    if (hypot(x0 - startX, y0 - startY) + dist < 0.25f) return
+                    val bx0 = sanitizeCoord(p0.x) * width
+                    val by0 = sanitizeCoord(p0.y) * height
+                    val bx1 = sanitizeCoord(p1.x) * width
+                    val by1 = sanitizeCoord(p1.y) * height
+                    val bDist = hypot(bx1 - bx0, by1 - by0)
+                    if (bDist < 0.25f) return
+
+                    val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+                    val speed = ((bDist / scale) / dt).coerceIn(0f, ERASER_MAX_SPEED)
+                    val w0View = eraserPrevWidthPx * ratioX
+                    val targetWView = computeEraserSegmentWidthPx(baseSize, vScale, speed, p1.pressure)
+                    val w1View = w0View * 0.45f + targetWView * 0.55f
 
                     val avgPressure = if (pressureCount > 0) {
                         (pressureSum / pressureCount).coerceIn(0.25f, 1f)
                     } else {
                         sanitizePressure(p1.pressure).coerceIn(0.25f, 1f)
                     }
-                    val tailWidthPx = computeEraserWidthPx(baseSize, vScale, avgPressure)
-                    eraserTailPaint.strokeWidth = tailWidthPx
+                    val blurBaseWidthPx = computeEraserWidthPx(baseSize, vScale, avgPressure)
+                    eraserTailPaint.style = Paint.Style.FILL
                     // Hardware-accelerated BlurMaskFilter is unsupported below API 28 (minSdk = 24)
                     val allowTailBlur = isSoftEraser &&
                         (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P || !canvas.isHardwareAccelerated)
                     if (allowTailBlur) {
                         if (!eraserTailCachedSoft ||
                             eraserTailCachedWidthPx < 0f ||
-                            abs(tailWidthPx - eraserTailCachedWidthPx) > 1.5f
+                            abs(blurBaseWidthPx - eraserTailCachedWidthPx) > 1.5f
                         ) {
-                            eraserTailCachedWidthPx = tailWidthPx
+                            eraserTailCachedWidthPx = blurBaseWidthPx
                             eraserTailCachedSoft = true
                             eraserTailPaint.maskFilter = BlurMaskFilter(
-                                max(2f, tailWidthPx * 0.25f),
+                                max(2f, blurBaseWidthPx * 0.25f),
                                 BlurMaskFilter.Blur.NORMAL
                             )
                         }
@@ -4582,13 +4716,16 @@ object StrokeRenderer {
                     }
 
                     reusablePath.reset()
-                    reusablePath.moveTo(startX, startY)
-                    if (finalizedSmoothCount >= 2) {
-                        reusablePath.quadTo(x0, y0, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f)
-                        reusablePath.lineTo(x1, y1)
-                    } else {
-                        reusablePath.lineTo(x1, y1)
-                    }
+                    appendVariableWidthCapsule(
+                        path = reusablePath,
+                        x0 = x0,
+                        y0 = y0,
+                        r0 = w0View * 0.5f,
+                        x1 = x1,
+                        y1 = y1,
+                        r1 = w1View * 0.5f,
+                        includeStartCap = !initialDotDrawn
+                    )
                     canvas.drawPath(reusablePath, eraserTailPaint)
                 }
                 BrushTool.ROLLER -> {
@@ -4987,7 +5124,6 @@ object StrokeRenderer {
         private fun updateEraserWidth(avgPressureRaw: Float) {
             val widthPx = computeEraserWidthPx(baseSize, scale, avgPressureRaw)
             eraserStrokeWidthPx = widthPx
-            eraserMaskPaint.strokeWidth = widthPx
             if (isSoftEraser) {
                 if (eraserCachedWidthPx < 0f || abs(widthPx - eraserCachedWidthPx) > 1.5f) {
                     eraserCachedWidthPx = widthPx
@@ -5777,81 +5913,85 @@ object StrokeRenderer {
                 val p0 = smoothedPoints[0]
                 val x0 = sanitizeCoord(p0.x) * width
                 val y0 = sanitizeCoord(p0.y) * height
+                val w0 = computeEraserSegmentWidthPx(
+                    baseSize = baseSize,
+                    scale = scale,
+                    speed = ERASER_INITIAL_SPEED,
+                    pressure = p0.pressure
+                )
+                eraserPrevWidthPx = w0
+                eraserMaxWidthPx = w0
                 eraserLastX = x0
                 eraserLastY = y0
-                eraserNextQuadIndex = 1
                 eraserMaskPaint.style = Paint.Style.FILL
-                canvas.drawCircle(x0, y0, eraserStrokeWidthPx * 0.5f, eraserMaskPaint)
-                eraserMaskPaint.style = Paint.Style.STROKE
+                canvas.drawCircle(x0, y0, w0 * 0.5f, eraserMaskPaint)
                 initialDotDrawn = true
             }
 
-            var hasNewQuads = false
+            var hasNewSegments = false
             var minX = Float.MAX_VALUE
             var minY = Float.MAX_VALUE
             var maxX = -Float.MAX_VALUE
             var maxY = -Float.MAX_VALUE
+            var batchMaxWidthPx = eraserPrevWidthPx
 
-            val quadEnd = finalizedSmoothCount - 1
-            while (eraserNextQuadIndex < quadEnd) {
-                val i = eraserNextQuadIndex
-                val ctrlX = sanitizeCoord(smoothedPoints[i].x) * width
-                val ctrlY = sanitizeCoord(smoothedPoints[i].y) * height
-                val nextX = sanitizeCoord(smoothedPoints[i + 1].x) * width
-                val nextY = sanitizeCoord(smoothedPoints[i + 1].y) * height
-                val midX = (ctrlX + nextX) * 0.5f
-                val midY = (ctrlY + nextY) * 0.5f
+            val segEnd = finalizedSmoothCount - 1
+            while (nextSegmentIndex < segEnd) {
+                val p0 = smoothedPoints[nextSegmentIndex]
+                val p1 = smoothedPoints[nextSegmentIndex + 1]
+                val x0 = sanitizeCoord(p0.x) * width
+                val y0 = sanitizeCoord(p0.y) * height
+                val x1 = sanitizeCoord(p1.x) * width
+                val y1 = sanitizeCoord(p1.y) * height
+                val dist = hypot(x1 - x0, y1 - y0)
+                val dt = max(1L, p1.timestamp - p0.timestamp).toFloat()
+                val speed = ((dist / scale) / dt).coerceIn(0f, ERASER_MAX_SPEED)
+                val targetW = computeEraserSegmentWidthPx(baseSize, scale, speed, p1.pressure)
+                val w0 = eraserPrevWidthPx
+                val w1 = w0 * 0.45f + targetW * 0.55f
+                val segMaxW = max(w0, w1)
 
-                if (!hasNewQuads) {
+                if (!hasNewSegments) {
                     reusablePath.reset()
-                    reusablePath.moveTo(eraserLastX, eraserLastY)
-                    minX = eraserLastX
-                    maxX = eraserLastX
-                    minY = eraserLastY
-                    maxY = eraserLastY
-                    hasNewQuads = true
+                    minX = min(x0, x1)
+                    maxX = max(x0, x1)
+                    minY = min(y0, y1)
+                    maxY = max(y0, y1)
+                    batchMaxWidthPx = segMaxW
+                    hasNewSegments = true
+                } else {
+                    if (x0 < minX) minX = x0
+                    if (y0 < minY) minY = y0
+                    if (x0 > maxX) maxX = x0
+                    if (y0 > maxY) maxY = y0
+                    if (x1 < minX) minX = x1
+                    if (y1 < minY) minY = y1
+                    if (x1 > maxX) maxX = x1
+                    if (y1 > maxY) maxY = y1
+                    if (segMaxW > batchMaxWidthPx) batchMaxWidthPx = segMaxW
                 }
-                reusablePath.quadTo(ctrlX, ctrlY, midX, midY)
-                if (ctrlX < minX) minX = ctrlX
-                if (ctrlY < minY) minY = ctrlY
-                if (ctrlX > maxX) maxX = ctrlX
-                if (ctrlY > maxY) maxY = ctrlY
-                if (midX < minX) minX = midX
-                if (midY < minY) minY = midY
-                if (midX > maxX) maxX = midX
-                if (midY > maxY) maxY = midY
 
-                eraserLastX = midX
-                eraserLastY = midY
-                eraserNextQuadIndex++
+                appendVariableWidthCapsule(
+                    path = reusablePath,
+                    x0 = x0,
+                    y0 = y0,
+                    r0 = w0 * 0.5f,
+                    x1 = x1,
+                    y1 = y1,
+                    r1 = w1 * 0.5f,
+                    includeStartCap = false
+                )
+
+                eraserPrevWidthPx = w1
+                if (w1 > eraserMaxWidthPx) eraserMaxWidthPx = w1
+                eraserLastX = x1
+                eraserLastY = y1
+                nextSegmentIndex++
                 totalSegmentsProcessed++
             }
 
-            if (includeTail && finalizedSmoothCount >= 2) {
-                val last = smoothedPoints[finalizedSmoothCount - 1]
-                val lx = sanitizeCoord(last.x) * width
-                val ly = sanitizeCoord(last.y) * height
-                if (!hasNewQuads) {
-                    reusablePath.reset()
-                    reusablePath.moveTo(eraserLastX, eraserLastY)
-                    minX = eraserLastX
-                    maxX = eraserLastX
-                    minY = eraserLastY
-                    maxY = eraserLastY
-                    hasNewQuads = true
-                }
-                reusablePath.lineTo(lx, ly)
-                if (lx < minX) minX = lx
-                if (ly < minY) minY = ly
-                if (lx > maxX) maxX = lx
-                if (ly > maxY) maxY = ly
-                eraserLastX = lx
-                eraserLastY = ly
-                totalSegmentsProcessed++
-            }
-
-            if (hasNewQuads) {
-                val pad = eraserStrokeWidthPx * 0.7f + eraserBlurRadius * 2.5f
+            if (hasNewSegments) {
+                val pad = batchMaxWidthPx * 0.7f + eraserBlurRadius * 2.5f + 2f
                 dirtyRect.set(
                     (minX - pad).coerceAtLeast(0f),
                     (minY - pad).coerceAtLeast(0f),
@@ -5860,6 +6000,7 @@ object StrokeRenderer {
                 )
                 val saveCount = canvas.save()
                 canvas.clipRect(dirtyRect)
+                eraserMaskPaint.style = Paint.Style.FILL
                 canvas.drawPath(reusablePath, eraserMaskPaint)
                 canvas.restoreToCount(saveCount)
             }

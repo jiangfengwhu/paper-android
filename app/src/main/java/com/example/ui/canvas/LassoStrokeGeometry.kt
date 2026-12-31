@@ -14,6 +14,7 @@ import com.example.engine.StrokeRenderer
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -68,8 +69,8 @@ object LassoStrokeGeometry {
 
     private class EraserGeometry(
         val index: Int,
-        val radiusPx: Float,
-        val radiusSq: Float,
+        val radiiPx: FloatArray,
+        val maxRadiusPx: Float,
         val minX: Float,
         val minY: Float,
         val maxX: Float,
@@ -163,42 +164,48 @@ object LassoStrokeGeometry {
             return LassoClipResult(strokes, emptySet(), didModifyStrokes = false)
         }
 
-        // Precompute geometry for all eraser strokes
+        // Precompute per-segment dynamic-width geometry for all eraser strokes
         val erasers = ArrayList<EraserGeometry>()
         for (idx in strokes.indices) {
             val s = strokes[idx]
             if (s.tool != BrushTool.ERASER.name || s.points.isEmpty()) continue
             val smoothed = StrokeRenderer.smoothPoints(s.points)
             if (smoothed.isEmpty()) continue
-            val avgPressure = smoothed.map { StrokeRenderer.sanitizePressure(it.pressure) }
-                .average().toFloat().coerceIn(0.25f, 1f)
-            val widthPx = StrokeRenderer.computeEraserWidthPx(s.baseSize, scale, avgPressure)
-            val radiusPx = widthPx * 0.5f
+            val radiiPx = StrokeRenderer.computeEraserPointRadiiPx(
+                smoothedPoints = smoothed,
+                baseSize = s.baseSize,
+                scale = scale,
+                width = wF,
+                height = hF
+            )
             val xs = FloatArray(smoothed.size)
             val ys = FloatArray(smoothed.size)
             var minX = Float.MAX_VALUE
             var minY = Float.MAX_VALUE
             var maxX = -Float.MAX_VALUE
             var maxY = -Float.MAX_VALUE
+            var maxRadiusPx = 0f
             for (k in smoothed.indices) {
                 val ex = StrokeRenderer.sanitizeCoord(smoothed[k].x) * wF
                 val ey = StrokeRenderer.sanitizeCoord(smoothed[k].y) * hF
+                val rk = radiiPx[k]
                 xs[k] = ex
                 ys[k] = ey
-                if (ex < minX) minX = ex
-                if (ey < minY) minY = ey
-                if (ex > maxX) maxX = ex
-                if (ey > maxY) maxY = ey
+                if (ex - rk < minX) minX = ex - rk
+                if (ey - rk < minY) minY = ey - rk
+                if (ex + rk > maxX) maxX = ex + rk
+                if (ey + rk > maxY) maxY = ey + rk
+                if (rk > maxRadiusPx) maxRadiusPx = rk
             }
             erasers.add(
                 EraserGeometry(
                     index = idx,
-                    radiusPx = radiusPx,
-                    radiusSq = radiusPx * radiusPx,
-                    minX = minX - radiusPx,
-                    minY = minY - radiusPx,
-                    maxX = maxX + radiusPx,
-                    maxY = maxY + radiusPx,
+                    radiiPx = radiiPx,
+                    maxRadiusPx = maxRadiusPx,
+                    minX = minX,
+                    minY = minY,
+                    maxX = maxX,
+                    maxY = maxY,
                     xs = xs,
                     ys = ys
                 )
@@ -537,18 +544,60 @@ object LassoStrokeGeometry {
             if (px < e.minX || px > e.maxX || py < e.minY || py > e.maxY) continue
             val n = e.xs.size
             if (n == 1) {
+                val r = e.radiiPx[0]
                 val dx = px - e.xs[0]
                 val dy = py - e.ys[0]
-                if (dx * dx + dy * dy <= e.radiusSq) return true
+                if (dx * dx + dy * dy <= r * r) return true
             } else {
                 for (k in 0 until n - 1) {
-                    if (pointToSegmentDistSq(px, py, e.xs[k], e.ys[k], e.xs[k + 1], e.ys[k + 1]) <= e.radiusSq) {
+                    if (isPointInsideVariableCapsule(
+                            px = px,
+                            py = py,
+                            ax = e.xs[k],
+                            ay = e.ys[k],
+                            r0 = e.radiiPx[k],
+                            bx = e.xs[k + 1],
+                            by = e.ys[k + 1],
+                            r1 = e.radiiPx[k + 1]
+                        )
+                    ) {
                         return true
                     }
                 }
             }
         }
         return false
+    }
+
+    private fun isPointInsideVariableCapsule(
+        px: Float,
+        py: Float,
+        ax: Float,
+        ay: Float,
+        r0: Float,
+        bx: Float,
+        by: Float,
+        r1: Float
+    ): Boolean {
+        val dax = px - ax
+        val day = py - ay
+        if (dax * dax + day * day <= r0 * r0) return true
+        val dbx = px - bx
+        val dby = py - by
+        if (dbx * dbx + dby * dby <= r1 * r1) return true
+
+        val abx = bx - ax
+        val aby = by - ay
+        val abLenSq = abx * abx + aby * aby
+        if (abLenSq <= 1e-6f) return false
+
+        val t = ((dax * abx + day * aby) / abLenSq).coerceIn(0f, 1f)
+        val cx = ax + abx * t
+        val cy = ay + aby * t
+        val dx = px - cx
+        val dy = py - cy
+        val rt = r0 + (r1 - r0) * t
+        return dx * dx + dy * dy <= rt * rt
     }
 
     private fun pointToSegmentDistSq(
@@ -1599,11 +1648,72 @@ object LassoStrokeGeometry {
         return out
     }
 
+    private fun rdpSimplifyIndices(
+        xs: FloatArray,
+        ys: FloatArray,
+        radii: FloatArray,
+        posTol: Double,
+        radiusTol: Double
+    ): List<Int> {
+        val n = xs.size
+        if (n <= 2) return List(n) { it }
+        val keep = BooleanArray(n)
+        keep[0] = true
+        keep[n - 1] = true
+        val stack = ArrayDeque<Pair<Int, Int>>()
+        stack.addLast(0 to (n - 1))
+        while (stack.isNotEmpty()) {
+            val (start, end) = stack.removeLast()
+            if (end - start <= 1) continue
+            val ax = xs[start].toDouble()
+            val ay = ys[start].toDouble()
+            val ar = radii[start].toDouble()
+            val bx = xs[end].toDouble()
+            val by = ys[end].toDouble()
+            val br = radii[end].toDouble()
+            val abx = bx - ax
+            val aby = by - ay
+            val abLenSq = abx * abx + aby * aby
+
+            var maxErr = -1.0
+            var splitIdx = -1
+            for (i in start + 1 until end) {
+                val px = xs[i].toDouble()
+                val py = ys[i].toDouble()
+                val pr = radii[i].toDouble()
+                val t = if (abLenSq <= 1e-9) {
+                    0.0
+                } else {
+                    (((px - ax) * abx + (py - ay) * aby) / abLenSq).coerceIn(0.0, 1.0)
+                }
+                val projX = ax + abx * t
+                val projY = ay + aby * t
+                val posDist = hypot(px - projX, py - projY)
+                val rDist = abs(pr - (ar + (br - ar) * t))
+                val normErr = max(posDist / posTol.coerceAtLeast(1e-3), rDist / radiusTol.coerceAtLeast(1e-3))
+                if (normErr > maxErr) {
+                    maxErr = normErr
+                    splitIdx = i
+                }
+            }
+            if (maxErr > 1.0 && splitIdx != -1) {
+                keep[splitIdx] = true
+                stack.addLast(start to splitIdx)
+                stack.addLast(splitIdx to end)
+            }
+        }
+        val out = ArrayList<Int>(n)
+        for (i in 0 until n) {
+            if (keep[i]) out.add(i)
+        }
+        return out
+    }
+
     private fun buildEraserCapsulePolygons(eraser: EraserGeometry): List<List<Vec2>> {
-        val r = eraser.radiusPx.toDouble().coerceAtLeast(1.0)
         val n = eraser.xs.size
         if (n == 0) return emptyList()
         if (n == 1) {
+            val r = eraser.radiiPx[0].toDouble().coerceAtLeast(1.0)
             val cx = eraser.xs[0].toDouble()
             val cy = eraser.ys[0].toDouble()
             val sides = 12
@@ -1614,39 +1724,48 @@ object LassoStrokeGeometry {
                 }
             )
         }
-        // Simplify eraser polyline so long strokes stay compact without losing geometric accuracy
-        val rawPts = List(n) { i -> Vec2(eraser.xs[i].toDouble(), eraser.ys[i].toDouble()) }
-        val simplified = rdpSimplifyVec2(rawPts, max(2.0, r * 0.15))
-        val capsules = ArrayList<List<Vec2>>(simplified.size)
-        for (i in 0 until simplified.size - 1) {
-            val a = simplified[i]
-            val b = simplified[i + 1]
+        // Simplify eraser polyline while preserving both trajectory and dynamic radius changes
+        val posTol = max(2.0, eraser.maxRadiusPx.toDouble() * 0.15)
+        val radiusTol = max(1.5, eraser.maxRadiusPx.toDouble() * 0.12)
+        val keptIndices = rdpSimplifyIndices(eraser.xs, eraser.ys, eraser.radiiPx, posTol, radiusTol)
+        val capsules = ArrayList<List<Vec2>>(keptIndices.size)
+        for (i in 0 until keptIndices.size - 1) {
+            val idxA = keptIndices[i]
+            val idxB = keptIndices[i + 1]
+            val a = Vec2(eraser.xs[idxA].toDouble(), eraser.ys[idxA].toDouble())
+            val b = Vec2(eraser.xs[idxB].toDouble(), eraser.ys[idxB].toDouble())
+            val r0 = eraser.radiiPx[idxA].toDouble().coerceAtLeast(1.0)
+            val r1 = eraser.radiiPx[idxB].toDouble().coerceAtLeast(1.0)
             val dx = b.x - a.x
             val dy = b.y - a.y
             val len = hypot(dx, dy)
-            if (len < 1e-3) {
-                if (capsules.isEmpty()) {
-                    val sides = 12
-                    capsules.add(
-                        List(sides) { k ->
-                            val angle = (2.0 * PI * k) / sides
-                            Vec2(a.x + r * cos(angle), a.y + r * sin(angle))
-                        }
-                    )
-                }
+            if (len <= abs(r1 - r0) + 1e-3) {
+                val cx = if (r1 >= r0) b.x else a.x
+                val cy = if (r1 >= r0) b.y else a.y
+                val rMax = max(r0, r1)
+                val sides = 12
+                capsules.add(
+                    List(sides) { k ->
+                        val angle = (2.0 * PI * k) / sides
+                        Vec2(cx + rMax * cos(angle), cy + rMax * sin(angle))
+                    }
+                )
                 continue
             }
             val baseAngle = atan2(dy, dx)
+            val cosAlpha = ((r0 - r1) / len).coerceIn(-0.999, 0.999)
+            val alpha = acos(cosAlpha)
             val poly = ArrayList<Vec2>((ERASER_CAPSULE_ARC_STEPS + 1) * 2)
-            // Semicircle around B from (baseAngle - PI/2) to (baseAngle + PI/2) -> CCW
+            // Arc around B (radius r1) from (baseAngle - alpha) to (baseAngle + alpha) -> CCW
             for (k in 0..ERASER_CAPSULE_ARC_STEPS) {
-                val theta = baseAngle - PI * 0.5 + PI * (k.toDouble() / ERASER_CAPSULE_ARC_STEPS)
-                poly.add(Vec2(b.x + r * cos(theta), b.y + r * sin(theta)))
+                val theta = (baseAngle - alpha) + (2.0 * alpha) * (k.toDouble() / ERASER_CAPSULE_ARC_STEPS)
+                poly.add(Vec2(b.x + r1 * cos(theta), b.y + r1 * sin(theta)))
             }
-            // Semicircle around A from (baseAngle + PI/2) to (baseAngle + 3*PI/2) -> CCW
+            // Arc around A (radius r0) from (baseAngle + alpha) to (baseAngle + 2*PI - alpha) -> CCW
+            val arcASpan = 2.0 * PI - 2.0 * alpha
             for (k in 0..ERASER_CAPSULE_ARC_STEPS) {
-                val theta = baseAngle + PI * 0.5 + PI * (k.toDouble() / ERASER_CAPSULE_ARC_STEPS)
-                poly.add(Vec2(a.x + r * cos(theta), a.y + r * sin(theta)))
+                val theta = (baseAngle + alpha) + arcASpan * (k.toDouble() / ERASER_CAPSULE_ARC_STEPS)
+                poly.add(Vec2(a.x + r0 * cos(theta), a.y + r0 * sin(theta)))
             }
             capsules.add(ensureCcwVec2(poly))
         }

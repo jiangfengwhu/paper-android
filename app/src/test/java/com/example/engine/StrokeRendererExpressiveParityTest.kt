@@ -1315,4 +1315,382 @@ class StrokeRendererExpressiveParityTest {
         fpDry.recycle()
         fpWet.recycle()
     }
+
+    @Test
+    fun eraserSegmentWidth_monotonicWithSpeedAndWidensAtFixedFingerPressure() {
+        val baseSize = BrushTool.ERASER.defaultSize
+        val scale = 1.0f
+        val speeds = listOf(0f, 0.2f, 0.5f, 1.0f, 2.0f, 4.0f, 6.0f)
+
+        for (pressure in listOf(0.5f, 1.0f)) {
+            var prev = -1f
+            for (s in speeds) {
+                val w = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, s, pressure)
+                assertTrue("Width must be finite and positive for speed=$s, pressure=$pressure, got $w", w.isFinite() && w > 0f)
+                if (prev >= 0f) {
+                    assertTrue(
+                        "Eraser width must be strictly monotonically increasing with speed (p=$pressure): prev=$prev, cur=$w at speed=$s",
+                        w > prev
+                    )
+                }
+                prev = w
+            }
+        }
+
+        // Fixed finger touch pressure (1.0f) must widen substantially from slow to fast
+        val slowFinger = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = 0.1f, pressure = 1.0f)
+        val fastFinger = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = 5.0f, pressure = 1.0f)
+        assertTrue(
+            "Expected fast finger erase ($fastFinger) > 2.5x slow finger erase ($slowFinger)",
+            fastFinger > slowFinger * 2.5f
+        )
+
+        // Speed clamping and non-finite input safety
+        val atMax = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = 6.0f, pressure = 1.0f)
+        val aboveMax = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = 120.0f, pressure = 1.0f)
+        assertEquals(atMax, aboveMax, 1e-4f)
+
+        val nanWidth = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = Float.NaN, pressure = 1.0f)
+        val negWidth = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = -5.0f, pressure = 1.0f)
+        val zeroWidth = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, scale, speed = 0f, pressure = 1.0f)
+        assertEquals(zeroWidth, nanWidth, 1e-4f)
+        assertEquals(zeroWidth, negWidth, 1e-4f)
+    }
+
+    @Test
+    fun eraserDryWetAndLiveTail_slowPreciseFastWideAndPixelParity() {
+        val w = 512
+        val h = 512
+        val baseSize = BrushTool.ERASER.defaultSize
+
+        fun makeHorizontalPoints(yNorm: Float, dtMs: Long): List<StrokePoint> =
+            List(18) { i ->
+                StrokePoint(
+                    x = 0.12f + i * 0.045f,
+                    y = yNorm,
+                    pressure = 1.0f,
+                    timestamp = 1000L + i * dtMs
+                )
+            }
+
+        fun measureErasedColumnSpan(bmp: Bitmap, xPx: Int): Int {
+            var count = 0
+            for (y in 0 until bmp.height) {
+                if (Color.alpha(bmp.getPixel(xPx, y)) < 200) count++
+            }
+            return count
+        }
+
+        val slowPts = makeHorizontalPoints(0.32f, dtMs = 240L)
+        val fastPts = makeHorizontalPoints(0.68f, dtMs = 2L)
+
+        for (isSoft in listOf(false, true)) {
+            val slowBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(30, 80, 150)) }
+            val fastBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(30, 80, 150)) }
+
+            StrokeRenderer.renderStroke(
+                Canvas(slowBmp),
+                CanvasStroke("er_slow_$isSoft", BrushTool.ERASER.name, 0xFF000000L, baseSize, isSoftEraser = isSoft, points = slowPts),
+                w.toFloat(),
+                h.toFloat()
+            )
+            StrokeRenderer.renderStroke(
+                Canvas(fastBmp),
+                CanvasStroke("er_fast_$isSoft", BrushTool.ERASER.name, 0xFF000000L, baseSize, isSoftEraser = isSoft, points = fastPts),
+                w.toFloat(),
+                h.toFloat()
+            )
+
+            val slowSpan = measureErasedColumnSpan(slowBmp, w / 2)
+            val fastSpan = measureErasedColumnSpan(fastBmp, w / 2)
+            assertTrue(
+                "Expected fast eraser span ($fastSpan) > 1.8x slow span ($slowSpan) for isSoft=$isSoft at fixed pressure 1.0f",
+                fastSpan > slowSpan * 1.8f
+            )
+            slowBmp.recycle()
+            fastBmp.recycle()
+        }
+
+        // Accelerating stroke: slow -> fast, verify dry vs wet+tail pixel parity and live radius growth
+        val accelPts = ArrayList<StrokePoint>(16)
+        var ts = 1000L
+        for (i in 0 until 16) {
+            if (i > 0) ts += if (i < 8) 220L else 2L
+            accelPts.add(StrokePoint(x = 0.10f + i * 0.052f, y = 0.50f, pressure = 1.0f, timestamp = ts))
+        }
+
+        val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(30, 80, 150)) }
+        StrokeRenderer.renderStroke(
+            Canvas(dryBmp),
+            CanvasStroke("er_accel_dry", BrushTool.ERASER.name, 0xFF000000L, baseSize, isSoftEraser = false, points = accelPts),
+            w.toFloat(),
+            h.toFloat()
+        )
+
+        // Wet session with live tail preview on the final unfinalized segment
+        val wetMask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val wetCanvas = Canvas(wetMask)
+        val session = StrokeRenderer.LiveStrokeSession()
+        session.begin(
+            tool = BrushTool.ERASER,
+            colorArgb = 0xFF000000L,
+            baseSize = baseSize,
+            opacity = 1f,
+            isSmartShape = false,
+            width = w.toFloat(),
+            height = h.toFloat(),
+            isSoftEraser = false
+        )
+        val active = ArrayList<StrokePoint>(accelPts.size)
+        var slowRadius = 0f
+        var fastRadius = 0f
+        for (i in accelPts.indices) {
+            active.add(accelPts[i])
+            session.appendPoints(wetCanvas, active, includeTail = false)
+            if (i == 6) slowRadius = session.getCurrentEraserRadiusPx(w.toFloat())
+            if (i == accelPts.lastIndex) fastRadius = session.getCurrentEraserRadiusPx(w.toFloat())
+        }
+        assertTrue(
+            "Expected live getCurrentEraserRadiusPx to widen when accelerating: fast=$fastRadius vs slow=$slowRadius",
+            fastRadius > slowRadius * 1.6f
+        )
+
+        // Composite wet mask + live tail preview onto pigment bitmap via DST_OUT
+        val wetResultBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(30, 80, 150)) }
+        val wetResultCanvas = Canvas(wetResultBmp)
+        val dstOutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT)
+        }
+        wetResultCanvas.drawBitmap(wetMask, 0f, 0f, dstOutPaint)
+        session.drawLiveTailPreview(wetResultCanvas, active, w.toFloat(), h.toFloat())
+
+        // Pixel parity check between dry-ink drawEraser and wet-ink + live tail preview
+        var dryErased = 0
+        var wetErased = 0
+        var intersection = 0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dClear = Color.alpha(dryBmp.getPixel(x, y)) < 128
+                val wClear = Color.alpha(wetResultBmp.getPixel(x, y)) < 128
+                if (dClear) dryErased++
+                if (wClear) wetErased++
+                if (dClear && wClear) intersection++
+            }
+        }
+        val union = dryErased + wetErased - intersection
+        val iou = if (union > 0) intersection.toFloat() / union.toFloat() else 0f
+        assertTrue(
+            "Expected dry vs wet+tail eraser IoU >= 0.96, got $iou (dry=$dryErased, wet=$wetErased, inter=$intersection)",
+            iou >= 0.96f
+        )
+
+        if (System.getenv("PAPER_GENERATE_PREVIEW") == "true") {
+            val sheet = Bitmap.createBitmap(720, 480, Bitmap.Config.ARGB_8888)
+            val sc = Canvas(sheet)
+            sc.drawColor(Color.rgb(246, 244, 238))
+            val inkLayer = Bitmap.createBitmap(720, 480, Bitmap.Config.ARGB_8888)
+            val ic = Canvas(inkLayer)
+            val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(42, 86, 138) }
+            ic.drawRect(36f, 52f, 684f, 152f, bandPaint)
+            ic.drawRect(36f, 188f, 684f, 288f, bandPaint)
+            ic.drawRect(36f, 324f, 684f, 444f, bandPaint)
+
+            val slowDemo = List(22) { i -> StrokePoint(0.08f + i * 0.04f, 0.21f, 1.0f, timestamp = 1000L + i * 220L) }
+            val fastDemo = List(22) { i -> StrokePoint(0.08f + i * 0.04f, 0.49f, 1.0f, timestamp = 1000L + i * 2L) }
+            val varDemo = ArrayList<StrokePoint>(26).apply {
+                var t = 1000L
+                for (i in 0 until 26) {
+                    if (i > 0) t += when {
+                        i < 9 -> 220L
+                        i < 18 -> 2L
+                        else -> 220L
+                    }
+                    add(StrokePoint(0.08f + i * 0.033f, 0.80f, 1.0f, timestamp = t))
+                }
+            }
+            StrokeRenderer.renderStroke(ic, CanvasStroke("d_slow", BrushTool.ERASER.name, 0xFF000000L, 26f, isSoftEraser = false, points = slowDemo), 720f, 480f)
+            StrokeRenderer.renderStroke(ic, CanvasStroke("d_fast", BrushTool.ERASER.name, 0xFF000000L, 26f, isSoftEraser = false, points = fastDemo), 720f, 480f)
+            StrokeRenderer.renderStroke(ic, CanvasStroke("d_var", BrushTool.ERASER.name, 0xFF000000L, 26f, isSoftEraser = true, points = varDemo), 720f, 480f)
+            sc.drawBitmap(inkLayer, 0f, 0f, null)
+
+            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(35, 35, 40)
+                textSize = 18f
+            }
+            sc.drawText("1. Slow Hard Eraser (fixed pressure 1.0, dt=220ms) -> fine trim", 36f, 40f, labelPaint)
+            sc.drawText("2. Fast Hard Eraser (fixed pressure 1.0, dt=2ms) -> wide sweep", 36f, 176f, labelPaint)
+            sc.drawText("3. Soft Eraser Slow -> Fast -> Slow (seamless variable-width capsule)", 36f, 312f, labelPaint)
+            java.io.FileOutputStream("/tmp/eraser_speed_width_verification.png").use { fos ->
+                sheet.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+            inkLayer.recycle()
+            sheet.recycle()
+        }
+
+        dryBmp.recycle()
+        wetMask.recycle()
+        wetResultBmp.recycle()
+    }
+
+    @Test
+    fun eraserSpotlightMaskRestore_fastStrokeRestoresWiderDimBandThanSlow() {
+        val w = 512
+        val h = 512
+        val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        maskBmp.eraseColor(Color.TRANSPARENT)
+        val maskCanvas = Canvas(maskBmp)
+
+        val slowPts = List(16) { i -> StrokePoint(0.15f + i * 0.045f, 0.30f, 1.0f, timestamp = 1000L + i * 220L) }
+        val fastPts = List(16) { i -> StrokePoint(0.15f + i * 0.045f, 0.70f, 1.0f, timestamp = 1000L + i * 2L) }
+
+        StrokeRenderer.restoreSpotlightMaskStrokeToMask(
+            canvas = maskCanvas,
+            rawPoints = slowPts,
+            baseSize = BrushTool.ERASER.defaultSize,
+            isSoftEraser = false,
+            width = w.toFloat(),
+            height = h.toFloat()
+        )
+        StrokeRenderer.restoreSpotlightMaskStrokeToMask(
+            canvas = maskCanvas,
+            rawPoints = fastPts,
+            baseSize = BrushTool.ERASER.defaultSize,
+            isSoftEraser = false,
+            width = w.toFloat(),
+            height = h.toFloat()
+        )
+
+        var slowBand = 0
+        for (y in 0 until h / 2) {
+            if (Color.alpha(maskBmp.getPixel(w / 2, y)) > 128) slowBand++
+        }
+        var fastBand = 0
+        for (y in h / 2 until h) {
+            if (Color.alpha(maskBmp.getPixel(w / 2, y)) > 128) fastBand++
+        }
+        assertTrue(
+            "Expected spotlight mask fast restore band ($fastBand) > 1.8x slow restore band ($slowBand)",
+            fastBand > slowBand * 1.8f
+        )
+        maskBmp.recycle()
+    }
+
+    @Test
+    fun eraserEdgeCases_singlePointTapAndZeroTimestampDelta() {
+        val w = 256
+        val h = 256
+        val baseSize = BrushTool.ERASER.defaultSize
+
+        // 1. Single-point tap draws a circular non-empty erase mark
+        for (isSoft in listOf(false, true)) {
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(40, 90, 140)) }
+            val tap = CanvasStroke(
+                id = "tap_$isSoft",
+                tool = BrushTool.ERASER.name,
+                colorArgb = 0xFF000000L,
+                baseSize = baseSize,
+                isSoftEraser = isSoft,
+                points = listOf(StrokePoint(0.5f, 0.5f, pressure = 0.8f, timestamp = 1000L))
+            )
+            StrokeRenderer.renderStroke(Canvas(bmp), tap, w.toFloat(), h.toFloat())
+            var minX = w
+            var maxX = -1
+            var minY = h
+            var maxY = -1
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    if (Color.alpha(bmp.getPixel(x, y)) < 128) {
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            val spanX = maxX - minX + 1
+            val spanY = maxY - minY + 1
+            assertTrue("Single-point tap (soft=$isSoft) must erase non-empty area, got ${spanX}x$spanY", spanX >= 4 && spanY >= 4)
+            assertTrue("Single-point tap (soft=$isSoft) must be circular, got ${spanX}x$spanY", abs(spanX - spanY) <= 2)
+            bmp.recycle()
+        }
+
+        // 2. Zero timestamp delta (legacy stroke / duplicate timestamps) clamps safely without runaway spikes
+        val zeroDtPts = List(12) { i ->
+            StrokePoint(x = 0.15f + i * 0.06f, y = 0.5f, pressure = 1.0f, timestamp = 1000L)
+        }
+        val radii = StrokeRenderer.computeEraserPointRadiiPx(zeroDtPts, baseSize, scale = w / 1000f, width = w.toFloat(), height = h.toFloat())
+        val maxAllowedRadius = StrokeRenderer.computeEraserSegmentWidthPx(baseSize, w / 1000f, StrokeRenderer.ERASER_MAX_SPEED, 1.0f) * 0.5f
+        for (r in radii) {
+            assertTrue("Radius must be finite and positive for dt=0, got $r", r.isFinite() && r > 0f)
+            assertTrue("Radius ($r) must not exceed clamped max ($maxAllowedRadius)", r <= maxAllowedRadius + 1e-3f)
+        }
+        val zeroDtBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(40, 90, 140)) }
+        StrokeRenderer.renderStroke(
+            Canvas(zeroDtBmp),
+            CanvasStroke("zero_dt", BrushTool.ERASER.name, 0xFF000000L, baseSize, points = zeroDtPts),
+            w.toFloat(),
+            h.toFloat()
+        )
+        assertTrue("Zero-dt eraser stroke must clear centerline", Color.alpha(zeroDtBmp.getPixel(w / 2, h / 2)) == 0)
+        zeroDtBmp.recycle()
+    }
+
+    @Test
+    fun eraserLassoCollision_fastWideEraserPreventsSelectingErasedInk() {
+        val canvasW = 1000f
+        val canvasH = 1000f
+        val baseSize = BrushTool.ERASER.defaultSize
+
+        // Fast horizontal eraser at y = 0.50 with fixed finger pressure 1.0f
+        val fastEraserPts = List(14) { i ->
+            StrokePoint(x = 0.20f + i * 0.045f, y = 0.50f, pressure = 1.0f, timestamp = 1000L + i * 2L)
+        }
+        val smoothed = StrokeRenderer.smoothPoints(fastEraserPts)
+        val fastRadii = StrokeRenderer.computeEraserPointRadiiPx(smoothed, baseSize, scale = 1.0f, width = canvasW, height = canvasH)
+        val midFastRadiusPx = fastRadii[fastRadii.size / 2]
+        val fixedOldRadiusPx = StrokeRenderer.computeEraserWidthPx(baseSize, scale = 1.0f, avgPressureRaw = 1.0f) * 0.5f
+        assertTrue(
+            "Fast dynamic radius ($midFastRadiusPx) must exceed old fixed radius ($fixedOldRadiusPx)",
+            midFastRadiusPx > fixedOldRadiusPx * 1.25f
+        )
+
+        // Place an ink stroke at y = 0.50 + offset inside the fast dynamic radius but outside the old fixed radius
+        val offsetPx = (fixedOldRadiusPx + midFastRadiusPx) * 0.5f
+        val targetYNorm = 0.50f + offsetPx / canvasH
+        val inkStroke = CanvasStroke(
+            id = "ink_near_fast_eraser",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 4f,
+            points = listOf(
+                StrokePoint(0.42f, targetYNorm, 0.7f, timestamp = 500L),
+                StrokePoint(0.50f, targetYNorm, 0.7f, timestamp = 520L),
+                StrokePoint(0.58f, targetYNorm, 0.7f, timestamp = 540L)
+            )
+        )
+        val fastEraser = CanvasStroke(
+            id = "fast_eraser",
+            tool = BrushTool.ERASER.name,
+            colorArgb = 0xFF000000L,
+            baseSize = baseSize,
+            points = fastEraserPts
+        )
+        val lassoPoly = listOf(
+            StrokePoint(0.35f, 0.40f, 1f, timestamp = 2000L),
+            StrokePoint(0.65f, 0.40f, 1f, timestamp = 2010L),
+            StrokePoint(0.65f, 0.65f, 1f, timestamp = 2020L),
+            StrokePoint(0.35f, 0.65f, 1f, timestamp = 2030L)
+        )
+
+        val clipResult = com.example.ui.canvas.LassoStrokeGeometry.clipStrokesForLassoPolygon(
+            strokes = listOf(inkStroke, fastEraser),
+            lassoPolygon = lassoPoly,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertTrue(
+            "Ink fully covered by fast dynamic eraser envelope must not be selected by lasso (selected=${clipResult.selectedIds})",
+            clipResult.selectedIds.isEmpty()
+        )
+    }
 }
