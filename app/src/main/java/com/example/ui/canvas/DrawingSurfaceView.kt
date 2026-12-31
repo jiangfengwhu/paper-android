@@ -114,11 +114,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onCanvasAspectRatioChanged: ((Float) -> Unit)? = null
     var onRequestExpandTray: (() -> Unit)? = null
     internal var onSpotlightOverlayInvalidated: (() -> Unit)? = null
+    internal var onExternalOverlayDrawStageForTest: ((String) -> Unit)? = null
     internal var deferSpotlightOverlayToTopLayer: Boolean = false
         set(value) {
             if (field != value) {
                 field = value
                 invalidate()
+                notifySpotlightOverlayChangedIfNeeded()
             }
         }
     private var lastNotifiedSpotlightOverlayActive: Boolean = false
@@ -1230,6 +1232,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.paperGrainEnabled = grainEnabled
         this.isSpreadGutter = spreadGutter
         this.pageBackgroundArgb = pageBackgroundArgb
+        val toolChanged = this.activeTool != tool
         this.activeTool = tool
         this.activeColorArgb = colorArgb
         this.eraserSoftness = eraserSoftness
@@ -1336,13 +1339,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val rulerChanged = syncRulerSelectionState(triggerInvalidate = false)
 
         if (dryInkDirty || paperChanged || lassoChanged || photosChanged || livePreviewCleared || loupeChanged || rulerChanged ||
+            (toolChanged && hoverPoint != null) ||
             (this.selectedLassoNoteIds.isNotEmpty() && (notesChanged || editingNoteChanged || noteInsetsChanged)) ||
             (this.loupeState.active && (notesChanged || editingNoteChanged || noteInsetsChanged)) ||
             (eyedropperSafeInsetsChanged && eyedropperPoint != null)
         ) {
             invalidate()
         }
-        if (strokesChanged || lassoChanged) {
+        if (strokesChanged || lassoChanged || (toolChanged && hoverPoint != null)) {
             notifySpotlightOverlayChangedIfNeeded()
         }
     }
@@ -1582,7 +1586,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
     internal fun getDryInkBitmapForTest(): Bitmap? = dryInkBitmap
 
     private fun notifySpotlightOverlayChangedIfNeeded() {
-        if (!deferSpotlightOverlayToTopLayer) return
+        if (!deferSpotlightOverlayToTopLayer) {
+            lastNotifiedSpotlightOverlayActive = false
+            return
+        }
         val active = hasActiveSpotlightOverlay()
         if (active || lastNotifiedSpotlightOverlayActive) {
             lastNotifiedSpotlightOverlayActive = active
@@ -1595,9 +1602,25 @@ class DrawingSurfaceView(context: Context) : View(context) {
         return isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()
     }
 
+    private fun shouldDeferSpotlightAndAssistantOverlaysToTopLayer(): Boolean {
+        return deferSpotlightOverlayToTopLayer && hasActiveSpotlightOverlay()
+    }
+
+    private fun drawStylusHoverCursor(canvas: Canvas, wF: Float) {
+        hoverPoint?.let { hp ->
+            val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
+            canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
+        }
+    }
+
     internal fun drawSpotlightOverlayToExternalCanvas(canvas: Canvas, wF: Float, hF: Float) {
         if (!hasActiveSpotlightOverlay()) return
+        onExternalOverlayDrawStageForTest?.invoke("spotlight")
         drawSpotlightOverlayLayer(canvas, wF, hF)
+        onExternalOverlayDrawStageForTest?.invoke("assistant_huds")
+        drawAssistantHudsLayer(canvas, wF, hF)
+        onExternalOverlayDrawStageForTest?.invoke("hover_cursor")
+        drawStylusHoverCursor(canvas, wF)
     }
 
     internal fun getSpotlightMaskBitmapForTest(): Bitmap? = spotlightMaskBitmap
@@ -3180,6 +3203,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             ((1f - viewScale) / 0.38f).coerceIn(0f, 1f)
         } else 0f
 
+        val deferTopLevelOverlays = shouldDeferSpotlightAndAssistantOverlaysToTopLayer()
+
         if (isLive3DHandoffActive) {
             // The live 3D Paper3DTextureView underneath renders the real shrinking 3D page card & studio desk;
             // cross-fade the 2D sheet quickly across [0.97f..1.0f] so there is zero dark backdrop or double-card ghosting.
@@ -3191,7 +3216,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.save()
             canvas.translate(offsetX, offsetY)
             canvas.scale(viewScale, viewScale)
-            drawCanvasContent(canvas, wF, hF, includeSpotlightOverlay = !deferSpotlightOverlayToTopLayer)
+            drawCanvasContent(
+                canvas,
+                wF,
+                hF,
+                includeSpotlightOverlay = !deferTopLevelOverlays,
+                includeAssistantHuds = !deferTopLevelOverlays
+            )
             canvas.restore()
             canvas.restoreToCount(layerId)
             return
@@ -3226,12 +3257,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
             canvas.clipPath(sheetClipPath)
         }
 
-        drawCanvasContent(canvas, wF, hF, includeSpotlightOverlay = !deferSpotlightOverlayToTopLayer)
+        drawCanvasContent(
+            canvas,
+            wF,
+            hF,
+            includeSpotlightOverlay = !deferTopLevelOverlays,
+            includeAssistantHuds = !deferTopLevelOverlays
+        )
 
-        // Layer 5: Stylus Hover preview ring
-        hoverPoint?.let { hp ->
-            val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
-            canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
+        // Layer 5: Stylus Hover preview ring (deferred to TopLevelSpotlightOverlay when active so it stays above dimming)
+        if (!deferTopLevelOverlays) {
+            drawStylusHoverCursor(canvas, wF)
         }
 
         canvas.restore()
@@ -6967,10 +7003,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             drawSpotlightOverlayLayer(canvas, wF, hF)
             drawAssistantHudsLayer(canvas, wF, hF)
         }
-        hoverPoint?.let { hp ->
-            val r = (activeTool.defaultSize * (wF / 1000f) * 0.45f).coerceIn(5f, 34f)
-            canvas.drawCircle(hp.x, hp.y, r, hoverCursorPaint)
-        }
+        drawStylusHoverCursor(canvas, wF)
         canvas.restore()
 
         // Synchronized screen-space physical ruler projection inside the circular loupe clip.
@@ -7237,11 +7270,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val (cx, cy) = screenToCanvasCoords(event.x, event.y, useLoupe)
                     hoverPoint = PointF(cx, cy)
                     invalidate()
+                    notifySpotlightOverlayChangedIfNeeded()
                     return true
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     hoverPoint = null
                     invalidate()
+                    notifySpotlightOverlayChangedIfNeeded()
                     return true
                 }
             }
@@ -9614,6 +9649,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 onDrawingActiveChanged?.invoke(false)
             }
             invalidate()
+            notifySpotlightOverlayChangedIfNeeded()
         }
     }
 

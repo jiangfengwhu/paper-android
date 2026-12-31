@@ -4414,7 +4414,7 @@ internal fun TopLevelSpotlightOverlay(
             }
             .testTag("top_level_spotlight_overlay")
     ) {
-        // Subscribe strictly in the Draw phase so live spotlight/lasso/eraser invalidations
+        // Subscribe strictly in the Draw phase so live spotlight/lasso/eraser/HUD/hover invalidations
         // redraw this overlay without triggering any Compose recomposition.
         renderTickProvider()
         val surfaceView = drawingSurfaceViewProvider() ?: return@Canvas
@@ -4426,6 +4426,7 @@ internal fun TopLevelSpotlightOverlay(
                 nativeCanvas.save()
                 nativeCanvas.translate(viewportState.offsetX, viewportState.offsetY)
                 nativeCanvas.scale(viewportState.scale, viewportState.scale)
+                // Renders spotlight dimming -> assistant HUDs -> stylus hover cursor in page Z-order.
                 surfaceView.drawSpotlightOverlayToExternalCanvas(nativeCanvas, size.width, size.height)
                 nativeCanvas.restore()
             }
