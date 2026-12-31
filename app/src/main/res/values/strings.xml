@@ -425,4 +425,9 @@
     <string name="cd_canvas_loupe_magnification_action">切换放大镜倍率</string>
     <string name="cd_canvas_note_style_prev">切换上一项样式</string>
     <string name="cd_canvas_note_style_next">切换下一项样式</string>
+    <string name="cd_canvas_note_anchor_handle">调整便签落点</string>
+    <string name="cd_canvas_note_anchor_state_picking">画布选点模式已开启，轻点画布放置便签</string>
+    <string name="cd_canvas_note_anchor_state_idle">画布选点模式未开启</string>
+    <string name="cd_canvas_note_anchor_action_enter">进入画布选点模式</string>
+    <string name="cd_canvas_note_anchor_action_exit">退出画布选点模式</string>
 </resources>
