@@ -72,7 +72,11 @@ data class BackupJournalDto(
     val sortOrder: Int,
     val createdAt: Long,
     val updatedAt: Long,
-    val deletedAt: Long? = null
+    val deletedAt: Long? = null,
+    val coverCropScale: Float = 1f,
+    val coverCropOffsetX: Float = 0f,
+    val coverCropOffsetY: Float = 0f,
+    val coverShowTitle: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -654,7 +658,11 @@ class InkPaperRepository(
         title: String,
         coverType: String,
         coverValue: String,
-        defaultTemplate: PaperTemplate
+        defaultTemplate: PaperTemplate,
+        coverCropScale: Float = 1f,
+        coverCropOffsetX: Float = 0f,
+        coverCropOffsetY: Float = 0f,
+        coverShowTitle: Boolean = false
     ): JournalEntity = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val existing = dao.getAllJournalsOnce()
@@ -667,7 +675,11 @@ class InkPaperRepository(
             defaultTemplate = defaultTemplate.name,
             sortOrder = nextOrder,
             createdAt = now,
-            updatedAt = now
+            updatedAt = now,
+            coverCropScale = com.example.engine3d.CoverBitmapFactory.sanitizeCropScale(coverCropScale),
+            coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(coverCropOffsetX),
+            coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(coverCropOffsetY),
+            coverShowTitle = coverShowTitle
         )
         dao.upsertJournal(journal)
         val firstPage = PageEntity(
@@ -691,7 +703,11 @@ class InkPaperRepository(
         newTitle: String,
         newCoverType: String,
         newCoverValue: String,
-        newTemplate: PaperTemplate? = null
+        newTemplate: PaperTemplate? = null,
+        newCoverCropScale: Float = journal.coverCropScale,
+        newCoverCropOffsetX: Float = journal.coverCropOffsetX,
+        newCoverCropOffsetY: Float = journal.coverCropOffsetY,
+        newCoverShowTitle: Boolean = journal.coverShowTitle
     ) = withContext(Dispatchers.IO) {
         val now = clock()
         val replacedCustomCover = journal.coverType == "CUSTOM_PHOTO" &&
@@ -701,7 +717,11 @@ class InkPaperRepository(
             coverType = newCoverType,
             coverValue = newCoverValue,
             defaultTemplate = newTemplate?.name ?: journal.defaultTemplate,
-            updatedAt = now
+            updatedAt = now,
+            coverCropScale = com.example.engine3d.CoverBitmapFactory.sanitizeCropScale(newCoverCropScale),
+            coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(newCoverCropOffsetX),
+            coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(newCoverCropOffsetY),
+            coverShowTitle = newCoverShowTitle
         )
         dao.updateJournal(updated)
         invalidateSearchCache()
@@ -1384,7 +1404,10 @@ class InkPaperRepository(
                 journal = journal,
                 newTitle = journal.title,
                 newCoverType = "CUSTOM_PHOTO",
-                newCoverValue = file.absolutePath
+                newCoverValue = file.absolutePath,
+                newCoverCropScale = 1f,
+                newCoverCropOffsetX = 0f,
+                newCoverCropOffsetY = 0f
             )
             file.absolutePath
         }
@@ -1637,7 +1660,11 @@ class InkPaperRepository(
                             sortOrder = journal.sortOrder,
                             createdAt = journal.createdAt,
                             updatedAt = journal.updatedAt,
-                            deletedAt = journal.deletedAt
+                            deletedAt = journal.deletedAt,
+                            coverCropScale = journal.coverCropScale,
+                            coverCropOffsetX = journal.coverCropOffsetX,
+                            coverCropOffsetY = journal.coverCropOffsetY,
+                            coverShowTitle = journal.coverShowTitle
                         )
                     )
                 }
@@ -2395,7 +2422,11 @@ class InkPaperRepository(
                     sortOrder = dto.sortOrder,
                     createdAt = dto.createdAt,
                     updatedAt = dto.updatedAt,
-                    deletedAt = dto.deletedAt
+                    deletedAt = dto.deletedAt,
+                    coverCropScale = com.example.engine3d.CoverBitmapFactory.sanitizeCropScale(dto.coverCropScale),
+                    coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(dto.coverCropOffsetX),
+                    coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(dto.coverCropOffsetY),
+                    coverShowTitle = dto.coverShowTitle
                 ) to referencedCoverRelPath
             }
 

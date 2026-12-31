@@ -792,4 +792,97 @@ class MediaOrphanCleanupAndBackupTest {
             queryExecutor.shutdownNow()
         }
     }
+
+    @Test
+    fun backupRestore_roundTripsCoverCropAndTitleMetaAndFallsBackForLegacyBackups() = runBlocking {
+        val oldTs = fakeNowMs - pastGraceDeltaMs
+        val customCover = createMediaFile("covers", "crop_roundtrip_cover.jpg", oldTs)
+
+        val createdCustom = repo.createJournal(
+            title = "构图备份手帐",
+            coverType = "CUSTOM_PHOTO",
+            coverValue = customCover.absolutePath,
+            defaultTemplate = PaperTemplate.PURE_WHITE,
+            coverCropScale = 2.4f,
+            coverCropOffsetX = -0.22f,
+            coverCropOffsetY = 0.16f,
+            coverShowTitle = false
+        )
+        val createdCloth = repo.createJournal(
+            title = "布面标题手帐",
+            coverType = "BUILTIN",
+            coverValue = "cloth_oat",
+            defaultTemplate = PaperTemplate.CREAM_JOURNAL,
+            coverShowTitle = true
+        )
+
+        // Updating only crop metadata must keep original custom cover file intact (non-destructive)
+        repo.updateJournalMeta(
+            journal = createdCustom,
+            newTitle = createdCustom.title,
+            newCoverType = "CUSTOM_PHOTO",
+            newCoverValue = customCover.absolutePath,
+            newCoverCropScale = 1.75f,
+            newCoverCropOffsetX = 0.12f,
+            newCoverCropOffsetY = -0.08f
+        )
+        assertTrue("Adjusting crop must NOT delete original custom cover photo", customCover.exists())
+
+        val exportedZip = ByteArrayOutputStream().use { out ->
+            repo.exportBackupToStream(out).getOrThrow()
+            out.toByteArray()
+        }
+
+        // Clear DB and restore exported backup -> crop & title metadata must round-trip
+        dao.deleteAllPages()
+        dao.deleteAllJournals()
+        val stagedRoundTrip = repo.stageBackupForRestore(ByteArrayInputStream(exportedZip)).getOrThrow()
+        repo.applyStagedBackup(stagedRoundTrip, RestoreConflictStrategy.OVERWRITE_ALL).getOrThrow()
+
+        val restoredCustom = dao.getJournalById(createdCustom.id)!!
+        assertEquals(1.75f, restoredCustom.coverCropScale, 0.0001f)
+        assertEquals(0.12f, restoredCustom.coverCropOffsetX, 0.0001f)
+        assertEquals(-0.08f, restoredCustom.coverCropOffsetY, 0.0001f)
+        assertFalse(restoredCustom.coverShowTitle)
+
+        val restoredCloth = dao.getJournalById(createdCloth.id)!!
+        assertTrue(restoredCloth.coverShowTitle)
+
+        // Restore legacy backup JSON that omits the 4 new fields -> must default to (1f, 0f, 0f, false)
+        val legacyJson = """
+            {
+              "formatVersion": 1,
+              "exportedAt": $fakeNowMs,
+              "journals": [
+                {
+                  "id": "j_legacy_1",
+                  "title": "旧版备份本",
+                  "coverType": "BUILTIN",
+                  "coverValue": "cloth_sage",
+                  "defaultTemplate": "PURE_WHITE",
+                  "sortOrder": 0,
+                  "createdAt": 1000,
+                  "updatedAt": $fakeNowMs
+                }
+              ],
+              "pages": []
+            }
+        """.trimIndent()
+        val legacyZip = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("library.json"))
+                zos.write(legacyJson.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+        val stagedLegacy = repo.stageBackupForRestore(ByteArrayInputStream(legacyZip)).getOrThrow()
+        repo.applyStagedBackup(stagedLegacy, RestoreConflictStrategy.OVERWRITE_ALL).getOrThrow()
+
+        val restoredLegacy = dao.getJournalById("j_legacy_1")!!
+        assertEquals(1f, restoredLegacy.coverCropScale, 0.0001f)
+        assertEquals(0f, restoredLegacy.coverCropOffsetX, 0.0001f)
+        assertEquals(0f, restoredLegacy.coverCropOffsetY, 0.0001f)
+        assertFalse("Legacy backup missing coverShowTitle must fall back to titleless cloth", restoredLegacy.coverShowTitle)
+    }
 }

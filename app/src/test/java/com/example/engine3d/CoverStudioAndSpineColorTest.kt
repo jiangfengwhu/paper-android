@@ -379,7 +379,7 @@ class CoverStudioAndSpineColorTest {
     }
 
     @Test
-    fun renderJournalCover_clothCoverRetainsDebossedTitleLayout() {
+    fun renderJournalCover_clothCoverDefaultsToTitlelessAndSupportsOptionalTitleSwitch() {
         val baseJournal = JournalEntity(
             id = "j-cloth-title",
             title = "",
@@ -391,20 +391,223 @@ class CoverStudioAndSpineColorTest {
             updatedAt = 1000L
         )
         val blankTitleBmp = CoverBitmapFactory.renderJournalCover(context, baseJournal, width = 256, height = 350)
-        val titledBmp = CoverBitmapFactory.renderJournalCover(
+        val defaultTitlelessBmp = CoverBitmapFactory.renderJournalCover(
             context,
             baseJournal.copy(title = "2026 建筑速写"),
             width = 256,
             height = 350
         )
+        val enabledTitleBmp = CoverBitmapFactory.renderJournalCover(
+            context,
+            baseJournal.copy(title = "2026 建筑速写", coverShowTitle = true),
+            width = 256,
+            height = 350
+        )
         try {
+            assertEquals(
+                "Default procedural cloth cover (coverShowTitle = false) must omit baked title",
+                0.0,
+                computePanelPixelDiffRatio(blankTitleBmp, defaultTitlelessBmp, threshold = 4),
+                0.0001
+            )
             assertTrue(
-                "Debossed cloth cover title should visibly alter cover pixels",
-                computePanelPixelDiffRatio(blankTitleBmp, titledBmp, threshold = 10) > 0.005
+                "Enabling coverShowTitle = true must render debossed cloth cover title",
+                computePanelPixelDiffRatio(defaultTitlelessBmp, enabledTitleBmp, threshold = 10) > 0.005
             )
         } finally {
             blankTitleBmp.recycle()
-            titledBmp.recycle()
+            defaultTitlelessBmp.recycle()
+            enabledTitleBmp.recycle()
         }
+    }
+
+    @Test
+    fun clampCoverCrop_clampsScaleOffsetsPreventsExposedEdgesAndHandlesNonFiniteInputs() {
+        // Landscape photo in portrait cover panel
+        val panelW = 512f * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO)
+        val panelH = 700f
+
+        // Extreme pan & out-of-range scale should clamp cleanly without exposing panel edges
+        val clampedHigh = CoverBitmapFactory.clampCoverCrop(
+            srcWidth = 1600f,
+            srcHeight = 900f,
+            panelWidth = panelW,
+            panelHeight = panelH,
+            scale = 99f,
+            offsetX = 10f,
+            offsetY = -10f
+        )
+        assertEquals(CoverBitmapFactory.MAX_COVER_CROP_SCALE, clampedHigh.scale, 0.0001f)
+        assertTrue("dstRect.left (${clampedHigh.dstRect.left}) must be <= 0", clampedHigh.dstRect.left <= 0.01f)
+        assertTrue("dstRect.top (${clampedHigh.dstRect.top}) must be <= 0", clampedHigh.dstRect.top <= 0.01f)
+        assertTrue("dstRect.right (${clampedHigh.dstRect.right}) must be >= panelW", clampedHigh.dstRect.right >= panelW - 0.01f)
+        assertTrue("dstRect.bottom (${clampedHigh.dstRect.bottom}) must be >= panelH", clampedHigh.dstRect.bottom >= panelH - 0.01f)
+
+        // Sub-1 scale and NaN/Infinity values fall back safely
+        val clampedInvalid = CoverBitmapFactory.clampCoverCrop(
+            srcWidth = 1200f,
+            srcHeight = 1600f,
+            panelWidth = panelW,
+            panelHeight = panelH,
+            scale = Float.NaN,
+            offsetX = Float.POSITIVE_INFINITY,
+            offsetY = Float.NEGATIVE_INFINITY
+        )
+        assertEquals(CoverBitmapFactory.DEFAULT_COVER_CROP_SCALE, clampedInvalid.scale, 0.0001f)
+        assertEquals(0f, clampedInvalid.offsetX, 0.0001f)
+        assertEquals(0f, clampedInvalid.offsetY, 0.0001f)
+        assertTrue(clampedInvalid.dstRect.left <= 0.01f && clampedInvalid.dstRect.right >= panelW - 0.01f)
+        assertTrue(clampedInvalid.dstRect.top <= 0.01f && clampedInvalid.dstRect.bottom >= panelH - 0.01f)
+    }
+
+    @Test
+    fun renderJournalCover_customPhoto2DPreviewAnd3DTextureHave1To1CropParity() {
+        CoverBitmapFactory.clearThumbnailCache()
+        val photoFile = File(context.cacheDir, "crop_parity_quadrant_test.png")
+        // Create a landscape 4-quadrant high-contrast image:
+        // Top-Left = Red, Top-Right = Green, Bottom-Left = Blue, Bottom-Right = Yellow
+        val srcBmp = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
+        val c = Canvas(srcBmp)
+        val p = Paint()
+        p.color = Color.rgb(220, 45, 45); c.drawRect(0f, 0f, 320f, 180f, p)
+        p.color = Color.rgb(45, 195, 75); c.drawRect(320f, 0f, 640f, 180f, p)
+        p.color = Color.rgb(45, 95, 225); c.drawRect(0f, 180f, 320f, 360f, p)
+        p.color = Color.rgb(235, 200, 40); c.drawRect(320f, 180f, 640f, 360f, p)
+        FileOutputStream(photoFile).use { out ->
+            srcBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        srcBmp.recycle()
+
+        try {
+            val topLeftCropped = JournalEntity(
+                id = "j-crop-parity",
+                title = "构图一致性测试",
+                coverType = "CUSTOM_PHOTO",
+                coverValue = photoFile.absolutePath,
+                defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                sortOrder = 0,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                coverCropScale = 2.0f,
+                coverCropOffsetX = 0.75f,
+                coverCropOffsetY = 0.35f
+            )
+            val bottomRightCropped = topLeftCropped.copy(
+                coverCropOffsetX = -0.75f,
+                coverCropOffsetY = -0.35f
+            )
+
+            val preview2D = CoverBitmapFactory.renderJournalCover(context, topLeftCropped, width = 256, height = 350)
+            val texture3D = CoverBitmapFactory.renderJournalCover(context, topLeftCropped, width = 512, height = 700)
+            val shifted2D = CoverBitmapFactory.renderJournalCover(context, bottomRightCropped, width = 256, height = 350)
+
+            try {
+                // Compare 2D preview (256x350) and 3D texture (512x700) at corresponding panel coordinates (2x scale)
+                val panelStartX2D = (256f * CoverBitmapFactory.SPINE_WIDTH_RATIO).toInt() + 6
+                var mismatched = 0
+                var total = 0
+                for (y in 8 until 342 step 4) {
+                    for (x in panelStartX2D until 250 step 4) {
+                        val p2d = preview2D.getPixel(x, y)
+                        val p3d = texture3D.getPixel(x * 2, y * 2)
+                        val diff = abs(Color.red(p2d) - Color.red(p3d)) +
+                            abs(Color.green(p2d) - Color.green(p3d)) +
+                            abs(Color.blue(p2d) - Color.blue(p3d))
+                        if (diff > 18) mismatched++
+                        total++
+                    }
+                }
+                val mismatchRatio = mismatched.toDouble() / total.toDouble()
+                assertTrue(
+                    "2D preview and 3D texture crop must match 1:1 (mismatchRatio=$mismatchRatio)",
+                    mismatchRatio < 0.01
+                )
+
+                // Verify top-left crop actually displays the red quadrant in panel center,
+                // while bottom-right crop displays the yellow quadrant
+                val center2DTopLeft = preview2D.getPixel(140, 175)
+                assertTrue(
+                    "Top-left crop center should be red-dominant, got R=${Color.red(center2DTopLeft)} G=${Color.green(center2DTopLeft)} B=${Color.blue(center2DTopLeft)}",
+                    Color.red(center2DTopLeft) > 180 && Color.green(center2DTopLeft) < 90
+                )
+                val center2DBottomRight = shifted2D.getPixel(140, 175)
+                assertTrue(
+                    "Bottom-right crop center should be yellow-dominant, got R=${Color.red(center2DBottomRight)} G=${Color.green(center2DBottomRight)} B=${Color.blue(center2DBottomRight)}",
+                    Color.red(center2DBottomRight) > 180 && Color.green(center2DBottomRight) > 160 && Color.blue(center2DBottomRight) < 90
+                )
+            } finally {
+                preview2D.recycle()
+                texture3D.recycle()
+                shifted2D.recycle()
+            }
+        } finally {
+            photoFile.delete()
+            CoverBitmapFactory.clearThumbnailCache()
+        }
+    }
+
+    @Test
+    fun lodTextureManager_buildCoverSignatureInvalidatesOnCropOrTitleToggleChange() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nextTexId = 200
+        val uploaded = mutableListOf<Int>()
+
+        val manager = LodTextureManager(
+            context = context,
+            parsePageContent = { com.example.data.model.PageContent() },
+            onTextureReady = {},
+            glOps = object : GlTextureOps {
+                override fun uploadBitmap(bitmap: Bitmap, recycle: Boolean): Int {
+                    val id = nextTexId++
+                    uploaded += id
+                    if (recycle && !bitmap.isRecycled) bitmap.recycle()
+                    return id
+                }
+
+                override fun deleteTextures(textureIds: IntArray) = Unit
+            },
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> createSolidBitmap(Color.GRAY, 32, 44) },
+            pageRenderer = { _, _, _, _, _, _ -> createSolidBitmap(Color.WHITE, 32, 24) }
+        )
+
+        val base = JournalEntity(
+            id = "j-sig-1",
+            title = "签名测试",
+            coverType = "CUSTOM_PHOTO",
+            coverValue = "/tmp/sample.jpg",
+            defaultTemplate = PaperTemplate.PURE_WHITE.name,
+            sortOrder = 0,
+            createdAt = 1000L,
+            updatedAt = 1000L
+        )
+
+        val sigBase = manager.buildCoverSignature(base)
+        assertNotEquals(sigBase, manager.buildCoverSignature(base.copy(coverCropScale = 1.8f)))
+        assertNotEquals(sigBase, manager.buildCoverSignature(base.copy(coverCropOffsetX = 0.15f)))
+        assertNotEquals(sigBase, manager.buildCoverSignature(base.copy(coverCropOffsetY = -0.12f)))
+        assertNotEquals(sigBase, manager.buildCoverSignature(base.copy(coverShowTitle = true)))
+
+        // Trigger initial upload
+        manager.getCoverTexture(base)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val firstTex = manager.getCoverTexture(base)
+
+        // Updating crop scale alone must invalidate texture and trigger a fresh upload
+        val cropped = base.copy(coverCropScale = 2.0f, coverCropOffsetX = 0.1f)
+        manager.getCoverTexture(cropped)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val secondTex = manager.getCoverTexture(cropped)
+        assertNotEquals("Changing crop metadata must upload a fresh GL cover texture", firstTex, secondTex)
+
+        // Updating coverShowTitle alone must also invalidate and trigger a fresh upload
+        val withTitle = cropped.copy(coverShowTitle = true)
+        manager.getCoverTexture(withTitle)
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+        val thirdTex = manager.getCoverTexture(withTitle)
+        assertNotEquals("Changing coverShowTitle must upload a fresh GL cover texture", secondTex, thirdTex)
     }
 }

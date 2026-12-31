@@ -39,14 +39,104 @@ object CoverBitmapFactory {
     val FALLBACK_CUSTOM_SPINE_COLOR: Int = Color.parseColor("#2C2A29")
     private val FALLBACK_CUSTOM_CLOTH_PRIMARY: Int = Color.parseColor("#3B3836")
     private val FALLBACK_CUSTOM_CLOTH_SECONDARY: Int = Color.parseColor("#2E2C2A")
+    internal const val SPINE_WIDTH_RATIO: Float = 0.095f
+    internal const val MIN_COVER_CROP_SCALE: Float = 1f
+    internal const val MAX_COVER_CROP_SCALE: Float = 4f
+    internal const val DEFAULT_COVER_CROP_SCALE: Float = 1f
+    internal const val DEFAULT_COVER_CROP_OFFSET: Float = 0f
     internal const val SPINE_SHEEN_LEFT_SHADOW_ALPHA = 12
     internal const val SPINE_SHEEN_HIGHLIGHT_ALPHA = 8
     internal const val SPINE_SHEEN_HINGE_SHADOW_ALPHA = 24
     private const val THUMBNAIL_CACHE_MAX_ENTRIES = 24
     private val builtInThumbnailCache = LruCache<String, Bitmap>(THUMBNAIL_CACHE_MAX_ENTRIES)
+    private const val CUSTOM_PHOTO_CACHE_MAX_ENTRIES = 2
+    private val customPhotoDecodeCache = LruCache<String, Bitmap>(CUSTOM_PHOTO_CACHE_MAX_ENTRIES)
+
+    data class ClampedCoverCrop(
+        val scale: Float,
+        val offsetX: Float,
+        val offsetY: Float,
+        val maxOffsetX: Float,
+        val maxOffsetY: Float,
+        val dstRect: RectF
+    )
+
+    fun sanitizeCropScale(scale: Float): Float {
+        if (!scale.isFinite()) return DEFAULT_COVER_CROP_SCALE
+        return scale.coerceIn(MIN_COVER_CROP_SCALE, MAX_COVER_CROP_SCALE)
+    }
+
+    fun sanitizeCropOffset(offset: Float): Float {
+        return if (offset.isFinite()) offset else DEFAULT_COVER_CROP_OFFSET
+    }
+
+    /**
+     * Unified non-destructive custom cover crop math shared by Cover Studio 2D preview
+     * and 3D bookshelf texture rasterization (`renderJournalCover`).
+     *
+     * [offsetX] and [offsetY] are expressed as normalized fractions of the main cover panel
+     * width and height (after deducting the left cloth spine of width `w * SPINE_WIDTH_RATIO`).
+     * Output [ClampedCoverCrop.dstRect] is strictly clamped so the drawn bitmap always covers
+     * `[0, panelW] x [0, panelH]` with zero exposed edges.
+     */
+    fun clampCoverCrop(
+        srcWidth: Float,
+        srcHeight: Float,
+        panelWidth: Float,
+        panelHeight: Float,
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): ClampedCoverCrop {
+        val safePanelW = panelWidth.coerceAtLeast(1f)
+        val safePanelH = panelHeight.coerceAtLeast(1f)
+        val safeSrcW = srcWidth.coerceAtLeast(1f)
+        val safeSrcH = srcHeight.coerceAtLeast(1f)
+        val clampedScale = sanitizeCropScale(scale)
+        val baseScale = maxOf(safePanelW / safeSrcW, safePanelH / safeSrcH)
+        val effectiveScale = baseScale * clampedScale
+        val drawW = safeSrcW * effectiveScale
+        val drawH = safeSrcH * effectiveScale
+        val maxPanX = ((drawW - safePanelW) * 0.5f).coerceAtLeast(0f)
+        val maxPanY = ((drawH - safePanelH) * 0.5f).coerceAtLeast(0f)
+        val maxOffsetX = maxPanX / safePanelW
+        val maxOffsetY = maxPanY / safePanelH
+        val clampedOffsetX = sanitizeCropOffset(offsetX).coerceIn(-maxOffsetX, maxOffsetX)
+        val clampedOffsetY = sanitizeCropOffset(offsetY).coerceIn(-maxOffsetY, maxOffsetY)
+        val dx = (safePanelW - drawW) * 0.5f + clampedOffsetX * safePanelW
+        val dy = (safePanelH - drawH) * 0.5f + clampedOffsetY * safePanelH
+        return ClampedCoverCrop(
+            scale = clampedScale,
+            offsetX = clampedOffsetX,
+            offsetY = clampedOffsetY,
+            maxOffsetX = maxOffsetX,
+            maxOffsetY = maxOffsetY,
+            dstRect = RectF(dx, dy, dx + drawW, dy + drawH)
+        )
+    }
 
     internal fun clearThumbnailCache() {
         builtInThumbnailCache.evictAll()
+        customPhotoDecodeCache.evictAll()
+    }
+
+    /**
+     * Reads the EXIF-oriented source dimensions `(width, height)` of [file] without allocating
+     * pixel memory, used by Cover Studio for exact gesture clamping.
+     */
+    fun readOrientedImageSize(file: File): Pair<Int, Int>? {
+        if (!file.exists() || !file.isFile) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            val orientation = CollagePhotoRenderer.readExifOrientation(file.absolutePath)
+            if (CollagePhotoRenderer.isExifTransposed(orientation)) {
+                bounds.outHeight to bounds.outWidth
+            } else {
+                bounds.outWidth to bounds.outHeight
+            }
+        }.getOrNull()
     }
 
     /**
@@ -241,19 +331,38 @@ object CoverBitmapFactory {
         val w = width.toFloat()
         val h = height.toFloat()
 
-        val spineW = w * 0.095f
+        val spineW = w * SPINE_WIDTH_RATIO
         val panelLeft = spineW
         val panelW = w - spineW
 
         val isCustomPhoto = journal.coverType == "CUSTOM_PHOTO"
+        val clampedScaleForDecode = sanitizeCropScale(journal.coverCropScale)
+        var customPhotoFromCache = false
         val customPhoto: Bitmap? = if (isCustomPhoto && journal.coverValue.isNotBlank()) {
             val file = File(journal.coverValue)
             if (file.exists() && file.isFile) {
-                decodeDownsampledBitmapForSize(
-                    file = file,
-                    reqWidth = panelW.toInt().coerceAtLeast(1),
-                    reqHeight = height.coerceAtLeast(1)
-                )
+                val decodeScaleBucket = when {
+                    clampedScaleForDecode <= 1.25f -> 1f
+                    clampedScaleForDecode <= 2.25f -> 2f
+                    else -> 3f
+                }
+                val reqW = (panelW * decodeScaleBucket).toInt().coerceIn(1, 2048)
+                val reqH = (h * decodeScaleBucket).toInt().coerceIn(1, 2048)
+                val cacheKey = "${file.absolutePath}|${file.lastModified()}|${file.length()}|${reqW}x${reqH}"
+                val cached = customPhotoDecodeCache.get(cacheKey)
+                if (cached != null && !cached.isRecycled) {
+                    customPhotoFromCache = true
+                    cached
+                } else {
+                    decodeDownsampledBitmapForSize(
+                        file = file,
+                        reqWidth = reqW,
+                        reqHeight = reqH
+                    )?.also { decoded ->
+                        customPhotoDecodeCache.put(cacheKey, decoded)
+                        customPhotoFromCache = true
+                    }
+                }
             } else {
                 null
             }
@@ -293,8 +402,18 @@ object CoverBitmapFactory {
 
         when {
             isCustomPhoto && customPhoto != null -> {
-                drawCenterCropBitmap(canvas, customPhoto, panelW, h)
-                customPhoto.recycle()
+                drawCroppedCoverBitmap(
+                    canvas = canvas,
+                    src = customPhoto,
+                    dstW = panelW,
+                    dstH = h,
+                    cropScale = journal.coverCropScale,
+                    cropOffsetX = journal.coverCropOffsetX,
+                    cropOffsetY = journal.coverCropOffsetY
+                )
+                if (!customPhotoFromCache && !customPhoto.isRecycled) {
+                    customPhoto.recycle()
+                }
             }
             isCustomPhoto -> {
                 drawNeutralFallbackCloth(canvas, panelW, h)
@@ -310,10 +429,24 @@ object CoverBitmapFactory {
                     drawCenterCropBitmap(canvas, resBmp, panelW, h)
                     resBmp.recycle()
                 } else {
-                    drawProceduralCloth(canvas, builtIn, panelW, h, journal.title)
+                    drawProceduralCloth(
+                        canvas = canvas,
+                        builtIn = builtIn,
+                        w = panelW,
+                        h = h,
+                        title = journal.title,
+                        includeTitle = journal.coverShowTitle
+                    )
                 }
             }
-            else -> drawProceduralCloth(canvas, builtIn, panelW, h, journal.title)
+            else -> drawProceduralCloth(
+                canvas = canvas,
+                builtIn = builtIn,
+                w = panelW,
+                h = h,
+                title = journal.title,
+                includeTitle = journal.coverShowTitle
+            )
         }
 
         // Crisp debossed hinge groove right beside the cloth spine (iOS Paper hardbound signature)
@@ -622,13 +755,37 @@ object CoverBitmapFactory {
     }
 
     private fun drawCenterCropBitmap(canvas: Canvas, src: Bitmap, dstW: Float, dstH: Float) {
-        val scale = maxOf(dstW / src.width.toFloat(), dstH / src.height.toFloat())
-        val drawW = src.width * scale
-        val drawH = src.height * scale
-        val dx = (dstW - drawW) * 0.5f
-        val dy = (dstH - drawH) * 0.5f
+        drawCroppedCoverBitmap(
+            canvas = canvas,
+            src = src,
+            dstW = dstW,
+            dstH = dstH,
+            cropScale = DEFAULT_COVER_CROP_SCALE,
+            cropOffsetX = DEFAULT_COVER_CROP_OFFSET,
+            cropOffsetY = DEFAULT_COVER_CROP_OFFSET
+        )
+    }
+
+    private fun drawCroppedCoverBitmap(
+        canvas: Canvas,
+        src: Bitmap,
+        dstW: Float,
+        dstH: Float,
+        cropScale: Float,
+        cropOffsetX: Float,
+        cropOffsetY: Float
+    ) {
+        val clamped = clampCoverCrop(
+            srcWidth = src.width.toFloat(),
+            srcHeight = src.height.toFloat(),
+            panelWidth = dstW,
+            panelHeight = dstH,
+            scale = cropScale,
+            offsetX = cropOffsetX,
+            offsetY = cropOffsetY
+        )
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        canvas.drawBitmap(src, Rect(0, 0, src.width, src.height), RectF(dx, dy, dx + drawW, dy + drawH), paint)
+        canvas.drawBitmap(src, Rect(0, 0, src.width, src.height), clamped.dstRect, paint)
     }
 
     /**
@@ -982,7 +1139,7 @@ object CoverBitmapFactory {
         w: Float,
         h: Float,
         title: String,
-        includeTitle: Boolean = true
+        includeTitle: Boolean = false
     ) {
         val primary = builtIn.primaryColor.toArgb()
         val secondary = builtIn.secondaryColor.toArgb()

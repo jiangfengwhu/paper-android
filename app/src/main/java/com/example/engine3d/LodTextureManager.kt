@@ -716,8 +716,9 @@ class LodTextureManager internal constructor(
 
     private fun buildCoverKey(journalId: String): String = "cover_$journalId"
 
-    private fun buildCoverSignature(journal: JournalEntity): String =
-        "${journal.coverType}|${journal.coverValue}|${journal.title}"
+    internal fun buildCoverSignature(journal: JournalEntity): String =
+        "${journal.coverType}|${journal.coverValue}|${journal.title}|" +
+            "${journal.coverCropScale}|${journal.coverCropOffsetX}|${journal.coverCropOffsetY}|${journal.coverShowTitle}"
 
     private fun buildL0PageKey(pageId: String): String = "p0_$pageId"
 

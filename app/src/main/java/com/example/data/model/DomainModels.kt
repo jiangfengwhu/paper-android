@@ -475,7 +475,13 @@ enum class CoverArtType {
     SOLID_CLOTH,
     LINEN_STRIPE,
     BOTANICAL_MINIMAL,
-    ARCH_MINIMAL
+    ARCH_MINIMAL;
+
+    val isProceduralCloth: Boolean
+        get() = this == SOLID_CLOTH ||
+            this == LINEN_STRIPE ||
+            this == BOTANICAL_MINIMAL ||
+            this == ARCH_MINIMAL
 }
 
 data class BuiltInCover(
@@ -488,7 +494,10 @@ data class BuiltInCover(
     val spineColor: Color,
     val lightText: Boolean,
     @DrawableRes val drawableRes: Int? = null
-)
+) {
+    val isProceduralCloth: Boolean
+        get() = type.isProceduralCloth
+}
 
 object CoverCatalog {
     val builtInCovers: List<BuiltInCover> = listOf(

@@ -1,21 +1,28 @@
 package com.example.ui
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import com.example.data.local.PageEntity
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
 import com.example.ui.components.JournalCoverStudioSheet
 import com.example.ui.components.PageActionDropdown
+import com.example.ui.components.applyCoverCropGesture
 import com.example.ui.theme.InkPaperTheme
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -318,5 +325,158 @@ class CoverStudioSheetUiTest {
         composeRule.onNodeWithText("第 2 页", useUnmergedTree = true).assertExists()
 
         pendingGate.complete(Unit)
+    }
+
+    @Test
+    fun coverStudioSheet_proceduralClothShowsTitleSwitchAndTogglesConfirmedMetadata() {
+        var confirmedShowTitle: Boolean? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "无字布面测试",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = "cloth_oat",
+                    initialTemplate = PaperTemplate.CREAM_JOURNAL,
+                    isEditing = false,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { _, _, _, _ -> },
+                    onConfirmWithMeta = { _, _, _, _, _, _, _, showTitle ->
+                        confirmedShowTitle = showTitle
+                    }
+                )
+            }
+        }
+
+        // Procedural cloth cover displays the title switch, defaulted to OFF
+        composeRule.onNodeWithTag("cover_studio_show_title_switch").assertIsDisplayed().assertIsOff()
+
+        // Switching to an illustrated drawable cover hides the cloth title switch
+        composeRule.onNodeWithTag("cover_studio_builtin_showcase_atelier").performClick()
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithTag("cover_studio_show_title_switch").fetchSemanticsNodes().size
+        )
+
+        // Switching back to a procedural cloth cover reveals the switch and lets user enable it
+        composeRule.onNodeWithTag("cover_studio_builtin_grid")
+            .performScrollTo()
+            .performScrollToNode(hasTestTag("cover_studio_builtin_cloth_oat"))
+        composeRule.onNodeWithTag("cover_studio_builtin_cloth_oat").performClick()
+        composeRule.onNodeWithTag("cover_studio_show_title_switch")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertIsOff()
+            .performClick()
+            .assertIsOn()
+
+        composeRule.onNodeWithTag("journal_confirm_button")
+            .performScrollTo()
+            .performClick()
+
+        assertEquals(true, confirmedShowTitle)
+    }
+
+    @Test
+    fun coverStudioSheet_customCoverPreservesInitialCropAndOneTapResetRestoresDefaults() {
+        var confirmedScale = -1f
+        var confirmedOffsetX = -1f
+        var confirmedOffsetY = -1f
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "二次微调封面",
+                    initialCoverType = "CUSTOM_PHOTO",
+                    initialCoverValue = "/tmp/nonexistent_custom_cover.jpg",
+                    initialTemplate = PaperTemplate.PURE_WHITE,
+                    isEditing = true,
+                    initialCoverCropScale = 2.2f,
+                    initialCoverCropOffsetX = 0.25f,
+                    initialCoverCropOffsetY = -0.15f,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onConfirm = { _, _, _, _ -> },
+                    onConfirmWithMeta = { _, _, _, _, scale, offX, offY, _ ->
+                        confirmedScale = scale
+                        confirmedOffsetX = offX
+                        confirmedOffsetY = offY
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cover_studio_crop_hint").assertIsDisplayed()
+        composeRule.onNodeWithTag("cover_studio_reset_crop_button").assertIsDisplayed()
+
+        // Tap one-tap reset -> reset button disappears and confirmed metadata returns to (1f, 0f, 0f)
+        composeRule.onNodeWithTag("cover_studio_reset_crop_button").performClick()
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithTag("cover_studio_reset_crop_button").fetchSemanticsNodes().size
+        )
+
+        composeRule.onNodeWithTag("journal_confirm_button")
+            .performScrollTo()
+            .performClick()
+
+        assertEquals(1f, confirmedScale, 0.0001f)
+        assertEquals(0f, confirmedOffsetX, 0.0001f)
+        assertEquals(0f, confirmedOffsetY, 0.0001f)
+    }
+
+    @Test
+    fun coverStudioSheet_cameraAndAlbumButtonsExistAndCameraHandlesUnavailableAppSafely() {
+        val reportedMessages = mutableListOf<String>()
+
+        composeRule.setContent {
+            InkPaperTheme {
+                JournalCoverStudioSheet(
+                    initialTitle = "相机拍封测试",
+                    initialCoverType = "BUILTIN",
+                    initialCoverValue = "cloth_espresso",
+                    initialTemplate = PaperTemplate.PURE_WHITE,
+                    isEditing = false,
+                    onDismiss = {},
+                    onImportCustomCover = { _, _ -> },
+                    onShowMessage = { reportedMessages += it },
+                    onConfirm = { _, _, _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cover_studio_pick_album_button").assertExists()
+        composeRule.onNodeWithTag("cover_studio_take_photo_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+
+        // In Robolectric (no system camera app registered), tapping camera must show clear feedback without crashing
+        assertTrue(
+            "Expected unavailable camera app message, got $reportedMessages",
+            reportedMessages.any { it.contains("相机") }
+        )
+        composeRule.onNodeWithTag("cover_studio_inline_message").assertExists()
+    }
+
+    @Test
+    fun applyCoverCropGesture_zoomsAndPansWithinClampedBounds() {
+        val zoomed = applyCoverCropGesture(
+            currentScale = 1f,
+            currentOffsetX = 0f,
+            currentOffsetY = 0f,
+            pan = Offset(30f, -20f),
+            zoom = 2f,
+            centroid = Offset(140f, 175f),
+            cardWidth = 256f,
+            cardHeight = 350f,
+            srcWidth = 1200f,
+            srcHeight = 800f
+        )
+        assertEquals(2f, zoomed.scale, 0.0001f)
+        assertTrue(zoomed.offsetX in -zoomed.maxOffsetX..zoomed.maxOffsetX)
+        assertTrue(zoomed.offsetY in -zoomed.maxOffsetY..zoomed.maxOffsetY)
+        assertFalse("Panning + zooming should move away from default (0, 0)", zoomed.offsetX == 0f && zoomed.offsetY == 0f)
     }
 }

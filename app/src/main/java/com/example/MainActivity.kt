@@ -1025,6 +1025,18 @@ internal fun SpaceHudHost(
         onCreateJournal = { t, ct, cv, tmpl ->
             viewModel.createJournal(t, ct, cv, tmpl)
         },
+        onCreateJournalWithMeta = { t, ct, cv, tmpl, scale, offX, offY, showTitle ->
+            viewModel.createJournal(
+                title = t,
+                coverType = ct,
+                coverValue = cv,
+                template = tmpl,
+                coverCropScale = scale,
+                coverCropOffsetX = offX,
+                coverCropOffsetY = offY,
+                coverShowTitle = showTitle
+            )
+        },
         onCreatePageWithPhotoInJournal = { jId, uri ->
             viewModel.createPageWithPhoto(jId, uri, openImmediately = true)
         },
@@ -1062,6 +1074,21 @@ internal fun SpaceHudHost(
             paper3DView.lodTextures.invalidateCover(j.id)
             paper3DView.requestRender()
         },
+        onUpdateJournalWithMeta = { j, t, ct, cv, tmpl, scale, offX, offY, showTitle ->
+            viewModel.updateJournal(
+                journal = j,
+                newTitle = t,
+                newCoverType = ct,
+                newCoverValue = cv,
+                newTemplate = tmpl,
+                newCoverCropScale = scale,
+                newCoverCropOffsetX = offX,
+                newCoverCropOffsetY = offY,
+                newCoverShowTitle = showTitle
+            )
+            paper3DView.lodTextures.invalidateCover(j.id)
+            paper3DView.requestRender()
+        },
         editingJournalPages = editingJournalPages,
         onRequestJournalPages = { jId ->
             editingJournalPagesCoordinator.request(
@@ -1083,6 +1110,9 @@ internal fun SpaceHudHost(
         onRestoreJournal = { j -> viewModel.restoreJournalFromTrash(j) },
         onPermanentDeleteJournal = { j -> viewModel.permanentlyDeleteJournal(j) },
         onImportCustomCover = { uri, cb -> viewModel.importCustomCoverPhoto(uri, cb) },
+        onImportCameraCover = { uri, cb, cleanup ->
+            viewModel.importCustomCoverPhoto(uri, cb, onImportFinished = cleanup)
+        },
         onReportSafeAreaRatios = { topR, botR ->
             sceneController.setShelfSafeAreaRatios(topR, botR)
         },

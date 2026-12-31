@@ -248,7 +248,29 @@ fun SpaceHudOverlay(
     onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
     onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null,
     onCreatePageWithCameraPhotoInJournal: ((journalId: String, uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
-    onShowUserMessage: ((String) -> Unit)? = null
+    onShowUserMessage: ((String) -> Unit)? = null,
+    onImportCameraCover: ((Uri, (String) -> Unit, () -> Unit) -> Unit)? = null,
+    onCreateJournalWithMeta: ((
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean
+    ) -> Unit)? = null,
+    onUpdateJournalWithMeta: ((
+        journal: JournalEntity,
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean
+    ) -> Unit)? = null
 ) {
     val latestHud = rememberUpdatedState(hud)
     SpaceHudOverlay(
@@ -299,7 +321,10 @@ fun SpaceHudOverlay(
         onRenderPageAsCover = onRenderPageAsCover,
         onQuickCreateTextPageInJournal = onQuickCreateTextPageInJournal,
         onCreatePageWithCameraPhotoInJournal = onCreatePageWithCameraPhotoInJournal,
-        onShowUserMessage = onShowUserMessage
+        onShowUserMessage = onShowUserMessage,
+        onImportCameraCover = onImportCameraCover,
+        onCreateJournalWithMeta = onCreateJournalWithMeta,
+        onUpdateJournalWithMeta = onUpdateJournalWithMeta
     )
 }
 
@@ -353,7 +378,29 @@ fun SpaceHudOverlay(
     onRenderPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
     onQuickCreateTextPageInJournal: ((journalId: String) -> Unit)? = null,
     onCreatePageWithCameraPhotoInJournal: ((journalId: String, uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
-    onShowUserMessage: ((String) -> Unit)? = null
+    onShowUserMessage: ((String) -> Unit)? = null,
+    onImportCameraCover: ((Uri, (String) -> Unit, () -> Unit) -> Unit)? = null,
+    onCreateJournalWithMeta: ((
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean
+    ) -> Unit)? = null,
+    onUpdateJournalWithMeta: ((
+        journal: JournalEntity,
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean
+    ) -> Unit)? = null
 ) {
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
@@ -819,9 +866,19 @@ fun SpaceHudOverlay(
             isEditing = false,
             onDismiss = { showCreateSheet = false },
             onImportCustomCover = onImportCustomCover,
+            onImportCameraCover = onImportCameraCover,
+            onShowMessage = { msg -> onShowUserMessage?.invoke(msg) },
             onConfirm = { title, cType, cVal, tmpl ->
                 showCreateSheet = false
                 onCreateJournal(title, cType, cVal, tmpl)
+            },
+            onConfirmWithMeta = if (onCreateJournalWithMeta != null) {
+                { title, cType, cVal, tmpl, scale, offX, offY, showTitle ->
+                    showCreateSheet = false
+                    onCreateJournalWithMeta(title, cType, cVal, tmpl, scale, offX, offY, showTitle)
+                }
+            } else {
+                null
             }
         )
     }
@@ -840,8 +897,14 @@ fun SpaceHudOverlay(
             initialCoverValue = target.coverValue,
             initialTemplate = initialTemplate,
             isEditing = true,
+            initialCoverCropScale = target.coverCropScale,
+            initialCoverCropOffsetX = target.coverCropOffsetX,
+            initialCoverCropOffsetY = target.coverCropOffsetY,
+            initialCoverShowTitle = target.coverShowTitle,
             onDismiss = { editingJournal = null },
             onImportCustomCover = onImportCustomCover,
+            onImportCameraCover = onImportCameraCover,
+            onShowMessage = { msg -> onShowUserMessage?.invoke(msg) },
             onConfirm = { title, cType, cVal, tmpl ->
                 if (onUpdateJournalWithTemplate != null) {
                     onUpdateJournalWithTemplate(target, title, cType, cVal, tmpl)
@@ -849,6 +912,14 @@ fun SpaceHudOverlay(
                     onUpdateJournal(target, title, cType, cVal)
                 }
                 editingJournal = null
+            },
+            onConfirmWithMeta = if (onUpdateJournalWithMeta != null) {
+                { title, cType, cVal, tmpl, scale, offX, offY, showTitle ->
+                    onUpdateJournalWithMeta(target, title, cType, cVal, tmpl, scale, offX, offY, showTitle)
+                    editingJournal = null
+                }
+            } else {
+                null
             },
             journalPages = editingJournalPages,
             onSelectPageAsCover = onRenderPageAsCover

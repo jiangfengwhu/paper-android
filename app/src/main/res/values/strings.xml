@@ -66,7 +66,12 @@
     <string name="cover_studio_journal_name_placeholder">例如：2026 / 京都笔记本 / 灵感随笔</string>
     <string name="cover_studio_default_template">默认纸张模板</string>
     <string name="cover_studio_curated_covers">精选内置封面</string>
-    <string name="cover_studio_custom_from_album">从相册自定义</string>
+    <string name="cover_studio_custom_from_album">相册选图</string>
+    <string name="cover_studio_custom_from_camera">拍照设封</string>
+    <string name="cover_studio_reset_crop">重置构图</string>
+    <string name="cover_studio_crop_hint">单指拖拽平移，双指捏合缩放</string>
+    <string name="cover_studio_show_title_label">封面显示标题</string>
+    <string name="cover_studio_show_title_subtitle">在纯色布面上压印笔记本名称</string>
     <string name="cover_studio_pick_from_pages">从画页选择</string>
     <string name="cover_studio_confirm_edit">保存修改</string>
     <string name="cover_studio_confirm_create">创建并翻开</string>

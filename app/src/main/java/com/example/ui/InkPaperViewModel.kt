@@ -1716,10 +1716,23 @@ class InkPaperViewModel internal constructor(
         title: String,
         coverType: String,
         coverValue: String,
-        template: PaperTemplate
+        template: PaperTemplate,
+        coverCropScale: Float = 1f,
+        coverCropOffsetX: Float = 0f,
+        coverCropOffsetY: Float = 0f,
+        coverShowTitle: Boolean = false
     ) {
         viewModelScope.launch {
-            val created = repository.createJournal(title, coverType, coverValue, template)
+            val created = repository.createJournal(
+                title = title,
+                coverType = coverType,
+                coverValue = coverValue,
+                defaultTemplate = template,
+                coverCropScale = coverCropScale,
+                coverCropOffsetX = coverCropOffsetX,
+                coverCropOffsetY = coverCropOffsetY,
+                coverShowTitle = coverShowTitle
+            )
             showSnackbar("已创建笔记本《${created.title}》")
             openJournalPages(created.id)
         }
@@ -1730,10 +1743,24 @@ class InkPaperViewModel internal constructor(
         newTitle: String,
         newCoverType: String,
         newCoverValue: String,
-        newTemplate: PaperTemplate? = null
+        newTemplate: PaperTemplate? = null,
+        newCoverCropScale: Float = journal.coverCropScale,
+        newCoverCropOffsetX: Float = journal.coverCropOffsetX,
+        newCoverCropOffsetY: Float = journal.coverCropOffsetY,
+        newCoverShowTitle: Boolean = journal.coverShowTitle
     ) {
         viewModelScope.launch {
-            repository.updateJournalMeta(journal, newTitle, newCoverType, newCoverValue, newTemplate)
+            repository.updateJournalMeta(
+                journal = journal,
+                newTitle = newTitle,
+                newCoverType = newCoverType,
+                newCoverValue = newCoverValue,
+                newTemplate = newTemplate,
+                newCoverCropScale = newCoverCropScale,
+                newCoverCropOffsetX = newCoverCropOffsetX,
+                newCoverCropOffsetY = newCoverCropOffsetY,
+                newCoverShowTitle = newCoverShowTitle
+            )
             showSnackbar("已更新《$newTitle》")
         }
     }
@@ -1784,13 +1811,21 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun importCustomCoverPhoto(uri: Uri, onImported: (String) -> Unit) {
+    fun importCustomCoverPhoto(
+        uri: Uri,
+        onImported: (String) -> Unit,
+        onImportFinished: (() -> Unit)? = null
+    ) {
         viewModelScope.launch {
-            val res = repository.importPickedImage(uri, "covers")
-            if (res != null) {
-                onImported(res.first)
-            } else {
-                showSnackbar("封面图片导入失败")
+            try {
+                val res = repository.importPickedImage(uri, "covers")
+                if (res != null) {
+                    onImported(res.first)
+                } else {
+                    showSnackbar("封面图片导入失败")
+                }
+            } finally {
+                onImportFinished?.invoke()
             }
         }
     }

@@ -18,7 +18,11 @@ data class JournalEntity(
     val sortOrder: Int,
     val createdAt: Long,
     val updatedAt: Long,
-    val deletedAt: Long? = null // Non-null means inside 30-day Recycle Bin
+    val deletedAt: Long? = null, // Non-null means inside 30-day Recycle Bin
+    val coverCropScale: Float = 1f,
+    val coverCropOffsetX: Float = 0f,
+    val coverCropOffsetY: Float = 0f,
+    val coverShowTitle: Boolean = false
 )
 
 @Entity(
