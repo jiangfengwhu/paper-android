@@ -616,4 +616,222 @@ class LassoPaperLiftAndPhotoCropTest {
         directBmp.recycle()
         exportedBmp.recycle()
     }
+
+    // =========================================================================
+    // 6. Effective Aspect Ratio Consistency for Rect-Cropped Photos in Lasso
+    // =========================================================================
+
+    @Test
+    fun rectCroppedPhoto_coordinateMapping_matchesRenderedGeometryAndRoundTripsAccurately() {
+        // Original photo aspect = 2.0, rect-cropped to narrow tall strip (cropW=0.25, cropH=1.0)
+        // -> effectiveAspectRatio = 2.0 * (0.25 / 1.0) = 0.5 (4x taller than original aspectRatio).
+        val photo = CollagePhotoItem(
+            id = "ph_rect_crop_rt",
+            filePath = "mem://rect_crop_rt",
+            centerX = 0.46f,
+            centerY = 0.52f,
+            widthNorm = 0.24f,
+            aspectRatio = 2.0f,
+            rotationDeg = 28f,
+            cropShape = "RECT",
+            cropLeft = 0.15f,
+            cropTop = 0.0f,
+            cropRight = 0.40f,
+            cropBottom = 1.0f
+        )
+        val canvasW = 1200f
+        val canvasH = 900f
+
+        val geom = CollagePhotoRenderer.computePhotoGeometry(photo, canvasW, canvasH)
+        assertEquals(0.5f, CollagePhotoRenderer.effectiveAspectRatio(photo), 1e-4f)
+
+        val testLocalPoints = listOf(
+            NormalizedPoint(0.0f, 0.0f),
+            NormalizedPoint(1.0f, 0.0f),
+            NormalizedPoint(1.0f, 1.0f),
+            NormalizedPoint(0.0f, 1.0f),
+            NormalizedPoint(0.25f, 0.75f),
+            NormalizedPoint(0.70f, 0.30f)
+        )
+        val rad = Math.toRadians(photo.rotationDeg.toDouble())
+        val cosR = kotlin.math.cos(rad).toFloat()
+        val sinR = kotlin.math.sin(rad).toFloat()
+
+        for (local in testLocalPoints) {
+            val canvasPt = LassoStrokeGeometry.photoLocalToCanvasNorm(local.x, local.y, photo, canvasW, canvasH)
+            // Verify 1:1 parity with CollagePhotoRenderer.computePhotoGeometry
+            val expectedLx = (local.x - 0.5f) * geom.photoW
+            val expectedLy = (local.y - 0.5f) * geom.photoH
+            val expectedX = (geom.cx + expectedLx * cosR - expectedLy * sinR) / canvasW
+            val expectedY = (geom.cy + expectedLx * sinR + expectedLy * cosR) / canvasH
+            assertEquals("Canvas X must match rendered geometry", expectedX, canvasPt.x, 1e-4f)
+            assertEquals("Canvas Y must match rendered geometry", expectedY, canvasPt.y, 1e-4f)
+
+            val backToLocal = LassoStrokeGeometry.canvasNormToPhotoLocal(canvasPt.x, canvasPt.y, photo, canvasW, canvasH)
+            assertEquals("Local U round-trip mismatch", local.x, backToLocal.x, 1e-4f)
+            assertEquals("Local V round-trip mismatch", local.y, backToLocal.y, 1e-4f)
+        }
+    }
+
+    @Test
+    fun rectCroppedAndRotatedPhoto_lassoClip_hitsVisibleRegionAndRejectsCroppedOffRegion() {
+        // Original aspect = 2.0, cropped to tall vertical slice (cropW = 0.25, cropH = 1.0)
+        // -> effectiveAspectRatio = 0.5. On a 1000x1000 canvas with widthNorm = 0.20:
+        // rendered photoW = 200, rendered photoH = 400 (whereas uncropped photoH would be 100!).
+        // Rotate by 30 deg so both rotation and effectiveAspectRatio must agree.
+        val tallCroppedPhoto = CollagePhotoItem(
+            id = "ph_tall_rot",
+            filePath = "mem://tall_rot",
+            centerX = 0.50f,
+            centerY = 0.50f,
+            widthNorm = 0.20f,
+            aspectRatio = 2.0f,
+            rotationDeg = 30f,
+            cropShape = "RECT",
+            cropLeft = 0.25f,
+            cropTop = 0.0f,
+            cropRight = 0.50f,
+            cropBottom = 1.0f
+        )
+        val canvasW = 1000f
+        val canvasH = 1000f
+
+        // Build a lasso polygon over the lower visible band (v in [0.70, 0.95], u in [0.15, 0.85])
+        // which is strictly OUTSIDE the uncropped height [0.45, 0.55] but INSIDE the rendered cropped height!
+        val lowerVisibleCorners = listOf(
+            NormalizedPoint(0.15f, 0.70f),
+            NormalizedPoint(0.85f, 0.70f),
+            NormalizedPoint(0.85f, 0.95f),
+            NormalizedPoint(0.15f, 0.95f)
+        ).map { local ->
+            val pt = LassoStrokeGeometry.photoLocalToCanvasNorm(local.x, local.y, tallCroppedPhoto, canvasW, canvasH)
+            StrokePoint(pt.x, pt.y, 0.5f)
+        }
+
+        val hitResult = LassoStrokeGeometry.clipPhotosForLassoPolygon(
+            photos = listOf(tallCroppedPhoto),
+            lassoPolygon = lowerVisibleCorners,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals("Lasso over visible lower band of rotated rect-cropped photo must hit", setOf("ph_tall_rot"), hitResult.selectedPhotoIds)
+        assertTrue(hitResult.didModifyPhotos)
+        val clipped = hitResult.updatedPhotos.single()
+        assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, clipped.cropShape)
+        val poly = clipped.cropPolygon
+        assertNotNull(poly)
+        assertTrue("Clipped polygon must have at least 3 vertices", poly!!.size >= 3)
+        assertTrue(
+            "All clipped local vertices must stay within [0, 1]",
+            poly.all { it.x.isFinite() && it.y.isFinite() && it.x in 0f..1f && it.y in 0f..1f }
+        )
+
+        // Conversely, for a wide-cropped photo (aspect = 1.0, cropH = 0.25 -> effectiveAspect = 4.0,
+        // photoW = 400, photoH = 100 -> y in [0.45, 0.55]), a lasso at y in [0.32, 0.41] (inside uncropped
+        // [0.30, 0.70] but outside visible [0.45, 0.55]) MUST NOT hit!
+        val wideCroppedPhoto = CollagePhotoItem(
+            id = "ph_wide_crop",
+            filePath = "mem://wide_crop",
+            centerX = 0.50f,
+            centerY = 0.50f,
+            widthNorm = 0.40f,
+            aspectRatio = 1.0f,
+            rotationDeg = 0f,
+            cropShape = "RECT",
+            cropLeft = 0.0f,
+            cropTop = 0.375f,
+            cropRight = 1.0f,
+            cropBottom = 0.625f
+        )
+        val outsideVisibleLasso = listOf(
+            StrokePoint(0.35f, 0.32f, 0.5f),
+            StrokePoint(0.65f, 0.32f, 0.5f),
+            StrokePoint(0.65f, 0.41f, 0.5f),
+            StrokePoint(0.35f, 0.41f, 0.5f)
+        )
+        val missResult = LassoStrokeGeometry.clipPhotosForLassoPolygon(
+            photos = listOf(wideCroppedPhoto),
+            lassoPolygon = outsideVisibleLasso,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertTrue("Lasso outside visible rect-cropped band must not select photo", missResult.selectedPhotoIds.isEmpty())
+        assertFalse(missResult.didModifyPhotos)
+    }
+
+    @Test
+    fun extremeThinRectCrop_producesFiniteCoordsWithoutNaNOrDivideByZero() {
+        val extremePhotos = listOf(
+            // Ultra-thin horizontal sliver near/below MIN_CROP_SPAN
+            CollagePhotoItem(
+                id = "ph_thin_h",
+                filePath = "mem://thin_h",
+                centerX = 0.5f,
+                centerY = 0.5f,
+                widthNorm = 0.3f,
+                aspectRatio = 3.0f,
+                rotationDeg = 45f,
+                cropLeft = 0.0f,
+                cropTop = 0.499f,
+                cropRight = 1.0f,
+                cropBottom = 0.501f
+            ),
+            // Ultra-thin vertical sliver near/below MIN_CROP_SPAN
+            CollagePhotoItem(
+                id = "ph_thin_v",
+                filePath = "mem://thin_v",
+                centerX = 0.5f,
+                centerY = 0.5f,
+                widthNorm = 0.3f,
+                aspectRatio = 0.3f,
+                rotationDeg = -20f,
+                cropLeft = 0.499f,
+                cropTop = 0.0f,
+                cropRight = 0.501f,
+                cropBottom = 1.0f
+            ),
+            // Degenerate zero-span / NaN crop bounds
+            CollagePhotoItem(
+                id = "ph_nan_crop",
+                filePath = "mem://nan_crop",
+                centerX = 0.5f,
+                centerY = 0.5f,
+                widthNorm = 0.3f,
+                aspectRatio = Float.NaN,
+                rotationDeg = 15f,
+                cropLeft = Float.NaN,
+                cropTop = 0.5f,
+                cropRight = 0.5f,
+                cropBottom = 0.5f
+            )
+        )
+        val lasso = listOf(
+            StrokePoint(0.20f, 0.20f, 0.5f),
+            StrokePoint(0.80f, 0.20f, 0.5f),
+            StrokePoint(0.80f, 0.80f, 0.5f),
+            StrokePoint(0.20f, 0.80f, 0.5f)
+        )
+        for (photo in extremePhotos) {
+            val eff = CollagePhotoRenderer.effectiveAspectRatio(photo)
+            assertTrue("effectiveAspectRatio must be finite and positive for ${photo.id}", eff.isFinite() && eff > 0f)
+
+            val local = LassoStrokeGeometry.canvasNormToPhotoLocal(0.55f, 0.45f, photo, 1200f, 800f)
+            assertTrue("canvasNormToPhotoLocal must be finite for ${photo.id}", local.x.isFinite() && local.y.isFinite())
+
+            val norm = LassoStrokeGeometry.photoLocalToCanvasNorm(0.5f, 0.5f, photo, 1200f, 800f)
+            assertTrue("photoLocalToCanvasNorm must be finite for ${photo.id}", norm.x.isFinite() && norm.y.isFinite())
+
+            val clip = LassoStrokeGeometry.clipPhotosForLassoPolygon(
+                photos = listOf(photo),
+                lassoPolygon = lasso,
+                canvasWidth = 1200f,
+                canvasHeight = 800f
+            )
+            clip.updatedPhotos.forEach { updated ->
+                updated.cropPolygon?.forEach { pt ->
+                    assertTrue("Clipped vertex must be finite and in [0, 1]", pt.x.isFinite() && pt.y.isFinite() && pt.x in 0f..1f && pt.y in 0f..1f)
+                }
+            }
+        }
+    }
 }

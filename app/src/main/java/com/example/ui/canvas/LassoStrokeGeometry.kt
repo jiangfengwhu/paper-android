@@ -639,7 +639,7 @@ object LassoStrokeGeometry {
         val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
         val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
         val photoW = (photo.widthNorm * wF).coerceAtLeast(1e-3f)
-        val photoH = (photoW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)).coerceAtLeast(1e-3f)
+        val photoH = (photoW / CollagePhotoRenderer.effectiveAspectRatio(photo)).coerceAtLeast(1e-3f)
         val cx = photo.centerX * wF
         val cy = photo.centerY * hF
         val px = StrokeRenderer.sanitizeCoord(nx) * wF
@@ -670,7 +670,7 @@ object LassoStrokeGeometry {
         val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
         val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
         val photoW = (photo.widthNorm * wF).coerceAtLeast(1e-3f)
-        val photoH = (photoW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)).coerceAtLeast(1e-3f)
+        val photoH = (photoW / CollagePhotoRenderer.effectiveAspectRatio(photo)).coerceAtLeast(1e-3f)
         val cx = photo.centerX * wF
         val cy = photo.centerY * hF
         val lx = (u - 0.5f) * photoW
@@ -815,7 +815,7 @@ object LassoStrokeGeometry {
 
         for (photo in photos) {
             val photoW = photo.widthNorm * wF
-            val photoH = photoW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)
+            val photoH = photoW / CollagePhotoRenderer.effectiveAspectRatio(photo)
             if (!photoW.isFinite() || !photoH.isFinite() || photoW <= 1f || photoH <= 1f) {
                 updatedPhotos.add(photo)
                 continue

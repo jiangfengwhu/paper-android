@@ -2740,15 +2740,15 @@ class InkPaperViewModel internal constructor(
                 if (pt.y > maxY) maxY = pt.y
             }
         }
+        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
         for (photo in photos) {
             val halfW = (photo.widthNorm * 0.5f).coerceAtLeast(0.02f)
-            val halfH = (halfW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)).coerceAtLeast(0.02f)
+            val halfH = (halfW * aspect / CollagePhotoRenderer.effectiveAspectRatio(photo)).coerceAtLeast(0.02f)
             if (photo.centerX - halfW < minX) minX = photo.centerX - halfW
             if (photo.centerY - halfH < minY) minY = photo.centerY - halfH
             if (photo.centerX + halfW > maxX) maxX = photo.centerX + halfW
             if (photo.centerY + halfH > maxY) maxY = photo.centerY + halfH
         }
-        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
         val estW = 1000f
         val estH = (1000f / aspect).coerceAtLeast(100f)
         for (note in notes) {
@@ -2927,15 +2927,15 @@ class InkPaperViewModel internal constructor(
                 if (pt.y > maxY) maxY = pt.y
             }
         }
+        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
         for (photo in selectedPhotos) {
             val halfW = (photo.widthNorm * 0.5f).coerceAtLeast(0.02f)
-            val halfH = (halfW / CollagePhotoRenderer.sanitizeAspectRatio(photo.aspectRatio)).coerceAtLeast(0.02f)
+            val halfH = (halfW * aspect / CollagePhotoRenderer.effectiveAspectRatio(photo)).coerceAtLeast(0.02f)
             if (photo.centerX - halfW < minX) minX = photo.centerX - halfW
             if (photo.centerY - halfH < minY) minY = photo.centerY - halfH
             if (photo.centerX + halfW > maxX) maxX = photo.centerX + halfW
             if (photo.centerY + halfH > maxY) maxY = photo.centerY + halfH
         }
-        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
         val estW = 1000f
         val estH = (1000f / aspect).coerceAtLeast(100f)
         for (note in selectedNotes) {
