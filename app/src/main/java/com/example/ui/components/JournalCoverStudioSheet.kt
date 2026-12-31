@@ -4,20 +4,20 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.LruCache
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,7 +38,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,28 +48,37 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
@@ -86,6 +97,7 @@ import com.example.ui.theme.TerracottaPrimary
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -273,6 +285,48 @@ private fun CoverStudioPagePickerCard(
     }
 }
 
+internal fun applyCoverCropGesture(
+    currentScale: Float,
+    currentOffsetX: Float,
+    currentOffsetY: Float,
+    pan: Offset,
+    zoom: Float,
+    centroid: Offset,
+    cardWidth: Float,
+    cardHeight: Float,
+    srcWidth: Float,
+    srcHeight: Float
+): CoverBitmapFactory.ClampedCoverCrop {
+    val safeCardW = cardWidth.coerceAtLeast(1f)
+    val safeCardH = cardHeight.coerceAtLeast(1f)
+    val spineW = safeCardW * CoverBitmapFactory.SPINE_WIDTH_RATIO
+    val panelW = (safeCardW - spineW).coerceAtLeast(1f)
+    val panelH = safeCardH
+    val oldScale = CoverBitmapFactory.sanitizeCropScale(currentScale)
+    val targetScale = CoverBitmapFactory.sanitizeCropScale(oldScale * zoom)
+    val scaleRatio = targetScale / oldScale
+    val relX = (centroid.x - spineW) - panelW * 0.5f
+    val relY = centroid.y - panelH * 0.5f
+    val oldPanPxX = CoverBitmapFactory.sanitizeCropOffset(currentOffsetX) * panelW
+    val oldPanPxY = CoverBitmapFactory.sanitizeCropOffset(currentOffsetY) * panelH
+    val newPanPxX = oldPanPxX * scaleRatio + relX * (1f - scaleRatio) + pan.x
+    val newPanPxY = oldPanPxY * scaleRatio + relY * (1f - scaleRatio) + pan.y
+    return CoverBitmapFactory.clampCoverCrop(
+        srcWidth = srcWidth,
+        srcHeight = srcHeight,
+        panelWidth = panelW,
+        panelHeight = panelH,
+        scale = targetScale,
+        offsetX = newPanPxX / panelW,
+        offsetY = newPanPxY / panelH
+    )
+}
+
+private const val COVER_STUDIO_PREVIEW_WIDTH = 256
+private const val COVER_STUDIO_PREVIEW_HEIGHT = 350
+private const val COVER_STUDIO_PREVIEW_ASPECT =
+    COVER_STUDIO_PREVIEW_WIDTH.toFloat() / COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun JournalCoverStudioSheet(
@@ -284,6 +338,22 @@ internal fun JournalCoverStudioSheet(
     onDismiss: () -> Unit,
     onImportCustomCover: (Uri, (String) -> Unit) -> Unit,
     onConfirm: (String, String, String, PaperTemplate) -> Unit,
+    initialCoverCropScale: Float = CoverBitmapFactory.DEFAULT_COVER_CROP_SCALE,
+    initialCoverCropOffsetX: Float = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET,
+    initialCoverCropOffsetY: Float = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET,
+    initialCoverShowTitle: Boolean = false,
+    onImportCameraCover: ((Uri, (String) -> Unit, () -> Unit) -> Unit)? = null,
+    onShowMessage: (String) -> Unit = {},
+    onConfirmWithMeta: ((
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean
+    ) -> Unit)? = null,
     journalPages: List<PageEntity> = emptyList(),
     onSelectPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
     pageThumbnailRenderer: suspend (Context, PageEntity) -> Bitmap? = { ctx, page ->
@@ -294,39 +364,99 @@ internal fun JournalCoverStudioSheet(
             CoverBitmapFactory.renderJournalCover(
                 context = ctx,
                 journal = journal,
-                width = 256,
-                height = 350
+                width = COVER_STUDIO_PREVIEW_WIDTH,
+                height = COVER_STUDIO_PREVIEW_HEIGHT
             )
         }
     }
 ) {
     val context = LocalContext.current
-    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
-    var coverType by remember(initialCoverType) { mutableStateOf(initialCoverType) }
-    var coverValue by remember(initialCoverValue) { mutableStateOf(initialCoverValue) }
-    var template by remember(initialTemplate) { mutableStateOf(initialTemplate) }
+    var title by rememberSaveable(initialTitle) { mutableStateOf(initialTitle) }
+    var coverType by rememberSaveable(initialCoverType) { mutableStateOf(initialCoverType) }
+    var coverValue by rememberSaveable(initialCoverValue) { mutableStateOf(initialCoverValue) }
+    var templateName by rememberSaveable(initialTemplate.name) { mutableStateOf(initialTemplate.name) }
+    val template = remember(templateName) { PaperTemplate.fromNameOrDefault(templateName) }
+    var coverCropScale by rememberSaveable(initialCoverCropScale) {
+        mutableFloatStateOf(CoverBitmapFactory.sanitizeCropScale(initialCoverCropScale))
+    }
+    var coverCropOffsetX by rememberSaveable(initialCoverCropOffsetX) {
+        mutableFloatStateOf(CoverBitmapFactory.sanitizeCropOffset(initialCoverCropOffsetX))
+    }
+    var coverCropOffsetY by rememberSaveable(initialCoverCropOffsetY) {
+        mutableFloatStateOf(CoverBitmapFactory.sanitizeCropOffset(initialCoverCropOffsetY))
+    }
+    var coverShowTitle by rememberSaveable(initialCoverShowTitle) {
+        mutableStateOf(initialCoverShowTitle)
+    }
+    var inlineFeedbackMessage by remember { mutableStateOf<String?>(null) }
     var renderingPageCoverId by remember { mutableStateOf<String?>(null) }
     var selectionRequestId by remember { mutableStateOf(0L) }
     var resolvedSpineColor by remember {
         mutableStateOf(Color(CoverBitmapFactory.FALLBACK_CUSTOM_SPINE_COLOR))
     }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var lastRenderedCoverKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var lastRenderedRenderKey by remember { mutableStateOf<String?>(null) }
+    var customSourceSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var previewCardSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(inlineFeedbackMessage) {
+        if (inlineFeedbackMessage != null) {
+            delay(3200L)
+            inlineFeedbackMessage = null
+        }
+    }
 
     LaunchedEffect(coverType, coverValue) {
         val spineArgb = withContext(Dispatchers.IO) {
             CoverBitmapFactory.resolveSpineColorForCover(coverType, coverValue)
         }
         resolvedSpineColor = Color(spineArgb)
+        customSourceSize = if (coverType == "CUSTOM_PHOTO" && coverValue.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                CoverBitmapFactory.readOrientedImageSize(File(coverValue))
+            }
+        } else {
+            null
+        }
+    }
+
+    // Re-clamp persisted/initial crop whenever custom source dimensions finish loading
+    LaunchedEffect(coverType, coverValue, customSourceSize) {
+        val size = customSourceSize
+        if (coverType == "CUSTOM_PHOTO" && size != null) {
+            val panelW = COVER_STUDIO_PREVIEW_WIDTH * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO)
+            val panelH = COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
+            val clamped = CoverBitmapFactory.clampCoverCrop(
+                srcWidth = size.first.toFloat(),
+                srcHeight = size.second.toFloat(),
+                panelWidth = panelW,
+                panelHeight = panelH,
+                scale = coverCropScale,
+                offsetX = coverCropOffsetX,
+                offsetY = coverCropOffsetY
+            )
+            coverCropScale = clamped.scale
+            coverCropOffsetX = clamped.offsetX
+            coverCropOffsetY = clamped.offsetY
+        }
     }
 
     // Render WYSIWYG 3D-consistent cover preview bitmap asynchronously with title-input debounce.
     // Do NOT synchronously recycle bitmaps already bound to Compose state (previewBitmap):
     // RenderThread draws ImageBitmap asynchronously, and Android 8+ NativeAllocationRegistry
     // safely reclaims pixel memory via GC once RenderThread releases its reference.
-    LaunchedEffect(coverType, coverValue, title) {
-        val currentCoverKey = coverType to coverValue
-        if (lastRenderedCoverKey == currentCoverKey && previewBitmap != null) {
+    LaunchedEffect(
+        coverType,
+        coverValue,
+        title,
+        coverCropScale,
+        coverCropOffsetX,
+        coverCropOffsetY,
+        coverShowTitle
+    ) {
+        val currentRenderKey =
+            "$coverType|$coverValue|$coverCropScale|$coverCropOffsetX|$coverCropOffsetY|$coverShowTitle"
+        if (lastRenderedRenderKey == currentRenderKey && previewBitmap != null) {
             delay(120L)
         }
         val previewJournal = JournalEntity(
@@ -337,30 +467,61 @@ internal fun JournalCoverStudioSheet(
             defaultTemplate = template.name,
             sortOrder = 0,
             createdAt = 0L,
-            updatedAt = 0L
+            updatedAt = 0L,
+            coverCropScale = coverCropScale,
+            coverCropOffsetX = coverCropOffsetX,
+            coverCropOffsetY = coverCropOffsetY,
+            coverShowTitle = coverShowTitle
         )
         val rendered = coverPreviewRenderer(context, previewJournal)
         if (isActive) {
-            lastRenderedCoverKey = currentCoverKey
+            lastRenderedRenderKey = currentRenderKey
             previewBitmap = rendered
         } else if (!rendered.isRecycled) {
             rendered.recycle()
         }
     }
 
-    val coverPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val requestId = ++selectionRequestId
-            onImportCustomCover(uri) { savedPath ->
-                if (requestId == selectionRequestId && savedPath.isNotBlank()) {
-                    coverType = "CUSTOM_PHOTO"
-                    coverValue = savedPath
-                }
+    val applyImportedCustomCover: (Long, String) -> Unit = { requestId, savedPath ->
+        if (requestId == selectionRequestId && savedPath.isNotBlank()) {
+            val isNewPath = coverType != "CUSTOM_PHOTO" || coverValue != savedPath
+            coverType = "CUSTOM_PHOTO"
+            coverValue = savedPath
+            if (isNewPath) {
+                coverCropScale = CoverBitmapFactory.DEFAULT_COVER_CROP_SCALE
+                coverCropOffsetX = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET
+                coverCropOffsetY = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET
             }
         }
     }
+
+    val photoCaptureController = rememberSafePhotoCaptureController(
+        onGalleryPicked = { _, uri ->
+            val requestId = ++selectionRequestId
+            onImportCustomCover(uri) { savedPath ->
+                applyImportedCustomCover(requestId, savedPath)
+            }
+        },
+        onCameraCaptured = { _, uri, cleanupTempFile ->
+            val requestId = ++selectionRequestId
+            if (onImportCameraCover != null) {
+                onImportCameraCover(
+                    uri,
+                    { savedPath -> applyImportedCustomCover(requestId, savedPath) },
+                    cleanupTempFile
+                )
+            } else {
+                onImportCustomCover(uri) { savedPath ->
+                    cleanupTempFile()
+                    applyImportedCustomCover(requestId, savedPath)
+                }
+            }
+        },
+        onShowMessage = { message ->
+            inlineFeedbackMessage = message
+            onShowMessage(message)
+        }
+    )
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -389,6 +550,12 @@ internal fun JournalCoverStudioSheet(
             // Live 2D Cover Preview Card (synced with 3D cover + coordinated cloth spine)
             val isCustomCover = coverType == "CUSTOM_PHOTO"
             val builtInCover = remember(coverValue) { CoverCatalog.findById(coverValue) }
+            val isProceduralClothCover = !isCustomCover && builtInCover.isProceduralCloth
+            val isCropAdjusted = isCustomCover && (
+                abs(coverCropScale - CoverBitmapFactory.DEFAULT_COVER_CROP_SCALE) > 0.001f ||
+                    abs(coverCropOffsetX) > 0.001f ||
+                    abs(coverCropOffsetY) > 0.001f
+                )
             val customCoverFile = remember(coverType, coverValue) {
                 if (coverType == "CUSTOM_PHOTO" && coverValue.isNotBlank()) {
                     File(coverValue).takeIf { it.exists() && it.length() > 0L }
@@ -404,6 +571,37 @@ internal fun JournalCoverStudioSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                val previewGestureModifier = if (isCustomCover) {
+                    Modifier.pointerInput(coverType, coverValue, customSourceSize, previewCardSize) {
+                        detectTransformGestures(panZoomLock = false) { centroid, pan, zoom, _ ->
+                            val cardW = previewCardSize.width.takeIf { it > 0 }?.toFloat()
+                                ?: COVER_STUDIO_PREVIEW_WIDTH.toFloat()
+                            val cardH = previewCardSize.height.takeIf { it > 0 }?.toFloat()
+                                ?: COVER_STUDIO_PREVIEW_HEIGHT.toFloat()
+                            val srcW = customSourceSize?.first?.toFloat()
+                                ?: (cardW * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO))
+                            val srcH = customSourceSize?.second?.toFloat() ?: cardH
+                            val updated = applyCoverCropGesture(
+                                currentScale = coverCropScale,
+                                currentOffsetX = coverCropOffsetX,
+                                currentOffsetY = coverCropOffsetY,
+                                pan = pan,
+                                zoom = zoom,
+                                centroid = centroid,
+                                cardWidth = cardW,
+                                cardHeight = cardH,
+                                srcWidth = srcW,
+                                srcHeight = srcH
+                            )
+                            coverCropScale = updated.scale
+                            coverCropOffsetX = updated.offsetX
+                            coverCropOffsetY = updated.offsetY
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+
                 Surface(
                     shape = RoundedCornerShape(
                         topStart = 4.dp,
@@ -412,10 +610,15 @@ internal fun JournalCoverStudioSheet(
                         bottomEnd = 12.dp
                     ),
                     shadowElevation = 8.dp,
-                    border = BorderStroke(1.dp, StudioTrayBorder),
+                    border = BorderStroke(
+                        width = if (isCustomCover) 1.5.dp else 1.dp,
+                        color = if (isCustomCover) TerracottaPrimary.copy(alpha = 0.55f) else StudioTrayBorder
+                    ),
                     modifier = Modifier
                         .width(104.dp)
-                        .height(142.dp)
+                        .aspectRatio(COVER_STUDIO_PREVIEW_ASPECT)
+                        .onSizeChanged { previewCardSize = it }
+                        .then(previewGestureModifier)
                         .testTag("cover_studio_preview_card")
                 ) {
                     val activePreviewBmp = previewBitmap
@@ -434,7 +637,7 @@ internal fun JournalCoverStudioSheet(
                                 } else {
                                     builtInCover.title
                                 },
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.FillBounds,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .testTag("cover_studio_preview_bitmap")
@@ -508,31 +711,69 @@ internal fun JournalCoverStudioSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (isCustomCover) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = TerracottaPrimary.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.5f)),
-                            modifier = Modifier.testTag("cover_studio_custom_selected_badge")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = TerracottaPrimary.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.5f)),
+                                modifier = Modifier.testTag("cover_studio_custom_selected_badge")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = null,
-                                    tint = TerracottaPrimary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = stringResource(R.string.cover_studio_custom_selected),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TerracottaPrimary
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = TerracottaPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.cover_studio_custom_selected),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TerracottaPrimary
+                                    )
+                                }
+                            }
+                            if (isCropAdjusted) {
+                                TextButton(
+                                    onClick = {
+                                        coverCropScale = CoverBitmapFactory.DEFAULT_COVER_CROP_SCALE
+                                        coverCropOffsetX = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET
+                                        coverCropOffsetY = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .height(28.dp)
+                                        .testTag("cover_studio_reset_crop_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = TerracottaPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = stringResource(R.string.cover_studio_reset_crop),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TerracottaPrimary
+                                    )
+                                }
                             }
                         }
+                        Text(
+                            text = stringResource(R.string.cover_studio_crop_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InkMuted,
+                            modifier = Modifier.testTag("cover_studio_crop_hint")
+                        )
                     } else {
                         Text(
                             text = stringResource(R.string.cover_studio_builtin_label, builtInCover.title),
@@ -555,6 +796,69 @@ internal fun JournalCoverStudioSheet(
                             text = stringResource(R.string.cover_studio_spine_auto_color, template.label),
                             style = MaterialTheme.typography.labelSmall,
                             color = InkMuted
+                        )
+                    }
+                }
+            }
+
+            if (inlineFeedbackMessage != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = TerracottaPrimary.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, TerracottaPrimary.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cover_studio_inline_message")
+                ) {
+                    Text(
+                        text = inlineFeedbackMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkCharcoal,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            if (isProceduralClothCover) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, StudioTrayBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cover_studio_show_title_row")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.cover_studio_show_title_label),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = InkCharcoal
+                            )
+                            Text(
+                                text = stringResource(R.string.cover_studio_show_title_subtitle),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkMuted
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = coverShowTitle,
+                            onCheckedChange = { coverShowTitle = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = TerracottaPrimary
+                            ),
+                            modifier = Modifier.testTag("cover_studio_show_title_switch")
                         )
                     }
                 }
@@ -591,7 +895,7 @@ internal fun JournalCoverStudioSheet(
                 PaperTemplate.entries.forEach { tmpl ->
                     val selected = template == tmpl
                     Surface(
-                        onClick = { template = tmpl },
+                        onClick = { templateName = tmpl.name },
                         shape = RoundedCornerShape(10.dp),
                         color = if (selected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
                         border = BorderStroke(
@@ -632,19 +936,59 @@ internal fun JournalCoverStudioSheet(
                     style = MaterialTheme.typography.titleSmall,
                     color = InkCharcoal
                 )
-                TextButton(
-                    onClick = {
-                        coverPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    modifier = Modifier.testTag("cover_studio_pick_album_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.cover_studio_custom_from_album))
+                    OutlinedButton(
+                        onClick = { photoCaptureController.launchGallery() },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        border = BorderStroke(1.dp, StudioTrayBorder),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .testTag("cover_studio_pick_album_button")
+                    ) {
+                        Icon(
+                            Icons.Outlined.Image,
+                            contentDescription = null,
+                            tint = InkCharcoal,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.cover_studio_custom_from_album),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = InkCharcoal,
+                            maxLines = 1
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { photoCaptureController.launchCamera() },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        border = BorderStroke(1.dp, StudioTrayBorder),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .testTag("cover_studio_take_photo_button")
+                    ) {
+                        Icon(
+                            Icons.Outlined.PhotoCamera,
+                            contentDescription = null,
+                            tint = InkCharcoal,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.cover_studio_custom_from_camera),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = InkCharcoal,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
+            Spacer(modifier = Modifier.height(8.dp))
 
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
@@ -653,6 +997,7 @@ internal fun JournalCoverStudioSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(210.dp)
+                    .testTag("cover_studio_builtin_grid")
             ) {
                 items(CoverCatalog.builtInCovers, key = { it.id }) { cover ->
                     val selected = coverType == "BUILTIN" && coverValue == cover.id
@@ -763,8 +1108,7 @@ internal fun JournalCoverStudioSheet(
                                             renderingPageCoverId = null
                                         }
                                         if (requestId == selectionRequestId && !savedPath.isNullOrBlank()) {
-                                            coverType = "CUSTOM_PHOTO"
-                                            coverValue = savedPath
+                                            applyImportedCustomCover(requestId, savedPath)
                                         }
                                     }
                                 }
@@ -779,12 +1123,26 @@ internal fun JournalCoverStudioSheet(
 
             Button(
                 onClick = {
-                    onConfirm(
-                        title.ifBlank { context.getString(R.string.common_untitled_journal) },
-                        coverType,
-                        coverValue,
-                        template
-                    )
+                    val resolvedTitle = title.ifBlank { context.getString(R.string.common_untitled_journal) }
+                    if (onConfirmWithMeta != null) {
+                        onConfirmWithMeta(
+                            resolvedTitle,
+                            coverType,
+                            coverValue,
+                            template,
+                            coverCropScale,
+                            coverCropOffsetX,
+                            coverCropOffsetY,
+                            coverShowTitle
+                        )
+                    } else {
+                        onConfirm(
+                            resolvedTitle,
+                            coverType,
+                            coverValue,
+                            template
+                        )
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
