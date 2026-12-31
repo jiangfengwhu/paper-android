@@ -660,4 +660,173 @@ class DrawingSurfaceViewLassoTransformTest {
         assertEquals(1080f / 2400f, result!!.aspectRatio, 0.0001f)
         assertEquals((PI / 2.0).toFloat(), result.rotationRad, 0.02f)
     }
+
+    @Test
+    fun twoFingerTranslateInsideActiveLoupe_scalesDeltaByViewScaleTimesLoupeMagnification() {
+        for (magnification in listOf(2.0f, 3.0f, 4.0f)) {
+            val view = createViewWithSelection(width = 1000, height = 1000)
+            view.setLoupeStateForTest(
+                CanvasZoomMath.LoupeState(
+                    active = true,
+                    centerXNorm = 0.5f,
+                    centerYNorm = 0.5f,
+                    magnification = magnification
+                )
+            )
+            var committed: CommittedTransform? = null
+            view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+                committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
+            }
+
+            val t0 = 13000L + (magnification * 1000f).toLong()
+            // Both fingers start inside the loupe around (500, 500)
+            view.onTouchEvent(multiTouchEvent(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 470f, 500f)))
+            view.onTouchEvent(
+                multiTouchEvent(
+                    t0,
+                    t0 + 20,
+                    MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    Triple(0, 470f, 500f),
+                    Triple(1, 530f, 500f)
+                )
+            )
+            // Shift focus by (+60px, +40px) with constant span/angle
+            view.onTouchEvent(
+                multiTouchEvent(
+                    t0,
+                    t0 + 60,
+                    MotionEvent.ACTION_MOVE,
+                    Triple(0, 530f, 540f),
+                    Triple(1, 590f, 540f)
+                )
+            )
+            view.onTouchEvent(
+                multiTouchEvent(
+                    t0,
+                    t0 + 80,
+                    MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    Triple(0, 530f, 540f),
+                    Triple(1, 590f, 540f)
+                )
+            )
+            view.onTouchEvent(multiTouchEvent(t0, t0 + 100, MotionEvent.ACTION_UP, Triple(0, 530f, 540f)))
+
+            val result = committed
+            assertNotNull("Expected loupe two-finger lasso commit for mag=$magnification", result)
+            val expectedDx = (60f / magnification) / 1000f
+            val expectedDy = (40f / magnification) / 1000f
+            assertEquals("dxNorm must divide by loupe magnification=$magnification", expectedDx, result!!.dxNorm, 0.002f)
+            assertEquals("dyNorm must divide by loupe magnification=$magnification", expectedDy, result.dyNorm, 0.002f)
+        }
+
+        // Starting outside the loupe must keep 1:1 main-canvas scaling (not divided by loupe magnification)
+        val viewOutside = createViewWithSelection(width = 1000, height = 1000)
+        viewOutside.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.8f,
+                centerYNorm = 0.8f,
+                magnification = 4.0f
+            )
+        )
+        var outsideCommitted: CommittedTransform? = null
+        viewOutside.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            outsideCommitted = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
+        }
+        val tOut = 19000L
+        viewOutside.onTouchEvent(multiTouchEvent(tOut, tOut, MotionEvent.ACTION_DOWN, Triple(0, 100f, 100f)))
+        viewOutside.onTouchEvent(
+            multiTouchEvent(
+                tOut,
+                tOut + 20,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 100f, 100f),
+                Triple(1, 200f, 100f)
+            )
+        )
+        viewOutside.onTouchEvent(
+            multiTouchEvent(
+                tOut,
+                tOut + 60,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 160f, 140f),
+                Triple(1, 260f, 140f)
+            )
+        )
+        viewOutside.onTouchEvent(
+            multiTouchEvent(
+                tOut,
+                tOut + 80,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 160f, 140f),
+                Triple(1, 260f, 140f)
+            )
+        )
+        viewOutside.onTouchEvent(multiTouchEvent(tOut, tOut + 100, MotionEvent.ACTION_UP, Triple(0, 160f, 140f)))
+        assertNotNull("Expected outside-loupe two-finger lasso commit", outsideCommitted)
+        assertEquals(0.060f, outsideCommitted!!.dxNorm, 0.002f)
+        assertEquals(0.040f, outsideCommitted!!.dyNorm, 0.002f)
+    }
+
+    @Test
+    fun pointerUpDuringTwoFingerLassoTransformInsideLoupe_reanchorsSingleFingerDragWithoutJump() {
+        val view = createViewWithSelection(width = 1000, height = 1000)
+        val magnification = 3.0f
+        view.setLoupeStateForTest(
+            CanvasZoomMath.LoupeState(
+                active = true,
+                centerXNorm = 0.5f,
+                centerYNorm = 0.5f,
+                magnification = magnification
+            )
+        )
+        var committed: CommittedTransform? = null
+        view.onLassoTransformCommitted = { ids, dx, dy, scale, rot, px, py, aspect ->
+            committed = CommittedTransform(ids, dx, dy, scale, rot, px, py, aspect)
+        }
+
+        val t0 = 20000L
+        // Start single-finger inside loupe on selection, then add second finger inside loupe
+        view.onTouchEvent(multiTouchEvent(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 460f, 490f)))
+        view.onTouchEvent(
+            multiTouchEvent(
+                t0,
+                t0 + 20,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 460f, 490f),
+                Triple(1, 500f, 490f)
+            )
+        )
+        // Two-finger translate by (+30px, +15px) -> (+0.010, +0.005) at 3x loupe
+        view.onTouchEvent(
+            multiTouchEvent(
+                t0,
+                t0 + 60,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 490f, 505f),
+                Triple(1, 530f, 505f)
+            )
+        )
+        // Lift pointer 0 (index 0), leaving pointer 1 at (530, 505) inside the loupe
+        view.onTouchEvent(
+            multiTouchEvent(
+                t0,
+                t0 + 80,
+                MotionEvent.ACTION_POINTER_UP or (0 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 490f, 505f),
+                Triple(1, 530f, 505f)
+            )
+        )
+        // Stationary move on remaining pointer must not jump coordinates
+        view.onTouchEvent(multiTouchEvent(t0, t0 + 100, MotionEvent.ACTION_MOVE, Triple(1, 530f, 505f)))
+        // Continue single-finger drag inside loupe by (+30px, +15px) -> additional (+0.010, +0.005)
+        view.onTouchEvent(multiTouchEvent(t0, t0 + 140, MotionEvent.ACTION_MOVE, Triple(1, 560f, 520f)))
+        view.onTouchEvent(multiTouchEvent(t0, t0 + 160, MotionEvent.ACTION_UP, Triple(1, 560f, 520f)))
+
+        val result = committed
+        assertNotNull("Expected transform commit after loupe pointer-up re-anchor", result)
+        assertEquals(0.020f, result!!.dxNorm, 0.002f)
+        assertEquals(0.010f, result.dyNorm, 0.002f)
+        assertEquals(1.0f, result.scaleFactor, 0.01f)
+    }
 }

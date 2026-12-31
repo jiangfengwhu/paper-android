@@ -1003,6 +1003,197 @@ class DrawingSurfaceViewRewindGestureTest {
         assertEquals("Loupe centerY must remain unchanged", initialLoupe.centerYNorm, loupeAfter.centerYNorm, 0.001f)
     }
 
+    @Test
+    fun twoFingerOrbitRewind_overActiveLoupe_ccwAndCwEnterOrbitRewindAndRollbackLoupeSnapshot() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var undoCount = 0
+        var redoCount = 0
+        val activeEvents = mutableListOf<Pair<Boolean, Boolean>>()
+        val geometryCallbacks = mutableListOf<Triple<Boolean, Float, Float>>()
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
+        surface.onRewindActiveChanged = { active, isBack -> activeEvents.add(active to isBack) }
+        surface.onLoupeGeometryChanged = { active, cx, cy, _ ->
+            geometryCallbacks.add(Triple(active, cx, cy))
+        }
+
+        val initialLoupe = CanvasZoomMath.LoupeState(
+            active = true,
+            centerXNorm = 0.5f,
+            centerYNorm = 0.45f,
+            magnification = 2.5f
+        )
+        surface.setLoupeStateForTest(initialLoupe)
+
+        val loupeCx = 500f
+        val loupeCy = 900f
+        val t0 = SystemClock.uptimeMillis()
+
+        // 1. CCW two-finger orbit starting inside the active loupe -> enters REWIND_MODE_ORBIT and rolls back transient pan
+        dispatchTwoFingerOrbit(
+            view = surface,
+            orbitCx = loupeCx,
+            orbitCy = loupeCy,
+            orbitRadius = 60f,
+            fingerHalfSpan = 55f,
+            startOrbitAngle = 0f,
+            sweepOrbitAngles = List(45) { -(PI.toFloat() / 45f) },
+            downTime = t0,
+            frameIntervalMs = 8L,
+            liftAtEnd = true
+        )
+
+        assertTrue("CCW orbit over active loupe must activate Rewind (isBack=true)", activeEvents.any { it.first && it.second })
+        assertEquals("Rewind must deactivate on lift", false, activeEvents.last().first)
+        assertTrue("CCW orbit over loupe must trigger multiple undo steps, got $undoCount", undoCount >= 4)
+        assertEquals("CCW orbit must not trigger redo", 0, redoCount)
+
+        val loupeAfterCcw = surface.getLoupeStateForTest()
+        assertTrue("Loupe must remain active after orbit Rewind", loupeAfterCcw.active)
+        assertEquals("Loupe centerX must roll back to snapshot", initialLoupe.centerXNorm, loupeAfterCcw.centerXNorm, 0.0005f)
+        assertEquals("Loupe centerY must roll back to snapshot", initialLoupe.centerYNorm, loupeAfterCcw.centerYNorm, 0.0005f)
+        assertEquals("Loupe magnification must roll back to snapshot", initialLoupe.magnification, loupeAfterCcw.magnification, 0.001f)
+        if (geometryCallbacks.isNotEmpty()) {
+            assertEquals(initialLoupe.centerXNorm, geometryCallbacks.last().second, 0.0005f)
+            assertEquals(initialLoupe.centerYNorm, geometryCallbacks.last().third, 0.0005f)
+        }
+
+        // 2. CW two-finger orbit starting inside the active loupe -> enters REWIND_MODE_ORBIT forward (redo) and rolls back snapshot
+        activeEvents.clear()
+        geometryCallbacks.clear()
+        dispatchTwoFingerOrbit(
+            view = surface,
+            orbitCx = loupeCx,
+            orbitCy = loupeCy,
+            orbitRadius = 60f,
+            fingerHalfSpan = 55f,
+            startOrbitAngle = 0f,
+            sweepOrbitAngles = List(45) { +(PI.toFloat() / 45f) },
+            downTime = t0 + 1000L,
+            frameIntervalMs = 8L,
+            liftAtEnd = true
+        )
+
+        assertTrue("CW orbit over active loupe must activate Rewind forward (isBack=false)", activeEvents.any { it.first && !it.second })
+        assertEquals("Rewind must deactivate on lift", false, activeEvents.last().first)
+        assertTrue("CW orbit over loupe must trigger multiple redo steps, got $redoCount", redoCount >= 4)
+
+        val loupeAfterCw = surface.getLoupeStateForTest()
+        assertTrue("Loupe must remain active after CW orbit Rewind", loupeAfterCw.active)
+        assertEquals("Loupe centerX must roll back to snapshot after CW orbit", initialLoupe.centerXNorm, loupeAfterCw.centerXNorm, 0.0005f)
+        assertEquals("Loupe centerY must roll back to snapshot after CW orbit", initialLoupe.centerYNorm, loupeAfterCw.centerYNorm, 0.0005f)
+        assertEquals("Loupe magnification must roll back to snapshot after CW orbit", initialLoupe.magnification, loupeAfterCw.magnification, 0.001f)
+    }
+
+    @Test
+    fun twoFingerPinchZoom_overActiveLoupe_locksMagnificationAndNeverTriggersOrbitRewind() {
+        val surface = createLaidOutSurfaceView(1000, 2000)
+        var undoCount = 0
+        var redoCount = 0
+        var rewindActivated = false
+        surface.onUndoRequested = { undoCount++; true }
+        surface.onRedoRequested = { redoCount++; true }
+        surface.onRewindActiveChanged = { active, _ -> if (active) rewindActivated = true }
+
+        val initialLoupe = CanvasZoomMath.LoupeState(
+            active = true,
+            centerXNorm = 0.5f,
+            centerYNorm = 0.45f,
+            magnification = 2.0f
+        )
+        surface.setLoupeStateForTest(initialLoupe)
+
+        val loupeCx = 500f
+        val loupeCy = 900f
+        val startHalfSpan = 50f
+        val expandedHalfSpan = 85f // +70% span expansion -> well past REWIND_LOCK_OUT_SPAN_RATIO (0.18)
+        val t0 = SystemClock.uptimeMillis()
+        var t = t0
+
+        val down0 = obtainSinglePointerEvent(t0, t, MotionEvent.ACTION_DOWN, 0, MotionEvent.TOOL_TYPE_FINGER, loupeCx - startHalfSpan, loupeCy)
+        surface.onTouchEvent(down0)
+        down0.recycle()
+
+        t += 8L
+        val down1 = obtainMultiPointerEvent(
+            downTime = t0,
+            eventTime = t,
+            action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(0, 1),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(loupeCx - startHalfSpan, loupeCx + startHalfSpan),
+            ys = floatArrayOf(loupeCy, loupeCy)
+        )
+        surface.onTouchEvent(down1)
+        down1.recycle()
+
+        // 1. Deliberate outward pinch inside loupe to lock magnification
+        for (i in 1..6) {
+            t += 16L
+            val halfSpan = startHalfSpan + (expandedHalfSpan - startHalfSpan) * (i / 6f)
+            val move = obtainMultiPointerEvent(
+                downTime = t0,
+                eventTime = t,
+                action = MotionEvent.ACTION_MOVE,
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(loupeCx - halfSpan, loupeCx + halfSpan),
+                ys = floatArrayOf(loupeCy, loupeCy)
+            )
+            surface.onTouchEvent(move)
+            move.recycle()
+        }
+
+        // 2. Follow with a full half-circle CCW orbit at expanded span -> must remain locked to loupe pinch and never enter Rewind
+        val orbitRadius = 60f
+        var orbitAngle = 0f
+        repeat(45) {
+            orbitAngle -= (PI.toFloat() / 45f)
+            t += 8L
+            val fx = loupeCx + cos(orbitAngle) * orbitRadius - orbitRadius
+            val fy = loupeCy + sin(orbitAngle) * orbitRadius
+            val move = obtainMultiPointerEvent(
+                downTime = t0,
+                eventTime = t,
+                action = MotionEvent.ACTION_MOVE,
+                pointerIds = intArrayOf(0, 1),
+                toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+                xs = floatArrayOf(fx - expandedHalfSpan, fx + expandedHalfSpan),
+                ys = floatArrayOf(fy, fy)
+            )
+            surface.onTouchEvent(move)
+            move.recycle()
+        }
+
+        t += 16L
+        val endFx = loupeCx + cos(orbitAngle) * orbitRadius - orbitRadius
+        val endFy = loupeCy + sin(orbitAngle) * orbitRadius
+        val up1 = obtainMultiPointerEvent(
+            downTime = t0,
+            eventTime = t,
+            action = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerIds = intArrayOf(0, 1),
+            toolTypes = intArrayOf(MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER),
+            xs = floatArrayOf(endFx - expandedHalfSpan, endFx + expandedHalfSpan),
+            ys = floatArrayOf(endFy, endFy)
+        )
+        surface.onTouchEvent(up1)
+        up1.recycle()
+
+        t += 16L
+        val up0 = obtainSinglePointerEvent(t0, t, MotionEvent.ACTION_UP, 0, MotionEvent.TOOL_TYPE_FINGER, endFx - expandedHalfSpan, endFy)
+        surface.onTouchEvent(up0)
+        up0.recycle()
+
+        assertFalse("Explicit pinch zoom over loupe must lock out orbit Rewind", rewindActivated)
+        assertEquals(0, undoCount)
+        assertEquals(0, redoCount)
+        assertTrue(
+            "Loupe magnification should increase after outward pinch, got ${surface.getLoupeStateForTest().magnification}",
+            surface.getLoupeStateForTest().magnification > 2.5f
+        )
+    }
+
     // -------------------------------------------------------------------------
     // 4. Two-Finger Midpoint Orbit Rewind, Soft Arbitration & Boundary Stop Tests
     // -------------------------------------------------------------------------
