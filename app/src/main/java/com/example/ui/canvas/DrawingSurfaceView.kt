@@ -121,6 +121,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var spotlightOverlayStrokes: List<CanvasStroke> = emptyList()
     private var photos: List<CollagePhotoItem> = emptyList()
     private var livePreviewPhoto: CollagePhotoItem? = null
+    private var cropGhostPhotoId: String? = null
     private var notes: List<CanvasTextNote> = emptyList()
     private var editingNoteId: String? = null
     private var noteTopSafeBottomPx: Float = 0f
@@ -1182,6 +1183,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 livePreviewPhoto = null
                 livePreviewCleared = true
             }
+            val currentCropGhostId = cropGhostPhotoId
+            if (currentCropGhostId != null && photos.none { it.id == currentCropGhostId }) {
+                cropGhostPhotoId = null
+                livePreviewCleared = true
+            }
             if (photoFilePathsChanged) {
                 syncPhotoBitmapCache()
             }
@@ -1224,8 +1230,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
         this.stylusPreset = preset
         this.isEyedropperActive = eyedropperActive
         this.isPhotoEditMode = photoEditMode
-        if (!photoEditMode && livePreviewPhoto != null) {
+        if (!photoEditMode && (livePreviewPhoto != null || cropGhostPhotoId != null)) {
             livePreviewPhoto = null
+            cropGhostPhotoId = null
             livePreviewCleared = true
             if (flattenedCompositeActive) {
                 flattenedCompositeDirty = true
@@ -1341,9 +1348,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setCropGhostPhotoId(photoId: String?) {
+        if (cropGhostPhotoId == photoId) return
+        cropGhostPhotoId = photoId
+        if (flattenedCompositeActive) {
+            flattenedCompositeDirty = true
+        }
+        invalidate()
+    }
+
     fun resetViewport() {
-        if (livePreviewPhoto != null) {
+        if (livePreviewPhoto != null || cropGhostPhotoId != null) {
             livePreviewPhoto = null
+            cropGhostPhotoId = null
             if (flattenedCompositeActive) {
                 flattenedCompositeDirty = true
             }
@@ -1508,6 +1525,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         photoLongPressPointerId = MotionEvent.INVALID_POINTER_ID
         drawingActiveNotified = false
         livePreviewPhoto = null
+        cropGhostPhotoId = null
         springBackAnimator?.cancel()
         springBackAnimator = null
         clearPhotoBitmapCache()
@@ -2424,7 +2442,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         val basePhotos = getVisibleBasePhotosForComposite()
         if (basePhotos.isNotEmpty()) {
-            drawPhotosLayer(targetCanvas, wF, hF, basePhotos)
+            drawPhotosLayer(targetCanvas, wF, hF, basePhotos, includeCropGhost = true)
         }
     }
 
@@ -3446,7 +3464,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         wF: Float,
         hF: Float,
         photosToDraw: List<CollagePhotoItem> = photos,
-        drawShadow: Boolean = true
+        drawShadow: Boolean = true,
+        includeCropGhost: Boolean = false
     ) {
         if (photosToDraw.isNotEmpty()) {
             CollagePhotoRenderer.drawCollagePhotos(
@@ -3456,7 +3475,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 height = hF,
                 drawShadow = drawShadow,
                 recycleAfterDraw = false,
-                scratch = photoRenderScratch
+                scratch = photoRenderScratch,
+                cropGhostPhotoId = if (includeCropGhost) cropGhostPhotoId else null
             ) { item ->
                 val entry = photoBitmapCache[item.filePath]
                 if (entry != null && !entry.bitmap.isRecycled) entry.bitmap else null
@@ -4649,7 +4669,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
         // Layer 1.5: Collage photos underneath ink (hide lasso-lifted photos so they render inside the lifted cutout)
         val basePhotos = getVisibleBasePhotosForComposite()
-        drawPhotosLayer(canvas, wF, hF, basePhotos)
+        drawPhotosLayer(canvas, wF, hF, basePhotos, includeCropGhost = true)
 
         val applyLiveSmudgeWorkspace = isDrawingStroke &&
             activeDrawingTool == BrushTool.SMUDGE &&

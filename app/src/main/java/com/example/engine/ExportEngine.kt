@@ -279,10 +279,11 @@ object ExportEngine {
         canvasHeight: Float
     ): Pair<Int, Int> {
         val geom = CollagePhotoRenderer.computePhotoGeometry(item, canvasWidth, canvasHeight)
+        val crop = CollagePhotoRenderer.sanitizeCropRect(item)
         val maxBound = (maxOf(canvasWidth, canvasHeight) * 2f).roundToInt().coerceAtLeast(MIN_PHOTO_DECODE_DIMENSION)
         val minBound = minOf(MIN_PHOTO_DECODE_DIMENSION, maxBound)
-        val reqW = (geom.photoW * PHOTO_CLARITY_HEADROOM).roundToInt().coerceIn(minBound, maxBound)
-        val reqH = (geom.photoH * PHOTO_CLARITY_HEADROOM).roundToInt().coerceIn(minBound, maxBound)
+        val reqW = ((geom.photoW / crop.width) * PHOTO_CLARITY_HEADROOM).roundToInt().coerceIn(minBound, maxBound)
+        val reqH = ((geom.photoH / crop.height) * PHOTO_CLARITY_HEADROOM).roundToInt().coerceIn(minBound, maxBound)
         return reqW to reqH
     }
 
