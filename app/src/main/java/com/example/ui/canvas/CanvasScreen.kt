@@ -3138,6 +3138,7 @@ private fun PhotoEditActionChip(
     highlighted: Boolean,
     accent: Color,
     testTag: String,
+    contentDescriptionText: String = label,
     onClick: () -> Unit
 ) {
     val bgColor = if (highlighted) {
@@ -3153,11 +3154,11 @@ private fun PhotoEditActionChip(
             .minimumInteractiveComponentSize()
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .semantics(mergeDescendants = true) {
-                contentDescription = label
+                contentDescription = contentDescriptionText
             }
             .clickable(
                 role = Role.Button,
-                onClickLabel = label,
+                onClickLabel = contentDescriptionText,
                 onClick = onClick
             )
             .testTag(testTag),
@@ -3231,6 +3232,7 @@ private fun PhotoEditResetCropActionChip(
         highlighted = isCropped,
         accent = TerracottaPrimary,
         testTag = "photo_edit_reset_crop_button",
+        contentDescriptionText = stringResource(R.string.cd_canvas_photo_reset_crop),
         onClick = onClick
     )
 }

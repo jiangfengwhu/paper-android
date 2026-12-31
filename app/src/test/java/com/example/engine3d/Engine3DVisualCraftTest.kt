@@ -296,11 +296,17 @@ class Engine3DVisualCraftTest {
 
     @Test
     fun `renderJournalCover stamps title on procedural cloth covers while keeping hinge margin clean and skipping blank or illustration covers`() {
-        fun journal(coverValue: String, title: String, coverType: String = "BUILTIN") = JournalEntity(
+        fun journal(
+            coverValue: String,
+            title: String,
+            coverType: String = "BUILTIN",
+            coverShowTitle: Boolean = false
+        ) = JournalEntity(
             id = "j-$coverValue",
             title = title,
             coverType = coverType,
             coverValue = coverValue,
+            coverShowTitle = coverShowTitle,
             defaultTemplate = PaperTemplate.PURE_WHITE.name,
             sortOrder = 0,
             createdAt = 1000L,
@@ -312,22 +318,27 @@ class Engine3DVisualCraftTest {
         val spineEndPx = (width * 0.095f).toInt()
         val hingeSafeEndPx = spineEndPx + ((width - spineEndPx) * (CoverBitmapFactory.CLOTH_TITLE_LEFT_MARGIN_RATIO * 0.7f)).toInt()
 
-        // 1. Procedural cloth covers (dark espresso & light oat): titled differs from blank inside text region, but hinge safe margin is untouched
+        // 1. Procedural cloth covers (dark espresso & light oat):
+        //    default coverShowTitle = false remains blank; explicit coverShowTitle = true renders title inside text region without encroaching on hinge safe margin
         listOf("cloth_espresso", "cloth_oat", "cloth_indigo").forEach { coverId ->
-            val blankBmp = CoverBitmapFactory.renderJournalCover(context, journal(coverId, "   "), width, height)
-            val titledBmp = CoverBitmapFactory.renderJournalCover(context, journal(coverId, "建筑速写与城市漫游手账笔记"), width, height)
+            val blankBmp = CoverBitmapFactory.renderJournalCover(context, journal(coverId, "   ", coverShowTitle = true), width, height)
+            val defaultHiddenTitleBmp = CoverBitmapFactory.renderJournalCover(context, journal(coverId, "建筑速写与城市漫游手账笔记"), width, height)
+            val titledBmp = CoverBitmapFactory.renderJournalCover(context, journal(coverId, "建筑速写与城市漫游手账笔记", coverShowTitle = true), width, height)
+            val defaultHiddenDiffs = countDifferingPixels(blankBmp, defaultHiddenTitleBmp)
             val contentDiffs = countDifferingPixels(blankBmp, titledBmp, xStart = hingeSafeEndPx, xEnd = width)
             val hingeDiffs = countDifferingPixels(blankBmp, titledBmp, xStart = 0, xEnd = hingeSafeEndPx)
-            assertTrue("Cloth cover $coverId must render visible title pixels", contentDiffs > 50)
+            assertEquals("Cloth cover $coverId should remain blank when coverShowTitle defaults to false", 0, defaultHiddenDiffs)
+            assertTrue("Cloth cover $coverId must render visible title pixels when coverShowTitle is true", contentDiffs > 50)
             assertEquals("Cloth cover $coverId must not encroach into spine/hinge safe margin", 0, hingeDiffs)
             blankBmp.recycle()
+            defaultHiddenTitleBmp.recycle()
             titledBmp.recycle()
         }
 
-        // 2. Illustration cover (drawable) & custom photo cover must NOT draw title overlay
+        // 2. Illustration cover (drawable) & custom photo cover must NOT draw title overlay even when coverShowTitle is true
         val drawableCoverId = CoverCatalog.builtInCovers.first { it.type == CoverArtType.DRAWABLE }.id
-        val illustBlank = CoverBitmapFactory.renderJournalCover(context, journal(drawableCoverId, ""), width, height)
-        val illustTitled = CoverBitmapFactory.renderJournalCover(context, journal(drawableCoverId, "不应绘制的标题"), width, height)
+        val illustBlank = CoverBitmapFactory.renderJournalCover(context, journal(drawableCoverId, "", coverShowTitle = true), width, height)
+        val illustTitled = CoverBitmapFactory.renderJournalCover(context, journal(drawableCoverId, "不应绘制的标题", coverShowTitle = true), width, height)
         assertEquals("Illustration cover must remain unaffected by journal title", 0, countDifferingPixels(illustBlank, illustTitled))
         illustBlank.recycle()
         illustTitled.recycle()
@@ -337,8 +348,8 @@ class Engine3DVisualCraftTest {
         FileOutputStream(photoFile).use { photoBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
         photoBmp.recycle()
         try {
-            val photoBlank = CoverBitmapFactory.renderJournalCover(context, journal(photoFile.absolutePath, "", "CUSTOM_PHOTO"), width, height)
-            val photoTitled = CoverBitmapFactory.renderJournalCover(context, journal(photoFile.absolutePath, "照片封面不压印标题", "CUSTOM_PHOTO"), width, height)
+            val photoBlank = CoverBitmapFactory.renderJournalCover(context, journal(photoFile.absolutePath, "", "CUSTOM_PHOTO", coverShowTitle = true), width, height)
+            val photoTitled = CoverBitmapFactory.renderJournalCover(context, journal(photoFile.absolutePath, "照片封面不压印标题", "CUSTOM_PHOTO", coverShowTitle = true), width, height)
             assertEquals("Custom photo cover must remain unaffected by journal title", 0, countDifferingPixels(photoBlank, photoTitled))
             photoBlank.recycle()
             photoTitled.recycle()

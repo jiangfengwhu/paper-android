@@ -332,7 +332,8 @@ class StrokeRendererIncrementalTest {
                 CanvasStroke("dry_${tool.name}", tool.name, 0xFF1F4E79L, tool.defaultSize, points = raw),
                 width.toFloat(),
                 height.toFloat(),
-                sourceInk
+                sourceInk,
+                mutateSourceInkInPlace = false
             )
 
             assertTrue("Expected wet pixels for $tool", countVisible(wetBmp) > 50)
