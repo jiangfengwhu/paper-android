@@ -81,7 +81,11 @@ class MediaOrphanCleanupAndBackupTest {
         File(context.filesDir, "covers").deleteRecursively()
         File(context.filesDir, "collage").deleteRecursively()
         context.cacheDir.listFiles()
-            ?.filter { it.name.startsWith("inkpaper_restore_stage_") }
+            ?.filter {
+                it.name.startsWith(InkPaperRepository.RESTORE_STAGE_PREFIX) ||
+                    it.name.startsWith(InkPaperRepository.WEBDAV_DOWNLOAD_TEMP_PREFIX) ||
+                    it.name == InkPaperRepository.WEBDAV_UPLOAD_TEMP_FILE_NAME
+            }
             ?.forEach { it.deleteRecursively() }
     }
 
@@ -884,5 +888,143 @@ class MediaOrphanCleanupAndBackupTest {
         assertEquals(0f, restoredLegacy.coverCropOffsetX, 0.0001f)
         assertEquals(0f, restoredLegacy.coverCropOffsetY, 0.0001f)
         assertFalse("Legacy backup missing coverShowTitle must fall back to titleless cloth", restoredLegacy.coverShowTitle)
+    }
+
+    @Test
+    fun ensureSeededAndPurgeTrash_cleansStaleBackupAndWebDavCacheWhileProtectingActiveStageAndUnrelatedCache() = runBlocking {
+        val staleStageDir = File(context.cacheDir, "${InkPaperRepository.RESTORE_STAGE_PREFIX}stale_crash").apply {
+            mkdirs()
+            File(this, "library.json").writeText("{}")
+            File(this, "assets/covers").apply { mkdirs() }
+            File(this, "assets/covers/orphan.jpg").writeText("stale-asset")
+        }
+        val staleUploadTemp = File(context.cacheDir, InkPaperRepository.WEBDAV_UPLOAD_TEMP_FILE_NAME).apply {
+            writeText("stale-upload")
+        }
+        val staleDownloadTemp = File(context.cacheDir, "${InkPaperRepository.WEBDAV_DOWNLOAD_TEMP_PREFIX}stale_1.inkpaper").apply {
+            writeText("stale-download")
+        }
+        val unrelatedCacheFile = File(context.cacheDir, "unrelated_cache_entry.tmp").apply {
+            writeText("keep-me")
+        }
+        val unrelatedCacheDir = File(context.cacheDir, "unrelated_cache_dir").apply {
+            mkdirs()
+            File(this, "nested.txt").writeText("keep-dir")
+        }
+
+        val backupZip = buildBackupZip(
+            journals = listOf(
+                BackupJournalDto(
+                    id = "j_active_stage",
+                    title = "等待确认手帐",
+                    coverType = "BUILTIN",
+                    coverValue = "cloth_oat",
+                    defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                    sortOrder = 0,
+                    createdAt = fakeNowMs,
+                    updatedAt = fakeNowMs
+                )
+            ),
+            pages = emptyList(),
+            assets = emptyMap()
+        )
+        val activeStaged = repo.stageBackupForRestore(ByteArrayInputStream(backupZip)).getOrThrow()
+
+        try {
+            repo.ensureSeededAndPurgeTrash()
+
+            assertFalse("Stale restore staging dir from previous session must be deleted on startup", staleStageDir.exists())
+            assertFalse("Stale WebDAV upload temp file must be deleted on startup", staleUploadTemp.exists())
+            assertFalse("Stale WebDAV download temp file must be deleted on startup", staleDownloadTemp.exists())
+            assertTrue("Active pending restore staging dir must be protected during startup cleanup", activeStaged.stagingDir.exists())
+            assertTrue("Active staged library.json must remain intact", activeStaged.stagedLibraryFile?.exists() == true)
+            assertTrue("Unrelated cache file must not be deleted", unrelatedCacheFile.exists())
+            assertTrue("Unrelated cache directory must not be deleted", unrelatedCacheDir.exists())
+        } finally {
+            repo.discardStagedBackup(activeStaged)
+            unrelatedCacheFile.delete()
+            unrelatedCacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pruneOrphanedMediaFiles_prunesExpiredBackupAndWebDavCacheButProtectsActiveStageAndGraceWindow() = runBlocking {
+        val oldTs = fakeNowMs - pastGraceDeltaMs
+        val freshTs = fakeNowMs - 2L * 60L * 1000L // within 10-minute grace window
+
+        val expiredStageDir = File(context.cacheDir, "${InkPaperRepository.RESTORE_STAGE_PREFIX}expired").apply {
+            mkdirs()
+            File(this, "library.json").writeText("{}")
+            assertTrue(setLastModified(oldTs))
+        }
+        val expiredUploadTemp = File(context.cacheDir, InkPaperRepository.WEBDAV_UPLOAD_TEMP_FILE_NAME).apply {
+            writeText("expired-upload")
+            assertTrue(setLastModified(oldTs))
+        }
+        val expiredDownloadTemp = File(context.cacheDir, "${InkPaperRepository.WEBDAV_DOWNLOAD_TEMP_PREFIX}expired.inkpaper").apply {
+            writeText("expired-download")
+            assertTrue(setLastModified(oldTs))
+        }
+        val freshDownloadTemp = File(context.cacheDir, "${InkPaperRepository.WEBDAV_DOWNLOAD_TEMP_PREFIX}fresh.inkpaper").apply {
+            writeText("fresh-download")
+            assertTrue(setLastModified(freshTs))
+        }
+        val unrelatedOldCacheFile = File(context.cacheDir, "other_old_cache.bin").apply {
+            writeText("unrelated-old")
+            assertTrue(setLastModified(oldTs))
+        }
+        val unrelatedOldCacheDir = File(context.cacheDir, "other_old_cache_dir").apply {
+            mkdirs()
+            File(this, "keep.txt").writeText("keep")
+            assertTrue(setLastModified(oldTs))
+        }
+
+        val backupZip = buildBackupZip(
+            journals = listOf(
+                BackupJournalDto(
+                    id = "j_confirm_wait",
+                    title = "长时确认手帐",
+                    coverType = "BUILTIN",
+                    coverValue = "cloth_espresso",
+                    defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                    sortOrder = 0,
+                    createdAt = oldTs,
+                    updatedAt = fakeNowMs
+                )
+            ),
+            pages = emptyList(),
+            assets = emptyMap()
+        )
+        val activeStaged = repo.stageBackupForRestore(ByteArrayInputStream(backupZip)).getOrThrow()
+        assertTrue(activeStaged.stagingDir.setLastModified(oldTs))
+
+        try {
+            val deleted = repo.pruneOrphanedMediaFiles()
+            assertEquals(3, deleted)
+            assertFalse("Expired restore staging dir must be pruned", expiredStageDir.exists())
+            assertFalse("Expired WebDAV upload temp file must be pruned", expiredUploadTemp.exists())
+            assertFalse("Expired WebDAV download temp file must be pruned", expiredDownloadTemp.exists())
+            assertTrue("Fresh WebDAV download temp within grace window must be kept", freshDownloadTemp.exists())
+            assertTrue("Active restore staging dir waiting for confirmation must be protected even past grace window", activeStaged.stagingDir.exists())
+            assertTrue("Unrelated old cache file must not be deleted", unrelatedOldCacheFile.exists())
+            assertTrue("Unrelated old cache dir must not be deleted", unrelatedOldCacheDir.exists())
+
+            // Confirm the active staged restore can still be applied cleanly
+            val applyResult = repo.applyStagedBackup(activeStaged, RestoreConflictStrategy.OVERWRITE_ALL)
+            assertTrue("Applying protected staged backup must succeed", applyResult.isSuccess)
+            assertFalse("Staging dir must be deleted after applyStagedBackup completes", activeStaged.stagingDir.exists())
+
+            // Advance clock past freshTs grace window -> freshDownloadTemp is now pruned
+            fakeNowMs = freshTs + pastGraceDeltaMs
+            val deletedAfterAdvance = repo.pruneOrphanedMediaFiles()
+            assertEquals(1, deletedAfterAdvance)
+            assertFalse("WebDAV download temp should be pruned once grace window expires", freshDownloadTemp.exists())
+            assertTrue("Unrelated old cache file must still remain", unrelatedOldCacheFile.exists())
+            assertTrue("Unrelated old cache dir must still remain", unrelatedOldCacheDir.exists())
+        } finally {
+            repo.discardStagedBackup(activeStaged)
+            unrelatedOldCacheFile.delete()
+            unrelatedOldCacheDir.deleteRecursively()
+        }
     }
 }

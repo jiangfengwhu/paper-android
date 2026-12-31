@@ -218,7 +218,7 @@ class InkPaperRepository(
         internal const val PROGRESS_REPORT_MIN_BYTES = 64L * 1024L
         internal const val PROGRESS_REPORT_MIN_INTERVAL_MS = 100L
         private const val BACKUP_STREAM_BUFFER_SIZE = 8 * 1024
-        private const val RESTORE_STAGE_PREFIX = "inkpaper_restore_stage_"
+        internal const val RESTORE_STAGE_PREFIX = "inkpaper_restore_stage_"
         private val ALLOWED_BACKUP_MEDIA_DIRS = setOf("covers", "collage")
         private val ALLOWED_BACKUP_DIR_ENTRIES = setOf("assets/", "assets/covers/", "assets/collage/")
 
@@ -643,6 +643,10 @@ class InkPaperRepository(
                 invalidateSearchCache()
                 preferences.markShowcaseJournalSeeded()
             }
+        }
+
+        runCatching {
+            pruneStaleBackupAndWebDavCacheFiles(graceWindowMs = 0L)
         }
     }
 
@@ -1481,6 +1485,25 @@ class InkPaperRepository(
 
     private val mediaCleanupMutex = Mutex()
     internal var protectedMediaPathsProvider: () -> Set<String> = { emptySet() }
+    private val activeBackupTempPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private fun canonicalPathOrNull(file: File): String? {
+        return runCatching { file.canonicalFile.absolutePath }.getOrNull()
+    }
+
+    private fun registerActiveBackupTempPath(file: File): String? {
+        return canonicalPathOrNull(file)?.also { activeBackupTempPaths.add(it) }
+    }
+
+    private fun unregisterActiveBackupTempPath(canonicalPath: String?) {
+        if (canonicalPath != null) {
+            activeBackupTempPaths.remove(canonicalPath)
+        }
+    }
+
+    private fun unregisterActiveBackupTempPath(file: File) {
+        canonicalPathOrNull(file)?.let { activeBackupTempPaths.remove(it) }
+    }
 
     private fun resolveCanonicalMediaDir(dirName: String): File? {
         return runCatching { File(context.filesDir, dirName).canonicalFile }.getOrNull()
@@ -1675,9 +1698,86 @@ class InkPaperRepository(
                         }
                     }
                 }
+                deletedCount += pruneStaleBackupAndWebDavCacheFiles(
+                    graceWindowMs = graceWindowMs,
+                    protectedPaths = protectedPaths
+                )
                 deletedCount
             }.getOrDefault(0)
         }
+    }
+
+    /**
+     * Scans top-level entries under `context.cacheDir` and removes orphaned backup restore staging
+     * directories (`inkpaper_restore_stage_*`) and WebDAV temporary files
+     * (`inkpaper_webdav_upload.inkpaper`, `inkpaper_webdav_download_*`) that are not actively used
+     * by the current process or listed in [protectedPaths].
+     */
+    internal fun pruneStaleBackupAndWebDavCacheFiles(
+        graceWindowMs: Long = orphanMediaGraceWindowMs,
+        protectedPaths: Set<String> = emptySet()
+    ): Int {
+        val cacheDir = context.cacheDir
+        if (!cacheDir.isDirectory) return 0
+        val canonicalCacheDir = runCatching { cacheDir.canonicalFile }.getOrNull() ?: return 0
+        val entries = cacheDir.listFiles() ?: return 0
+        if (entries.isEmpty()) return 0
+
+        val allProtectedPaths = buildSet {
+            addAll(protectedPaths)
+            addAll(protectedMediaPathsProvider())
+        }
+        val canonicalProtectedPaths = if (allProtectedPaths.isNotEmpty()) {
+            allProtectedPaths
+                .mapNotNull { raw ->
+                    val trimmed = raw.trim()
+                    if (trimmed.isEmpty()) null
+                    else runCatching { File(trimmed).canonicalFile.absolutePath }.getOrNull()
+                }
+                .toSet()
+        } else {
+            emptySet()
+        }
+        val normalizedGraceWindowMs = graceWindowMs.coerceAtLeast(0L)
+        val cutoffMillis = clock() - normalizedGraceWindowMs
+
+        var deletedCount = 0
+        entries.forEach { entry ->
+            runCatching {
+                val name = entry.name
+                val isRestoreStageDir = entry.isDirectory && name.startsWith(RESTORE_STAGE_PREFIX)
+                val isWebDavTempFile = entry.isFile && (
+                    name == WEBDAV_UPLOAD_TEMP_FILE_NAME ||
+                        name.startsWith(WEBDAV_DOWNLOAD_TEMP_PREFIX)
+                    )
+                if (!isRestoreStageDir && !isWebDavTempFile) return@runCatching
+
+                val canonicalEntry = entry.canonicalFile
+                if (canonicalEntry.parentFile != canonicalCacheDir) return@runCatching
+
+                val canonicalPath = canonicalEntry.absolutePath
+                if (canonicalPath in activeBackupTempPaths) return@runCatching
+                if (canonicalPath in canonicalProtectedPaths) return@runCatching
+
+                val expired = if (normalizedGraceWindowMs == 0L) {
+                    true
+                } else {
+                    val lastModified = canonicalEntry.lastModified()
+                    lastModified in 1L until cutoffMillis
+                }
+                if (!expired) return@runCatching
+
+                val deleted = if (isRestoreStageDir) {
+                    canonicalEntry.deleteRecursively()
+                } else {
+                    canonicalEntry.delete()
+                }
+                if (deleted) {
+                    deletedCount++
+                }
+            }
+        }
+        return deletedCount
     }
 
     /**
@@ -2199,6 +2299,7 @@ class InkPaperRepository(
         remoteSyncToken: String? = null
     ): Result<StagedBackupRestore> = withContext(Dispatchers.IO) {
         val stagingDir = File(context.cacheDir, "$RESTORE_STAGE_PREFIX${UUID.randomUUID()}")
+        val activeStagePath = registerActiveBackupTempPath(stagingDir)
         try {
             if (!stagingDir.mkdirs() && !stagingDir.isDirectory) {
                 error("无法创建备份暂存目录")
@@ -2316,10 +2417,18 @@ class InkPaperRepository(
                 )
             )
         } catch (ce: CancellationException) {
-            stagingDir.deleteRecursively()
+            try {
+                stagingDir.deleteRecursively()
+            } finally {
+                unregisterActiveBackupTempPath(activeStagePath)
+            }
             throw ce
         } catch (t: Throwable) {
-            stagingDir.deleteRecursively()
+            try {
+                stagingDir.deleteRecursively()
+            } finally {
+                unregisterActiveBackupTempPath(activeStagePath)
+            }
             Result.failure(t)
         }
     }
@@ -2328,7 +2437,11 @@ class InkPaperRepository(
      * Discards a staged restore and deletes its temporary directory without writing to DB or filesDir.
      */
     fun discardStagedBackup(staged: StagedBackupRestore) {
-        staged.stagingDir.deleteRecursively()
+        try {
+            staged.stagingDir.deleteRecursively()
+        } finally {
+            unregisterActiveBackupTempPath(staged.stagingDir)
+        }
     }
 
     /**
@@ -2336,7 +2449,11 @@ class InkPaperRepository(
      */
     suspend fun discardStagedBackupAsync(staged: StagedBackupRestore) {
         withContext(Dispatchers.IO) {
-            runCatching { staged.stagingDir.deleteRecursively() }
+            try {
+                runCatching { staged.stagingDir.deleteRecursively() }
+            } finally {
+                unregisterActiveBackupTempPath(staged.stagingDir)
+            }
         }
     }
 
@@ -2688,7 +2805,11 @@ class InkPaperRepository(
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
-            staged.stagingDir.deleteRecursively()
+            try {
+                staged.stagingDir.deleteRecursively()
+            } finally {
+                unregisterActiveBackupTempPath(staged.stagingDir)
+            }
         }
     }
 
@@ -2921,6 +3042,7 @@ class InkPaperRepository(
         onCallCreated: (Call) -> Unit = {}
     ): Result<WebDavUploadOutcome> = withContext(Dispatchers.IO) {
         val tempFile = File(context.cacheDir, WEBDAV_UPLOAD_TEMP_FILE_NAME)
+        val activeTempPath = registerActiveBackupTempPath(tempFile)
         try {
             val targetUrl = resolveWebDavTargetUrl(url)
 
@@ -3011,8 +3133,12 @@ class InkPaperRepository(
                 )
             )
         } finally {
-            if (tempFile.exists()) {
-                tempFile.delete()
+            try {
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
+            } finally {
+                unregisterActiveBackupTempPath(activeTempPath)
             }
         }
     }
@@ -3031,6 +3157,7 @@ class InkPaperRepository(
         onCallCreated: (Call) -> Unit = {}
     ): Result<StagedBackupRestore> = withContext(Dispatchers.IO) {
         val tempDownloadFile = File(context.cacheDir, "${WEBDAV_DOWNLOAD_TEMP_PREFIX}${UUID.randomUUID()}.inkpaper")
+        val activeDownloadPath = registerActiveBackupTempPath(tempDownloadFile)
         try {
             val targetUrl = resolveWebDavTargetUrl(url)
             onStageChanged("正在下载")
@@ -3100,8 +3227,12 @@ class InkPaperRepository(
                 )
             )
         } finally {
-            if (tempDownloadFile.exists()) {
-                tempDownloadFile.delete()
+            try {
+                if (tempDownloadFile.exists()) {
+                    tempDownloadFile.delete()
+                }
+            } finally {
+                unregisterActiveBackupTempPath(activeDownloadPath)
             }
         }
     }
