@@ -513,6 +513,8 @@ fun InlineColorMixerPanel(
     onBowlBoundsChanged: ((Rect) -> Unit)? = null,
     externalInjectedColor: Pair<Int, Long>? = null,
     externalSelectedColorEvent: Pair<Int, Long>? = null,
+    onExternalInjectedColorConsumed: ((Int) -> Unit)? = null,
+    onExternalSelectedColorEventConsumed: ((Int) -> Unit)? = null,
     showInternalPaletteStrips: Boolean = true,
     isExternalDragOverBowlState: State<Boolean>? = null,
     externalHoveredSlotIndexState: State<Int?>? = null,
@@ -977,34 +979,26 @@ fun InlineColorMixerPanel(
     val currentOnCenterBeadDragMove by rememberUpdatedState(onCenterBeadDragMove)
     val currentOnCenterBeadDragEnd by rememberUpdatedState(onCenterBeadDragEnd)
     val currentOnCenterBeadDragCancel by rememberUpdatedState(onCenterBeadDragCancel)
+    val currentOnExternalInjectedColorConsumed by rememberUpdatedState(onExternalInjectedColorConsumed)
+    val currentOnExternalSelectedColorEventConsumed by rememberUpdatedState(onExternalSelectedColorEventConsumed)
+    var lastConsumedExternalInjectToken by remember { mutableIntStateOf(0) }
+    var lastConsumedExternalSelectToken by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(externalInjectedColor) {
         val event = externalInjectedColor ?: return@LaunchedEffect
-        if (event.first > 0) {
+        if (event.first > 0 && event.first > lastConsumedExternalInjectToken) {
+            lastConsumedExternalInjectToken = event.first
             currentDropIntoBowl(event.second)
+            currentOnExternalInjectedColorConsumed?.invoke(event.first)
         }
     }
 
     LaunchedEffect(externalSelectedColorEvent) {
         val event = externalSelectedColorEvent ?: return@LaunchedEffect
-        if (event.first > 0) {
-            val selectedColor = Color(event.second)
-            val before = currentBowlSnapshot()
-            val after = MixerBowlSnapshot(
-                colorA = selectedColor,
-                colorB = null,
-                mixRatio = 0f,
-                activeSlot = 0
-            )
-            if (!before.isEquivalentTo(after)) {
-                mixerHistory.pushBoundedSnapshot(before)
-            }
-            pendingEmittedArgbs.clear()
-            lastEmittedArgb = event.second
-            targetColorA = selectedColor
-            targetColorB = null
-            mixRatio = 0f
-            activeSlot = 0
+        if (event.first > 0 && event.first > lastConsumedExternalSelectToken) {
+            lastConsumedExternalSelectToken = event.first
+            currentTapSwatch(event.second)
+            currentOnExternalSelectedColorEventConsumed?.invoke(event.first)
         }
     }
 

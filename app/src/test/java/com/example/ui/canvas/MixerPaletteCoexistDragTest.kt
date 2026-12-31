@@ -465,8 +465,9 @@ class MixerPaletteCoexistDragTest {
     @Test
     fun tappingBottomPaletteSwatchWhileMixerOpen_updatesBrushColorAndSyncsMixerBase() {
         val initialBlue = 0xFF1D3557L
-        val curatedTarget = PaletteCatalog.curatedGroups[0].colors[3]
-        val expectedHex = String.format("#%06X", curatedTarget and 0xFFFFFFL)
+        val curatedTargetA = PaletteCatalog.curatedGroups[0].colors[3]
+        val curatedTargetB = PaletteCatalog.curatedGroups[0].colors[1]
+        val expectedHexA = String.format("#%06X", curatedTargetA and 0xFFFFFFL)
         var toolState by mutableStateOf(
             CanvasToolState(
                 activeColorArgb = initialBlue,
@@ -514,17 +515,26 @@ class MixerPaletteCoexistDragTest {
         }
         composeRule.waitForIdle()
 
-        // Tap curated swatch 3 in the bottom HorizontalPager while mixer is open
+        // Activate Slot A, then tap curated swatch 3 -> updates base A, syncs brush color, and advances to Slot B
+        composeRule.onNodeWithTag("mixer_slot_a").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("palette_swatch_0_3").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
 
-        assertEquals(curatedTarget, toolState.activeColorArgb)
+        assertEquals(curatedTargetA, toolState.activeColorArgb)
         val bowlState = composeRule.onNodeWithTag("color_mixer_bowl")
             .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
         assertTrue(
-            "Expected mixer bowl to sync to tapped bottom palette swatch $expectedHex, got $bowlState",
-            bowlState.contains(expectedHex)
+            "Expected mixer bowl to sync to tapped bottom palette swatch $expectedHexA, got $bowlState",
+            bowlState.contains(expectedHexA)
         )
+
+        // With Slot B now active, tapping another swatch injects secondary pigment without overwriting brush color
+        composeRule.onNodeWithTag("palette_swatch_0_1").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mixer_slot_b").assertTextContains("混入 B")
+        assertEquals(curatedTargetA, toolState.activeColorArgb)
+        assertNotEquals(curatedTargetB, toolState.activeColorArgb)
     }
 
     @Test

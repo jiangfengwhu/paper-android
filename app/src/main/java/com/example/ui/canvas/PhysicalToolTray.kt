@@ -123,9 +123,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -512,6 +514,7 @@ fun PhysicalToolTray(
     var inlineMixerBowlBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var pendingExternalMixerInject by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     var pendingExternalMixerSelect by remember { mutableStateOf<Pair<Int, Long>?>(null) }
+    val nextExternalMixerEventTokens = remember { intArrayOf(0, 0) } // [0]=inject, [1]=select
     val customSlotBoundsInRoot = remember { mutableStateMapOf<Pair<Int, Int>, Rect>() }
     val nextTrayDragSessionId = remember { longArrayOf(0L) }
     var activeTrayDragSession by remember { mutableStateOf<ActiveTraySwatchDragSession?>(null) }
@@ -565,6 +568,7 @@ fun PhysicalToolTray(
     )
 
     val latestShowColorMixer by rememberUpdatedState(toolState.showColorMixer)
+    val latestOnSelectColor by rememberUpdatedState(onSelectColor)
     val latestOnCloseColorMixer by rememberUpdatedState(onCloseColorMixer)
     val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
 
@@ -591,10 +595,13 @@ fun PhysicalToolTray(
         whisperLabel = null
     }
 
-    // Keep color drawer open when inline color mixer is toggled on
+    // Keep color drawer open when inline color mixer is toggled on; clear stale transient events when closed
     LaunchedEffect(toolState.showColorMixer) {
         if (toolState.showColorMixer) {
             openDrawer = TrayDrawer.COLOR
+        } else {
+            pendingExternalMixerInject = null
+            pendingExternalMixerSelect = null
         }
     }
 
@@ -840,20 +847,25 @@ fun PhysicalToolTray(
         return true
     }
 
-    fun tryDropIntoMixerBowl(releasePoint: Offset, argb: Long): Boolean {
-        val bounds = latestEffectiveMixerBowlBounds
-        if (bounds.isEmpty || !bounds.inflate(20f).contains(releasePoint)) return false
+    fun injectColorIntoMixerBowl(argb: Long) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val externalHandler = latestOnDropColorIntoMixer
         if (externalHandler != null) {
             externalHandler(argb)
         } else {
-            pendingExternalMixerInject = ((pendingExternalMixerInject?.first ?: 0) + 1) to argb
+            val token = ++nextExternalMixerEventTokens[0]
+            pendingExternalMixerInject = token to argb
             if (!latestShowColorMixer) {
                 latestOnOpenColorMixer()
             }
         }
         showDrawerFeedback(context.getString(R.string.tray_feedback_injected_mixer), isWarning = false)
+    }
+
+    fun tryDropIntoMixerBowl(releasePoint: Offset, argb: Long): Boolean {
+        val bounds = latestEffectiveMixerBowlBounds
+        if (bounds.isEmpty || !bounds.inflate(20f).contains(releasePoint)) return false
+        injectColorIntoMixerBowl(argb)
         return true
     }
 
@@ -1000,9 +1012,11 @@ fun PhysicalToolTray(
     }
 
     fun selectPaletteSwatchColor(argb: Long) {
-        onSelectColor(argb)
         if (latestShowColorMixer) {
-            pendingExternalMixerSelect = ((pendingExternalMixerSelect?.first ?: 0) + 1) to argb
+            val token = ++nextExternalMixerEventTokens[1]
+            pendingExternalMixerSelect = token to argb
+        } else {
+            latestOnSelectColor(argb)
         }
     }
 
@@ -1290,6 +1304,8 @@ fun PhysicalToolTray(
                             DisposableEffect(Unit) {
                                 onDispose {
                                     inlineMixerBowlBoundsInRoot = Rect.Zero
+                                    pendingExternalMixerInject = null
+                                    pendingExternalMixerSelect = null
                                     activeMixerBeadDragSessionId?.let {
                                         clearTraySwatchDrag(it)
                                         activeMixerBeadDragSessionId = null
@@ -1347,6 +1363,16 @@ fun PhysicalToolTray(
                                     },
                                     externalInjectedColor = pendingExternalMixerInject,
                                     externalSelectedColorEvent = pendingExternalMixerSelect,
+                                    onExternalInjectedColorConsumed = { consumedToken ->
+                                        if (pendingExternalMixerInject?.first == consumedToken) {
+                                            pendingExternalMixerInject = null
+                                        }
+                                    },
+                                    onExternalSelectedColorEventConsumed = { consumedToken ->
+                                        if (pendingExternalMixerSelect?.first == consumedToken) {
+                                            pendingExternalMixerSelect = null
+                                        }
+                                    },
                                     showInternalPaletteStrips = false,
                                     isExternalDragOverBowlState = isDragOverMixerBowlState,
                                     externalHoveredSlotIndexState = hoveredCustomSlotIndexForMixerState,
@@ -1851,7 +1877,16 @@ fun PhysicalToolTray(
                                                                                 selectPaletteSwatchColor(argb)
                                                                                 true
                                                                             }
-                                                                            val a11yActions = mutableListOf(
+                                                                            val a11yActions = mutableListOf<CustomAccessibilityAction>()
+                                                                            if (toolState.showColorMixer) {
+                                                                                a11yActions.add(
+                                                                                    CustomAccessibilityAction(context.getString(R.string.cd_tray_inject_into_mixer)) {
+                                                                                        injectColorIntoMixerBowl(argb)
+                                                                                        true
+                                                                                    }
+                                                                                )
+                                                                            }
+                                                                            a11yActions.add(
                                                                                 CustomAccessibilityAction(context.getString(R.string.cd_tray_replace_with_current_color)) {
                                                                                     val res = assignSlotAndReport(
                                                                                         page.customPageIndex,
@@ -1860,7 +1895,9 @@ fun PhysicalToolTray(
                                                                                     )
                                                                                     reportWriteResultInDrawer(res)
                                                                                     true
-                                                                                },
+                                                                                }
+                                                                            )
+                                                                            a11yActions.add(
                                                                                 CustomAccessibilityAction(context.getString(R.string.cd_tray_remove_from_custom_palette)) {
                                                                                     latestOnRemoveCustomPaletteColor(page.customPageIndex, slotIdx)
                                                                                     showDrawerFeedback(
@@ -2148,6 +2185,14 @@ fun PhysicalToolTray(
                                                                             selectPaletteSwatchColor(argb)
                                                                             true
                                                                         }
+                                                                        if (toolState.showColorMixer) {
+                                                                            customActions = listOf(
+                                                                                CustomAccessibilityAction(context.getString(R.string.cd_tray_inject_into_mixer)) {
+                                                                                    injectColorIntoMixerBowl(argb)
+                                                                                    true
+                                                                                }
+                                                                            )
+                                                                        }
                                                                     }
                                                             )
                                                         }
@@ -2222,6 +2267,7 @@ fun PhysicalToolTray(
                                                 border = androidx.compose.foundation.BorderStroke(0.8.dp, badgeAccent.copy(alpha = 0.72f)),
                                                 modifier = Modifier
                                                     .padding(end = 8.dp)
+                                                    .semantics { liveRegion = LiveRegionMode.Polite }
                                                     .testTag(
                                                         if (drawerFeedbackIsWarning) {
                                                             "palette_drawer_duplicate_feedback"
