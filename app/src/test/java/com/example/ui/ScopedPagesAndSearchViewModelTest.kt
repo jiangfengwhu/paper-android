@@ -582,4 +582,73 @@ class ScopedPagesAndSearchViewModelTest {
         assertFalse(vm.searchError.value)
         assertEquals(14, vm.searchResults.value.size)
     }
+
+    @Test
+    fun retryAndClearSearch_invalidateRepositoryCacheAndLoadMoreUsesRealPagedCache() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.searchDebounceMillis = 0L
+        val journal = vm.repository.createJournal(
+            title = "缓存测试手账",
+            coverType = "BUILTIN",
+            coverValue = "cloth_espresso",
+            defaultTemplate = PaperTemplate.PURE_WHITE
+        )
+        val createdPages = (1..15).map { idx ->
+            val page = if (idx == 1) {
+                vm.repository.getPagesOnce(journal.id).single()
+            } else {
+                vm.repository.createPage(journal.id)
+            }
+            vm.repository.savePageContent(
+                page.id,
+                com.example.data.model.PageContent(
+                    notes = listOf(
+                        com.example.data.model.CanvasTextNote(
+                            id = "n_vm_$idx",
+                            text = "会话分页缓存测试 #$idx",
+                            x = 0.1f,
+                            y = 0.1f
+                        )
+                    )
+                )
+            )
+            page
+        }
+
+        suspend fun awaitSearchSettled(expectedCount: Int, expectedTotal: Int) {
+            repeat(80) {
+                advanceUntilIdle()
+                if (!vm.isSearching.value &&
+                    !vm.isSearchLoadingMore.value &&
+                    vm.searchResults.value.size == expectedCount &&
+                    vm.searchTotalCount.value == expectedTotal
+                ) {
+                    return
+                }
+                Thread.sleep(25)
+            }
+            advanceUntilIdle()
+        }
+
+        vm.updateSearchQuery("会话分页缓存测试")
+        awaitSearchSettled(expectedCount = 12, expectedTotal = 15)
+        assertEquals(12, vm.searchResults.value.size)
+        assertEquals(15, vm.searchTotalCount.value)
+
+        vm.loadMoreSearchResults()
+        awaitSearchSettled(expectedCount = 15, expectedTotal = 15)
+        assertEquals(15, vm.searchResults.value.size)
+        assertEquals(15, vm.searchTotalCount.value)
+
+        // Delete one page and retry -> cache invalidated and totalCount drops to 14
+        vm.repository.deletePage(createdPages.last())
+        vm.retrySearch()
+        awaitSearchSettled(expectedCount = 12, expectedTotal = 14)
+        assertEquals(12, vm.searchResults.value.size)
+        assertEquals(14, vm.searchTotalCount.value)
+
+        vm.clearSearchQuery()
+        assertTrue(vm.searchResults.value.isEmpty())
+        assertEquals(0, vm.searchTotalCount.value)
+    }
 }

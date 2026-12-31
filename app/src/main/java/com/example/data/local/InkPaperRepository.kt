@@ -458,6 +458,22 @@ class InkPaperRepository(
     fun observePage(pageId: String): Flow<PageEntity?> =
         dao.observePage(pageId)
 
+    private data class SearchSessionCache(
+        val query: String,
+        val version: Long,
+        val matchedRows: List<PageSearchRow>
+    )
+
+    private val searchCacheVersion = AtomicLong(0L)
+
+    @Volatile
+    private var searchSessionCache: SearchSessionCache? = null
+
+    fun invalidateSearchCache() {
+        searchCacheVersion.incrementAndGet()
+        searchSessionCache = null
+    }
+
     suspend fun searchPagesPaged(
         query: String,
         limit: Int = 12,
@@ -466,18 +482,43 @@ class InkPaperRepository(
         val trimmed = query.trim()
         if (trimmed.isEmpty() || limit <= 0 || offset < 0) return PageSearchPage()
         return withContext(Dispatchers.IO) {
-            val totalCount = dao.countActivePageSearchMatches(trimmed)
+            val currentVersion = searchCacheVersion.get()
+            val cached = searchSessionCache
+            val matchedRows = if (
+                offset > 0 &&
+                cached != null &&
+                cached.query == trimmed &&
+                cached.version == currentVersion
+            ) {
+                cached.matchedRows
+            } else {
+                val versionBeforeQuery = searchCacheVersion.get()
+                val fetchedRows = dao.searchActivePageIndexMatches(trimmed)
+                if (searchCacheVersion.get() == versionBeforeQuery) {
+                    searchSessionCache = SearchSessionCache(
+                        query = trimmed,
+                        version = versionBeforeQuery,
+                        matchedRows = fetchedRows
+                    )
+                }
+                fetchedRows
+            }
+            val totalCount = matchedRows.size
             if (totalCount == 0 || offset >= totalCount) {
                 return@withContext PageSearchPage(items = emptyList(), totalCount = totalCount)
             }
-            val rows = dao.searchActivePagesPage(trimmed, limit = limit, offset = offset)
-            val results = rows.map { row ->
-                PageSearchResult(
-                    id = row.id,
-                    journalId = row.journalId,
-                    pageIndex = row.pageIndex,
-                    title = row.title,
-                    matchedNoteSnippet = PageNoteTextExtractor.buildSnippet(row.noteSearchText, trimmed)
+            val endIndex = (offset.toLong() + limit.toLong()).coerceAtMost(totalCount.toLong()).toInt()
+            val results = ArrayList<PageSearchResult>(endIndex - offset)
+            for (index in offset until endIndex) {
+                val row = matchedRows[index]
+                results.add(
+                    PageSearchResult(
+                        id = row.id,
+                        journalId = row.journalId,
+                        pageIndex = row.pageIndex,
+                        title = row.title,
+                        matchedNoteSnippet = PageNoteTextExtractor.buildSnippet(row.noteSearchText, trimmed)
+                    )
                 )
             }
             PageSearchPage(items = results, totalCount = totalCount)
@@ -495,6 +536,7 @@ class InkPaperRepository(
     suspend fun ensureSeededAndPurgeTrash() = withContext(Dispatchers.IO) {
         val thirtyDaysAgo = clock() - 30L * 24L * 60L * 60L * 1000L
         dao.purgeExpiredTrash(thirtyDaysAgo)
+        invalidateSearchCache()
 
         val totalJournals = dao.countAllJournals()
         val initialSeedCompleted = preferences.isInitialSeedCompleted()
@@ -505,6 +547,7 @@ class InkPaperRepository(
             val (seedJournals, seedPages) = SeedContentFactory.createVideoShowcaseSeed(moshi, showcaseAssets)
             dao.upsertJournals(seedJournals)
             dao.upsertPages(seedPages)
+            invalidateSearchCache()
             preferences.markInitialSeedCompleted()
             preferences.markShowcaseJournalSeeded()
         } else if (totalJournals > 0) {
@@ -526,6 +569,7 @@ class InkPaperRepository(
                 )
                 dao.upsertJournal(showcaseJournal)
                 dao.upsertPages(showcasePages)
+                invalidateSearchCache()
                 preferences.markShowcaseJournalSeeded()
             }
         }
@@ -553,6 +597,7 @@ class InkPaperRepository(
             )
         }
         dao.upsertPages(copiedPages)
+        invalidateSearchCache()
         newJournal
     }
 
@@ -637,6 +682,7 @@ class InkPaperRepository(
             updatedAt = now
         )
         dao.upsertPage(firstPage)
+        invalidateSearchCache()
         journal
     }
 
@@ -658,6 +704,7 @@ class InkPaperRepository(
             updatedAt = now
         )
         dao.updateJournal(updated)
+        invalidateSearchCache()
         if (replacedCustomCover) {
             pruneOrphanedMediaFiles()
         }
@@ -670,19 +717,23 @@ class InkPaperRepository(
         }
         if (updated.isNotEmpty()) {
             dao.updateJournals(updated)
+            invalidateSearchCache()
         }
     }
 
     suspend fun softDeleteJournal(journalId: String) = withContext(Dispatchers.IO) {
         dao.softDeleteJournal(journalId, System.currentTimeMillis())
+        invalidateSearchCache()
     }
 
     suspend fun restoreJournal(journalId: String) = withContext(Dispatchers.IO) {
         dao.restoreJournal(journalId, System.currentTimeMillis())
+        invalidateSearchCache()
     }
 
     suspend fun permanentlyDeleteJournal(journalId: String) = withContext(Dispatchers.IO) {
         dao.permanentlyDeleteJournal(journalId)
+        invalidateSearchCache()
         pruneOrphanedMediaFiles()
     }
 
@@ -693,7 +744,7 @@ class InkPaperRepository(
     ): PageEntity = withContext(Dispatchers.IO) {
         inTransaction {
             createPageInTx(journalId, template, insertAfterIndex)
-        }
+        }.also { invalidateSearchCache() }
     }
 
     private suspend fun createPageInTx(
@@ -798,7 +849,7 @@ class InkPaperRepository(
             }
 
             allCreated
-        }
+        }.also { invalidateSearchCache() }
     }
 
     suspend fun deletePage(page: PageEntity) {
@@ -846,7 +897,7 @@ class InkPaperRepository(
                 deletedPages = snapshots,
                 autoCreatedReplacementPageId = replacementPageId
             )
-        }
+        }.also { invalidateSearchCache() }
     }
 
     suspend fun restoreDeletedPages(snapshot: DeletedPagesSnapshot) = withContext(Dispatchers.IO) {
@@ -899,6 +950,7 @@ class InkPaperRepository(
             updatePageIndicesBatch(indexUpdates)
             dao.updateJournal(journal.copy(updatedAt = System.currentTimeMillis()))
         }
+        invalidateSearchCache()
     }
 
     suspend fun reorderPages(journalId: String, orderedPageIds: List<String>) = withContext(Dispatchers.IO) {
@@ -907,6 +959,7 @@ class InkPaperRepository(
             val orderedPages = orderedPageIds.mapNotNull { existing[it] }
             reindexChangedPageProjections(orderedPages)
         }
+        invalidateSearchCache()
     }
 
     internal data class PageMoveResult(
@@ -1013,6 +1066,7 @@ class InkPaperRepository(
             targetPageIndex = result.firstTargetPageIndex,
             movedPageIds = result.movedPageIds.toSet()
         )
+        invalidateSearchCache()
         return result
     }
 
@@ -1057,6 +1111,7 @@ class InkPaperRepository(
                         }
                     }
                 }
+                invalidateSearchCache()
             }
         }
     }
@@ -1104,6 +1159,7 @@ class InkPaperRepository(
                     )
                 }
             }
+            invalidateSearchCache()
         }
 
     suspend fun setPageTemplate(pageId: String, template: PaperTemplate, applyToJournalId: String? = null) =
@@ -1126,6 +1182,7 @@ class InkPaperRepository(
                     }
                 }
             }
+            invalidateSearchCache()
         }
 
     suspend fun setPageGrain(pageId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
@@ -1138,6 +1195,7 @@ class InkPaperRepository(
                 }
             }
         }
+        invalidateSearchCache()
     }
 
     /**
@@ -2439,6 +2497,7 @@ class InkPaperRepository(
                 throw t
             }
 
+            invalidateSearchCache()
             pruneOrphanedMediaFiles(protectedPaths = protectedMediaPaths)
             Result.success(applyResult)
         } catch (ce: CancellationException) {

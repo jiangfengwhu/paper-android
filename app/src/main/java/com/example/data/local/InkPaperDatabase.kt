@@ -2,6 +2,7 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.room.Database
+import androidx.room.DatabaseConfiguration
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
@@ -13,14 +14,89 @@ import com.example.data.model.PaperTemplate
 import com.squareup.moshi.Moshi
 
 @Database(
-    entities = [JournalEntity::class, PageEntity::class],
-    version = 3,
+    entities = [JournalEntity::class, PageEntity::class, PageSearchIndexEntity::class],
+    version = 4,
     exportSchema = false
 )
 abstract class InkPaperDatabase : RoomDatabase() {
     abstract fun dao(): InkPaperDao
 
+    override fun init(configuration: DatabaseConfiguration) {
+        val existingCallbacks = configuration.callbacks.orEmpty()
+        val hasSearchIndexCallback = existingCallbacks.any { it === SEARCH_INDEX_CALLBACK }
+        val updatedConfiguration = if (hasSearchIndexCallback) {
+            configuration
+        } else {
+            configuration.copy(callbacks = existingCallbacks + SEARCH_INDEX_CALLBACK)
+        }
+        super.init(updatedConfiguration)
+    }
+
     companion object {
+        internal const val TRIGGER_PAGES_SEARCH_INDEX_INSERT = "trg_pages_search_index_insert"
+        internal const val TRIGGER_PAGES_SEARCH_INDEX_UPDATE = "trg_pages_search_index_update"
+        internal const val TRIGGER_PAGES_SEARCH_INDEX_DELETE = "trg_pages_search_index_delete"
+        internal const val TRIGGER_JOURNALS_SEARCH_INDEX_DELETE = "trg_journals_search_index_delete"
+
+        internal fun installSearchIndexTriggers(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `$TRIGGER_PAGES_SEARCH_INDEX_INSERT`
+                AFTER INSERT ON `pages`
+                BEGIN
+                    INSERT OR REPLACE INTO `page_search_index` (
+                        `pageId`, `journalId`, `pageIndex`, `title`, `noteSearchText`, `updatedAt`
+                    ) VALUES (
+                        NEW.`id`, NEW.`journalId`, NEW.`pageIndex`, NEW.`title`, NEW.`noteSearchText`, NEW.`updatedAt`
+                    );
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `$TRIGGER_PAGES_SEARCH_INDEX_UPDATE`
+                AFTER UPDATE OF `journalId`, `pageIndex`, `title`, `noteSearchText`, `updatedAt` ON `pages`
+                BEGIN
+                    INSERT OR REPLACE INTO `page_search_index` (
+                        `pageId`, `journalId`, `pageIndex`, `title`, `noteSearchText`, `updatedAt`
+                    ) VALUES (
+                        NEW.`id`, NEW.`journalId`, NEW.`pageIndex`, NEW.`title`, NEW.`noteSearchText`, NEW.`updatedAt`
+                    );
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `$TRIGGER_PAGES_SEARCH_INDEX_DELETE`
+                AFTER DELETE ON `pages`
+                BEGIN
+                    DELETE FROM `page_search_index` WHERE `pageId` = OLD.`id`;
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `$TRIGGER_JOURNALS_SEARCH_INDEX_DELETE`
+                AFTER DELETE ON `journals`
+                BEGIN
+                    DELETE FROM `page_search_index` WHERE `journalId` = OLD.`id`;
+                END
+                """.trimIndent()
+            )
+        }
+
+        val SEARCH_INDEX_CALLBACK: Callback = object : Callback() {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                super.onCreate(db)
+                installSearchIndexTriggers(db)
+            }
+
+            override fun onDestructiveMigration(db: SupportSQLiteDatabase) {
+                super.onDestructiveMigration(db)
+                installSearchIndexTriggers(db)
+            }
+        }
+
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -68,6 +144,44 @@ abstract class InkPaperDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_journals_deletedAt` ON `journals` (`deletedAt`)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `page_search_index` (
+                        `pageId` TEXT NOT NULL,
+                        `journalId` TEXT NOT NULL,
+                        `pageIndex` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `noteSearchText` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`pageId`),
+                        FOREIGN KEY(`pageId`) REFERENCES `pages`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_page_search_index_updatedAt` ON `page_search_index` (`updatedAt`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_page_search_index_journalId` ON `page_search_index` (`journalId`)"
+                )
+                db.execSQL(
+                    """
+                    INSERT OR REPLACE INTO `page_search_index` (
+                        `pageId`, `journalId`, `pageIndex`, `title`, `noteSearchText`, `updatedAt`
+                    )
+                    SELECT `id`, `journalId`, `pageIndex`, `title`, `noteSearchText`, `updatedAt`
+                    FROM `pages`
+                    """.trimIndent()
+                )
+                installSearchIndexTriggers(db)
+            }
+        }
+
         @Volatile
         private var INSTANCE: InkPaperDatabase? = null
 
@@ -78,7 +192,8 @@ abstract class InkPaperDatabase : RoomDatabase() {
                     InkPaperDatabase::class.java,
                     "inkpaper_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addCallback(SEARCH_INDEX_CALLBACK)
                     .build()
                     .also { INSTANCE = it }
             }

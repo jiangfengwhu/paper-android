@@ -191,6 +191,7 @@ class PageNoteTextExtractorAndSearchTest {
         dao.upsertPage(strokeAndPhotoOnly)
         dao.upsertPage(withNote)
 
+        queryExecutor.submit {}.get()
         executedSql.clear()
         // JSON structural keys, enum names, and local photo file paths must produce zero hits
         for (falsePositiveQuery in listOf(
@@ -247,6 +248,7 @@ class PageNoteTextExtractorAndSearchTest {
         repo.savePageContent(page.id, PageContent(notes = listOf(initialNote)))
 
         // First search must not touch contentJson
+        queryExecutor.submit {}.get()
         executedSql.clear()
         val firstPage = repo.searchPagesPaged("手势导航", limit = 12, offset = 0)
         assertEquals(1, firstPage.totalCount)
@@ -277,6 +279,7 @@ class PageNoteTextExtractorAndSearchTest {
             )
         }
 
+        queryExecutor.submit {}.get()
         executedSql.clear()
         val afterStrokes = repo.searchPagesPaged("手势导航", limit = 12, offset = 0)
         assertEquals(1, afterStrokes.totalCount)
@@ -332,6 +335,7 @@ class PageNoteTextExtractorAndSearchTest {
         }
         dao.upsertPages(pages)
 
+        queryExecutor.submit {}.get()
         executedSql.clear()
         val batch1 = repo.searchPagesPaged("季度复盘", limit = 12, offset = 0)
         assertEquals(15, batch1.totalCount)
@@ -352,9 +356,19 @@ class PageNoteTextExtractorAndSearchTest {
             "Paginated search must never touch contentJson, saw: $executedSql",
             executedSql.none { it.contains("contentJson", ignoreCase = true) }
         )
+        val searchQueries = executedSql.filter { it.contains("page_search_index", ignoreCase = true) }
+        assertEquals(
+            "Paginated search across 3 batches must execute exactly 1 scan against page_search_index, saw: $executedSql",
+            1,
+            searchQueries.size
+        )
         assertTrue(
-            "Paginated search must execute SQL LIMIT/OFFSET",
-            executedSql.any { it.contains("LIMIT", ignoreCase = true) && it.contains("OFFSET", ignoreCase = true) }
+            "Paginated search must not execute COUNT(*) double-scan, saw: $executedSql",
+            executedSql.none { it.contains("COUNT(*)", ignoreCase = true) }
+        )
+        assertTrue(
+            "Paginated search must not scan main pages table, saw: $executedSql",
+            executedSql.none { it.contains("FROM pages", ignoreCase = true) }
         )
     }
 
