@@ -1374,4 +1374,407 @@ class LodTextureManagerTest {
             assertNotEquals(manager.whiteFallbackTex, manager.getPageTexture(p, requestHighRes = true))
         }
     }
+
+    @Test
+    fun `offscreen pages cancel in-flight rasterization jobs, recycle temporary bitmaps, and clean in-flight keys`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val renderedPageIds = mutableListOf<String>()
+        val createdBitmaps = mutableListOf<Bitmap>()
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ ->
+                tinyBitmap().also { createdBitmaps.add(it) }
+            }
+        )
+        manager.initSystemTextures()
+
+        val pages = (0 until 50).map { idx -> samplePage("p-scroll-$idx", updatedAt = 1L) }
+
+        // Simulate fast scroll: pages 0..39 requested while briefly passing through viewport
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = (0 until 40).associate { "p-scroll-$it" to it.toFloat() }
+            )
+        )
+        for (i in 0 until 40) {
+            manager.getPageTexture(pages[i], requestHighRes = true, matchViewportAspect = false)
+        }
+        assertTrue("In-flight keys should be registered before cancellation", manager.inFlightKeyCount > 0)
+
+        // Viewport settles on pages 42..47 with prefetch 40..41 and 48..49 -> pages 0..39 leave active window!
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = (42..47).associate { "p-scroll-$it" to kotlin.math.abs(it - 44.5f) },
+                prefetchPageDistances = mapOf(
+                    "p-scroll-40" to 4.5f,
+                    "p-scroll-41" to 3.5f,
+                    "p-scroll-48" to 3.5f,
+                    "p-scroll-49" to 4.5f
+                ),
+                focusedPageId = "p-scroll-44"
+            )
+        )
+        assertEquals("All 40 offscreen jobs must be cancelled immediately", 40, manager.cancelledOffscreenJobCount)
+        assertEquals("All cancelled offscreen in-flight keys must be cleared", 0, manager.inFlightKeyCount)
+
+        // Request settled visible pages 42..47
+        for (i in 42..47) {
+            manager.getPageTexture(pages[i], requestHighRes = true, matchViewportAspect = false)
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+
+        // Only the 6 settled visible pages should have rendered (none of the 40 cancelled offscreen pages)
+        assertEquals("Only 6 settled visible pages should render after offscreen cancellation", 6, createdBitmaps.size)
+        while (manager.processPendingUploadsOnGlThread(maxPerFrame = 2)) {
+            // drain all settled uploads
+        }
+        assertEquals("Only 6 settled visible pages should occupy L1 cache", 6, manager.l1CacheSize)
+        assertTrue("All rendered bitmaps must be recycled", createdBitmaps.all { it.isRecycled })
+        assertEquals(0, manager.inFlightKeyCount)
+
+        // Scrolling back to previously cancelled page 0 must cleanly re-request and upload without stuck inFlightKeys
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = mapOf("p-scroll-0" to 0f),
+                focusedPageId = "p-scroll-0"
+            )
+        )
+        assertEquals(manager.whiteFallbackTex, manager.getPageTexture(pages[0], requestHighRes = true))
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+        assertNotEquals("Previously cancelled page must reload cleanly when returning to viewport", manager.whiteFallbackTex, manager.getPageTexture(pages[0], requestHighRes = true))
+        assertTrue(renderedPageIds.isEmpty() || createdBitmaps.size == 7)
+    }
+
+    @Test
+    fun `processPendingUploadsOnGlThread discards and recycles offscreen uploads before consuming maxPerFrame budget`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val bitmapsByPage = mutableMapOf<String, Bitmap>()
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ ->
+                tinyBitmap()
+            }
+        )
+        manager.initSystemTextures()
+
+        // Track bitmaps deterministically via L0-only requests (1 upload per page)
+        val trackedBitmaps = mutableListOf<Bitmap>()
+        val trackedManager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ ->
+                tinyBitmap().also { trackedBitmaps.add(it) }
+            }
+        )
+        trackedManager.initSystemTextures()
+        val uploadsAfterInit = fakeGl.uploadedIds.size
+
+        val pages = (0 until 6).map { idx -> samplePage("p-prune-$idx", updatedAt = 1L) }
+        trackedManager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = pages.indices.associate { "p-prune-$it" to it.toFloat() }
+            )
+        )
+        pages.forEach { trackedManager.getPageTexture(it, requestHighRes = false) }
+        dispatcher.scheduler.advanceUntilIdle()
+        assertEquals(6, trackedManager.pendingUploadCount)
+        assertEquals(6, trackedBitmaps.size)
+        pages.indices.forEach { i -> bitmapsByPage[pages[i].id] = trackedBitmaps[i] }
+
+        // Viewport moves: p-prune-0..3 are now offscreen, only p-prune-4 and p-prune-5 remain visible
+        trackedManager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = mapOf("p-prune-4" to 0.1f, "p-prune-5" to 0.2f),
+                focusedPageId = "p-prune-4"
+            )
+        )
+
+        // Single GL frame with maxPerFrame = 2 must discard all 4 offscreen entries AND upload BOTH visible pages!
+        val hasMore = trackedManager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+        assertFalse("Queue must be completely empty after pruning 4 offscreen and uploading 2 visible", hasMore)
+        assertEquals("Discarded offscreen entries must NOT consume maxPerFrame budget", uploadsAfterInit + 2, fakeGl.uploadedIds.size)
+        assertEquals("All 4 offscreen queued uploads must be counted as discarded", 4, trackedManager.discardedOffscreenUploadCount)
+        assertEquals("Only the 2 visible pages should be cached in L0", 2, trackedManager.l0PageCacheSize)
+        assertEquals("All in-flight keys must be cleared after pruning and upload", 0, trackedManager.inFlightKeyCount)
+        assertTrue("All 4 discarded offscreen bitmaps must be recycled", (0..3).all { bitmapsByPage["p-prune-$it"]!!.isRecycled })
+        assertNotEquals(trackedManager.whiteFallbackTex, trackedManager.getPageTexture(pages[4], requestHighRes = false))
+        assertNotEquals(trackedManager.whiteFallbackTex, trackedManager.getPageTexture(pages[5], requestHighRes = false))
+    }
+
+    @Test
+    fun `bounded pendingUploads prioritizes zoom target, focus, visible center-out, and evicts farthest on overflow`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val renderedOrder = mutableListOf<String>()
+        val bitmapsBySeq = mutableListOf<Pair<String, Bitmap>>()
+        var currentRenderLabel = ""
+
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { json ->
+                currentRenderLabel = json
+                PageContent()
+            },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            maxPendingUploads = 4,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ ->
+                tinyBitmap().also { bmp ->
+                    renderedOrder.add(currentRenderLabel)
+                    bitmapsBySeq.add(currentRenderLabel to bmp)
+                }
+            }
+        )
+        manager.initSystemTextures()
+
+        fun pageWithLabel(id: String) = samplePage(id, updatedAt = 1L).copy(contentJson = id)
+
+        val pPrefetchFar = pageWithLabel("p-prefetch-far")
+        val pPrefetchNear = pageWithLabel("p-prefetch-near")
+        val pVisOuter = pageWithLabel("p-vis-outer")
+        val pVisCenter = pageWithLabel("p-vis-center")
+        val pFocus = pageWithLabel("p-focus")
+        val pZoom = pageWithLabel("p-zoom")
+
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = mapOf(
+                    pZoom.id to 0f,
+                    pFocus.id to 0.1f,
+                    pVisCenter.id to 0.2f,
+                    pVisOuter.id to 0.8f
+                ),
+                prefetchPageDistances = mapOf(
+                    pPrefetchNear.id to 1.2f,
+                    pPrefetchFar.id to 1.9f
+                ),
+                focusedPageId = pFocus.id,
+                zoomTargetPageId = pZoom.id
+            )
+        )
+
+        // Enqueue in REVERSE priority order (worst first, best last) to exercise overflow eviction + priority sorting
+        listOf(pPrefetchFar, pPrefetchNear, pVisOuter, pVisCenter, pFocus, pZoom).forEach { page ->
+            manager.getPageTexture(page, requestHighRes = false)
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Pending upload queue must stay strictly bounded at maxPendingUploads (4)", 4, manager.pendingUploadCount)
+        assertEquals("2 lowest-priority prefetch items must be evicted on overflow", 2, manager.evictedOverflowUploadCount)
+        val evictedBitmaps = bitmapsBySeq.filter { it.first == pPrefetchFar.id || it.first == pPrefetchNear.id }
+        assertEquals(2, evictedBitmaps.size)
+        assertTrue("Evicted lowest-priority overflow bitmaps must be recycled immediately", evictedBitmaps.all { it.second.isRecycled })
+
+        // Drain 1 per frame and verify strict upload priority: zoomTarget > focus > visible center > visible outer
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 1)
+        assertNotEquals("1st upload must be zoom target page", manager.whiteFallbackTex, manager.getPageTexture(pZoom, requestHighRes = false))
+        assertEquals("Focus page must not upload before zoom target", manager.whiteFallbackTex, manager.getPageTexture(pFocus, requestHighRes = false))
+
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 1)
+        assertNotEquals("2nd upload must be focused page", manager.whiteFallbackTex, manager.getPageTexture(pFocus, requestHighRes = false))
+        assertEquals("Visible center page must not upload before focus page", manager.whiteFallbackTex, manager.getPageTexture(pVisCenter, requestHighRes = false))
+
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 1)
+        assertNotEquals("3rd upload must be visible center page", manager.whiteFallbackTex, manager.getPageTexture(pVisCenter, requestHighRes = false))
+        assertEquals("Visible outer page must not upload before visible center page", manager.whiteFallbackTex, manager.getPageTexture(pVisOuter, requestHighRes = false))
+
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 1)
+        assertNotEquals("4th upload must be visible outer page", manager.whiteFallbackTex, manager.getPageTexture(pVisOuter, requestHighRes = false))
+        assertEquals(0, manager.pendingUploadCount)
+        assertTrue("All created bitmaps must be recycled", bitmapsBySeq.all { it.second.isRecycled })
+    }
+
+    @Test
+    fun `fast 60-page grid scroll keeps pendingUploads bounded and prevents offscreen L1 LRU eviction of settled pages`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            maxL1Capacity = 16,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val pages = (0 until 60).map { idx -> samplePage("p-fast-$idx", updatedAt = 1L) }
+        var peakPending = 0
+
+        // Fast inertial scroll stepping 4 pages per frame across pages 0..47
+        for (start in 0..40 step 4) {
+            val visRange = start until (start + 8).coerceAtMost(pages.size)
+            val preRange = ((start - 2).coerceAtLeast(0) until start) + ((start + 8) until (start + 10).coerceAtMost(pages.size))
+            manager.updateActivePageWindow(
+                LodTextureManager.ActivePageWindow(
+                    visiblePageDistances = visRange.associate { pages[it].id to kotlin.math.abs(it - (start + 3.5f)) },
+                    prefetchPageDistances = preRange.associate { pages[it].id to kotlin.math.abs(it - (start + 3.5f)) }
+                )
+            )
+            manager.processPendingUploadsOnGlThread(maxPerFrame = 2)
+            for (idx in visRange) {
+                manager.getPageTexture(pages[idx], requestHighRes = true, matchViewportAspect = false)
+            }
+            peakPending = maxOf(peakPending, manager.pendingUploadCount)
+        }
+
+        // Settle viewport on pages 48..55 (8 visible pages) with prefetch 46..47 and 56..57
+        val settledVisible = (48..55).toList()
+        val settledPrefetch = listOf(46, 47, 56, 57)
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = settledVisible.associate { pages[it].id to kotlin.math.abs(it - 51.5f) },
+                prefetchPageDistances = settledPrefetch.associate { pages[it].id to kotlin.math.abs(it - 51.5f) },
+                focusedPageId = pages[51].id
+            )
+        )
+        for (idx in settledVisible) {
+            manager.getPageTexture(pages[idx], requestHighRes = true, matchViewportAspect = false)
+        }
+        dispatcher.scheduler.advanceUntilIdle()
+        peakPending = maxOf(peakPending, manager.pendingUploadCount)
+
+        val l1EvictionsBeforeSettleDrain = manager.l1EvictionCount
+        var frames = 0
+        while (manager.processPendingUploadsOnGlThread(maxPerFrame = 2)) {
+            frames++
+            assertTrue("Settled viewport uploads must drain rapidly within bounded frames", frames <= 20)
+        }
+
+        assertTrue("Peak pending uploads ($peakPending) must stay <= DEFAULT_MAX_PENDING_UPLOADS", peakPending <= LodTextureManager.DEFAULT_MAX_PENDING_UPLOADS)
+        assertEquals("No offscreen page may evict settled visible pages from L1 LRU after settling", l1EvictionsBeforeSettleDrain, manager.l1EvictionCount)
+        for (idx in settledVisible) {
+            assertNotEquals(
+                "Settled visible page ${pages[idx].id} must have a resident L1 texture",
+                manager.whiteFallbackTex,
+                manager.getPageTexture(pages[idx], requestHighRes = true, matchViewportAspect = false)
+            )
+        }
+    }
+
+    @Test
+    fun `prefetch hysteresis buffer retains adjacent edge pages while cancelling far offscreen pages`() {
+        val dispatcher = StandardTestDispatcher()
+        val fakeGl = FakeGlTextureOps()
+        val manager = LodTextureManager(
+            context = testContext(),
+            parsePageContent = { PageContent() },
+            onTextureReady = {},
+            glOps = fakeGl,
+            coroutineDispatcher = dispatcher,
+            coverRenderer = { _, _ -> tinyBitmap() },
+            pageRenderer = { _, _, _, _, _, _ -> tinyBitmap() }
+        )
+        manager.initSystemTextures()
+
+        val pages = (0 until 12).map { idx -> samplePage("p-hyst-$idx", updatedAt = 1L) }
+
+        // Initial viewport: pages 4..7 visible, pages 2..3 & 8..9 in prefetch hysteresis buffer
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = (4..7).associate { pages[it].id to kotlin.math.abs(it - 5.5f) },
+                prefetchPageDistances = (listOf(2, 3, 8, 9)).associate { pages[it].id to kotlin.math.abs(it - 5.5f) }
+            )
+        )
+        // Request edge page 3 (prefetch), visible page 5, and far page 0
+        manager.getPageTexture(pages[3], requestHighRes = false)
+        manager.getPageTexture(pages[5], requestHighRes = false)
+        manager.getPageTexture(pages[0], requestHighRes = false)
+
+        // Small jitter shifts visible window to 5..8, keeping page 3 inside prefetch hysteresis (3..4) while page 0 stays offscreen
+        manager.updateActivePageWindow(
+            LodTextureManager.ActivePageWindow(
+                visiblePageDistances = (5..8).associate { pages[it].id to kotlin.math.abs(it - 6.5f) },
+                prefetchPageDistances = (listOf(3, 4, 9, 10)).associate { pages[it].id to kotlin.math.abs(it - 6.5f) }
+            )
+        )
+        assertEquals("Only far offscreen page 0 should be cancelled; prefetch edge page 3 must be retained", 1, manager.cancelledOffscreenJobCount)
+
+        dispatcher.scheduler.advanceUntilIdle()
+        manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
+
+        assertEquals("Far offscreen page 0 must not upload", manager.whiteFallbackTex, manager.getPageTexture(pages[0], requestHighRes = false))
+        assertNotEquals("Prefetch hysteresis edge page 3 must survive jitter and upload", manager.whiteFallbackTex, manager.getPageTexture(pages[3], requestHighRes = false))
+        assertNotEquals("Visible page 5 must upload", manager.whiteFallbackTex, manager.getPageTexture(pages[5], requestHighRes = false))
+    }
+
+    @Test
+    fun `Paper3DTextureView computeActivePageWindow builds visible, prefetch hysteresis, focus, and zoom windows for Grid and Fan`() {
+        val journals = listOf(sampleJournal("j-1"))
+        val pages = (0 until 40).map { idx -> samplePage("p-win-$idx", updatedAt = 1L).copy(pageIndex = idx) }
+        val controller = Unified3DSceneController(
+            onHudSnapshotChanged = {},
+            onJournalOpened = {},
+            onReturnedToShelf = {},
+            onCanvasAligned = { _, _ -> },
+            onHapticTick = {},
+            onRequestFrame = {}
+        )
+        controller.setViewport(1080, 2400)
+        controller.updateData(
+            newJournals = journals,
+            newPages = pages,
+            currentJournalId = "j-1",
+            pageCounts = mapOf("j-1" to pages.size)
+        )
+
+        // 1. 3D Accordion Fan mode centered around page 20
+        controller.openJournal("j-1", preferGrid = false)
+        repeat(80) { controller.stepPhysicsAndCaptureSnapshot(0.016f) }
+        controller.syncFanPageToPageId("p-win-20")
+        val (_, fanSnap) = controller.stepPhysicsAndCaptureSnapshot(0.016f)
+        val fanWindow = Paper3DTextureView.computeActivePageWindow(controller, fanSnap)
+
+        assertEquals("Fan focused page must be p-win-20", "p-win-20", fanWindow.focusedPageId)
+        assertTrue("Fan visible window must include center page 20", "p-win-20" in fanWindow.visiblePageDistances)
+        assertTrue("Fan visible window must include wing page 13 (20 - 7)", "p-win-13" in fanWindow.visiblePageDistances)
+        assertTrue("Fan visible window must include wing page 27 (20 + 7)", "p-win-27" in fanWindow.visiblePageDistances)
+        assertTrue("Fan prefetch hysteresis must include page 11 (20 - 9)", "p-win-11" in fanWindow.prefetchPageDistances)
+        assertTrue("Fan prefetch hysteresis must include page 29 (20 + 9)", "p-win-29" in fanWindow.prefetchPageDistances)
+        assertFalse("Distant page 0 must be outside Fan active window", fanWindow.containsPage("p-win-0"))
+        assertFalse("Distant page 39 must be outside Fan active window", fanWindow.containsPage("p-win-39"))
+
+        // 2. 3D Grid mode
+        controller.toggleGridAndFanMode()
+        repeat(80) { controller.stepPhysicsAndCaptureSnapshot(0.016f) }
+        val (_, gridSnap) = controller.stepPhysicsAndCaptureSnapshot(0.016f)
+        val gridWindow = Paper3DTextureView.computeActivePageWindow(controller, gridSnap)
+
+        assertTrue("Grid visible window must be non-empty", gridWindow.visiblePageDistances.isNotEmpty())
+        assertTrue("Grid prefetch hysteresis window must be non-empty for 40-page journal", gridWindow.prefetchPageDistances.isNotEmpty())
+        assertTrue(
+            "Grid visible and prefetch sets must be disjoint",
+            gridWindow.visiblePageDistances.keys.none { it in gridWindow.prefetchPageDistances }
+        )
+        assertFalse("Distant grid page 0 must be outside scrolled Grid active window centered around page 20", gridWindow.containsPage("p-win-0"))
+
+        // 3. Zoom target page priority tagging
+        controller.zoomIntoPage("p-win-20")
+        val (_, zoomSnap) = controller.stepPhysicsAndCaptureSnapshot(0.016f)
+        val zoomWindow = Paper3DTextureView.computeActivePageWindow(controller, zoomSnap)
+        assertEquals("Zoom target page must be propagated to ActivePageWindow", "p-win-20", zoomWindow.zoomTargetPageId)
+    }
 }

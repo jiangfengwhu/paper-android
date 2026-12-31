@@ -22,8 +22,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.ensureActive
 
 internal data class TextureFilterSpec(
     val minFilter: Int,
@@ -167,7 +169,8 @@ class LodTextureManager internal constructor(
                 isSpreadGutter = false
             )
         },
-    private val maxL0CoverCapacity: Int = maxL0Capacity.coerceAtMost(DEFAULT_MAX_L0_COVER_CAPACITY)
+    private val maxL0CoverCapacity: Int = maxL0Capacity.coerceAtMost(DEFAULT_MAX_L0_COVER_CAPACITY),
+    private val maxPendingUploads: Int = DEFAULT_MAX_PENDING_UPLOADS
 ) {
     constructor(
         context: Context,
@@ -184,6 +187,34 @@ class LodTextureManager internal constructor(
     private var isAttached: Boolean = true
     private var scope: CoroutineScope = createScope()
 
+    /**
+     * Immutable per-frame snapshot of the active 3D viewport page window synced from [Paper3DTextureView].
+     * - [zoomTargetPageId] has highest upload priority (rank 0).
+     * - [focusedPageId] has second-highest upload priority (rank 1).
+     * - [visiblePageDistances] maps currently visible page IDs to their distance from viewport center (smaller = higher priority, rank 2).
+     * - [prefetchPageDistances] maps adjacent hysteresis buffer page IDs to their distance from viewport center (rank 3).
+     * Pages absent from all four fields are considered offscreen and have their in-flight rasterization jobs cancelled
+     * and queued pending uploads pruned before consuming the per-frame GL upload budget.
+     */
+    data class ActivePageWindow(
+        val visiblePageDistances: Map<String, Float> = emptyMap(),
+        val prefetchPageDistances: Map<String, Float> = emptyMap(),
+        val focusedPageId: String? = null,
+        val zoomTargetPageId: String? = null
+    ) {
+        fun containsPage(pageId: String): Boolean =
+            pageId == zoomTargetPageId ||
+                pageId == focusedPageId ||
+                pageId in visiblePageDistances ||
+                pageId in prefetchPageDistances
+    }
+
+    private class TrackedPageJob(
+        val job: Job,
+        val flightKeys: List<String>,
+        val enqueuedFlag: AtomicBoolean
+    )
+
     private data class CachedTexture(
         val texId: Int,
         val signature: String,
@@ -199,12 +230,19 @@ class LodTextureManager internal constructor(
         val bitmap: Bitmap,
         val pageId: String? = null,
         val aspectBucket: Int = 0,
-        val invalidationGeneration: Long = 0L
+        val invalidationGeneration: Long = 0L,
+        val isViewportAspect: Boolean = false,
+        val enqueueSeq: Long = 0L
     )
 
-    private val pendingUploads = ConcurrentLinkedDeque<PendingUpload>()
+    private val pendingUploadLock = Any()
+    private val effectiveMaxPendingUploads: Int = maxPendingUploads.coerceAtLeast(1)
+    private val pendingUploads = ArrayList<PendingUpload>(effectiveMaxPendingUploads + 1)
+    private val enqueueSequence = AtomicLong(0L)
+    @Volatile private var activePageWindow: ActivePageWindow? = null
+
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
-    private val inFlightPageJobs = ConcurrentHashMap<String, MutableSet<Job>>()
+    private val inFlightPageJobs = ConcurrentHashMap<String, MutableSet<TrackedPageJob>>()
     private val inFlightCoverJobs = ConcurrentHashMap<String, MutableSet<Job>>()
     private val latestRequestedSignatures = ConcurrentHashMap<String, String>()
     private val cachedL1Signatures = ConcurrentHashMap<String, String>()
@@ -272,12 +310,66 @@ class LodTextureManager internal constructor(
         get() = pendingTextureDeletes.size
 
     internal val pendingUploadCount: Int
-        get() = pendingUploads.size
+        get() = synchronized(pendingUploadLock) { pendingUploads.size }
+
+    internal val maxPendingUploadCapacity: Int
+        get() = effectiveMaxPendingUploads
+
+    internal var cancelledOffscreenJobCount: Int = 0
+        private set
+
+    internal var discardedOffscreenUploadCount: Int = 0
+        private set
+
+    internal var evictedOverflowUploadCount: Int = 0
+        private set
 
     internal val inFlightKeyCount: Int
         get() = inFlightKeys.size
 
-    fun hasPendingUploads(): Boolean = pendingUploads.isNotEmpty()
+    fun hasPendingUploads(): Boolean = synchronized(pendingUploadLock) { pendingUploads.isNotEmpty() }
+
+    /**
+     * Synchronizes the current active viewport window (visible pages, prefetch hysteresis buffer,
+     * focused page, and zoom target page) from [Paper3DTextureView] on the GL thread.
+     * Immediately cancels any in-flight background rasterization jobs for pages that have left the active window.
+     */
+    fun updateActivePageWindow(window: ActivePageWindow) {
+        activePageWindow = window
+        cancelOffscreenPageJobs(window)
+    }
+
+    /**
+     * Clears the active viewport window filter (restoring untracked mode where all pages are treated as active).
+     */
+    fun clearActivePageWindow() {
+        activePageWindow = null
+    }
+
+    private fun isPageActiveOrUntracked(pageId: String, window: ActivePageWindow? = activePageWindow): Boolean =
+        window == null || window.containsPage(pageId)
+
+    private fun cancelOffscreenPageJobs(window: ActivePageWindow) {
+        val iterator = inFlightPageJobs.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val pageId = entry.key
+            if (!window.containsPage(pageId)) {
+                val jobs = inFlightPageJobs.remove(pageId) ?: continue
+                for (tracked in jobs) {
+                    if (tracked.job.isActive) {
+                        tracked.job.cancel()
+                        cancelledOffscreenJobCount++
+                    }
+                    if (!tracked.enqueuedFlag.get()) {
+                        for (flightKey in tracked.flightKeys) {
+                            inFlightKeys.remove(flightKey)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     internal val isScopeActive: Boolean
         get() = synchronized(scopeLock) { isAttached && scope.isActive }
@@ -329,11 +421,14 @@ class LodTextureManager internal constructor(
         inFlightCoverJobs.clear()
     }
 
-    private fun trackPageJob(pageId: String, job: Job) {
+    private fun trackPageJob(pageId: String, tracked: TrackedPageJob) {
         val jobs = inFlightPageJobs.computeIfAbsent(pageId) { ConcurrentHashMap.newKeySet() }
-        jobs.add(job)
-        job.invokeOnCompletion {
-            jobs.remove(job)
+        jobs.add(tracked)
+        tracked.job.invokeOnCompletion {
+            jobs.remove(tracked)
+            if (jobs.isEmpty()) {
+                inFlightPageJobs.remove(pageId, jobs)
+            }
         }
     }
 
@@ -342,6 +437,9 @@ class LodTextureManager internal constructor(
         jobs.add(job)
         job.invokeOnCompletion {
             jobs.remove(job)
+            if (jobs.isEmpty()) {
+                inFlightCoverJobs.remove(journalId, jobs)
+            }
         }
     }
 
@@ -374,15 +472,21 @@ class LodTextureManager internal constructor(
         drainInvalidatedPagesOnGlThread()
         drainInvalidatedCoversOnGlThread()
 
+        val window = activePageWindow
+        pruneStalePendingUploadsOnGlThread(window)
+
         val uploadLimit = maxPerFrame.coerceAtLeast(1)
         var uploaded = 0
         while (uploaded < uploadLimit) {
-            val item = pendingUploads.poll() ?: break
+            val item = pollHighestPriorityPendingUpload(window) ?: break
             inFlightKeys.remove(item.inFlightKey)
             if (item.bitmap.isRecycled) continue
 
-            // Discard stale uploads superseded by a newer page invalidation or newer metadata signature
-            if (isStaleUpload(item)) {
+            // Discard stale uploads superseded by a newer page invalidation, metadata signature, or offscreen shift
+            if (isStaleUpload(item, window)) {
+                if (isOffscreenPageUpload(item, window)) {
+                    discardedOffscreenUploadCount++
+                }
                 item.bitmap.recycle()
                 continue
             }
@@ -419,10 +523,16 @@ class LodTextureManager internal constructor(
             evictExcessL1()
         }
         drainPendingTextureDeletesOnGlThread()
-        return pendingUploads.isNotEmpty()
+        return hasPendingUploads()
     }
 
-    private fun isStaleUpload(item: PendingUpload): Boolean {
+    private fun isOffscreenPageUpload(item: PendingUpload, window: ActivePageWindow?): Boolean {
+        if (window == null) return false
+        val pageId = item.pageId ?: return false
+        return !window.containsPage(pageId)
+    }
+
+    private fun isStaleUpload(item: PendingUpload, window: ActivePageWindow? = activePageWindow): Boolean {
         if (item.tier == TIER_L0_COVER) {
             val journalId = item.key.removePrefix("cover_")
             val currentGen = coverInvalidationGenerations[journalId] ?: 0L
@@ -432,10 +542,176 @@ class LodTextureManager internal constructor(
         if (pageId != null) {
             val currentGen = invalidationGenerations[pageId] ?: 0L
             if (item.invalidationGeneration < currentGen) return true
+            if (window != null && !window.containsPage(pageId)) return true
         }
         val latestSig = latestRequestedSignatures[item.key]
         if (latestSig != null && latestSig != item.signature) return true
         return false
+    }
+
+    /**
+     * Lower rank value = higher upload priority.
+     * - 0: Zoom target page (or viewport-aspect L1 when untracked)
+     * - 1: Focused page
+     * - 2: Visible pages (ordered by distance from viewport center) and shelf covers
+     * - 3: Prefetch hysteresis buffer pages (ordered by distance from viewport center)
+     * - 4: Stale or offscreen pages (always pruned/evicted first)
+     */
+    private fun computePriorityRank(item: PendingUpload, window: ActivePageWindow?): Int {
+        if (isStaleUpload(item, window)) return PRIORITY_RANK_STALE_OR_OFFSCREEN
+        if (window == null) {
+            return if (item.isViewportAspect) PRIORITY_RANK_ZOOM_TARGET else PRIORITY_RANK_VISIBLE
+        }
+        val pageId = item.pageId ?: return PRIORITY_RANK_VISIBLE
+        return when {
+            pageId == window.zoomTargetPageId -> PRIORITY_RANK_ZOOM_TARGET
+            pageId == window.focusedPageId -> PRIORITY_RANK_FOCUSED
+            pageId in window.visiblePageDistances -> PRIORITY_RANK_VISIBLE
+            pageId in window.prefetchPageDistances -> PRIORITY_RANK_PREFETCH
+            else -> PRIORITY_RANK_STALE_OR_OFFSCREEN
+        }
+    }
+
+    private fun computePriorityDistance(item: PendingUpload, window: ActivePageWindow?): Float {
+        if (window == null) return 0f
+        val pageId = item.pageId ?: return 0f
+        return window.visiblePageDistances[pageId]
+            ?: window.prefetchPageDistances[pageId]
+            ?: Float.MAX_VALUE
+    }
+
+    private fun computeTierSubRank(item: PendingUpload): Int = when {
+        item.isViewportAspect -> 0
+        item.tier == TIER_L1_PAGE -> 1
+        else -> 2
+    }
+
+    /**
+     * Returns negative if [a] has higher upload priority than [b], positive if [b] has higher priority.
+     */
+    private fun compareUploadPriority(a: PendingUpload, b: PendingUpload, window: ActivePageWindow?): Int {
+        val rankA = computePriorityRank(a, window)
+        val rankB = computePriorityRank(b, window)
+        if (rankA != rankB) return rankA - rankB
+
+        if (window != null && (rankA == PRIORITY_RANK_VISIBLE || rankA == PRIORITY_RANK_PREFETCH)) {
+            val distA = computePriorityDistance(a, window)
+            val distB = computePriorityDistance(b, window)
+            val distCmp = distA.compareTo(distB)
+            if (distCmp != 0) return distCmp
+        }
+
+        if (window != null || rankA == PRIORITY_RANK_ZOOM_TARGET) {
+            val tierA = computeTierSubRank(a)
+            val tierB = computeTierSubRank(b)
+            if (tierA != tierB) return tierA - tierB
+        }
+
+        return a.enqueueSeq.compareTo(b.enqueueSeq)
+    }
+
+    private fun pruneStalePendingUploadsOnGlThread(window: ActivePageWindow?) {
+        var discarded: ArrayList<PendingUpload>? = null
+        synchronized(pendingUploadLock) {
+            var i = pendingUploads.size - 1
+            while (i >= 0) {
+                val item = pendingUploads[i]
+                if (item.bitmap.isRecycled || isStaleUpload(item, window)) {
+                    pendingUploads.removeAt(i)
+                    val list = discarded ?: ArrayList<PendingUpload>().also { discarded = it }
+                    list.add(item)
+                }
+                i--
+            }
+        }
+        discarded?.forEach { item ->
+            inFlightKeys.remove(item.inFlightKey)
+            if (isOffscreenPageUpload(item, window)) {
+                discardedOffscreenUploadCount++
+            }
+            if (!item.bitmap.isRecycled) {
+                item.bitmap.recycle()
+            }
+        }
+    }
+
+    private fun pollHighestPriorityPendingUpload(window: ActivePageWindow?): PendingUpload? =
+        synchronized(pendingUploadLock) {
+            if (pendingUploads.isEmpty()) return null
+            var bestIdx = 0
+            var bestItem = pendingUploads[0]
+            for (i in 1 until pendingUploads.size) {
+                val candidate = pendingUploads[i]
+                if (compareUploadPriority(candidate, bestItem, window) < 0) {
+                    bestIdx = i
+                    bestItem = candidate
+                }
+            }
+            pendingUploads.removeAt(bestIdx)
+        }
+
+    /**
+     * Enqueues [item] into the bounded priority queue.
+     * - Immediately rejects & recycles stale/offscreen items.
+     * - On capacity overflow, evicts the lowest-priority (offscreen/farthest) item and recycles its Bitmap
+     *   outside [pendingUploadLock], or rejects [item] if it has lower priority than every queued item.
+     * @return `true` if [item] was accepted into the queue.
+     */
+    private fun enqueuePendingUpload(item: PendingUpload): Boolean {
+        val window = activePageWindow
+        if (item.bitmap.isRecycled || isStaleUpload(item, window)) {
+            inFlightKeys.remove(item.inFlightKey)
+            if (isOffscreenPageUpload(item, window)) {
+                discardedOffscreenUploadCount++
+            }
+            if (!item.bitmap.isRecycled) item.bitmap.recycle()
+            return false
+        }
+
+        var evicted: PendingUpload? = null
+        val accepted: Boolean
+        synchronized(pendingUploadLock) {
+            val currentWindow = activePageWindow
+            if (isStaleUpload(item, currentWindow)) {
+                evicted = item
+                accepted = false
+            } else if (pendingUploads.size < effectiveMaxPendingUploads) {
+                pendingUploads.add(item)
+                accepted = true
+            } else {
+                var worstIdx = 0
+                var worstItem = pendingUploads[0]
+                for (i in 1 until pendingUploads.size) {
+                    val candidate = pendingUploads[i]
+                    if (compareUploadPriority(candidate, worstItem, currentWindow) > 0) {
+                        worstIdx = i
+                        worstItem = candidate
+                    }
+                }
+                val worstIsStale = isStaleUpload(worstItem, currentWindow)
+                if (worstIsStale || compareUploadPriority(item, worstItem, currentWindow) < 0) {
+                    pendingUploads[worstIdx] = item
+                    evicted = worstItem
+                    accepted = true
+                } else {
+                    evicted = item
+                    accepted = false
+                }
+            }
+        }
+
+        evicted?.let { dropped ->
+            inFlightKeys.remove(dropped.inFlightKey)
+            if (dropped === item && isOffscreenPageUpload(dropped, activePageWindow)) {
+                discardedOffscreenUploadCount++
+            } else {
+                evictedOverflowUploadCount++
+            }
+            if (!dropped.bitmap.isRecycled) {
+                dropped.bitmap.recycle()
+            }
+        }
+        return accepted
     }
 
     private fun buildCoverKey(journalId: String): String = "cover_$journalId"
@@ -478,18 +754,22 @@ class LodTextureManager internal constructor(
                 try {
                     val rendered = coverRenderer(context, journal)
                     bmp = rendered
-                    pendingUploads.addLast(
+                    coroutineContext.ensureActive()
+                    val accepted = enqueuePendingUpload(
                         PendingUpload(
                             key = stableKey,
                             signature = signature,
                             inFlightKey = flightKey,
                             tier = TIER_L0_COVER,
                             bitmap = rendered,
-                            invalidationGeneration = gen
+                            invalidationGeneration = gen,
+                            enqueueSeq = enqueueSequence.incrementAndGet()
                         )
                     )
                     bmp = null
-                    onTextureReady()
+                    if (accepted) {
+                        onTextureReady()
+                    }
                 } catch (ce: CancellationException) {
                     bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(flightKey)
@@ -551,32 +831,46 @@ class LodTextureManager internal constructor(
         val activeScope = activeScopeOrNull() ?: return
         val flightKey = buildInFlightKey(l1Key, l1Sig, gen)
         if (inFlightKeys.add(flightKey)) {
+            val enqueuedFlag = AtomicBoolean(false)
             val job = activeScope.launch {
+                var bmp: Bitmap? = null
                 try {
+                    coroutineContext.ensureActive()
                     val content = parsePageContent(page.contentJson)
+                    coroutineContext.ensureActive()
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
-                    val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
-                    pendingUploads.addFirst(
+                    val rendered = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
+                    bmp = rendered
+                    coroutineContext.ensureActive()
+                    val accepted = enqueuePendingUpload(
                         PendingUpload(
                             key = l1Key,
                             signature = l1Sig,
                             inFlightKey = flightKey,
                             tier = TIER_L1_PAGE,
-                            bitmap = bmp,
+                            bitmap = rendered,
                             pageId = page.id,
                             aspectBucket = aspectBucket,
-                            invalidationGeneration = gen
+                            invalidationGeneration = gen,
+                            isViewportAspect = true,
+                            enqueueSeq = enqueueSequence.incrementAndGet()
                         )
                     )
-                    onTextureReady()
+                    bmp = null
+                    if (accepted) {
+                        enqueuedFlag.set(true)
+                        onTextureReady()
+                    }
                 } catch (ce: CancellationException) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(flightKey)
                     throw ce
                 } catch (_: Throwable) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(flightKey)
                 }
             }
-            trackPageJob(page.id, job)
+            trackPageJob(page.id, TrackedPageJob(job = job, flightKeys = listOf(flightKey), enqueuedFlag = enqueuedFlag))
         }
     }
 
@@ -647,14 +941,31 @@ class LodTextureManager internal constructor(
                 val l0FlightKey = buildInFlightKey(l0Key, l0Sig, gen)
                 if (activeScope != null && inFlightKeys.add(l1FlightKey)) {
                     val deriveL0 = !l0Fresh && inFlightKeys.add(l0FlightKey)
+                    val flightKeys = if (deriveL0) listOf(l1FlightKey, l0FlightKey) else listOf(l1FlightKey)
+                    val enqueuedFlag = AtomicBoolean(false)
                     val job = activeScope.launch {
                         var l1Bmp: Bitmap? = null
                         var l0Bmp: Bitmap? = null
                         try {
+                            coroutineContext.ensureActive()
+                            if (!isPageActiveOrUntracked(page.id)) {
+                                inFlightKeys.remove(l1FlightKey)
+                                if (deriveL0) inFlightKeys.remove(l0FlightKey)
+                                return@launch
+                            }
                             val content = parsePageContent(page.contentJson)
+                            coroutineContext.ensureActive()
                             val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                             val renderedL1 = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
                             l1Bmp = renderedL1
+                            coroutineContext.ensureActive()
+                            if (!isPageActiveOrUntracked(page.id)) {
+                                if (!renderedL1.isRecycled) renderedL1.recycle()
+                                l1Bmp = null
+                                inFlightKeys.remove(l1FlightKey)
+                                if (deriveL0) inFlightKeys.remove(l0FlightKey)
+                                return@launch
+                            }
                             if (deriveL0) {
                                 val scaled = Bitmap.createScaledBitmap(
                                     renderedL1,
@@ -668,7 +979,8 @@ class LodTextureManager internal constructor(
                                     scaled
                                 }
                             }
-                            pendingUploads.addLast(
+                            coroutineContext.ensureActive()
+                            val l1Accepted = enqueuePendingUpload(
                                 PendingUpload(
                                     key = l1Key,
                                     signature = l1Sig,
@@ -677,12 +989,15 @@ class LodTextureManager internal constructor(
                                     bitmap = renderedL1,
                                     pageId = page.id,
                                     aspectBucket = aspectBucket,
-                                    invalidationGeneration = gen
+                                    invalidationGeneration = gen,
+                                    isViewportAspect = false,
+                                    enqueueSeq = enqueueSequence.incrementAndGet()
                                 )
                             )
                             l1Bmp = null
+                            var l0Accepted = false
                             l0Bmp?.let { derived ->
-                                pendingUploads.addLast(
+                                l0Accepted = enqueuePendingUpload(
                                     PendingUpload(
                                         key = l0Key,
                                         signature = l0Sig,
@@ -690,12 +1005,16 @@ class LodTextureManager internal constructor(
                                         tier = TIER_L0_PAGE,
                                         bitmap = derived,
                                         pageId = page.id,
-                                        invalidationGeneration = gen
+                                        invalidationGeneration = gen,
+                                        enqueueSeq = enqueueSequence.incrementAndGet()
                                     )
                                 )
                                 l0Bmp = null
                             }
-                            onTextureReady()
+                            if (l1Accepted || l0Accepted) {
+                                enqueuedFlag.set(true)
+                                onTextureReady()
+                            }
                         } catch (ce: CancellationException) {
                             l0Bmp?.let { if (!it.isRecycled) it.recycle() }
                             l1Bmp?.let { if (!it.isRecycled) it.recycle() }
@@ -709,7 +1028,7 @@ class LodTextureManager internal constructor(
                             if (deriveL0) inFlightKeys.remove(l0FlightKey)
                         }
                     }
-                    trackPageJob(page.id, job)
+                    trackPageJob(page.id, TrackedPageJob(job = job, flightKeys = flightKeys, enqueuedFlag = enqueuedFlag))
                 }
                 return when {
                     cachedL1 != null -> ResolvedPageTexture(cachedL1.texId, l1Aspect)
@@ -720,14 +1039,22 @@ class LodTextureManager internal constructor(
 
             val l1FlightKey = buildInFlightKey(l1Key, l1Sig, gen)
             if (activeScope != null && inFlightKeys.add(l1FlightKey)) {
+                val enqueuedFlag = AtomicBoolean(false)
                 val job = activeScope.launch {
                     var bmp: Bitmap? = null
                     try {
+                        coroutineContext.ensureActive()
+                        if (!isPageActiveOrUntracked(page.id)) {
+                            inFlightKeys.remove(l1FlightKey)
+                            return@launch
+                        }
                         val content = parsePageContent(page.contentJson)
+                        coroutineContext.ensureActive()
                         val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
                         val rendered = pageRenderer(context, content, tmpl, page.paperGrainEnabled, l1W, l1H)
                         bmp = rendered
-                        pendingUploads.addFirst(
+                        coroutineContext.ensureActive()
+                        val accepted = enqueuePendingUpload(
                             PendingUpload(
                                 key = l1Key,
                                 signature = l1Sig,
@@ -736,11 +1063,16 @@ class LodTextureManager internal constructor(
                                 bitmap = rendered,
                                 pageId = page.id,
                                 aspectBucket = aspectBucket,
-                                invalidationGeneration = gen
+                                invalidationGeneration = gen,
+                                isViewportAspect = true,
+                                enqueueSeq = enqueueSequence.incrementAndGet()
                             )
                         )
                         bmp = null
-                        onTextureReady()
+                        if (accepted) {
+                            enqueuedFlag.set(true)
+                            onTextureReady()
+                        }
                     } catch (ce: CancellationException) {
                         bmp?.let { if (!it.isRecycled) it.recycle() }
                         inFlightKeys.remove(l1FlightKey)
@@ -750,7 +1082,7 @@ class LodTextureManager internal constructor(
                         inFlightKeys.remove(l1FlightKey)
                     }
                 }
-                trackPageJob(page.id, job)
+                trackPageJob(page.id, TrackedPageJob(job = job, flightKeys = listOf(l1FlightKey), enqueuedFlag = enqueuedFlag))
             }
             // Reuse stale viewport L1 only when its orientation aspect bucket still matches;
             // never reuse a portrait L1 texture after rotating to landscape (or vice versa).
@@ -772,31 +1104,48 @@ class LodTextureManager internal constructor(
         val activeScope = activeScopeOrNull()
         val l0FlightKey = buildInFlightKey(l0Key, l0Sig, gen)
         if (activeScope != null && inFlightKeys.add(l0FlightKey)) {
+            val enqueuedFlag = AtomicBoolean(false)
             val job = activeScope.launch {
+                var bmp: Bitmap? = null
                 try {
+                    coroutineContext.ensureActive()
+                    if (!isPageActiveOrUntracked(page.id)) {
+                        inFlightKeys.remove(l0FlightKey)
+                        return@launch
+                    }
                     val content = parsePageContent(page.contentJson)
+                    coroutineContext.ensureActive()
                     val tmpl = PaperTemplate.entries.firstOrNull { it.name == page.paperTemplate } ?: PaperTemplate.PURE_WHITE
-                    val bmp = pageRenderer(context, content, tmpl, page.paperGrainEnabled, DEFAULT_L0_WIDTH, DEFAULT_L0_HEIGHT)
-                    pendingUploads.addLast(
+                    val rendered = pageRenderer(context, content, tmpl, page.paperGrainEnabled, DEFAULT_L0_WIDTH, DEFAULT_L0_HEIGHT)
+                    bmp = rendered
+                    coroutineContext.ensureActive()
+                    val accepted = enqueuePendingUpload(
                         PendingUpload(
                             key = l0Key,
                             signature = l0Sig,
                             inFlightKey = l0FlightKey,
                             tier = TIER_L0_PAGE,
-                            bitmap = bmp,
+                            bitmap = rendered,
                             pageId = page.id,
-                            invalidationGeneration = gen
+                            invalidationGeneration = gen,
+                            enqueueSeq = enqueueSequence.incrementAndGet()
                         )
                     )
-                    onTextureReady()
+                    bmp = null
+                    if (accepted) {
+                        enqueuedFlag.set(true)
+                        onTextureReady()
+                    }
                 } catch (ce: CancellationException) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(l0FlightKey)
                     throw ce
                 } catch (_: Throwable) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     inFlightKeys.remove(l0FlightKey)
                 }
             }
-            trackPageJob(page.id, job)
+            trackPageJob(page.id, TrackedPageJob(job = job, flightKeys = listOf(l0FlightKey), enqueuedFlag = enqueuedFlag))
         }
 
         return ResolvedPageTexture(
@@ -815,7 +1164,7 @@ class LodTextureManager internal constructor(
      */
     fun invalidatePage(pageId: String) {
         invalidationGenerations.compute(pageId) { _, prev -> (prev ?: 0L) + 1L }
-        inFlightPageJobs.remove(pageId)?.forEach { it.cancel() }
+        inFlightPageJobs.remove(pageId)?.forEach { it.job.cancel() }
         val l0Prefix = "${buildL0PageKey(pageId)}#"
         val l143Prefix = "${buildL1Key(pageId, matchViewportAspect = false)}#"
         val l1VpPrefix = "${buildL1Key(pageId, matchViewportAspect = true)}#"
@@ -909,8 +1258,12 @@ class LodTextureManager internal constructor(
     }
 
     fun releaseOnGlThread() {
-        while (true) {
-            val item = pendingUploads.poll() ?: break
+        val drained = synchronized(pendingUploadLock) {
+            val copy = ArrayList(pendingUploads)
+            pendingUploads.clear()
+            copy
+        }
+        for (item in drained) {
             if (!item.bitmap.isRecycled) item.bitmap.recycle()
         }
         inFlightKeys.clear()
@@ -948,6 +1301,13 @@ class LodTextureManager internal constructor(
         private const val TIER_L0_PAGE = 1
         private const val TIER_L1_PAGE = 2
 
+        private const val PRIORITY_RANK_ZOOM_TARGET = 0
+        private const val PRIORITY_RANK_FOCUSED = 1
+        private const val PRIORITY_RANK_VISIBLE = 2
+        private const val PRIORITY_RANK_PREFETCH = 3
+        private const val PRIORITY_RANK_STALE_OR_OFFSCREEN = 4
+
+        const val DEFAULT_MAX_PENDING_UPLOADS = 32
         const val DEFAULT_MAX_L0_COVER_CAPACITY = 16
         const val DEFAULT_MAX_L0_CAPACITY = 64
         const val DEFAULT_MAX_L1_CAPACITY = 20
