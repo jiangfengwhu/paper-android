@@ -119,14 +119,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -187,6 +192,95 @@ internal val LocalHudRecompositionTracker = staticCompositionLocalOf<((String) -
 
 private fun computeSpaceChromeAlpha(hud: SceneHudSnapshot): Float =
     (1f - hud.openProgress * 2.2f).coerceIn(0f, 1f)
+
+private const val EDITING_JOURNAL_LOAD_GRACE_MS = 2_500L
+
+internal data class EditingJournalCoverSnapshot(
+    val id: String,
+    val title: String,
+    val coverType: String,
+    val coverValue: String,
+    val defaultTemplate: String,
+    val coverCropScale: Float,
+    val coverCropOffsetX: Float,
+    val coverCropOffsetY: Float,
+    val coverShowTitle: Boolean
+) {
+    companion object {
+        fun fromJournal(journal: JournalEntity): EditingJournalCoverSnapshot =
+            EditingJournalCoverSnapshot(
+                id = journal.id,
+                title = journal.title,
+                coverType = journal.coverType,
+                coverValue = journal.coverValue,
+                defaultTemplate = journal.defaultTemplate,
+                coverCropScale = journal.coverCropScale,
+                coverCropOffsetX = journal.coverCropOffsetX,
+                coverCropOffsetY = journal.coverCropOffsetY,
+                coverShowTitle = journal.coverShowTitle
+            )
+
+        val Saver: Saver<EditingJournalCoverSnapshot?, Any> = listSaver(
+            save = { snapshot ->
+                if (snapshot == null) {
+                    emptyList()
+                } else {
+                    listOf(
+                        snapshot.id,
+                        snapshot.title,
+                        snapshot.coverType,
+                        snapshot.coverValue,
+                        snapshot.defaultTemplate,
+                        snapshot.coverCropScale,
+                        snapshot.coverCropOffsetX,
+                        snapshot.coverCropOffsetY,
+                        snapshot.coverShowTitle
+                    )
+                }
+            },
+            restore = { saved ->
+                if (saved.size < 9) {
+                    null
+                } else {
+                    val id = saved[0] as? String
+                    val title = saved[1] as? String
+                    val coverType = saved[2] as? String
+                    val coverValue = saved[3] as? String
+                    val defaultTemplate = saved[4] as? String
+                    val coverCropScale = (saved[5] as? Number)?.toFloat()
+                    val coverCropOffsetX = (saved[6] as? Number)?.toFloat()
+                    val coverCropOffsetY = (saved[7] as? Number)?.toFloat()
+                    val coverShowTitle = saved[8] as? Boolean
+                    if (
+                        id.isNullOrBlank() ||
+                        title == null ||
+                        coverType == null ||
+                        coverValue == null ||
+                        defaultTemplate == null ||
+                        coverCropScale == null ||
+                        coverCropOffsetX == null ||
+                        coverCropOffsetY == null ||
+                        coverShowTitle == null
+                    ) {
+                        null
+                    } else {
+                        EditingJournalCoverSnapshot(
+                            id = id,
+                            title = title,
+                            coverType = coverType,
+                            coverValue = coverValue,
+                            defaultTemplate = defaultTemplate,
+                            coverCropScale = coverCropScale,
+                            coverCropOffsetX = coverCropOffsetX,
+                            coverCropOffsetY = coverCropOffsetY,
+                            coverShowTitle = coverShowTitle
+                        )
+                    }
+                }
+            }
+        )
+    }
+}
 
 private fun computePagesChromeAlpha(hud: SceneHudSnapshot): Float {
     val openFade = ((hud.openProgress - 0.42f) / 0.52f).coerceIn(0f, 1f)
@@ -415,8 +509,11 @@ fun SpaceHudOverlay(
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
     val context = androidx.compose.ui.platform.LocalContext.current
-    var showCreateSheet by remember { mutableStateOf(false) }
-    var editingJournal by remember { mutableStateOf<JournalEntity?>(null) }
+    var showCreateSheet by rememberSaveable { mutableStateOf(false) }
+    var editingJournalId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingJournalSnapshot by rememberSaveable(stateSaver = EditingJournalCoverSnapshot.Saver) {
+        mutableStateOf<EditingJournalCoverSnapshot?>(null)
+    }
     var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var confirmingPermanentDeleteJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var exportingJournal by remember { mutableStateOf<JournalEntity?>(null) }
@@ -425,6 +522,40 @@ fun SpaceHudOverlay(
     var showSearchDialog by remember { mutableStateOf(false) }
     var showJournalMenu by remember { mutableStateOf(false) }
     var showTopUtilityMenu by remember { mutableStateOf(false) }
+
+    fun openCreateCoverStudio() {
+        editingJournalId = null
+        editingJournalSnapshot = null
+        showCreateSheet = true
+    }
+
+    fun openEditCoverStudio(journal: JournalEntity) {
+        showCreateSheet = false
+        editingJournalId = journal.id
+        editingJournalSnapshot = EditingJournalCoverSnapshot.fromJournal(journal)
+    }
+
+    fun clearCoverStudioState() {
+        showCreateSheet = false
+        editingJournalId = null
+        editingJournalSnapshot = null
+    }
+
+    val liveEditingJournal = remember(editingJournalId, journals) {
+        editingJournalId?.let { targetId -> journals.firstOrNull { it.id == targetId } }
+    }
+    val hasJournalsSignal = journals.isNotEmpty() || trashedJournals.isNotEmpty() || journalPageCounts.isNotEmpty()
+    var hasObservedJournalsLoaded by remember { mutableStateOf(hasJournalsSignal) }
+    if (!hasObservedJournalsLoaded && hasJournalsSignal) {
+        hasObservedJournalsLoaded = true
+    }
+    val activeEditingSnapshot = remember(editingJournalId, editingJournalSnapshot, liveEditingJournal) {
+        val targetId = editingJournalId ?: return@remember null
+        editingJournalSnapshot?.takeIf { it.id == targetId }
+            ?: liveEditingJournal?.let(EditingJournalCoverSnapshot::fromJournal)
+    }
+    val latestLiveEditingJournal by rememberUpdatedState(liveEditingJournal)
+    val latestHasObservedJournalsLoaded by rememberUpdatedState(hasObservedJournalsLoaded)
 
     val focusedJournalIndex by remember(hudProvider, journals.size) {
         derivedStateOf {
@@ -481,6 +612,19 @@ fun SpaceHudOverlay(
             onShowUserMessage(message)
         } else {
             runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    LaunchedEffect(editingJournalId, liveEditingJournal, hasObservedJournalsLoaded) {
+        val targetId = editingJournalId ?: return@LaunchedEffect
+        if (liveEditingJournal != null) return@LaunchedEffect
+        if (!hasObservedJournalsLoaded) {
+            delay(EDITING_JOURNAL_LOAD_GRACE_MS)
+        }
+        if (editingJournalId == targetId && latestLiveEditingJournal == null) {
+            clearCoverStudioState()
+            com.example.ui.components.cleanupCameraTempFilesNow(context)
+            notifySpaceUser(context.getString(R.string.cover_studio_editing_journal_missing))
         }
     }
 
@@ -722,7 +866,7 @@ fun SpaceHudOverlay(
                 maxWidthPx = with(density) { maxWidth.toPx() },
                 maxHeightPx = with(density) { maxHeight.toPx() },
                 onDismiss = { showJournalMenu = false },
-                onEdit = { editingJournal = focusedJournal },
+                onEdit = { openEditCoverStudio(focusedJournal) },
                 onExport = { exportingJournal = focusedJournal },
                 onDuplicate = { onDuplicateJournal(focusedJournal) },
                 onMoveOrder = { delta -> onMoveJournalOrder(focusedJournal.id, delta) },
@@ -833,7 +977,7 @@ fun SpaceHudOverlay(
                 contentDescription = stringResource(R.string.common_new_physical_journal),
                 testTag = "space_new_journal_fab",
                 enabled = true,
-                onClick = { showCreateSheet = true }
+                onClick = { openCreateCoverStudio() }
             )
         }
     }
@@ -874,66 +1018,90 @@ fun SpaceHudOverlay(
             initialCoverValue = CoverCatalog.builtInCovers.first().id,
             initialTemplate = PaperTemplate.PURE_WHITE,
             isEditing = false,
-            onDismiss = { showCreateSheet = false },
+            onDismiss = { clearCoverStudioState() },
             onImportCustomCover = onImportCustomCover,
             onImportCameraCover = onImportCameraCover,
             onShowMessage = { msg -> onShowUserMessage?.invoke(msg) },
             onConfirm = { title, cType, cVal, tmpl ->
-                showCreateSheet = false
+                clearCoverStudioState()
                 onCreateJournal(title, cType, cVal, tmpl)
             },
             onConfirmWithMeta = if (onCreateJournalWithMeta != null) {
                 { title, cType, cVal, tmpl, scale, offX, offY, showTitle ->
-                    showCreateSheet = false
+                    clearCoverStudioState()
                     onCreateJournalWithMeta(title, cType, cVal, tmpl, scale, offX, offY, showTitle)
                 }
             } else {
                 null
             }
         )
-    }
-
-    editingJournal?.let { target ->
-        LaunchedEffect(target.id) {
-            onRequestJournalPages(target.id)
-        }
-        val initialTemplate = remember(target.id, target.defaultTemplate) {
-            PaperTemplate.entries.firstOrNull { it.name == target.defaultTemplate }
-                ?: PaperTemplate.PURE_WHITE
-        }
-        JournalCoverStudioSheet(
-            initialTitle = target.title,
-            initialCoverType = target.coverType,
-            initialCoverValue = target.coverValue,
-            initialTemplate = initialTemplate,
-            isEditing = true,
-            initialCoverCropScale = target.coverCropScale,
-            initialCoverCropOffsetX = target.coverCropOffsetX,
-            initialCoverCropOffsetY = target.coverCropOffsetY,
-            initialCoverShowTitle = target.coverShowTitle,
-            onDismiss = { editingJournal = null },
-            onImportCustomCover = onImportCustomCover,
-            onImportCameraCover = onImportCameraCover,
-            onShowMessage = { msg -> onShowUserMessage?.invoke(msg) },
-            onConfirm = { title, cType, cVal, tmpl ->
-                if (onUpdateJournalWithTemplate != null) {
-                    onUpdateJournalWithTemplate(target, title, cType, cVal, tmpl)
+    } else if (activeEditingSnapshot != null) {
+        key(activeEditingSnapshot.id) {
+            LaunchedEffect(activeEditingSnapshot.id) {
+                onRequestJournalPages(activeEditingSnapshot.id)
+            }
+            val initialTemplate = remember(activeEditingSnapshot.id, activeEditingSnapshot.defaultTemplate) {
+                PaperTemplate.entries.firstOrNull { it.name == activeEditingSnapshot.defaultTemplate }
+                    ?: PaperTemplate.PURE_WHITE
+            }
+            JournalCoverStudioSheet(
+                initialTitle = activeEditingSnapshot.title,
+                initialCoverType = activeEditingSnapshot.coverType,
+                initialCoverValue = activeEditingSnapshot.coverValue,
+                initialTemplate = initialTemplate,
+                isEditing = true,
+                initialCoverCropScale = activeEditingSnapshot.coverCropScale,
+                initialCoverCropOffsetX = activeEditingSnapshot.coverCropOffsetX,
+                initialCoverCropOffsetY = activeEditingSnapshot.coverCropOffsetY,
+                initialCoverShowTitle = activeEditingSnapshot.coverShowTitle,
+                onDismiss = { clearCoverStudioState() },
+                onImportCustomCover = onImportCustomCover,
+                onImportCameraCover = onImportCameraCover,
+                onShowMessage = { msg -> onShowUserMessage?.invoke(msg) },
+                onConfirm = { title, cType, cVal, tmpl ->
+                    val resolvedTarget = latestLiveEditingJournal
+                    if (resolvedTarget != null) {
+                        if (onUpdateJournalWithTemplate != null) {
+                            onUpdateJournalWithTemplate(resolvedTarget, title, cType, cVal, tmpl)
+                        } else {
+                            onUpdateJournal(resolvedTarget, title, cType, cVal)
+                        }
+                        clearCoverStudioState()
+                    } else if (latestHasObservedJournalsLoaded) {
+                        clearCoverStudioState()
+                        com.example.ui.components.cleanupCameraTempFilesNow(context)
+                        notifySpaceUser(context.getString(R.string.cover_studio_editing_journal_missing))
+                    }
+                },
+                onConfirmWithMeta = if (onUpdateJournalWithMeta != null) {
+                    { title, cType, cVal, tmpl, scale, offX, offY, showTitle ->
+                        val resolvedTarget = latestLiveEditingJournal
+                        if (resolvedTarget != null) {
+                            onUpdateJournalWithMeta(
+                                resolvedTarget,
+                                title,
+                                cType,
+                                cVal,
+                                tmpl,
+                                scale,
+                                offX,
+                                offY,
+                                showTitle
+                            )
+                            clearCoverStudioState()
+                        } else if (latestHasObservedJournalsLoaded) {
+                            clearCoverStudioState()
+                            com.example.ui.components.cleanupCameraTempFilesNow(context)
+                            notifySpaceUser(context.getString(R.string.cover_studio_editing_journal_missing))
+                        }
+                    }
                 } else {
-                    onUpdateJournal(target, title, cType, cVal)
-                }
-                editingJournal = null
-            },
-            onConfirmWithMeta = if (onUpdateJournalWithMeta != null) {
-                { title, cType, cVal, tmpl, scale, offX, offY, showTitle ->
-                    onUpdateJournalWithMeta(target, title, cType, cVal, tmpl, scale, offX, offY, showTitle)
-                    editingJournal = null
-                }
-            } else {
-                null
-            },
-            journalPages = editingJournalPages,
-            onSelectPageAsCover = onRenderPageAsCover
-        )
+                    null
+                },
+                journalPages = editingJournalPages,
+                onSelectPageAsCover = onRenderPageAsCover
+            )
+        }
     }
 
     exportingJournal?.let { target ->
