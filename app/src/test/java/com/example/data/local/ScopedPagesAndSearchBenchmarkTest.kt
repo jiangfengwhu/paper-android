@@ -322,4 +322,253 @@ class ScopedPagesAndSearchBenchmarkTest {
         // Scoped load reads 10 rows vs 200 rows; projection search returns lightweight rows without contentJson
         assertTrue("Scoped load should be faster than full-table load+filter", scopedLoadNs <= legacyLoadAndFilterNs)
     }
+
+    @Test
+    fun searchIndexTriggers_onFreshCreate_stayInSyncAcrossCrudMoveAndCascadeDelete() = runBlocking {
+        // Verify all 4 triggers exist on a freshly created in-memory DB (via InkPaperDatabase.init callback)
+        val triggerNames = mutableSetOf<String>()
+        db.openHelper.readableDatabase.query("SELECT name FROM sqlite_master WHERE type = 'trigger'").use { c ->
+            while (c.moveToNext()) triggerNames.add(c.getString(0))
+        }
+        assertTrue(InkPaperDatabase.TRIGGER_PAGES_SEARCH_INDEX_INSERT in triggerNames)
+        assertTrue(InkPaperDatabase.TRIGGER_PAGES_SEARCH_INDEX_UPDATE in triggerNames)
+        assertTrue(InkPaperDatabase.TRIGGER_PAGES_SEARCH_INDEX_DELETE in triggerNames)
+        assertTrue(InkPaperDatabase.TRIGGER_JOURNALS_SEARCH_INDEX_DELETE in triggerNames)
+
+        val j1 = repo.createJournal("画册一", "BUILTIN", "cloth_espresso", PaperTemplate.PURE_WHITE)
+        val j2 = repo.createJournal("画册二", "BUILTIN", "cloth_sage", PaperTemplate.DOT_GRID)
+        val p1 = repo.getPagesOnce(j1.id).single()
+        val p2 = repo.createPage(j1.id)
+
+        // Update note text -> indexed immediately
+        repo.savePageContent(
+            p2.id,
+            PageContent(notes = listOf(CanvasTextNote(id = "n1", text = "触发器同步关键字 Alpha", x = 0.1f, y = 0.1f)))
+        )
+        val initialHit = repo.searchPagesPaged("触发器同步关键字").items.single()
+        assertEquals(p2.id, initialHit.id)
+        assertEquals(j1.id, initialHit.journalId)
+        assertEquals(1, initialHit.pageIndex)
+
+        // Reorder pages -> pageIndex updated in search index
+        repo.reorderPages(j1.id, listOf(p2.id, p1.id))
+        assertEquals(0, repo.searchPagesPaged("触发器同步关键字").items.single().pageIndex)
+
+        // Move page to j2 -> journalId and pageIndex updated in search index
+        repo.movePageToJournal(p2.id, j2.id)
+        val movedHit = repo.searchPagesPaged("触发器同步关键字").items.single()
+        assertEquals(j2.id, movedHit.journalId)
+        assertEquals(1, movedHit.pageIndex)
+
+        // Soft-delete & restore journal
+        repo.softDeleteJournal(j2.id)
+        assertEquals(0, repo.searchPagesPaged("触发器同步关键字").totalCount)
+        repo.restoreJournal(j2.id)
+        assertEquals(1, repo.searchPagesPaged("触发器同步关键字").totalCount)
+
+        // Permanent cascade delete of journal removes rows from page_search_index
+        repo.permanentlyDeleteJournal(j2.id)
+        assertEquals(0, repo.searchPagesPaged("触发器同步关键字").totalCount)
+        db.openHelper.readableDatabase.query(
+            "SELECT COUNT(*) FROM page_search_index WHERE journalId = ?",
+            arrayOf(j2.id)
+        ).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(0, c.getInt(0))
+        }
+    }
+
+    @Test
+    fun searchPagesPaged_singleScanOnFirstPage_zeroQueriesOnLoadMore_andInvalidatesOnWrite() = runBlocking {
+        seedLargeLibrary(journalCount = 30, pagesPerJournal = 10) // 300 pages, 30 match "月度复盘"
+
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+
+        // First page: exactly 1 SQL query targeting page_search_index (no COUNT(*), no pages main-table scan)
+        val page1 = repo.searchPagesPaged("月度复盘", limit = 12, offset = 0)
+        assertEquals(30, page1.totalCount)
+        assertEquals(12, page1.items.size)
+        assertEquals("p_29_5", page1.items.first().id)
+
+        queryExecutor.submit {}.get()
+        val firstPageSearchSql = executedSql.filter { it.contains("page_search_index", ignoreCase = true) }
+        assertEquals("First page must execute exactly 1 query on page_search_index, saw: $executedSql", 1, firstPageSearchSql.size)
+        assertTrue("Must not execute COUNT(*) double-scan, saw: $executedSql", executedSql.none { it.contains("COUNT(*)", ignoreCase = true) })
+        assertTrue("Must not scan pages main table, saw: $executedSql", executedSql.none { it.contains("FROM pages", ignoreCase = true) })
+
+        // Load more (page 2 & page 3): 0 additional SQL queries
+        executedSql.clear()
+        val page2 = repo.searchPagesPaged("月度复盘", limit = 12, offset = 12)
+        val page3 = repo.searchPagesPaged("月度复盘", limit = 12, offset = 24)
+        assertEquals(30, page2.totalCount)
+        assertEquals(12, page2.items.size)
+        assertEquals("p_17_5", page2.items.first().id)
+        assertEquals(30, page3.totalCount)
+        assertEquals(6, page3.items.size)
+        assertEquals("p_5_5", page3.items.first().id)
+        assertEquals("p_0_5", page3.items.last().id)
+
+        queryExecutor.submit {}.get()
+        assertTrue("Load more pagination must execute 0 SQL queries on cache hit, saw: $executedSql", executedSql.isEmpty())
+
+        // Mutating underlying data invalidates cache so next pagination or search reflects latest state
+        repo.softDeleteJournal("j_29")
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+
+        val afterDeletePage2 = repo.searchPagesPaged("月度复盘", limit = 12, offset = 12)
+        assertEquals(29, afterDeletePage2.totalCount)
+        assertEquals(12, afterDeletePage2.items.size)
+        queryExecutor.submit {}.get()
+        assertEquals(
+            "Invalidated cache must trigger 1 refresh scan on page_search_index",
+            1,
+            executedSql.count { it.contains("page_search_index", ignoreCase = true) }
+        )
+
+        // Restoring journal invalidates cache again
+        repo.restoreJournal("j_29")
+        val afterRestore = repo.searchPagesPaged("月度复盘", limit = 12, offset = 0)
+        assertEquals(30, afterRestore.totalCount)
+    }
+
+    @Test
+    fun benchmark_searchIndexSingleScanAndPagedCacheVsLegacyDoubleScan() = runBlocking {
+        // Seed 240 pages where each page carries a large ~25KB contentJson blob (30 matching pages)
+        val baseTime = 1_700_000_000_000L
+        val journalCount = 30
+        val pagesPerJournal = 8
+        val journals = (0 until journalCount).map { j ->
+            JournalEntity(
+                id = "jb_$j",
+                title = "大体积手账 $j",
+                coverType = "BUILTIN",
+                coverValue = "cloth_espresso",
+                defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                sortOrder = j,
+                createdAt = baseTime + j * 1000L,
+                updatedAt = baseTime + j * 1000L
+            )
+        }
+        dao.upsertJournals(journals)
+
+        val heavyJsonTemplate = repo.serializePageContent(
+            buildMultiKbPageContent(
+                seed = 1,
+                noteText = "Heavy payload baseline",
+                strokeCount = 24,
+                pointsPerStroke = 32
+            )
+        )
+        assertTrue("Expected heavy contentJson >= 20KB, got ${heavyJsonTemplate.length}", heavyJsonTemplate.length >= 20_000)
+
+        val pages = mutableListOf<PageEntity>()
+        var seq = 0
+        for (j in 0 until journalCount) {
+            for (p in 0 until pagesPerJournal) {
+                val note = if (p == 3) "季度架构复盘记录 #$j" else "普通手绘页面 #$seq"
+                pages += PageEntity(
+                    id = "pb_${j}_$p",
+                    journalId = "jb_$j",
+                    pageIndex = p,
+                    title = "画页 ${p + 1}",
+                    paperTemplate = PaperTemplate.PURE_WHITE.name,
+                    contentJson = heavyJsonTemplate,
+                    noteSearchText = PageNoteTextExtractor.buildSearchTextFromTexts(listOf(note)),
+                    updatedAt = baseTime + seq * 100L
+                )
+                seq++
+            }
+        }
+        dao.upsertPages(pages)
+
+        val readable = db.openHelper.readableDatabase
+        val query = "季度架构复盘"
+
+        // Baseline: legacy double-scan (COUNT(*) + SELECT ... LIMIT/OFFSET) against main `pages` table for 3 batches
+        fun runLegacyDoubleScanPaged(limit: Int, offset: Int): Int {
+            var total = 0
+            readable.query(
+                """
+                SELECT COUNT(*)
+                FROM pages p
+                INNER JOIN journals j ON p.journalId = j.id
+                WHERE j.deletedAt IS NULL
+                  AND (INSTR(LOWER(p.title), LOWER(?)) > 0 OR INSTR(LOWER(p.noteSearchText), LOWER(?)) > 0)
+                """.trimIndent(),
+                arrayOf(query, query)
+            ).use { c ->
+                if (c.moveToFirst()) total = c.getInt(0)
+            }
+            var fetched = 0
+            readable.query(
+                """
+                SELECT p.id, p.journalId, p.pageIndex, p.title, p.noteSearchText, p.updatedAt
+                FROM pages p
+                INNER JOIN journals j ON p.journalId = j.id
+                WHERE j.deletedAt IS NULL
+                  AND (INSTR(LOWER(p.title), LOWER(?)) > 0 OR INSTR(LOWER(p.noteSearchText), LOWER(?)) > 0)
+                ORDER BY p.updatedAt DESC
+                LIMIT ? OFFSET ?
+                """.trimIndent(),
+                arrayOf<Any>(query, query, limit, offset)
+            ).use { c ->
+                while (c.moveToNext()) fetched++
+            }
+            assertEquals(30, total)
+            return fetched
+        }
+
+        // Warm-up
+        runLegacyDoubleScanPaged(12, 0)
+        repo.searchPagesPaged(query, limit = 12, offset = 0)
+        repo.invalidateSearchCache()
+
+        val iterations = 5
+        val legacyTotalNs = measureNanoTime {
+            repeat(iterations) {
+                assertEquals(12, runLegacyDoubleScanPaged(12, 0))
+                assertEquals(12, runLegacyDoubleScanPaged(12, 12))
+                assertEquals(6, runLegacyDoubleScanPaged(12, 24))
+            }
+        }
+
+        queryExecutor.submit {}.get()
+        executedSql.clear()
+        val optimizedTotalNs = measureNanoTime {
+            repeat(iterations) {
+                repo.invalidateSearchCache()
+                val b1 = repo.searchPagesPaged(query, limit = 12, offset = 0)
+                val b2 = repo.searchPagesPaged(query, limit = 12, offset = 12)
+                val b3 = repo.searchPagesPaged(query, limit = 12, offset = 24)
+                assertEquals(30, b1.totalCount)
+                assertEquals(12, b1.items.size)
+                assertEquals(12, b2.items.size)
+                assertEquals(6, b3.items.size)
+            }
+        }
+        queryExecutor.submit {}.get()
+
+        println(
+            "[SEARCH BENCHMARK 30 journals / 240 heavy pages (${heavyJsonTemplate.length / 1024}KB JSON each), 3 batches x $iterations runs] " +
+                "legacyDoubleScanOnPages=${legacyTotalNs / 1_000}us (30 scans), " +
+                "optimizedIndexSingleScanAndCache=${optimizedTotalNs / 1_000}us (${executedSql.size} scans)"
+        )
+
+        // Regression guard: 5 sessions x 3 batches must execute exactly 5 scans on page_search_index (1 per session, 0 on loadMore)
+        assertEquals(
+            "Expected exactly $iterations single-scan SQL queries across $iterations 3-batch sessions, saw: ${executedSql.size}",
+            iterations,
+            executedSql.count { it.contains("page_search_index", ignoreCase = true) }
+        )
+        assertTrue(
+            "Optimized search must never execute COUNT(*) or scan pages main table",
+            executedSql.none { it.contains("COUNT(*)", ignoreCase = true) || it.contains("FROM pages", ignoreCase = true) }
+        )
+        assertTrue(
+            "Optimized search index + paged cache (${optimizedTotalNs / 1_000}us) must outperform legacy double-scan (${legacyTotalNs / 1_000}us)",
+            optimizedTotalNs < legacyTotalNs
+        )
+    }
 }

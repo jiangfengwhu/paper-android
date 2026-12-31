@@ -5,7 +5,10 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "journals")
+@Entity(
+    tableName = "journals",
+    indices = [Index(value = ["deletedAt"])]
+)
 data class JournalEntity(
     @PrimaryKey val id: String,
     val title: String,
@@ -40,4 +43,28 @@ data class PageEntity(
     val contentJson: String = "{\"strokes\":[],\"photos\":[],\"notes\":[]}",
     val updatedAt: Long,
     val noteSearchText: String = ""
+)
+
+@Entity(
+    tableName = "page_search_index",
+    foreignKeys = [
+        ForeignKey(
+            entity = PageEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["pageId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["updatedAt"]),
+        Index(value = ["journalId"])
+    ]
+)
+data class PageSearchIndexEntity(
+    @PrimaryKey val pageId: String,
+    val journalId: String,
+    val pageIndex: Int,
+    val title: String,
+    val noteSearchText: String = "",
+    val updatedAt: Long
 )

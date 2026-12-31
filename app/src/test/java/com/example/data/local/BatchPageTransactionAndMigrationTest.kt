@@ -512,9 +512,13 @@ class BatchPageTransactionAndMigrationTest {
         }
         v1Helper.close()
 
-        // 2. Open with Room at latest version (3) using MIGRATION_1_2 + MIGRATION_2_3 (without destructive fallback)
+        // 2. Open with Room at latest version (4) using MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4 (without destructive fallback)
         val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
-            .addMigrations(InkPaperDatabase.MIGRATION_1_2, InkPaperDatabase.MIGRATION_2_3)
+            .addMigrations(
+                InkPaperDatabase.MIGRATION_1_2,
+                InkPaperDatabase.MIGRATION_2_3,
+                InkPaperDatabase.MIGRATION_3_4
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -672,7 +676,11 @@ class BatchPageTransactionAndMigrationTest {
         v2Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
-            .addMigrations(InkPaperDatabase.MIGRATION_1_2, InkPaperDatabase.MIGRATION_2_3)
+            .addMigrations(
+                InkPaperDatabase.MIGRATION_1_2,
+                InkPaperDatabase.MIGRATION_2_3,
+                InkPaperDatabase.MIGRATION_3_4
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -700,6 +708,167 @@ class BatchPageTransactionAndMigrationTest {
                 val res = migratedRepo.searchPagesPaged(metadataQuery, limit = 12, offset = 0)
                 assertEquals("Metadata query '$metadataQuery' must return 0 matches", 0, res.totalCount)
                 assertTrue(res.items.isEmpty())
+            }
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun migration3To4_createsSearchIndexTableIndicesTriggersAndBackfillsExistingPages() = runBlocking {
+        val dbName = "migration_v3_v4_${UUID.randomUUID()}.db"
+        context.deleteDatabase(dbName)
+
+        val largeJson = buildRealisticContentJson(7, strokeCount = 16, pointsPerStroke = 32)
+        val v3Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `journals` (
+                                `id` TEXT NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `coverType` TEXT NOT NULL,
+                                `coverValue` TEXT NOT NULL,
+                                `defaultTemplate` TEXT NOT NULL,
+                                `sortOrder` INTEGER NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                `deletedAt` INTEGER,
+                                PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `pages` (
+                                `id` TEXT NOT NULL,
+                                `journalId` TEXT NOT NULL,
+                                `pageIndex` INTEGER NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `paperTemplate` TEXT NOT NULL,
+                                `paperGrainEnabled` INTEGER NOT NULL,
+                                `contentJson` TEXT NOT NULL,
+                                `updatedAt` INTEGER NOT NULL,
+                                `noteSearchText` TEXT NOT NULL DEFAULT '',
+                                PRIMARY KEY(`id`),
+                                FOREIGN KEY(`journalId`) REFERENCES `journals`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            "CREATE INDEX IF NOT EXISTS `index_pages_journalId_pageIndex` ON `pages` (`journalId`, `pageIndex`)"
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+
+        v3Helper.writableDatabase.apply {
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v3_active', '活跃画册', 'BUILTIN', 'cloth_espresso', 'PURE_WHITE', 0, 1000, 2000, NULL)"
+            )
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v3_target', '目标画册', 'BUILTIN', 'cloth_sage', 'DOT_GRID', 1, 1000, 2000, NULL)"
+            )
+            execSQL(
+                "INSERT INTO journals VALUES ('j_v3_trash', '回收站画册', 'BUILTIN', 'cloth_sage', 'DOT_GRID', 2, 1000, 2000, 9999)"
+            )
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v3_1', 'j_v3_active', 0, '历史标题 Alpha', 'PURE_WHITE', 1, ?, 3000, '历史笔记：京都红叶指南')",
+                arrayOf<Any>(largeJson)
+            )
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v3_2', 'j_v3_active', 1, '历史标题 Beta', 'PURE_WHITE', 1, ?, 3100, 'Architecture Review Notes')",
+                arrayOf<Any>(largeJson)
+            )
+            execSQL(
+                "INSERT INTO pages VALUES ('p_v3_trash', 'j_v3_trash', 0, '回收站页', 'PURE_WHITE', 1, ?, 3200, '京都红叶隐藏页')",
+                arrayOf<Any>(largeJson)
+            )
+        }
+        v3Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
+            .addMigrations(
+                InkPaperDatabase.MIGRATION_1_2,
+                InkPaperDatabase.MIGRATION_2_3,
+                InkPaperDatabase.MIGRATION_3_4
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val readable = migratedDb.openHelper.readableDatabase
+
+            // 1. Verify indices on journals and page_search_index
+            val journalIndexes = mutableSetOf<String>()
+            readable.query("PRAGMA index_list(`journals`)").use { c ->
+                val nameCol = c.getColumnIndexOrThrow("name")
+                while (c.moveToNext()) journalIndexes.add(c.getString(nameCol))
+            }
+            assertTrue("journals.deletedAt index must exist", "index_journals_deletedAt" in journalIndexes)
+
+            val searchIndexes = mutableSetOf<String>()
+            readable.query("PRAGMA index_list(`page_search_index`)").use { c ->
+                val nameCol = c.getColumnIndexOrThrow("name")
+                while (c.moveToNext()) searchIndexes.add(c.getString(nameCol))
+            }
+            assertTrue("page_search_index.updatedAt index must exist", "index_page_search_index_updatedAt" in searchIndexes)
+            assertTrue("page_search_index.journalId index must exist", "index_page_search_index_journalId" in searchIndexes)
+
+            // 2. Verify all 4 sync triggers were created during MIGRATION_3_4
+            val triggerNames = mutableSetOf<String>()
+            readable.query("SELECT name FROM sqlite_master WHERE type = 'trigger'").use { c ->
+                while (c.moveToNext()) triggerNames.add(c.getString(0))
+            }
+            assertTrue(InkPaperDatabase.TRIGGER_PAGES_SEARCH_INDEX_INSERT in triggerNames)
+            assertTrue(InkPaperDatabase.TRIGGER_PAGES_SEARCH_INDEX_UPDATE in triggerNames)
+            assertTrue(InkPaperDatabase.TRIGGER_PAGES_SEARCH_INDEX_DELETE in triggerNames)
+            assertTrue(InkPaperDatabase.TRIGGER_JOURNALS_SEARCH_INDEX_DELETE in triggerNames)
+
+            // 3. Verify all 3 historical pages were backfilled into page_search_index
+            readable.query("SELECT COUNT(*) FROM page_search_index").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(3, c.getInt(0))
+            }
+
+            // 4. Verify immediate searchability (Chinese, English case-insensitive, trashed excluded)
+            val migratedRepo = InkPaperRepository(context, migratedDb.dao(), prefs, migratedDb)
+            val cnHits = migratedRepo.searchPagesPaged("京都红叶", limit = 12, offset = 0)
+            assertEquals(1, cnHits.totalCount)
+            assertEquals(listOf("p_v3_1"), cnHits.items.map { it.id })
+
+            val enHits = migratedRepo.searchPagesPaged("architecture review", limit = 12, offset = 0)
+            assertEquals(1, enHits.totalCount)
+            assertEquals(listOf("p_v3_2"), enHits.items.map { it.id })
+
+            // 5. Verify triggers stay in sync on INSERT, UPDATE, MOVE, DELETE, and journal cascade DELETE
+            val created = migratedRepo.createPage("j_v3_active")
+            migratedRepo.savePageContent(
+                created.id,
+                PageContent(notes = listOf(CanvasTextNote(id = "n_new", text = "迁移后新增同步词", x = 0.1f, y = 0.1f)))
+            )
+            assertEquals(listOf(created.id), migratedRepo.searchPagesPaged("新增同步词").items.map { it.id })
+
+            migratedRepo.movePageToJournal(created.id, "j_v3_target")
+            val movedHit = migratedRepo.searchPagesPaged("新增同步词").items.single()
+            assertEquals("j_v3_target", movedHit.journalId)
+            assertEquals(0, movedHit.pageIndex)
+
+            migratedRepo.restoreJournal("j_v3_trash")
+            assertEquals(2, migratedRepo.searchPagesPaged("京都红叶").totalCount)
+
+            migratedRepo.permanentlyDeleteJournal("j_v3_target")
+            assertEquals(0, migratedRepo.searchPagesPaged("新增同步词").totalCount)
+            readable.query("SELECT COUNT(*) FROM page_search_index WHERE pageId = ?", arrayOf(created.id)).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
             }
         } finally {
             migratedDb.close()

@@ -154,33 +154,18 @@ interface InkPaperDao {
 
     @Query(
         """
-        SELECT p.id, p.journalId, p.pageIndex, p.title, p.noteSearchText, p.updatedAt
-        FROM pages p
-        INNER JOIN journals j ON p.journalId = j.id
+        SELECT idx.pageId AS id, idx.journalId, idx.pageIndex, idx.title, idx.noteSearchText, idx.updatedAt
+        FROM page_search_index idx
+        INNER JOIN journals j ON idx.journalId = j.id
         WHERE j.deletedAt IS NULL
           AND (
-              INSTR(LOWER(p.title), LOWER(:query)) > 0
-              OR INSTR(LOWER(p.noteSearchText), LOWER(:query)) > 0
+              INSTR(LOWER(idx.title), LOWER(:query)) > 0
+              OR INSTR(LOWER(idx.noteSearchText), LOWER(:query)) > 0
           )
-        ORDER BY p.updatedAt DESC
-        LIMIT :limit OFFSET :offset
+        ORDER BY idx.updatedAt DESC
         """
     )
-    suspend fun searchActivePagesPage(query: String, limit: Int, offset: Int): List<PageSearchRow>
-
-    @Query(
-        """
-        SELECT COUNT(*)
-        FROM pages p
-        INNER JOIN journals j ON p.journalId = j.id
-        WHERE j.deletedAt IS NULL
-          AND (
-              INSTR(LOWER(p.title), LOWER(:query)) > 0
-              OR INSTR(LOWER(p.noteSearchText), LOWER(:query)) > 0
-          )
-        """
-    )
-    suspend fun countActivePageSearchMatches(query: String): Int
+    suspend fun searchActivePageIndexMatches(query: String): List<PageSearchRow>
 
     @Query("DELETE FROM pages")
     suspend fun deleteAllPages()

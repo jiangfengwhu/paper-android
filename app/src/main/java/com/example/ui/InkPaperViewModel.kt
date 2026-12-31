@@ -381,6 +381,7 @@ class InkPaperViewModel internal constructor(
 
     fun retrySearch() {
         val trimmed = activeSearchTrimmedQuery
+        repository.invalidateSearchCache()
         if (trimmed.isEmpty()) {
             _searchError.value = false
             return
@@ -396,6 +397,7 @@ class InkPaperViewModel internal constructor(
         searchLoadMoreJob?.cancel()
         _isSearchLoadingMore.value = false
         _searchError.value = false
+        repository.invalidateSearchCache()
 
         if (trimmed.isEmpty()) {
             _searchResults.value = emptyList()
