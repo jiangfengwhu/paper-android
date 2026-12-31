@@ -515,6 +515,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var isDraggingLoupe = false
     private var isPinchingLoupe = false
     private var isPendingLoupeOrRewind = false
+    private var loupeGestureStartState: CanvasZoomMath.LoupeState? = null
+    private var loupeGestureAllowsOrbitRewind = false
     private var hasTriggeredLoupeCloseHaptic = false
     private var loupeDragGrabOffsetX = 0f
     private var loupeDragGrabOffsetY = 0f
@@ -805,6 +807,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     // Lasso dragging & transform state
     private var isDraggingLasso = false
     private var isTwoFingerLassoTransforming = false
+    private var twoFingerLassoStartedInLoupe = false
     private var lassoDragDx = 0f
     private var lassoDragDy = 0f
     private var lassoScale = 1f
@@ -1241,8 +1244,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 isDraggingLoupe = false
                 isPinchingLoupe = false
                 isPendingLoupeOrRewind = false
+                loupeGestureStartState = null
+                loupeGestureAllowsOrbitRewind = false
                 hasTriggeredLoupeCloseHaptic = false
                 strokeStartedInLoupe = false
+                twoFingerLassoStartedInLoupe = false
                 resetLoupeStrokeFollowTracking()
                 clearLoupeHdDryInkCache()
                 this.loupeState.copy(active = false, magnification = loupeMagnification)
@@ -1332,8 +1338,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isDraggingLoupe = false
         isPinchingLoupe = false
         isPendingLoupeOrRewind = false
+        loupeGestureStartState = null
+        loupeGestureAllowsOrbitRewind = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
+        twoFingerLassoStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
         resetSingleFingerRulerDrag()
         isTwoFingerRulerTransforming = false
@@ -7041,6 +7050,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 notifyRewindActive(active = false, isBack = lastNotifiedRewindBack)
                 isMultiTouchTransforming = false
                 isTwoFingerLassoTransforming = false
+                twoFingerLassoStartedInLoupe = false
                 lassoTapCandidate = false
                 lassoTapMaxDisplacementPx = 0f
                 resetSingleFingerRulerDrag()
@@ -7051,6 +7061,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 isDraggingLoupe = false
                 isPinchingLoupe = false
                 isPendingLoupeOrRewind = false
+                loupeGestureStartState = null
+                loupeGestureAllowsOrbitRewind = false
                 hasTriggeredLoupeCloseHaptic = false
                 strokeStartedInLoupe = false
                 hasTriggeredPinchExitHaptic = false
@@ -7153,6 +7165,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 maxPointersInGesture = maxOf(maxPointersInGesture, pointerCount)
                 val wasDraggingLoupe = isDraggingLoupe
                 isDraggingLoupe = false
+                val wasLassoStartedInLoupe = strokeStartedInLoupe
                 strokeStartedInLoupe = false
                 val wasSingleFingerRulerDragging = isSingleFingerRulerDragging
                 val wasSingleFingerRulerInLoupe = rulerDragStartedInLoupe
@@ -7164,6 +7177,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     if (activeTool == BrushTool.CUT_LASSO && hasLassoSelection) {
                         isMultiTouchTransforming = false
                         isTwoFingerLassoTransforming = true
+                        twoFingerLassoStartedInLoupe = (isDraggingLasso && wasLassoStartedInLoupe) ||
+                            (loupeState.active && width > 0 && height > 0 && isTwoFingerGestureHittingCurrentLoupe(event))
                         if (!isDraggingLasso) {
                             computeSelectedLassoBounds()?.let { bounds ->
                                 lassoPivotX = (bounds.left + bounds.right) * 0.5f
@@ -7246,6 +7261,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             onViewportTransformingChanged?.invoke(false)
                         }
                         hasTriggeredLoupeCloseHaptic = CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
+                        loupeGestureStartState = loupeState.copy()
+                        loupeGestureAllowsOrbitRewind = !wasDraggingLoupe && rewindGestureEnabled
+                        isPinchZoomLocked = false
                         prevSpan = getTwoFingerSpan(event)
                         prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
                         prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
@@ -7355,6 +7373,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     return true
                 }
 
+                var loupeOrbitAlreadyAdvanced = false
                 if (isPendingLoupeOrRewind && pointerCount >= 2 && !isActiveStrokeStylus && allNonStylus && width > 0 && height > 0) {
                     val focusX = (event.getX(0) + event.getX(1)) * 0.5f
                     val focusY = (event.getY(0) + event.getY(1)) * 0.5f
@@ -7365,6 +7384,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     while (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
                     while (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
                     totalGestureAngle += angleDelta
+                    advanceRewindOrbitTracking(focusX, focusY)
+                    loupeOrbitAlreadyAdvanced = true
 
                     val safeStartSpan = gestureStartSpan.coerceAtLeast(10f)
                     val spanChangeRatio = abs(span - gestureStartSpan) / safeStartSpan
@@ -7372,27 +7393,38 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val density = resources.displayMetrics.density.coerceAtLeast(1f)
                     val loupePanThresholdPx = LOUPE_ARBITRATION_PAN_THRESHOLD_DP * density
 
+                    if (spanChangeRatio > REWIND_LOCK_OUT_SPAN_RATIO) {
+                        isPinchZoomLocked = true
+                    }
+
                     val isLoupePinchOrPan = spanChangeRatio >= LOUPE_ARBITRATION_PINCH_RATIO ||
                         totalFocusShift >= loupePanThresholdPx
-                    val isRewindTwist = rewindGestureEnabled &&
-                        abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD &&
+                    val canEnterRewind = rewindGestureEnabled &&
+                        !isPinchZoomLocked &&
                         spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO
+                    val twistTriggered = canEnterRewind && abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD
+                    val orbitTriggered = canEnterRewind && isRewindOrbitTriggered()
 
-                    if (isRewindTwist && !isLoupePinchOrPan) {
-                        isPendingLoupeOrRewind = false
-                        isPinchingLoupe = false
-                        hasTriggeredLoupeCloseHaptic = false
-                        isMultiTouchTransforming = true
-                        isPinchZoomLocked = false
-                        pinchCanExitBelowOne = viewScale <= CanvasZoomMath.ZOOM_EXIT_ELIGIBLE_THRESHOLD
-                        hasTriggeredSnapToOneHaptic = false
-                        onViewportTransformingChanged?.invoke(true)
-                        enterRewindMode(REWIND_MODE_TWIST, totalGestureAngle)
-                        prevSpan = span
-                        prevFocusX = focusX
-                        prevFocusY = focusY
-                        prevAngle = angle
-                        invalidate()
+                    if (twistTriggered && !isLoupePinchOrPan) {
+                        promoteLoupeGestureToRewind(
+                            mode = REWIND_MODE_TWIST,
+                            initialDeltaRad = totalGestureAngle,
+                            span = span,
+                            focusX = focusX,
+                            focusY = focusY,
+                            angle = angle
+                        )
+                        return true
+                    } else if (orbitTriggered) {
+                        val initialOrbitRad = orbitConsistentTurnAngle * orbitDominantSign.toFloat()
+                        promoteLoupeGestureToRewind(
+                            mode = REWIND_MODE_ORBIT,
+                            initialDeltaRad = initialOrbitRad,
+                            span = span,
+                            focusX = focusX,
+                            focusY = focusY,
+                            angle = angle
+                        )
                         return true
                     } else if (isLoupePinchOrPan) {
                         isPendingLoupeOrRewind = false
@@ -7400,6 +7432,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         prevSpan = gestureStartSpan
                         prevFocusX = gestureStartFocusX
                         prevFocusY = gestureStartFocusY
+                        prevAngle = angle
                         // Fall through immediately into isPinchingLoupe so zero pinch/pan delta is lost
                     } else {
                         prevAngle = angle
@@ -7411,6 +7444,46 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val focusX = (event.getX(0) + event.getX(1)) * 0.5f
                     val focusY = (event.getY(0) + event.getY(1)) * 0.5f
                     val span = getTwoFingerSpan(event)
+                    if (!loupeOrbitAlreadyAdvanced && loupeGestureAllowsOrbitRewind && rewindGestureEnabled && !isPinchZoomLocked) {
+                        val angle = getTwoFingerAngle(event)
+                        var angleDelta = angle - prevAngle
+                        while (angleDelta > PI) angleDelta -= (2.0 * PI).toFloat()
+                        while (angleDelta < -PI) angleDelta += (2.0 * PI).toFloat()
+                        totalGestureAngle += angleDelta
+                        prevAngle = angle
+                        advanceRewindOrbitTracking(focusX, focusY)
+
+                        val safeStartSpan = gestureStartSpan.coerceAtLeast(10f)
+                        val spanChangeRatio = abs(span - gestureStartSpan) / safeStartSpan
+                        if (spanChangeRatio > REWIND_LOCK_OUT_SPAN_RATIO) {
+                            isPinchZoomLocked = true
+                        } else if (spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO) {
+                            val twistTriggered = abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD
+                            val orbitTriggered = isRewindOrbitTriggered()
+                            if (twistTriggered) {
+                                promoteLoupeGestureToRewind(
+                                    mode = REWIND_MODE_TWIST,
+                                    initialDeltaRad = totalGestureAngle,
+                                    span = span,
+                                    focusX = focusX,
+                                    focusY = focusY,
+                                    angle = angle
+                                )
+                                return true
+                            } else if (orbitTriggered) {
+                                val initialOrbitRad = orbitConsistentTurnAngle * orbitDominantSign.toFloat()
+                                promoteLoupeGestureToRewind(
+                                    mode = REWIND_MODE_ORBIT,
+                                    initialDeltaRad = initialOrbitRad,
+                                    span = span,
+                                    focusX = focusX,
+                                    focusY = focusY,
+                                    angle = angle
+                                )
+                                return true
+                            }
+                        }
+                    }
                     val focusDx = focusX - prevFocusX
                     val focusDy = focusY - prevFocusY
                     val spanDelta = abs(span - prevSpan)
@@ -7580,8 +7653,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     lassoRotationRad += angleDelta
                     val wF = width.toFloat().coerceAtLeast(1f)
                     val hF = height.toFloat().coerceAtLeast(1f)
-                    lassoDragDx += (focusDx / viewScale) / wF
-                    lassoDragDy += (focusDy / viewScale) / hF
+                    val safeViewScale = viewScale.coerceAtLeast(0.01f)
+                    val effectiveScale = if (twoFingerLassoStartedInLoupe && loupeState.active) {
+                        safeViewScale * loupeState.magnification.coerceAtLeast(1f)
+                    } else {
+                        safeViewScale
+                    }
+                    lassoDragDx += (focusDx / effectiveScale) / wF
+                    lassoDragDy += (focusDy / effectiveScale) / hF
 
                     prevSpan = span
                     prevFocusX = focusX
@@ -7642,67 +7721,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     val totalFocusShift = hypot(focusX - gestureStartFocusX, focusY - gestureStartFocusY)
 
                     // Pure incremental zero-allocation midpoint orbital curvature & signed sweep tracker
-                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
-                    val minChordPx = if (isRewinding && rewindMode == REWIND_MODE_ORBIT) {
-                        maxOf(5f, 2.0f * density)
-                    } else {
-                        maxOf(8f, 3.5f * density)
-                    }
-                    var orbitStepDeltaRad = 0f
-                    val segDx = focusX - orbitAnchorX
-                    val segDy = focusY - orbitAnchorY
-                    val segLen = hypot(segDx, segDy)
-                    if (segLen >= minChordPx) {
-                        val ux = segDx / segLen
-                        val uy = segDy / segLen
-                        if (orbitHasPrevDir) {
-                            val cross = orbitPrevDirX * uy - orbitPrevDirY * ux
-                            val dot = orbitPrevDirX * ux + orbitPrevDirY * uy
-                            val rawTurn = atan2(cross.toDouble(), dot.toDouble()).toFloat()
-                            if (abs(rawTurn) <= REWIND_ORBIT_UTURN_GUARD_RAD) {
-                                orbitStepDeltaRad = rawTurn
-                                orbitArcLength += segLen
-                                orbitSignedTurnAngle += rawTurn
-                                orbitAbsTurnAngle += abs(rawTurn)
-                                if (abs(rawTurn) >= REWIND_ORBIT_MIN_SEGMENT_TURN_RAD) {
-                                    val turnSign = if (rawTurn > 0f) 1 else -1
-                                    if (orbitDominantSign == 0 || orbitDominantSign == turnSign) {
-                                        orbitDominantSign = turnSign
-                                        orbitConsistentTurnAngle += abs(rawTurn)
-                                        orbitConsistentArcLength += segLen
-                                        orbitConsistentSegments++
-                                        orbitStraightRunPx = 0f
-                                    } else {
-                                        orbitDominantSign = turnSign
-                                        orbitConsistentTurnAngle = abs(rawTurn)
-                                        orbitConsistentArcLength = segLen
-                                        orbitConsistentSegments = 1
-                                        orbitStraightRunPx = 0f
-                                    }
-                                } else {
-                                    orbitStraightRunPx += segLen
-                                    if (orbitStraightRunPx >= REWIND_ORBIT_STRAIGHT_RESET_PX) {
-                                        orbitDominantSign = 0
-                                        orbitConsistentTurnAngle = 0f
-                                        orbitConsistentArcLength = 0f
-                                        orbitConsistentSegments = 0
-                                    }
-                                }
-                            } else {
-                                // Sharp U-turn reversal: reset tangent without injecting a +/-PI spike
-                                orbitDominantSign = 0
-                                orbitConsistentTurnAngle = 0f
-                                orbitConsistentArcLength = 0f
-                                orbitConsistentSegments = 0
-                                orbitStraightRunPx = 0f
-                            }
-                        }
-                        orbitPrevDirX = ux
-                        orbitPrevDirY = uy
-                        orbitHasPrevDir = true
-                        orbitAnchorX = focusX
-                        orbitAnchorY = focusY
-                    }
+                    val orbitStepDeltaRad = advanceRewindOrbitTracking(focusX, focusY)
 
                     if (focusDelta > 10f || spanDelta > 12f || abs(angleDelta) > 0.08f ||
                         abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD ||
@@ -7718,22 +7737,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             isPinchZoomLocked = true
                         } else if (spanChangeRatio < REWIND_MAX_ENTER_SPAN_RATIO) {
                             val twistTriggered = abs(totalGestureAngle) >= REWIND_ENTER_ANGLE_RAD
-                            val orbitCurvature = if (orbitConsistentArcLength > 0f) {
-                                orbitConsistentTurnAngle / orbitConsistentArcLength
-                            } else {
-                                0f
-                            }
-                            val orbitMonotonicity = if (orbitAbsTurnAngle > 0f) {
-                                abs(orbitSignedTurnAngle) / orbitAbsTurnAngle
-                            } else {
-                                0f
-                            }
-                            val orbitTriggered = orbitDominantSign != 0 &&
-                                orbitConsistentSegments >= REWIND_ORBIT_MIN_SEGMENTS &&
-                                orbitConsistentTurnAngle >= REWIND_ORBIT_ENTER_ANGLE_RAD &&
-                                orbitCurvature >= REWIND_ORBIT_MIN_CURVATURE_RAD_PER_PX &&
-                                (orbitMonotonicity >= REWIND_ORBIT_MIN_MONOTONICITY ||
-                                    orbitConsistentTurnAngle >= REWIND_ORBIT_ENTER_ANGLE_RAD * 1.25f)
+                            val orbitTriggered = isRewindOrbitTriggered()
 
                             if (twistTriggered) {
                                 enterRewindMode(REWIND_MODE_TWIST, totalGestureAngle)
@@ -8051,6 +8055,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 if (isPendingLoupeOrRewind) {
                     if (pointerCount <= 2) {
                         isPendingLoupeOrRewind = false
+                        loupeGestureStartState = null
+                        loupeGestureAllowsOrbitRewind = false
                         hasTriggeredLoupeCloseHaptic = false
                         if (gestureMoved) {
                             suppressRemainingPointersUntilUp = true
@@ -8070,6 +8076,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         gestureStartFocusX = prevFocusX
                         gestureStartFocusY = prevFocusY
                         totalGestureAngle = 0f
+                        resetRewindOrbitTracking(prevFocusX, prevFocusY)
                     }
                     invalidate()
                     return true
@@ -8087,6 +8094,15 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         prevSpan = hypot(event.getX(p0) - event.getX(p1), event.getY(p0) - event.getY(p1))
                         prevFocusX = (event.getX(p0) + event.getX(p1)) * 0.5f
                         prevFocusY = (event.getY(p0) + event.getY(p1)) * 0.5f
+                        prevAngle = atan2(
+                            (event.getY(p1) - event.getY(p0)).toDouble(),
+                            (event.getX(p1) - event.getX(p0)).toDouble()
+                        ).toFloat()
+                        gestureStartSpan = prevSpan
+                        gestureStartFocusX = prevFocusX
+                        gestureStartFocusY = prevFocusY
+                        totalGestureAngle = 0f
+                        resetRewindOrbitTracking(prevFocusX, prevFocusY)
                     }
                     invalidate()
                     return true
@@ -8116,10 +8132,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     if (pointerCount == 2) {
                         val remainingIndex = if (event.actionIndex == 0) 1 else 0
                         activeStrokePointerId = event.getPointerId(remainingIndex)
-                        val remainingNorm = toNormalizedPoint(event, remainingIndex, isStylusAtIndex(event, remainingIndex))
+                        strokeStartedInLoupe = twoFingerLassoStartedInLoupe
+                        val remainingNorm = toNormalizedPoint(
+                            event,
+                            remainingIndex,
+                            isStylusAtIndex(event, remainingIndex),
+                            useLoupeMapping = strokeStartedInLoupe
+                        )
                         lassoStartNormX = remainingNorm.x - lassoDragDx
                         lassoStartNormY = remainingNorm.y - lassoDragDy
                         isTwoFingerLassoTransforming = false
+                        twoFingerLassoStartedInLoupe = false
                     } else if (pointerCount > 2) {
                         val upIdx = event.actionIndex
                         val p0 = if (upIdx == 0) 1 else 0
@@ -8222,6 +8245,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
                 if (isPendingLoupeOrRewind) {
                     isPendingLoupeOrRewind = false
+                    loupeGestureStartState = null
+                    loupeGestureAllowsOrbitRewind = false
                     hasTriggeredLoupeCloseHaptic = false
                     if (!isQuickMultiFingerTap) {
                         resetGestureFlags()
@@ -8467,8 +8492,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isDraggingLoupe = false
         isPinchingLoupe = false
         isPendingLoupeOrRewind = false
+        loupeGestureStartState = null
+        loupeGestureAllowsOrbitRewind = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
+        twoFingerLassoStartedInLoupe = false
         isPinchZoomLocked = false
         suppressRemainingPointersUntilUp = false
         hasTriggeredPinchExitHaptic = false
@@ -8604,6 +8632,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (activeTool == BrushTool.CUT_LASSO && hasLassoSelection && isNearSelectedLasso(normPt.x, normPt.y)) {
             isDraggingLasso = true
             isTwoFingerLassoTransforming = false
+            twoFingerLassoStartedInLoupe = false
             lassoTapCandidate = event.pointerCount == 1 && maxPointersInGesture == 1
             lassoTapDownScreenX = px
             lassoTapDownScreenY = py
@@ -8840,6 +8869,136 @@ class DrawingSurfaceView(context: Context) : View(context) {
         orbitConsistentSegments = 0
         orbitDominantSign = 0
         orbitStraightRunPx = 0f
+    }
+
+    private fun advanceRewindOrbitTracking(focusX: Float, focusY: Float): Float {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val minChordPx = if (isRewinding && rewindMode == REWIND_MODE_ORBIT) {
+            maxOf(5f, 2.0f * density)
+        } else {
+            maxOf(8f, 3.5f * density)
+        }
+        var orbitStepDeltaRad = 0f
+        val segDx = focusX - orbitAnchorX
+        val segDy = focusY - orbitAnchorY
+        val segLen = hypot(segDx, segDy)
+        if (segLen >= minChordPx) {
+            val ux = segDx / segLen
+            val uy = segDy / segLen
+            if (orbitHasPrevDir) {
+                val cross = orbitPrevDirX * uy - orbitPrevDirY * ux
+                val dot = orbitPrevDirX * ux + orbitPrevDirY * uy
+                val rawTurn = atan2(cross.toDouble(), dot.toDouble()).toFloat()
+                if (abs(rawTurn) <= REWIND_ORBIT_UTURN_GUARD_RAD) {
+                    orbitStepDeltaRad = rawTurn
+                    orbitArcLength += segLen
+                    orbitSignedTurnAngle += rawTurn
+                    orbitAbsTurnAngle += abs(rawTurn)
+                    if (abs(rawTurn) >= REWIND_ORBIT_MIN_SEGMENT_TURN_RAD) {
+                        val turnSign = if (rawTurn > 0f) 1 else -1
+                        if (orbitDominantSign == 0 || orbitDominantSign == turnSign) {
+                            orbitDominantSign = turnSign
+                            orbitConsistentTurnAngle += abs(rawTurn)
+                            orbitConsistentArcLength += segLen
+                            orbitConsistentSegments++
+                            orbitStraightRunPx = 0f
+                        } else {
+                            orbitDominantSign = turnSign
+                            orbitConsistentTurnAngle = abs(rawTurn)
+                            orbitConsistentArcLength = segLen
+                            orbitConsistentSegments = 1
+                            orbitStraightRunPx = 0f
+                        }
+                    } else {
+                        orbitStraightRunPx += segLen
+                        if (orbitStraightRunPx >= REWIND_ORBIT_STRAIGHT_RESET_PX) {
+                            orbitDominantSign = 0
+                            orbitConsistentTurnAngle = 0f
+                            orbitConsistentArcLength = 0f
+                            orbitConsistentSegments = 0
+                        }
+                    }
+                } else {
+                    // Sharp U-turn reversal: reset tangent without injecting a +/-PI spike
+                    orbitDominantSign = 0
+                    orbitConsistentTurnAngle = 0f
+                    orbitConsistentArcLength = 0f
+                    orbitConsistentSegments = 0
+                    orbitStraightRunPx = 0f
+                }
+            }
+            orbitPrevDirX = ux
+            orbitPrevDirY = uy
+            orbitHasPrevDir = true
+            orbitAnchorX = focusX
+            orbitAnchorY = focusY
+        }
+        return orbitStepDeltaRad
+    }
+
+    private fun isRewindOrbitTriggered(): Boolean {
+        val orbitCurvature = if (orbitConsistentArcLength > 0f) {
+            orbitConsistentTurnAngle / orbitConsistentArcLength
+        } else {
+            0f
+        }
+        val orbitMonotonicity = if (orbitAbsTurnAngle > 0f) {
+            abs(orbitSignedTurnAngle) / orbitAbsTurnAngle
+        } else {
+            0f
+        }
+        return orbitDominantSign != 0 &&
+            orbitConsistentSegments >= REWIND_ORBIT_MIN_SEGMENTS &&
+            orbitConsistentTurnAngle >= REWIND_ORBIT_ENTER_ANGLE_RAD &&
+            orbitCurvature >= REWIND_ORBIT_MIN_CURVATURE_RAD_PER_PX &&
+            (orbitMonotonicity >= REWIND_ORBIT_MIN_MONOTONICITY ||
+                orbitConsistentTurnAngle >= REWIND_ORBIT_ENTER_ANGLE_RAD * 1.25f)
+    }
+
+    private fun restoreLoupeSnapshotIfNeeded() {
+        val snapshot = loupeGestureStartState ?: return
+        val magChanged = abs(loupeState.magnification - snapshot.magnification) > 0.001f
+        val posChanged = abs(loupeState.centerXNorm - snapshot.centerXNorm) > 0.0001f ||
+            abs(loupeState.centerYNorm - snapshot.centerYNorm) > 0.0001f ||
+            loupeState.active != snapshot.active
+        if (magChanged || posChanged) {
+            loupeState = snapshot
+            if (magChanged) {
+                onLoupeMagnificationChanged?.invoke(
+                    CanvasZoomMath.clampLoupeMagnification(snapshot.magnification)
+                )
+            }
+            if (posChanged) {
+                notifyLoupeGeometryChanged()
+            }
+        }
+    }
+
+    private fun promoteLoupeGestureToRewind(
+        mode: Int,
+        initialDeltaRad: Float,
+        span: Float,
+        focusX: Float,
+        focusY: Float,
+        angle: Float
+    ) {
+        restoreLoupeSnapshotIfNeeded()
+        loupeGestureStartState = null
+        loupeGestureAllowsOrbitRewind = false
+        isPendingLoupeOrRewind = false
+        isPinchingLoupe = false
+        hasTriggeredLoupeCloseHaptic = false
+        isMultiTouchTransforming = true
+        isPinchZoomLocked = false
+        pinchCanExitBelowOne = viewScale <= CanvasZoomMath.ZOOM_EXIT_ELIGIBLE_THRESHOLD
+        hasTriggeredSnapToOneHaptic = false
+        onViewportTransformingChanged?.invoke(true)
+        enterRewindMode(mode, initialDeltaRad)
+        prevSpan = span
+        prevFocusX = focusX
+        prevFocusY = focusY
+        prevAngle = angle
+        invalidate()
     }
 
     private fun resetRewindBoundaryState(notify: Boolean) {
@@ -9095,8 +9254,11 @@ class DrawingSurfaceView(context: Context) : View(context) {
         isDraggingLoupe = false
         isPinchingLoupe = false
         isPendingLoupeOrRewind = false
+        loupeGestureStartState = null
+        loupeGestureAllowsOrbitRewind = false
         hasTriggeredLoupeCloseHaptic = false
         strokeStartedInLoupe = false
+        twoFingerLassoStartedInLoupe = false
         resetLoupeStrokeFollowTracking()
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
         isActiveStrokeStylus = false
@@ -9244,6 +9406,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     private fun finishLoupePinch(allowClose: Boolean): Boolean {
         isPinchingLoupe = false
+        loupeGestureStartState = null
+        loupeGestureAllowsOrbitRewind = false
         val shouldClose = allowClose && CanvasZoomMath.shouldCloseLoupeOnPinchRelease(loupeState.magnification)
         hasTriggeredLoupeCloseHaptic = false
         if (shouldClose) {
@@ -9405,6 +9569,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private fun resetLassoTransformState() {
         isDraggingLasso = false
         isTwoFingerLassoTransforming = false
+        twoFingerLassoStartedInLoupe = false
         lassoDragDx = 0f
         lassoDragDy = 0f
         lassoScale = 1f
