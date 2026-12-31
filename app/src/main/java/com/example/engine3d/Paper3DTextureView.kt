@@ -1217,10 +1217,16 @@ class Paper3DTextureView(
                 alpha = bookAlpha
             )
 
-            // 4. Flush Flat Cloth Spine Wall (sealed strictly within [-thickness/2, +thickness/2] at local x = localSpineX)
+            // 4. Curved Cloth Spine Wall + Closed End Caps (tangent at z = ±thickness/2, receding cleanly behind opening front cover)
+            val spineTransform = computeSpineTransformParams(
+                thickness = thickness,
+                boardDepth = boardDepth,
+                coverOpenT = coverOpenT,
+                directToFan = isOpeningBook && directToFan
+            )
             Matrix.setIdentityM(localMatrix, 0)
-            Matrix.translateM(localMatrix, 0, localSpineX, 0f, 0f)
-            Matrix.scaleM(localMatrix, 0, 1f, h, thickness)
+            Matrix.translateM(localMatrix, 0, localSpineX, 0f, spineTransform.centerZ)
+            Matrix.scaleM(localMatrix, 0, spineTransform.scaleX, h, spineTransform.scaleZ)
             Matrix.multiplyMM(modelMatrix, 0, bookRootMatrix, 0, localMatrix, 0)
             drawStudioMesh(
                 meshDraw = { bookBoardMesh.drawSpineWall() },
@@ -3123,6 +3129,56 @@ class Paper3DTextureView(
                 prefetchPageDistances = prefetchDistances,
                 focusedPageId = focusedPageId,
                 zoomTargetPageId = zoomTargetPageId
+            )
+        }
+
+        internal data class SpineTransformParams(
+            val scaleX: Float,
+            val scaleZ: Float,
+            val centerZ: Float
+        )
+
+        internal const val SPINE_BULGE_SCALE_RATIO = 0.38f
+
+        /**
+         * Computes the curved spine model scale & Z-center so that:
+         * - When closed (`coverOpenT == 0`), the curved spine spans strictly `[-thickness/2, +thickness/2]`
+         *   with a subtle outward bulge (`0.5 * scaleX = 0.19 * thickness`) and exact horizontal tangency at both covers.
+         * - As the front cover hinges open (`coverOpenT -> 1`), the front spine anchor smoothly recedes behind
+         *   the rotating front cover's back plane while keeping the back anchor sealed at `-thickness/2`,
+         *   preventing clipping or light leaks across the entire opening arc.
+         */
+        internal fun computeSpineTransformParams(
+            thickness: Float,
+            boardDepth: Float,
+            coverOpenT: Float,
+            directToFan: Boolean
+        ): SpineTransformParams {
+            val safeThickness = thickness.takeIf { it.isFinite() && it > 0.02f } ?: 0.25f
+            val safeBoardDepth = boardDepth.takeIf { it.isFinite() && it > 0f }
+                ?.coerceAtMost(safeThickness * 0.45f)
+                ?: (safeThickness * 0.115f)
+            val safeOpenT = coverOpenT.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+
+            val zBack = -safeThickness * 0.5f
+            val closedZFront = safeThickness * 0.5f
+            val frontBoardZ = Math3D.lerp(
+                safeThickness * 0.5f - safeBoardDepth * 0.5f,
+                0f,
+                if (directToFan) safeOpenT else 0f
+            )
+            val openEase = Math3D.smoothStep(0.06f, 0.52f, safeOpenT)
+            val openTargetZFront = (frontBoardZ - safeBoardDepth * 0.5f).coerceAtLeast(zBack + 0.02f)
+            val zFront = Math3D.lerp(closedZFront, openTargetZFront, openEase)
+
+            val scaleZ = (zFront - zBack).coerceAtLeast(0.02f)
+            val centerZ = (zBack + zFront) * 0.5f
+            val closedScaleX = safeThickness * SPINE_BULGE_SCALE_RATIO
+            val scaleX = (closedScaleX * Math3D.lerp(1f, 0.30f, openEase)).coerceAtLeast(0.01f)
+            return SpineTransformParams(
+                scaleX = scaleX,
+                scaleZ = scaleZ,
+                centerZ = centerZ
             )
         }
 

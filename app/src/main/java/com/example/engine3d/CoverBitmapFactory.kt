@@ -39,6 +39,9 @@ object CoverBitmapFactory {
     val FALLBACK_CUSTOM_SPINE_COLOR: Int = Color.parseColor("#2C2A29")
     private val FALLBACK_CUSTOM_CLOTH_PRIMARY: Int = Color.parseColor("#3B3836")
     private val FALLBACK_CUSTOM_CLOTH_SECONDARY: Int = Color.parseColor("#2E2C2A")
+    internal const val SPINE_SHEEN_LEFT_SHADOW_ALPHA = 12
+    internal const val SPINE_SHEEN_HIGHLIGHT_ALPHA = 8
+    internal const val SPINE_SHEEN_HINGE_SHADOW_ALPHA = 24
     private const val THUMBNAIL_CACHE_MAX_ENTRIES = 24
     private val builtInThumbnailCache = LruCache<String, Bitmap>(THUMBNAIL_CACHE_MAX_ENTRIES)
 
@@ -265,19 +268,19 @@ object CoverBitmapFactory {
             else -> builtIn!!.spineColor.toArgb()
         }
 
-        // 1. Clean Matte Cloth Spine Strip with subtle cylindrical wrap highlight & tactile hinge groove
+        // 1. Clean Matte Cloth Spine Strip: restrained 2D sheen lets 3D curved spine normals & cloth shader lead lighting
         val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = resolvedSpineColor }
         canvas.drawRect(0f, 0f, spineW, h, spinePaint)
         val spineSheen = Paint().apply {
             shader = LinearGradient(
                 0f, 0f, spineW, 0f,
                 intArrayOf(
-                    Color.argb(36, 0, 0, 0),
-                    Color.argb(26, 255, 255, 255),
+                    Color.argb(SPINE_SHEEN_LEFT_SHADOW_ALPHA, 0, 0, 0),
+                    Color.argb(SPINE_SHEEN_HIGHLIGHT_ALPHA, 255, 255, 255),
                     Color.TRANSPARENT,
-                    Color.argb(38, 0, 0, 0)
+                    Color.argb(SPINE_SHEEN_HINGE_SHADOW_ALPHA, 0, 0, 0)
                 ),
-                floatArrayOf(0f, 0.22f, 0.72f, 1f),
+                floatArrayOf(0f, 0.22f, 0.74f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
