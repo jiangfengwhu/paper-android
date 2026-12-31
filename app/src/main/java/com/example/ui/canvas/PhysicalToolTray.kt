@@ -78,6 +78,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -90,6 +91,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -157,9 +159,17 @@ import com.example.engine.PaperRenderer
 import com.example.engine.RollerPattern
 import com.example.ui.CanvasToolState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+
+/**
+ * Lightweight internal instrumentation hook used by Robolectric recomposition regression tests
+ * to observe recompositions and hit-test invocations in [PhysicalToolTray] without affecting
+ * production performance (a single null check when no tracker is provided).
+ */
+internal val LocalTrayRecompositionTracker = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 private enum class TrayDrawer {
     NONE, COLOR, PHOTO, TEMPLATE
@@ -280,13 +290,12 @@ private enum class TraySwatchDragSource {
     COLOR_WELL_TO_SLOT
 }
 
-private data class ActiveTraySwatchDrag(
+private data class ActiveTraySwatchDragSession(
     val sessionId: Long,
     val source: TraySwatchDragSource,
     val argb: Long,
     val sourcePageIndex: Int,
-    val sourceSlotIndex: Int,
-    val pointerInRoot: Offset
+    val sourceSlotIndex: Int
 )
 
 private enum class SwatchPressOutcome {
@@ -430,6 +439,8 @@ fun PhysicalToolTray(
     preferencesRepository: PreferencesRepository? = null,
     modifier: Modifier = Modifier
 ) {
+    val recompositionTracker = LocalTrayRecompositionTracker.current
+    recompositionTracker?.invoke("PhysicalToolTray")
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val context = LocalContext.current
@@ -503,7 +514,8 @@ fun PhysicalToolTray(
     var pendingExternalMixerInject by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     val customSlotBoundsInRoot = remember { mutableStateMapOf<Pair<Int, Int>, Rect>() }
     val nextTrayDragSessionId = remember { longArrayOf(0L) }
-    var activeTrayDrag by remember { mutableStateOf<ActiveTraySwatchDrag?>(null) }
+    var activeTrayDragSession by remember { mutableStateOf<ActiveTraySwatchDragSession?>(null) }
+    var trayDragPointerInRoot by remember { mutableStateOf(Offset.Zero) }
 
     fun startTraySwatchDrag(
         source: TraySwatchDragSource,
@@ -513,27 +525,27 @@ fun PhysicalToolTray(
         pointerInRoot: Offset
     ): Long {
         val sessionId = ++nextTrayDragSessionId[0]
-        activeTrayDrag = ActiveTraySwatchDrag(
+        trayDragPointerInRoot = pointerInRoot
+        activeTrayDragSession = ActiveTraySwatchDragSession(
             sessionId = sessionId,
             source = source,
             argb = argb,
             sourcePageIndex = sourcePageIndex,
-            sourceSlotIndex = sourceSlotIndex,
-            pointerInRoot = pointerInRoot
+            sourceSlotIndex = sourceSlotIndex
         )
         return sessionId
     }
 
     fun updateTraySwatchDragPointer(sessionId: Long, pointerInRoot: Offset): Boolean {
-        val current = activeTrayDrag ?: return false
+        val current = activeTrayDragSession ?: return false
         if (current.sessionId != sessionId) return false
-        activeTrayDrag = current.copy(pointerInRoot = pointerInRoot)
+        trayDragPointerInRoot = pointerInRoot
         return true
     }
 
     fun clearTraySwatchDrag(sessionId: Long) {
-        if (activeTrayDrag?.sessionId == sessionId) {
-            activeTrayDrag = null
+        if (activeTrayDragSession?.sessionId == sessionId) {
+            activeTrayDragSession = null
         }
     }
 
@@ -556,7 +568,7 @@ fun PhysicalToolTray(
     val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
 
     val collapseTray: () -> Unit = {
-        activeTrayDrag = null
+        activeTrayDragSession = null
         if (latestShowColorMixer) latestOnCloseColorMixer()
         openDrawer = TrayDrawer.NONE
         latestOnSetTrayExpanded(false)
@@ -616,7 +628,7 @@ fun PhysicalToolTray(
     // Auto-close drawers and clear active swatch drag when tray auto-hides for drawing or chrome-hide (keep inline color mixer open for live swatch testing)
     LaunchedEffect(rawShouldAutoHideTray) {
         if (rawShouldAutoHideTray) {
-            activeTrayDrag = null
+            activeTrayDragSession = null
             if (openDrawer != TrayDrawer.NONE) {
                 openDrawer = TrayDrawer.NONE
             }
@@ -626,7 +638,7 @@ fun PhysicalToolTray(
     // Clear active swatch drag whenever the tray hides or the color drawer closes
     LaunchedEffect(rawShouldAutoHideTray, isMainTrayVisible, openDrawer) {
         if (rawShouldAutoHideTray || !isMainTrayVisible || openDrawer != TrayDrawer.COLOR) {
-            activeTrayDrag = null
+            activeTrayDragSession = null
         }
     }
 
@@ -876,6 +888,7 @@ fun PhysicalToolTray(
     }
 
     fun findHoveredCustomSlot(pointerInRoot: Offset, customPageIndex: Int): Int? {
+        recompositionTracker?.invoke("findHoveredCustomSlot_$customPageIndex")
         var bestSlot: Int? = null
         var bestDistSq = Float.MAX_VALUE
         for (slotIdx in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE) {
@@ -894,34 +907,71 @@ fun PhysicalToolTray(
         return bestSlot
     }
 
-    val visibleTrayDrag = activeTrayDrag?.takeIf { canShowTraySwatchDrag }
+    val latestCanShowTraySwatchDrag by rememberUpdatedState(canShowTraySwatchDrag)
+    val latestSwatchDeleteThresholdPx by rememberUpdatedState(swatchDeleteThresholdPx)
+    val latestSwatchEdgePagingZonePx by rememberUpdatedState(swatchEdgePagingZonePx)
 
-    val isDragOverMixerBowl = visibleTrayDrag?.let { drag ->
-        !latestEffectiveMixerBowlBounds.isEmpty &&
-            latestEffectiveMixerBowlBounds.inflate(20f).contains(drag.pointerInRoot)
-    } ?: false
+    val visibleTrayDragSession = activeTrayDragSession?.takeIf { canShowTraySwatchDrag }
 
-    val isDragInDeleteZone = visibleTrayDrag?.let { drag ->
-        drag.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER &&
-            !isDragOverMixerBowl &&
-            isSwatchDragInDeleteZone(
-                pointerY = drag.pointerInRoot.y,
-                stripBoundsInRoot = paletteStripBoundsInRoot,
-                verticalThresholdPx = swatchDeleteThresholdPx
-            )
-    } ?: false
-
-    val edgePagingDirection = visibleTrayDrag?.let { drag ->
-        if (isDragInDeleteZone || isDragOverMixerBowl) {
-            0
-        } else {
-            computeSwatchDragEdgePagingDirection(
-                pointerX = drag.pointerInRoot.x,
-                stripBoundsInRoot = paletteStripBoundsInRoot,
-                edgeZonePx = swatchEdgePagingZonePx
-            )
+    val isDragOverMixerBowlState = remember {
+        derivedStateOf {
+            if (!latestCanShowTraySwatchDrag || activeTrayDragSession == null) return@derivedStateOf false
+            val bounds = latestEffectiveMixerBowlBounds
+            !bounds.isEmpty && bounds.inflate(20f).contains(trayDragPointerInRoot)
         }
-    } ?: 0
+    }
+
+    val isDragInDeleteZoneState = remember {
+        derivedStateOf {
+            val drag = activeTrayDragSession?.takeIf { latestCanShowTraySwatchDrag }
+                ?: return@derivedStateOf false
+            drag.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER &&
+                !isDragOverMixerBowlState.value &&
+                isSwatchDragInDeleteZone(
+                    pointerY = trayDragPointerInRoot.y,
+                    stripBoundsInRoot = paletteStripBoundsInRoot,
+                    verticalThresholdPx = latestSwatchDeleteThresholdPx
+                )
+        }
+    }
+
+    val edgePagingDirectionState = remember {
+        derivedStateOf {
+            if (!latestCanShowTraySwatchDrag || activeTrayDragSession == null) return@derivedStateOf 0
+            if (isDragInDeleteZoneState.value || isDragOverMixerBowlState.value) {
+                0
+            } else {
+                computeSwatchDragEdgePagingDirection(
+                    pointerX = trayDragPointerInRoot.x,
+                    stripBoundsInRoot = paletteStripBoundsInRoot,
+                    edgeZonePx = latestSwatchEdgePagingZonePx
+                )
+            }
+        }
+    }
+
+    val hoveredCustomSlotState = remember {
+        derivedStateOf<Pair<Int, Int>?> {
+            val drag = activeTrayDragSession?.takeIf { latestCanShowTraySwatchDrag }
+                ?: return@derivedStateOf null
+            if (isDragInDeleteZoneState.value || isDragOverMixerBowlState.value) {
+                return@derivedStateOf null
+            }
+            if (drag.source != TraySwatchDragSource.COLOR_WELL_TO_SLOT &&
+                drag.source != TraySwatchDragSource.PRESET_SWATCH_DRAG &&
+                drag.source != TraySwatchDragSource.CUSTOM_SWATCH_REORDER
+            ) {
+                return@derivedStateOf null
+            }
+            val pages = latestPalettePages
+            if (pages.isEmpty()) return@derivedStateOf null
+            val currentPageIdx = palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
+            val activePage = pages.getOrNull(currentPageIdx) ?: return@derivedStateOf null
+            if (!activePage.isCustom) return@derivedStateOf null
+            val slotIdx = findHoveredCustomSlot(trayDragPointerInRoot, activePage.customPageIndex)
+            slotIdx?.let { activePage.customPageIndex to it }
+        }
+    }
 
     // Bidirectional sync: ViewModel/state activePaletteIndex -> HorizontalPager (with bounds safety)
     var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
@@ -954,22 +1004,33 @@ fun PhysicalToolTray(
     val latestPaletteLastIndex by rememberUpdatedState(palettePages.lastIndex)
 
     // Edge-hover auto-paging during swatch drag (~350ms per page within inner 28dp strip edges)
-    LaunchedEffect(edgePagingDirection, activeTrayDrag?.sessionId, canShowTraySwatchDrag) {
-        val dragSessionId = activeTrayDrag?.sessionId ?: return@LaunchedEffect
-        if (!canShowTraySwatchDrag || edgePagingDirection == 0) return@LaunchedEffect
-        while (canShowTraySwatchDrag && activeTrayDrag?.sessionId == dragSessionId && edgePagingDirection != 0) {
-            delay(SWATCH_DRAG_EDGE_PAGING_DELAY_MS)
-            if (!canShowTraySwatchDrag || activeTrayDrag?.sessionId != dragSessionId) break
-            val current = palettePagerState.currentPage
-            val target = (current + edgePagingDirection).coerceIn(0, latestPaletteLastIndex.coerceAtLeast(0))
-            if (target != current) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                latestOnSelectPaletteIndex(target)
-                palettePagerState.animateScrollToPage(target)
-            } else {
-                break
+    LaunchedEffect(activeTrayDragSession?.sessionId, canShowTraySwatchDrag) {
+        val dragSessionId = activeTrayDragSession?.sessionId ?: return@LaunchedEffect
+        if (!canShowTraySwatchDrag) return@LaunchedEffect
+        snapshotFlow { edgePagingDirectionState.value }
+            .distinctUntilChanged()
+            .collectLatest { direction ->
+                if (direction == 0) return@collectLatest
+                while (latestCanShowTraySwatchDrag &&
+                    activeTrayDragSession?.sessionId == dragSessionId &&
+                    edgePagingDirectionState.value == direction
+                ) {
+                    delay(SWATCH_DRAG_EDGE_PAGING_DELAY_MS)
+                    if (!latestCanShowTraySwatchDrag ||
+                        activeTrayDragSession?.sessionId != dragSessionId ||
+                        edgePagingDirectionState.value != direction
+                    ) break
+                    val current = palettePagerState.currentPage
+                    val target = (current + direction).coerceIn(0, latestPaletteLastIndex.coerceAtLeast(0))
+                    if (target != current) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnSelectPaletteIndex(target)
+                        palettePagerState.animateScrollToPage(target)
+                    } else {
+                        break
+                    }
+                }
             }
-        }
     }
     LaunchedEffect(palettePagerState) {
         snapshotFlow { palettePagerState.settledPage }
@@ -1164,7 +1225,7 @@ fun PhysicalToolTray(
                             .drawerBodyCollapseGesture(
                                 collapseThresholdPx = collapseThresholdPx,
                                 collapseMaxOffsetPx = collapseMaxOffsetPx,
-                                isSwatchDragActive = { activeTrayDrag != null },
+                                isSwatchDragActive = { activeTrayDragSession != null },
                                 getDragOffsetY = { dragOffsetY },
                                 onDragOffsetChange = { dragOffsetY = it },
                                 onCollapseTray = collapseTray
@@ -1401,8 +1462,8 @@ fun PhysicalToolTray(
                                         // Center HorizontalPager: 1:1 snap-to-page palette swiping without inner horizontalScroll conflict
                                         HorizontalPager(
                                             state = palettePagerState,
-                                            beyondViewportPageCount = if (activeTrayDrag != null) palettePages.size.coerceAtLeast(1) else 1,
-                                            userScrollEnabled = activeTrayDrag == null,
+                                            beyondViewportPageCount = if (activeTrayDragSession != null) palettePages.size.coerceAtLeast(1) else 1,
+                                            userScrollEnabled = activeTrayDragSession == null,
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(42.dp)
@@ -1410,15 +1471,18 @@ fun PhysicalToolTray(
                                                 .testTag("palette_horizontal_pager")
                                         ) { pageIdx ->
                                             val page = palettePages[pageIdx]
-                                            val hoveredCustomSlotIdx = activeTrayDrag?.let { drag ->
-                                                if (page.isCustom && !isDragInDeleteZone && !isDragOverMixerBowl &&
-                                                    (drag.source == TraySwatchDragSource.COLOR_WELL_TO_SLOT ||
-                                                        drag.source == TraySwatchDragSource.PRESET_SWATCH_DRAG ||
-                                                        drag.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER)
-                                                ) {
-                                                    findHoveredCustomSlot(drag.pointerInRoot, page.customPageIndex)
-                                                } else {
-                                                    null
+                                            val hoveredCustomSlotIdx by remember(page.isCustom, page.customPageIndex) {
+                                                derivedStateOf {
+                                                    if (!page.isCustom) {
+                                                        null
+                                                    } else {
+                                                        val hovered = hoveredCustomSlotState.value
+                                                        if (hovered != null && hovered.first == page.customPageIndex) {
+                                                            hovered.second
+                                                        } else {
+                                                            null
+                                                        }
+                                                    }
                                                 }
                                             }
                                             BoxWithConstraints(
@@ -1428,6 +1492,7 @@ fun PhysicalToolTray(
                                                     .testTag("palette_page_$pageIdx"),
                                                 contentAlignment = Alignment.Center
                                             ) {
+                                                recompositionTracker?.invoke("PalettePage_$pageIdx")
                                                 val swatchSize = when {
                                                     maxWidth < 210.dp -> 22.dp
                                                     maxWidth < 236.dp -> 24.dp
@@ -1443,7 +1508,7 @@ fun PhysicalToolTray(
                                                         for (slotIdx in 0 until CUSTOM_PALETTE_SLOTS_PER_PAGE) {
                                                             val argb = page.slots.getOrNull(slotIdx)
                                                             val isHoveredTarget = hoveredCustomSlotIdx == slotIdx
-                                                            val isDragSource = activeTrayDrag?.let { drag ->
+                                                            val isDragSource = activeTrayDragSession?.let { drag ->
                                                                 drag.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER &&
                                                                     drag.sourcePageIndex == page.customPageIndex &&
                                                                     drag.sourceSlotIndex == slotIdx
@@ -1541,7 +1606,7 @@ fun PhysicalToolTray(
                                                                                             ?: break
                                                                                         val releasePoint = swatchRootPos + change.position
                                                                                         if (!change.pressed) {
-                                                                                            if (!change.isConsumed && activeTrayDrag?.sessionId == dragSessionId) {
+                                                                                            if (!change.isConsumed && activeTrayDragSession?.sessionId == dragSessionId) {
                                                                                                 change.consume()
                                                                                                 if (!tryDropIntoMixerBowl(releasePoint, argb)) {
                                                                                                     val inDelete = isSwatchDragInDeleteZone(
@@ -1782,7 +1847,7 @@ fun PhysicalToolTray(
                                                     ) {
                                                         page.colors.forEachIndexed { slotIdx, argb ->
                                                             val isSelected = argb == toolState.activeColorArgb
-                                                            val isDragSource = activeTrayDrag?.let { drag ->
+                                                            val isDragSource = activeTrayDragSession?.let { drag ->
                                                                 drag.source == TraySwatchDragSource.PRESET_SWATCH_DRAG &&
                                                                     drag.sourcePageIndex == pageIdx &&
                                                                     drag.sourceSlotIndex == slotIdx
@@ -1870,7 +1935,7 @@ fun PhysicalToolTray(
                                                                                         ?: break
                                                                                     val releasePoint = presetSwatchRootPos + change.position
                                                                                     if (!change.pressed) {
-                                                                                        if (!change.isConsumed && activeTrayDrag?.sessionId == dragSessionId) {
+                                                                                        if (!change.isConsumed && activeTrayDragSession?.sessionId == dragSessionId) {
                                                                                             change.consume()
                                                                                             if (!tryDropIntoMixerBowl(releasePoint, argb)) {
                                                                                                 val pages = latestPalettePages
@@ -2104,7 +2169,7 @@ fun PhysicalToolTray(
                             .drawerBodyCollapseGesture(
                                 collapseThresholdPx = collapseThresholdPx,
                                 collapseMaxOffsetPx = collapseMaxOffsetPx,
-                                isSwatchDragActive = { activeTrayDrag != null },
+                                isSwatchDragActive = { activeTrayDragSession != null },
                                 getDragOffsetY = { dragOffsetY },
                                 onDragOffsetChange = { dragOffsetY = it },
                                 onCollapseTray = collapseTray
@@ -2250,7 +2315,7 @@ fun PhysicalToolTray(
                             .drawerBodyCollapseGesture(
                                 collapseThresholdPx = collapseThresholdPx,
                                 collapseMaxOffsetPx = collapseMaxOffsetPx,
-                                isSwatchDragActive = { activeTrayDrag != null },
+                                isSwatchDragActive = { activeTrayDragSession != null },
                                 getDragOffsetY = { dragOffsetY },
                                 onDragOffsetChange = { dragOffsetY = it },
                                 onCollapseTray = collapseTray
@@ -2979,7 +3044,7 @@ fun PhysicalToolTray(
                             // 9. CIRCULAR BEVELED COLOR WELL (right group — tap toggles Color Swatch Drawer, drag drops color directly into custom palette slot!)
                             val colorWellScale by animateFloatAsState(
                                 targetValue = when {
-                                    activeTrayDrag?.source == TraySwatchDragSource.COLOR_WELL_TO_SLOT -> 1.12f
+                                    activeTrayDragSession?.source == TraySwatchDragSource.COLOR_WELL_TO_SLOT -> 1.12f
                                     isColorDrawerActive -> 1.08f
                                     else -> 1.0f
                                 },
@@ -3048,7 +3113,7 @@ fun PhysicalToolTray(
                                                             toggleColorDrawer()
                                                         } else if (draggingFromWell) {
                                                             val sessionId = dragSessionId
-                                                            val currentDrag = activeTrayDrag
+                                                            val currentDrag = activeTrayDragSession
                                                             if (!change.isConsumed && sessionId != null && currentDrag?.sessionId == sessionId) {
                                                                 change.consume()
                                                                 val releasePoint = colorWellRootPos + change.position
@@ -3232,80 +3297,26 @@ fun PhysicalToolTray(
         }
 
         // Non-shifting floating delete-zone indicator during custom swatch drag
-        if (visibleTrayDrag?.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (isDragInDeleteZone) Color(0xE8D9534F) else Color(0xDC26262C),
-                border = androidx.compose.foundation.BorderStroke(
-                    width = if (isDragInDeleteZone) 1.4.dp else 0.8.dp,
-                    color = if (isDragInDeleteZone) Color(0xFFFFB4B2) else Color.White.copy(alpha = 0.24f)
-                ),
+        if (visibleTrayDragSession?.source == TraySwatchDragSource.CUSTOM_SWATCH_REORDER) {
+            TrayDragDeleteBanner(
+                isDragInDeleteZoneState = isDragInDeleteZoneState,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .zIndex(19f)
-                    .offset(y = (-34).dp)
-                    .testTag("swatch_drag_delete_zone")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = stringResource(R.string.tray_drag_release_remove_swatch),
-                        tint = Color.White,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = if (isDragInDeleteZone) {
-                            stringResource(R.string.tray_drag_release_remove_swatch)
-                        } else {
-                            stringResource(R.string.tray_drag_leave_strip_remove)
-                        },
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White
-                    )
-                }
-            }
+            )
         }
 
         // Floating dragged swatch bead overlay above the tray during custom swatch reorder/delete or color-well drag
-        visibleTrayDrag?.let { drag ->
-            val beadDiameterPx = with(density) { 36.dp.toPx() }
-            val localOffset = drag.pointerInRoot - trayRootPosInRoot
-            Box(
+        visibleTrayDragSession?.let { drag ->
+            TrayFloatingDragSwatch(
+                argb = drag.argb,
+                pointerInRootProvider = { trayDragPointerInRoot },
+                trayRootPosInRootProvider = { trayRootPosInRoot },
+                isDragInDeleteZoneState = isDragInDeleteZoneState,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .zIndex(20f)
-                    .offset {
-                        IntOffset(
-                            x = (localOffset.x - beadDiameterPx * 0.5f).roundToInt(),
-                            y = (localOffset.y - beadDiameterPx * 0.5f).roundToInt()
-                        )
-                    }
-                    .size(36.dp)
-                    .shadow(10.dp, CircleShape, ambientColor = Color(0xAA000000))
-                    .clip(CircleShape)
-                    .background(Color(drag.argb))
-                    .border(
-                        width = 2.4.dp,
-                        color = if (isDragInDeleteZone) Color(0xFFFF6B6B) else Color.White,
-                        shape = CircleShape
-                    )
-                    .testTag("tray_floating_drag_swatch"),
-                contentAlignment = Alignment.Center
-            ) {
-                if (isDragInDeleteZone) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            )
         }
     }
 
@@ -3752,6 +3763,93 @@ internal fun computeCenteredToolScrollTargetPx(
     return rawTarget.coerceIn(0, maxScrollPx)
 }
 
+@Composable
+private fun TrayDragDeleteBanner(
+    isDragInDeleteZoneState: State<Boolean>,
+    modifier: Modifier = Modifier
+) {
+    LocalTrayRecompositionTracker.current?.invoke("TrayDragDeleteBanner")
+    val isDragInDeleteZone = isDragInDeleteZoneState.value
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isDragInDeleteZone) Color(0xE8D9534F) else Color(0xDC26262C),
+        border = androidx.compose.foundation.BorderStroke(
+            width = if (isDragInDeleteZone) 1.4.dp else 0.8.dp,
+            color = if (isDragInDeleteZone) Color(0xFFFFB4B2) else Color.White.copy(alpha = 0.24f)
+        ),
+        modifier = modifier
+            .offset(y = (-34).dp)
+            .testTag("swatch_drag_delete_zone")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = stringResource(R.string.tray_drag_release_remove_swatch),
+                tint = Color.White,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = if (isDragInDeleteZone) {
+                    stringResource(R.string.tray_drag_release_remove_swatch)
+                } else {
+                    stringResource(R.string.tray_drag_leave_strip_remove)
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrayFloatingDragSwatch(
+    argb: Long,
+    pointerInRootProvider: () -> Offset,
+    trayRootPosInRootProvider: () -> Offset,
+    isDragInDeleteZoneState: State<Boolean>,
+    modifier: Modifier = Modifier
+) {
+    LocalTrayRecompositionTracker.current?.invoke("TrayFloatingDragSwatch")
+    val density = LocalDensity.current
+    val beadDiameterPx = remember(density) { with(density) { 36.dp.toPx() } }
+    val isDragInDeleteZone = isDragInDeleteZoneState.value
+    Box(
+        modifier = modifier
+            .offset {
+                val localOffset = pointerInRootProvider() - trayRootPosInRootProvider()
+                IntOffset(
+                    x = (localOffset.x - beadDiameterPx * 0.5f).roundToInt(),
+                    y = (localOffset.y - beadDiameterPx * 0.5f).roundToInt()
+                )
+            }
+            .size(36.dp)
+            .shadow(10.dp, CircleShape, ambientColor = Color(0xAA000000))
+            .clip(CircleShape)
+            .background(Color(argb))
+            .border(
+                width = 2.4.dp,
+                color = if (isDragInDeleteZone) Color(0xFFFF6B6B) else Color.White,
+                shape = CircleShape
+            )
+            .testTag("tray_floating_drag_swatch"),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isDragInDeleteZone) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
 /**
  * 1:1 Photorealistic 3D-shaded physical instrument emerging from the dark charcoal tray edge,
  * rising smoothly by 14dp with spring physics when selected (matching video 00:29–00:42!).
@@ -3765,6 +3863,7 @@ private fun PaperInstrumentItem(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    LocalTrayRecompositionTracker.current?.invoke("PaperInstrumentItem")
     val haptic = LocalHapticFeedback.current
     val verticalOffset by animateDpAsState(
         targetValue = if (isSelected) (-1).dp else 16.dp,
