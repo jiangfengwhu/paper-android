@@ -189,6 +189,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextRange
@@ -2277,6 +2278,7 @@ fun CanvasScreen(
                 paperBaseColorInt = basePaperInt,
                 defaultAnchorNormX = defaultAnchor.first,
                 defaultAnchorNormY = defaultAnchor.second,
+                noteTopSafeBottomPx = noteTopSafeBottomPx,
                 onDismiss = {
                     showNewNoteDialog = false
                     editingNote = null
@@ -5771,6 +5773,43 @@ internal fun computeInlineNoteEditorAnchor(
     )
 }
 
+internal fun resolveInlineNoteEditorMinYPx(
+    isCompactFocused: Boolean,
+    statusBarTopPx: Float,
+    noteTopSafeBottomPx: Float,
+    compactTopPaddingPx: Float,
+    defaultTopBarHeightPx: Float,
+    defaultMinTopPx: Float
+): Float {
+    return if (isCompactFocused) {
+        statusBarTopPx + compactTopPaddingPx
+    } else if (noteTopSafeBottomPx > 0f) {
+        noteTopSafeBottomPx
+    } else {
+        maxOf(statusBarTopPx + defaultTopBarHeightPx, defaultMinTopPx)
+    }
+}
+
+internal fun shouldUpdateMeasuredHeightPx(
+    currentPx: Float,
+    measuredPx: Float,
+    thresholdPx: Float = 1f
+): Boolean {
+    return measuredPx > 0f && abs(currentPx - measuredPx) >= thresholdPx
+}
+
+internal fun computeInlineNoteEditorMaxBlockHeightPx(
+    availableHeightPx: Float,
+    clampedYPx: Int,
+    toolbarReservePx: Float,
+    handleRowReservePx: Float,
+    bottomClearancePx: Float,
+    minBlockHeightPx: Float
+): Float {
+    return (availableHeightPx - clampedYPx - toolbarReservePx - handleRowReservePx - bottomClearancePx)
+        .coerceAtLeast(minBlockHeightPx)
+}
+
 internal fun reconcileListRowTextFieldValue(
     cached: TextFieldValue?,
     rowText: String
@@ -5804,6 +5843,7 @@ internal fun InlineCanvasTextNoteEditor(
     paperBaseColorInt: Int = 0xFFFAF8F5.toInt(),
     defaultAnchorNormX: Float = 0.16f,
     defaultAnchorNormY: Float = 0.24f,
+    noteTopSafeBottomPx: Float = 0f,
     onDismiss: () -> Unit,
     onSave: (String, NoteFontStyle, Long, Float, Long, NoteBlockStyle) -> Unit,
     onDelete: (() -> Unit)?,
@@ -6036,14 +6076,37 @@ internal fun InlineCanvasTextNoteEditor(
             containerHeightPx = containerHeightPx
         )
         val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
-        val toolbarReserveDp = if (activeTraySection != InlineNoteTraySection.NONE) 116.dp else 64.dp
-        val toolbarReservePx = with(density) { toolbarReserveDp.toPx() }
-        val minX = with(density) { 16.dp.toPx() }
-        val minY = if (isCompactFocused) {
-            statusBarTopPx + with(density) { 10.dp.toPx() }
+        val navigationBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
+        var measuredHandleRowHeightPx by remember(initial?.id) { mutableFloatStateOf(0f) }
+        var measuredBottomBarHeightPx by remember(initial?.id) { mutableFloatStateOf(0f) }
+        val editorColumnSpacing = 4.dp
+        val editorColumnSpacingPx = with(density) { editorColumnSpacing.toPx() }
+        val bottomClearancePx = with(density) { 12.dp.toPx() }
+        val minEditorBoxHeightPx = with(density) { 48.dp.toPx() }
+        val fallbackHandleRowHeightPx = with(density) { 48.dp.toPx() }
+        val effectiveHandleRowHeightPx = if (measuredHandleRowHeightPx > 0f) {
+            measuredHandleRowHeightPx
         } else {
-            maxOf(statusBarTopPx + with(density) { 64.dp.toPx() }, with(density) { 76.dp.toPx() })
+            fallbackHandleRowHeightPx
         }
+        val handleRowReservePx = effectiveHandleRowHeightPx + editorColumnSpacingPx
+        val fallbackToolbarReservePx = navigationBarBottomPx + with(density) {
+            (if (activeTraySection != InlineNoteTraySection.NONE) 128.dp else 68.dp).toPx()
+        }
+        val toolbarReservePx = if (measuredBottomBarHeightPx > 0f) {
+            measuredBottomBarHeightPx
+        } else {
+            fallbackToolbarReservePx
+        }
+        val minX = with(density) { 16.dp.toPx() }
+        val minY = resolveInlineNoteEditorMinYPx(
+            isCompactFocused = isCompactFocused,
+            statusBarTopPx = statusBarTopPx,
+            noteTopSafeBottomPx = noteTopSafeBottomPx,
+            compactTopPaddingPx = with(density) { 10.dp.toPx() },
+            defaultTopBarHeightPx = with(density) { 64.dp.toPx() },
+            defaultMinTopPx = with(density) { 76.dp.toPx() }
+        )
         val anchor = computeInlineNoteEditorAnchor(
             anchorNormX = anchorNormX,
             anchorNormY = anchorNormY,
@@ -6058,7 +6121,7 @@ internal fun InlineCanvasTextNoteEditor(
             minYPx = minY,
             minEditorWidthReservePx = with(density) { 160.dp.toPx() },
             toolbarReservePx = toolbarReservePx,
-            minEditorHeightReservePx = with(density) { 64.dp.toPx() }
+            minEditorHeightReservePx = handleRowReservePx + minEditorBoxHeightPx + bottomClearancePx
         )
         val clampedXPx = anchor.xPx
         val clampedYPx = anchor.yPx
@@ -6067,8 +6130,16 @@ internal fun InlineCanvasTextNoteEditor(
         }
         val maxEditorWidthDp = minOf(maxViewportEditorWidthDp, unifiedMaxBoxWidthDp).coerceAtLeast(120.dp)
         val minEditorWidthDp = minOf(140.dp, maxEditorWidthDp)
-        val maxEditorHeightDp = (maxHeight - with(density) { clampedYPx.toDp() } - toolbarReserveDp - 12.dp)
-            .coerceAtLeast(48.dp)
+        val maxEditorHeightDp = with(density) {
+            computeInlineNoteEditorMaxBlockHeightPx(
+                availableHeightPx = availableHeightPx,
+                clampedYPx = clampedYPx,
+                toolbarReservePx = toolbarReservePx,
+                handleRowReservePx = handleRowReservePx,
+                bottomClearancePx = bottomClearancePx,
+                minBlockHeightPx = minEditorBoxHeightPx
+            ).toDp()
+        }
         val editorSurfaceColor = resolveInlineNoteFocusSurfaceColor(
             bgTintArgb = bgTintArgb,
             inkColorArgb = readableInkColorArgb,
@@ -6122,17 +6193,37 @@ internal fun InlineCanvasTextNoteEditor(
         Column(
             modifier = Modifier
                 .offset { IntOffset(clampedXPx, clampedYPx) }
-                .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp)
+                .testTag("inline_note_editor_column"),
+            verticalArrangement = Arrangement.spacedBy(editorColumnSpacing)
         ) {
             // Dedicated top bar: style swipe pill + anchor drag/tap-to-place handle
             val styleSwipeDesc = stringResource(R.string.cd_canvas_note_style_swipe, activeRowStyle.label)
             val prevStyleActionLabel = stringResource(R.string.cd_canvas_note_style_prev)
             val nextStyleActionLabel = stringResource(R.string.cd_canvas_note_style_next)
+            val anchorHandleDesc = stringResource(R.string.cd_canvas_note_anchor_handle)
+            val anchorHandleStateDesc = if (isPickingAnchorOnCanvas) {
+                stringResource(R.string.cd_canvas_note_anchor_state_picking)
+            } else {
+                stringResource(R.string.cd_canvas_note_anchor_state_idle)
+            }
+            val anchorHandleActionLabel = if (isPickingAnchorOnCanvas) {
+                stringResource(R.string.cd_canvas_note_anchor_action_exit)
+            } else {
+                stringResource(R.string.cd_canvas_note_anchor_action_enter)
+            }
             var anchorHandleCoords by remember(initial?.id) { mutableStateOf<LayoutCoordinates?>(null) }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .onGloballyPositioned { coords ->
+                        val heightPx = coords.size.height.toFloat()
+                        if (shouldUpdateMeasuredHeightPx(measuredHandleRowHeightPx, heightPx)) {
+                            measuredHandleRowHeightPx = heightPx
+                        }
+                    }
+                    .testTag("inline_note_handle_row")
             ) {
                 Box(
                     modifier = Modifier
@@ -6240,7 +6331,12 @@ internal fun InlineCanvasTextNoteEditor(
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed) break
+                                    if (!change.pressed) {
+                                        if (dragged) {
+                                            change.consume()
+                                        }
+                                        break
+                                    }
                                     val currentRoot = anchorHandleCoords?.localToRoot(change.position) ?: change.position
                                     val dx = currentRoot.x - downRoot.x
                                     val dy = currentRoot.y - downRoot.y
@@ -6258,11 +6354,18 @@ internal fun InlineCanvasTextNoteEditor(
                                         anchorNormY = clampedY
                                     }
                                 }
-                                if (!dragged) {
-                                    isPickingAnchorOnCanvas = !currentIsPickingAnchorOnCanvas
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
                             }
+                        }
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = anchorHandleDesc
+                            stateDescription = anchorHandleStateDesc
+                        }
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = anchorHandleActionLabel
+                        ) {
+                            isPickingAnchorOnCanvas = !currentIsPickingAnchorOnCanvas
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                         .testTag("inline_note_anchor_drag_handle"),
                     contentAlignment = Alignment.Center
@@ -6295,7 +6398,7 @@ internal fun InlineCanvasTextNoteEditor(
             Box(
                 modifier = Modifier
                     .widthIn(min = minEditorWidthDp, max = maxEditorWidthDp)
-                    .heightIn(max = (maxEditorHeightDp - 28.dp).coerceAtLeast(48.dp))
+                    .heightIn(max = maxEditorHeightDp)
                     .then(
                         if (isCompactFocused) {
                             Modifier.shadow(8.dp, RoundedCornerShape(boxCornerRadius))
@@ -6877,6 +6980,13 @@ internal fun InlineCanvasTextNoteEditor(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    val heightPx = coords.size.height.toFloat()
+                    if (shouldUpdateMeasuredHeightPx(measuredBottomBarHeightPx, heightPx)) {
+                        measuredBottomBarHeightPx = heightPx
+                    }
+                }
+                .testTag("inline_note_bottom_bar_container")
                 .navigationBarsPadding()
         ) {
             AnimatedVisibility(

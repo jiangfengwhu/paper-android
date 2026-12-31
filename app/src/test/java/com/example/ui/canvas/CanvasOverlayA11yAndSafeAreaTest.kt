@@ -1,8 +1,11 @@
 package com.example.ui.canvas
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -10,6 +13,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -17,7 +21,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import com.example.data.local.StudioSettings
 import com.example.data.model.CanvasTextNote
 import com.example.data.model.CollagePhotoItem
@@ -525,5 +531,334 @@ class CanvasOverlayA11yAndSafeAreaTest {
                 cdList.size > 1
             )
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. 内联便签实测顶底安全区对齐、动态高度扣除与落点手柄无障碍语义
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun inlineNoteSafeAreaHelpers_reuseTopSafeAreaGuardJitterAndDeductMeasuredHeights() {
+        // 1. Non-compact mode reuses browsing-mode measured noteTopSafeBottomPx
+        assertEquals(
+            248f,
+            resolveInlineNoteEditorMinYPx(
+                isCompactFocused = false,
+                statusBarTopPx = 80f,
+                noteTopSafeBottomPx = 248f,
+                compactTopPaddingPx = 30f,
+                defaultTopBarHeightPx = 192f,
+                defaultMinTopPx = 228f
+            ),
+            0.01f
+        )
+
+        // 2. Compact landscape IME mode keeps compact top padding untouched
+        assertEquals(
+            110f,
+            resolveInlineNoteEditorMinYPx(
+                isCompactFocused = true,
+                statusBarTopPx = 80f,
+                noteTopSafeBottomPx = 248f,
+                compactTopPaddingPx = 30f,
+                defaultTopBarHeightPx = 192f,
+                defaultMinTopPx = 228f
+            ),
+            0.01f
+        )
+
+        // 3. Fallback when noteTopSafeBottomPx is not provided (0f)
+        assertEquals(
+            272f,
+            resolveInlineNoteEditorMinYPx(
+                isCompactFocused = false,
+                statusBarTopPx = 80f,
+                noteTopSafeBottomPx = 0f,
+                compactTopPaddingPx = 30f,
+                defaultTopBarHeightPx = 192f,
+                defaultMinTopPx = 228f
+            ),
+            0.01f
+        )
+
+        // 4. Jitter threshold guard prevents floating-point recomposition loops
+        assertFalse(shouldUpdateMeasuredHeightPx(currentPx = 180f, measuredPx = 0f))
+        assertFalse(shouldUpdateMeasuredHeightPx(currentPx = 180f, measuredPx = 180.4f))
+        assertFalse(shouldUpdateMeasuredHeightPx(currentPx = 180f, measuredPx = 179.5f))
+        assertTrue(shouldUpdateMeasuredHeightPx(currentPx = 180f, measuredPx = 181f))
+        assertTrue(shouldUpdateMeasuredHeightPx(currentPx = 0f, measuredPx = 144f))
+
+        // 5. Measured handle row + bottom formatting bar (with nav bar) deducted accurately
+        val maxBlockPx = computeInlineNoteEditorMaxBlockHeightPx(
+            availableHeightPx = 2200f,
+            clampedYPx = 260,
+            toolbarReservePx = 420f,
+            handleRowReservePx = 184f,
+            bottomClearancePx = 36f,
+            minBlockHeightPx = 144f
+        )
+        assertEquals(1300f, maxBlockPx, 0.01f)
+    }
+
+    @Test
+    fun topNoteEnteringEditMode_alignsVerticallyWithin1pxUnderLargeFontScale() {
+        val topNote = CanvasTextNote(
+            id = "note_top_safe_align",
+            text = "顶部标题便签",
+            x = 0.14f,
+            y = 0.01f,
+            blockStyle = NoteBlockStyle.HEADING.name
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f)
+            ) {
+                InkPaperTheme {
+                    CanvasScreen(
+                        page = null,
+                        pageIndexLabel = "1 / 1",
+                        content = PageContent(notes = listOf(topNote)),
+                        toolState = CanvasToolState(trayExpanded = false),
+                        settings = StudioSettings(),
+                        canUndo = false,
+                        canRedo = false,
+                        onBackToPages = {},
+                        onFlipPage = {},
+                        onStrokeCompleted = {},
+                        onUndo = { false },
+                        onRedo = { false },
+                        onClearCanvas = {},
+                        onSelectTool = {},
+                        onToggleEraserSoftness = {},
+                        onSelectColor = {},
+                        onSelectPaletteIndex = {},
+                        onSetTrayExpanded = {},
+                        onToggleSpreadMode = {},
+                        onSetDrawingActive = {},
+                        onSetColorMixerVisible = {},
+                        onSaveFavoriteColor = {},
+                        onSmartShapeBanner = {},
+                        onRewindDelta = {},
+                        onLassoSelectionChanged = {},
+                        onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                        onDuplicateLasso = {},
+                        onDeleteLasso = {},
+                        onTogglePalmRejection = {},
+                        onApplyTemplate = { _, _ -> },
+                        onToggleGrain = {},
+                        onSetPageBackgroundTint = {},
+                        onAddCollagePhoto = {},
+                        onUpdateCollagePhoto = {},
+                        onDeleteCollagePhoto = {},
+                        onSaveTextNote = { _, _, _, _, _, _ -> },
+                        onMoveTextNote = { _, _, _ -> },
+                        onDeleteTextNote = {},
+                        onExportImage = { _, _ -> }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val browsingNoteNode = composeRule.onNodeWithTag("floating_text_note_${topNote.id}")
+        browsingNoteNode.assertIsDisplayed()
+        val browsingTopDp = browsingNoteNode.getUnclippedBoundsInRoot().top
+
+        // Enter inline edit mode by tapping the browsing note
+        browsingNoteNode.performClick()
+        composeRule.waitForIdle()
+
+        val editorColumnNode = composeRule.onNodeWithTag("inline_note_editor_column")
+        editorColumnNode.assertIsDisplayed()
+        val editingTopDp = editorColumnNode.getUnclippedBoundsInRoot().top
+        val densityPx = composeRule.density.density
+        val deltaPx = abs((editingTopDp - browsingTopDp).value * densityPx)
+
+        assertTrue(
+            "Expected top note vertical delta <= 1px between browsing ($browsingTopDp) and editing ($editingTopDp), got ${deltaPx}px",
+            deltaPx <= 1.0f
+        )
+    }
+
+    @Test
+    fun inlineNoteEditor_largeFontAndExpandedSubTrays_neverOverlapBottomFormattingBar() {
+        val longText = (1..28).joinToString("\n") { "第 $it 行长便签内容用于验证底部安全区不遮挡" }
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f)
+            ) {
+                InkPaperTheme {
+                    InlineCanvasTextNoteEditor(
+                        initial = CanvasTextNote(
+                            id = "note_long_bottom_safe",
+                            text = longText,
+                            x = 0.12f,
+                            y = 0.18f,
+                            blockStyle = NoteBlockStyle.BODY.name
+                        ),
+                        defaultColorArgb = 0xFF1F2329L,
+                        colorOptions = listOf(0xFF1F2329L, 0xFFD45D44L, 0xFF3A7D44L),
+                        containerWidthPx = 1233f,
+                        containerHeightPx = 2673f,
+                        viewportState = CanvasViewportState(),
+                        noteTopSafeBottomPx = 264f,
+                        onDismiss = {},
+                        onSave = { _, _, _, _, _, _ -> },
+                        onDelete = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        fun assertEditorClearsBottomBar(stage: String) {
+            val handleRowBounds = composeRule.onNodeWithTag("inline_note_handle_row").getUnclippedBoundsInRoot()
+            val editorBlockBounds = composeRule.onNodeWithTag("inline_note_editor_block").getUnclippedBoundsInRoot()
+            val bottomBarBounds = composeRule.onNodeWithTag("inline_note_bottom_bar_container").getUnclippedBoundsInRoot()
+
+            assertTrue(
+                "[$stage] Handle row height (${handleRowBounds.bottom - handleRowBounds.top}) must be >= 48.dp",
+                (handleRowBounds.bottom - handleRowBounds.top) >= 47.5.dp
+            )
+            assertTrue(
+                "[$stage] Editor block top (${editorBlockBounds.top}) must sit below handle row bottom (${handleRowBounds.bottom})",
+                editorBlockBounds.top >= handleRowBounds.bottom
+            )
+            assertTrue(
+                "[$stage] Editor block bottom (${editorBlockBounds.bottom}) must stay strictly above bottom formatting bar top (${bottomBarBounds.top})",
+                editorBlockBounds.bottom <= bottomBarBounds.top
+            )
+        }
+
+        // 1. Sub-tray collapsed
+        assertEditorClearsBottomBar("collapsed")
+
+        // 2. Expand FONT sub-tray (contains font-scaled labelMedium chips)
+        composeRule.onNodeWithTag("inline_note_font_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEditorClearsBottomBar("font_tray_expanded")
+
+        // 3. Expand SIZE sub-tray
+        composeRule.onNodeWithTag("inline_note_size_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEditorClearsBottomBar("size_tray_expanded")
+
+        // 4. Expand COLOR sub-tray
+        composeRule.onNodeWithTag("inline_note_color_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEditorClearsBottomBar("color_tray_expanded")
+
+        // 5. Collapse back to NONE
+        composeRule.onNodeWithTag("inline_note_color_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEditorClearsBottomBar("collapsed_again")
+    }
+
+    @Test
+    fun inlineNoteAnchorDragHandle_hasFullAccessibilitySemanticsAndPreservesTapAndDrag() {
+        var savedAnchorX: Float? = null
+        var savedAnchorY: Float? = null
+
+        composeRule.setContent {
+            InkPaperTheme {
+                InlineCanvasTextNoteEditor(
+                    initial = CanvasTextNote(
+                        id = "note_anchor_a11y",
+                        text = "落点手柄无障碍测试",
+                        x = 0.20f,
+                        y = 0.24f,
+                        blockStyle = NoteBlockStyle.BODY.name
+                    ),
+                    defaultColorArgb = 0xFF1F2329L,
+                    colorOptions = listOf(0xFF1F2329L),
+                    containerWidthPx = 1080f,
+                    containerHeightPx = 1920f,
+                    viewportState = CanvasViewportState(),
+                    onDismiss = {},
+                    onSave = { _, _, _, _, _, _ -> },
+                    onDelete = null,
+                    onSaveWithAnchor = { _, _, _, _, _, _, x, y ->
+                        savedAnchorX = x
+                        savedAnchorY = y
+                    }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val anchorHandle = composeRule.onNodeWithTag("inline_note_anchor_drag_handle")
+        anchorHandle.assertIsDisplayed()
+
+        // 1. 48dp touch target, Button role, non-empty contentDescription, initial idle stateDescription
+        val bounds = anchorHandle.getUnclippedBoundsInRoot()
+        assertTrue(
+            "Expected anchor handle width >= 48.dp, got ${bounds.right - bounds.left}",
+            (bounds.right - bounds.left) >= 47.5.dp
+        )
+        assertTrue(
+            "Expected anchor handle height >= 48.dp, got ${bounds.bottom - bounds.top}",
+            (bounds.bottom - bounds.top) >= 47.5.dp
+        )
+        anchorHandle.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        anchorHandle.assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("调整便签落点")))
+        anchorHandle.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "画布选点模式未开启"))
+        assertTrue(
+            "Expected semantic OnClick action on inline_note_anchor_drag_handle",
+            SemanticsActions.OnClick in anchorHandle.fetchSemanticsNode().config
+        )
+
+        // 2. Semantic click enters canvas anchor-pick mode and updates stateDescription
+        anchorHandle.performClick()
+        composeRule.waitForIdle()
+        anchorHandle.assert(
+            SemanticsMatcher.expectValue(
+                SemanticsProperties.StateDescription,
+                "画布选点模式已开启，轻点画布放置便签"
+            )
+        )
+
+        // 3. Tapping backdrop while in pick mode places anchor and exits pick mode
+        composeRule.onNodeWithTag("inline_note_backdrop").performTouchInput {
+            click(Offset(width * 0.30f, height * 0.38f))
+        }
+        composeRule.waitForIdle()
+        anchorHandle.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "画布选点模式未开启"))
+
+        // 4. Dragging handle repositions anchor without accidentally toggling pick mode on
+        anchorHandle.performTouchInput {
+            down(center)
+            advanceEventTime(20L)
+            moveBy(Offset(120f, 160f))
+            advanceEventTime(20L)
+            up()
+        }
+        composeRule.waitForIdle()
+        anchorHandle.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "画布选点模式未开启"))
+
+        // 5. Direct TalkBack/semantic OnClick action toggles on and off cleanly
+        val onClickAction = anchorHandle.fetchSemanticsNode().config[SemanticsActions.OnClick]
+        composeRule.runOnIdle { assertTrue(onClickAction.action?.invoke() == true) }
+        composeRule.waitForIdle()
+        anchorHandle.assert(
+            SemanticsMatcher.expectValue(
+                SemanticsProperties.StateDescription,
+                "画布选点模式已开启，轻点画布放置便签"
+            )
+        )
+        anchorHandle.performClick()
+        composeRule.waitForIdle()
+        anchorHandle.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "画布选点模式未开启"))
+
+        // 6. Save and confirm anchor moved from initial (0.20, 0.24)
+        composeRule.onNodeWithTag("inline_note_done_button").performClick()
+        composeRule.waitForIdle()
+        assertNotNull(savedAnchorX)
+        assertNotNull(savedAnchorY)
+        assertTrue("Expected repositioned anchorX > 0.30f, got $savedAnchorX", savedAnchorX!! > 0.30f)
+        assertTrue("Expected repositioned anchorY > 0.35f, got $savedAnchorY", savedAnchorY!! > 0.35f)
     }
 }
