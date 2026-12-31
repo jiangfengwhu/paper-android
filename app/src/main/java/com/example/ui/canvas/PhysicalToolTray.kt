@@ -4,9 +4,7 @@ import androidx.compose.ui.res.stringResource
 import com.example.InkPaperApplication
 import com.example.R
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -287,7 +285,8 @@ internal fun applyCustomPaletteSlotMoveAcrossPages(
 private enum class TraySwatchDragSource {
     CUSTOM_SWATCH_REORDER,
     PRESET_SWATCH_DRAG,
-    COLOR_WELL_TO_SLOT
+    COLOR_WELL_TO_SLOT,
+    MIXER_CENTER_BEAD_TO_SLOT
 }
 
 private data class ActiveTraySwatchDragSession(
@@ -512,9 +511,11 @@ fun PhysicalToolTray(
     var paletteStripBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var inlineMixerBowlBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var pendingExternalMixerInject by remember { mutableStateOf<Pair<Int, Long>?>(null) }
+    var pendingExternalMixerSelect by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     val customSlotBoundsInRoot = remember { mutableStateMapOf<Pair<Int, Int>, Rect>() }
     val nextTrayDragSessionId = remember { longArrayOf(0L) }
     var activeTrayDragSession by remember { mutableStateOf<ActiveTraySwatchDragSession?>(null) }
+    var activeMixerBeadDragSessionId by remember { mutableStateOf<Long?>(null) }
     var trayDragPointerInRoot by remember { mutableStateOf(Offset.Zero) }
 
     fun startTraySwatchDrag(
@@ -623,12 +624,14 @@ fun PhysicalToolTray(
     )
     val effectiveTrayAutoHidden = toolState.trayExpanded && rawShouldAutoHideTray
     val isMainTrayVisible = toolState.trayExpanded && !effectiveTrayAutoHidden
-    val canShowTraySwatchDrag = isMainTrayVisible && !rawShouldAutoHideTray && openDrawer == TrayDrawer.COLOR
+    val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
+    val canShowTraySwatchDrag = isMainTrayVisible && !rawShouldAutoHideTray && isColorDrawerActive
 
     // Auto-close drawers and clear active swatch drag when tray auto-hides for drawing or chrome-hide (keep inline color mixer open for live swatch testing)
     LaunchedEffect(rawShouldAutoHideTray) {
         if (rawShouldAutoHideTray) {
             activeTrayDragSession = null
+            activeMixerBeadDragSessionId = null
             if (openDrawer != TrayDrawer.NONE) {
                 openDrawer = TrayDrawer.NONE
             }
@@ -636,9 +639,10 @@ fun PhysicalToolTray(
     }
 
     // Clear active swatch drag whenever the tray hides or the color drawer closes
-    LaunchedEffect(rawShouldAutoHideTray, isMainTrayVisible, openDrawer) {
-        if (rawShouldAutoHideTray || !isMainTrayVisible || openDrawer != TrayDrawer.COLOR) {
+    LaunchedEffect(rawShouldAutoHideTray, isMainTrayVisible, isColorDrawerActive) {
+        if (rawShouldAutoHideTray || !isMainTrayVisible || !isColorDrawerActive) {
             activeTrayDragSession = null
+            activeMixerBeadDragSessionId = null
         }
     }
 
@@ -655,7 +659,6 @@ fun PhysicalToolTray(
         initialPage = safePaletteIndex,
         pageCount = { palettePages.size }
     )
-    val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
     val latestIsColorDrawerActive by rememberUpdatedState(isColorDrawerActive)
 
     LaunchedEffect(toolState.showColorMixer, isColorDrawerActive) {
@@ -915,7 +918,11 @@ fun PhysicalToolTray(
 
     val isDragOverMixerBowlState = remember {
         derivedStateOf {
-            if (!latestCanShowTraySwatchDrag || activeTrayDragSession == null) return@derivedStateOf false
+            val drag = activeTrayDragSession?.takeIf { latestCanShowTraySwatchDrag }
+                ?: return@derivedStateOf false
+            if (drag.source == TraySwatchDragSource.MIXER_CENTER_BEAD_TO_SLOT) {
+                return@derivedStateOf false
+            }
             val bounds = latestEffectiveMixerBowlBounds
             !bounds.isEmpty && bounds.inflate(20f).contains(trayDragPointerInRoot)
         }
@@ -937,8 +944,15 @@ fun PhysicalToolTray(
 
     val edgePagingDirectionState = remember {
         derivedStateOf {
-            if (!latestCanShowTraySwatchDrag || activeTrayDragSession == null) return@derivedStateOf 0
+            val drag = activeTrayDragSession?.takeIf { latestCanShowTraySwatchDrag }
+                ?: return@derivedStateOf 0
             if (isDragInDeleteZoneState.value || isDragOverMixerBowlState.value) {
+                0
+            } else if (drag.source == TraySwatchDragSource.MIXER_CENTER_BEAD_TO_SLOT &&
+                !paletteStripBoundsInRoot.isEmpty &&
+                trayDragPointerInRoot.y < paletteStripBoundsInRoot.top - 24f
+            ) {
+                // Only edge-page when the center bead has been dragged down into the bottom palette strip
                 0
             } else {
                 computeSwatchDragEdgePagingDirection(
@@ -959,7 +973,8 @@ fun PhysicalToolTray(
             }
             if (drag.source != TraySwatchDragSource.COLOR_WELL_TO_SLOT &&
                 drag.source != TraySwatchDragSource.PRESET_SWATCH_DRAG &&
-                drag.source != TraySwatchDragSource.CUSTOM_SWATCH_REORDER
+                drag.source != TraySwatchDragSource.CUSTOM_SWATCH_REORDER &&
+                drag.source != TraySwatchDragSource.MIXER_CENTER_BEAD_TO_SLOT
             ) {
                 return@derivedStateOf null
             }
@@ -970,6 +985,24 @@ fun PhysicalToolTray(
             if (!activePage.isCustom) return@derivedStateOf null
             val slotIdx = findHoveredCustomSlot(trayDragPointerInRoot, activePage.customPageIndex)
             slotIdx?.let { activePage.customPageIndex to it }
+        }
+    }
+
+    val hoveredCustomSlotIndexForMixerState = remember {
+        derivedStateOf<Int?> {
+            val drag = activeTrayDragSession?.takeIf { latestCanShowTraySwatchDrag }
+                ?: return@derivedStateOf null
+            if (drag.source != TraySwatchDragSource.MIXER_CENTER_BEAD_TO_SLOT) {
+                return@derivedStateOf null
+            }
+            hoveredCustomSlotState.value?.second
+        }
+    }
+
+    fun selectPaletteSwatchColor(argb: Long) {
+        onSelectColor(argb)
+        if (latestShowColorMixer) {
+            pendingExternalMixerSelect = ((pendingExternalMixerSelect?.first ?: 0) + 1) to argb
         }
     }
 
@@ -985,7 +1018,7 @@ fun PhysicalToolTray(
             val token = ++programmaticSyncToken
             programmaticTargetPage = clamped
             try {
-                if (isColorDrawerActive && !toolState.showColorMixer) {
+                if (isColorDrawerActive) {
                     palettePagerState.animateScrollToPage(clamped)
                 } else {
                     palettePagerState.scrollToPage(clamped)
@@ -1242,25 +1275,37 @@ fun PhysicalToolTray(
                             onDragOffsetChange = { dragOffsetY = it },
                             onCollapseTray = collapseTray
                         )
-                        AnimatedContent(
-                            targetState = toolState.showColorMixer,
-                            transitionSpec = {
-                                (fadeIn(tween(160)) + expandVertically(expandFrom = Alignment.Bottom)) togetherWith
-                                    (fadeOut(tween(110)) + shrinkVertically(shrinkTowards = Alignment.Bottom))
-                            },
-                            label = "colorDrawerInlineMixerTransition"
-                        ) { showInlineMixer ->
-                            if (showInlineMixer) {
-                                DisposableEffect(Unit) {
-                                    onDispose {
-                                        inlineMixerBowlBoundsInRoot = Rect.Zero
+                        // Upper expandable streamlined Inline Physical Color Mixer (coexists above paginated palette)
+                        AnimatedVisibility(
+                            visible = toolState.showColorMixer,
+                            enter = fadeIn(tween(160)) + expandVertically(
+                                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                                expandFrom = Alignment.Bottom
+                            ),
+                            exit = fadeOut(tween(110)) + shrinkVertically(
+                                animationSpec = tween(130),
+                                shrinkTowards = Alignment.Bottom
+                            )
+                        ) {
+                            DisposableEffect(Unit) {
+                                onDispose {
+                                    inlineMixerBowlBoundsInRoot = Rect.Zero
+                                    activeMixerBeadDragSessionId?.let {
+                                        clearTraySwatchDrag(it)
+                                        activeMixerBeadDragSessionId = null
                                     }
                                 }
-                                val activeCustomPage = palettePages.getOrNull(safePaletteIndex)?.takeIf { it.isCustom }
-                                    ?: palettePages.firstOrNull { it.isCustom }
-                                val customPageIndex = activeCustomPage?.customPageIndex ?: 0
-                                val customSlotColors = activeCustomPage?.colors
-                                    ?: favoriteColors.take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+                            }
+                            val activeCustomPage = palettePages.getOrNull(safePaletteIndex)?.takeIf { it.isCustom }
+                                ?: palettePages.firstOrNull { it.isCustom }
+                            val customPageIndex = activeCustomPage?.customPageIndex ?: 0
+                            val customSlotColors = activeCustomPage?.colors
+                                ?: favoriteColors.take(CUSTOM_PALETTE_SLOTS_PER_PAGE)
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 InlineColorMixerPanel(
                                     initialColorArgb = toolState.activeColorArgb,
                                     favoriteColors = favoriteColors,
@@ -1300,18 +1345,96 @@ fun PhysicalToolTray(
                                             Rect.Zero
                                         }
                                     },
-                                    externalInjectedColor = pendingExternalMixerInject
+                                    externalInjectedColor = pendingExternalMixerInject,
+                                    externalSelectedColorEvent = pendingExternalMixerSelect,
+                                    showInternalPaletteStrips = false,
+                                    isExternalDragOverBowlState = isDragOverMixerBowlState,
+                                    externalHoveredSlotIndexState = hoveredCustomSlotIndexForMixerState,
+                                    onCenterBeadDragStart = { argb, startPointerInRoot ->
+                                        val sessionId = startTraySwatchDrag(
+                                            source = TraySwatchDragSource.MIXER_CENTER_BEAD_TO_SLOT,
+                                            argb = argb,
+                                            sourcePageIndex = -1,
+                                            sourceSlotIndex = -1,
+                                            pointerInRoot = startPointerInRoot
+                                        )
+                                        activeMixerBeadDragSessionId = sessionId
+                                    },
+                                    onCenterBeadDragMove = { pointerInRoot ->
+                                        val sessionId = activeMixerBeadDragSessionId
+                                        if (sessionId != null) {
+                                            updateTraySwatchDragPointer(sessionId, pointerInRoot)
+                                        }
+                                    },
+                                    onCenterBeadDragEnd = { argb, releasePoint ->
+                                        val sessionId = activeMixerBeadDragSessionId
+                                        activeMixerBeadDragSessionId = null
+                                        val isActiveSession = sessionId != null &&
+                                            activeTrayDragSession?.sessionId == sessionId
+                                        if (sessionId != null) {
+                                            clearTraySwatchDrag(sessionId)
+                                        }
+                                        if (!isActiveSession) {
+                                            false
+                                        } else {
+                                            val pages = latestPalettePages
+                                            val activePage = pages.getOrNull(
+                                                palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
+                                            )
+                                            if (activePage != null && activePage.isCustom) {
+                                                val targetSlot = findHoveredCustomSlot(
+                                                    releasePoint,
+                                                    activePage.customPageIndex
+                                                )
+                                                if (targetSlot != null) {
+                                                    val res = assignSlotAndReport(
+                                                        activePage.customPageIndex,
+                                                        targetSlot,
+                                                        argb
+                                                    )
+                                                    reportWriteResultInDrawer(res)
+                                                    if (res is CustomPaletteWriteResult.SavedToSlot ||
+                                                        res is CustomPaletteWriteResult.ReplacedSlot
+                                                    ) {
+                                                        onSelectColor(argb)
+                                                    }
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    },
+                                    onCenterBeadDragCancel = {
+                                        val sessionId = activeMixerBeadDragSessionId
+                                        activeMixerBeadDragSessionId = null
+                                        if (sessionId != null) {
+                                            clearTraySwatchDrag(sessionId)
+                                        }
+                                    }
                                 )
-                            } else {
-                                val displayedPageIndex = palettePagerState.currentPage.coerceIn(0, palettePages.lastIndex)
-                                val displayedPage = palettePages[displayedPageIndex]
-                                val customPagesCount = palettePages.count { it.isCustom }
+                                Box(
+                                    modifier = Modifier
+                                        .widthIn(max = 760.dp)
+                                        .fillMaxWidth()
+                                        .height(0.8.dp)
+                                        .background(Color.White.copy(alpha = 0.12f))
+                                )
+                            }
+                        }
 
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
+                        // Lower permanent paginated HorizontalPager palette bar (always visible inside color drawer)
+                        val displayedPageIndex = palettePagerState.currentPage.coerceIn(0, palettePages.lastIndex)
+                        val displayedPage = palettePages[displayedPageIndex]
+                        val customPagesCount = palettePages.count { it.isCustom }
+
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                                     // Auxiliary quick-jump & custom palette page management row revealed by right ••• button
                                     AnimatedVisibility(visible = showPaletteGroups) {
                                         Row(
@@ -1431,11 +1554,15 @@ fun PhysicalToolTray(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        // Left circular `+` expands Inline Physical Color Mixer Bowl in place
+                                        // Left circular `+` toggles Inline Physical Color Mixer Bowl above the palette bar
                                         IconButton(
                                             onClick = {
                                                 openDrawer = TrayDrawer.COLOR
-                                                onOpenColorMixer()
+                                                if (toolState.showColorMixer) {
+                                                    onCloseColorMixer()
+                                                } else {
+                                                    onOpenColorMixer()
+                                                }
                                             },
                                             modifier = Modifier
                                                 .minimumInteractiveComponentSize()
@@ -1446,14 +1573,28 @@ fun PhysicalToolTray(
                                                 modifier = Modifier
                                                     .size(30.dp)
                                                     .clip(CircleShape)
-                                                    .background(Color(0xFF3B3B42))
-                                                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
+                                                    .background(
+                                                        if (toolState.showColorMixer) {
+                                                            TemplatePlusBlue.copy(alpha = 0.28f)
+                                                        } else {
+                                                            Color(0xFF3B3B42)
+                                                        }
+                                                    )
+                                                    .border(
+                                                        width = if (toolState.showColorMixer) 1.4.dp else 1.dp,
+                                                        color = if (toolState.showColorMixer) {
+                                                            TemplatePlusBlue
+                                                        } else {
+                                                            Color.White.copy(alpha = 0.16f)
+                                                        },
+                                                        shape = CircleShape
+                                                    ),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.Add,
                                                     contentDescription = stringResource(R.string.action_color_mixer),
-                                                    tint = Color.White,
+                                                    tint = if (toolState.showColorMixer) Color(0xFF9AC5FF) else Color.White,
                                                     modifier = Modifier.size(18.dp)
                                                 )
                                             }
@@ -1580,7 +1721,7 @@ fun PhysicalToolTray(
 
                                                                                 if (outcome == SwatchPressOutcome.TAP) {
                                                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                    onSelectColor(argb)
+                                                                                    selectPaletteSwatchColor(argb)
                                                                                     return@awaitEachGesture
                                                                                 }
                                                                                 if (outcome != null) {
@@ -1707,7 +1848,7 @@ fun PhysicalToolTray(
                                                                             )
                                                                             onClick(label = context.getString(R.string.common_use_this_color)) {
                                                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                onSelectColor(argb)
+                                                                                selectPaletteSwatchColor(argb)
                                                                                 true
                                                                             }
                                                                             val a11yActions = mutableListOf(
@@ -1910,7 +2051,7 @@ fun PhysicalToolTray(
 
                                                                             if (outcome == SwatchPressOutcome.TAP) {
                                                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                onSelectColor(argb)
+                                                                                selectPaletteSwatchColor(argb)
                                                                                 return@awaitEachGesture
                                                                             }
                                                                             if (outcome != null) {
@@ -2004,7 +2145,7 @@ fun PhysicalToolTray(
                                                                         )
                                                                         onClick(label = context.getString(R.string.common_use_this_color)) {
                                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                            onSelectColor(argb)
+                                                                            selectPaletteSwatchColor(argb)
                                                                             true
                                                                         }
                                                                     }
@@ -2143,8 +2284,6 @@ fun PhysicalToolTray(
                                         }
                                     }
                                 }
-                            }
-                        }
                     }
                 }
 
@@ -3153,7 +3292,6 @@ fun PhysicalToolTray(
                                                         change.consume()
                                                         draggingFromWell = true
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        if (latestShowColorMixer) latestOnCloseColorMixer()
                                                         openDrawer = TrayDrawer.COLOR
                                                         val pages = latestPalettePages
                                                         val currentPageIdx = palettePagerState.currentPage.coerceIn(0, pages.lastIndex)
