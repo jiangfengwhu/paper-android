@@ -646,8 +646,8 @@ class LassoVisibleClipAndTapStampTest {
             vm.stampSelectedStrokesAt(nx, ny)
             syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
         }
-        view.onLassoPolygonCommitted = { poly, w, h ->
-            vm.selectStrokesByLassoPolygon(poly, w, h)
+        view.onLassoPolygonCommitted = { poly, w, h, noteTopSafeOffsetsNormY ->
+            vm.selectStrokesByLassoPolygon(poly, w, h, noteTopSafeOffsetsNormY)
             syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
         }
 

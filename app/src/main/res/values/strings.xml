@@ -200,6 +200,10 @@
     <string name="canvas_eyedropper_hint">吸管取色中 · 在画布任意位置滑动取色</string>
     <string name="canvas_smart_shape_banner">智能规整 · %1$s</string>
     <string name="canvas_lasso_selected_mixed">已圈选 %1$d 笔 · %2$d 图</string>
+    <string name="canvas_lasso_selected_mixed_strokes_notes">已圈选 %1$d 笔 · %2$d 便签</string>
+    <string name="canvas_lasso_selected_mixed_notes_photos">已圈选 %1$d 便签 · %2$d 图</string>
+    <string name="canvas_lasso_selected_mixed_all">已圈选 %1$d 笔 · %2$d 便签 · %3$d 图</string>
+    <string name="canvas_lasso_selected_notes">已圈选 %1$d 条便签</string>
     <string name="canvas_lasso_selected_photos">已剪裁 %1$d 张照片</string>
     <string name="canvas_lasso_selected_strokes">已圈选 %1$d 笔</string>
     <string name="canvas_photo_edit_hint">照片编辑 · 拖动/双指缩放旋转</string>

@@ -2077,12 +2077,14 @@ object LassoStrokeGeometry {
     fun estimateNoteNormalizedBounds(
         note: CanvasTextNote,
         canvasWidth: Float = 1000f,
-        canvasHeight: Float = 1000f
+        canvasHeight: Float = 1000f,
+        topSafeOffsetNormY: Float = 0f
     ): FloatArray {
         val wF = if (canvasWidth.isFinite() && canvasWidth > 0f) canvasWidth else 1000f
         val hF = if (canvasHeight.isFinite() && canvasHeight > 0f) canvasHeight else 1000f
+        val safeTopOffsetY = if (topSafeOffsetNormY.isFinite()) topSafeOffsetNormY else 0f
         val left = StrokeRenderer.sanitizeCoord(note.x)
-        val top = StrokeRenderer.sanitizeCoord(note.y)
+        val top = StrokeRenderer.sanitizeCoord(StrokeRenderer.sanitizeCoord(note.y) + safeTopOffsetY)
         val blockStyle = PaperNoteFormatter.resolveBlockStyle(note.blockStyle)
         val bodySpec = PaperNoteLayoutSpec.compute(
             blockStyle = NoteBlockStyle.BODY,
@@ -2157,7 +2159,8 @@ object LassoStrokeGeometry {
         notes: List<CanvasTextNote>,
         lassoPolygon: List<StrokePoint>,
         canvasWidth: Float,
-        canvasHeight: Float
+        canvasHeight: Float,
+        noteTopSafeOffsetsNormY: Map<String, Float> = emptyMap()
     ): Set<String> {
         if (notes.isEmpty() || lassoPolygon.size < 3) return emptySet()
         val outline = normalizeLassoOutlinePolygon(lassoPolygon)
@@ -2174,7 +2177,12 @@ object LassoStrokeGeometry {
         }
         val selected = LinkedHashSet<String>()
         for (note in notes) {
-            val b = estimateNoteNormalizedBounds(note, canvasWidth, canvasHeight)
+            val b = estimateNoteNormalizedBounds(
+                note = note,
+                canvasWidth = canvasWidth,
+                canvasHeight = canvasHeight,
+                topSafeOffsetNormY = noteTopSafeOffsetsNormY[note.id] ?: 0f
+            )
             val left = b[0]
             val top = b[1]
             val right = b[2]
