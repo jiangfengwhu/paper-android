@@ -199,6 +199,8 @@ class Unified3DSceneController(
     private var dragNonDraggedPages: List<PageEntity> = emptyList()
     private var dragCurrentInsertIndex: Int = -1
     private var dragShelfCurrentIndex: Int = -1
+    private var dragInitialJournalOrder: List<JournalEntity> = emptyList()
+    private var dragInitialShelfScrollTarget: Float? = null
     private var dragStartedInMultiSelect: Boolean = false
     private var dragStartedFromFanSpread: Boolean = false
     private var lastDragScreenX: Float = 0f
@@ -263,6 +265,8 @@ class Unified3DSceneController(
     private var pinchStartZoom = 0f
     private var pinchTargetJournalId: String? = null
     private var pinchTargetPageId: String? = null
+    private var pinchStartShelfScrollTarget: Float? = null
+    private var pinchStartActiveJournalId: String? = null
     private var pinchAccumScale = 1f
 
     // Per-frame OBB tables rebuilt during render/update for accurate 3D raycast picking
@@ -2962,6 +2966,24 @@ class Unified3DSceneController(
     private fun isCrossJournalHotzoneEligibleLocked(): Boolean =
         journals.size >= 2 && draggingPageId != null && !isCrossJournalShelfDrag && dragSourceJournalId != null
 
+    internal fun resolveRestoredShelfJournalOrderLocked(
+        currentJournals: List<JournalEntity>,
+        initialOrder: List<JournalEntity>
+    ): List<JournalEntity> {
+        if (initialOrder.isEmpty() || initialOrder.size != currentJournals.size) return currentJournals
+        val currentById = HashMap<String, JournalEntity>(currentJournals.size)
+        for (journal in currentJournals) {
+            currentById[journal.id] = journal
+        }
+        if (currentById.size != initialOrder.size) return currentJournals
+        val restored = ArrayList<JournalEntity>(initialOrder.size)
+        for (initial in initialOrder) {
+            val current = currentById[initial.id] ?: return currentJournals
+            restored.add(current)
+        }
+        return restored
+    }
+
     private fun clearPageDragStateLocked(restoreInitialOrder: Boolean) {
         if (restoreInitialOrder && dragInitialPageOrder.isNotEmpty()) {
             pages = dragInitialPageOrder
@@ -3091,6 +3113,8 @@ class Unified3DSceneController(
         accordionFlipInitSlope = 0f
         draggingJournalId = null
         dragShelfCurrentIndex = -1
+        dragInitialJournalOrder = emptyList()
+        dragInitialShelfScrollTarget = null
         draggingPageId = leadPageId
         draggingPageIds = orderedDragIds
         settlingDragPageId = null
@@ -3143,6 +3167,8 @@ class Unified3DSceneController(
                     val slot = computeShelfSlot(hit.index)
                     isDragging = false
                     clearPageDragStateLocked(restoreInitialOrder = false)
+                    dragInitialJournalOrder = journals.toList()
+                    dragInitialShelfScrollTarget = shelfScroll.target
                     draggingJournalId = hit.id
                     settlingDragJournalId = null
                     dragTargetIndex = hit.index
@@ -3524,29 +3550,50 @@ class Unified3DSceneController(
             val dragPageId = draggingPageId
             when {
                 dragJournalId != null -> {
-                    val finalIdx = journals.indexOfFirst { it.id == dragJournalId }
-                        .coerceIn(0, (journals.size - 1).coerceAtLeast(0))
-                    val keepSettling = dragLiftSpring.value >= DRAG_SETTLE_CLEAR_THRESHOLD
-                    if (keepSettling) {
-                        // Visual pose (X/Y/Z lift, scale, tilt, shadow) settles smoothly via dragLiftSpring -> 0.
-                        shelfReorderOffsetX.remove(dragJournalId)
-                        settlingDragJournalId = dragJournalId
-                        settlingDragPageId = null
-                        settlingDragPageIds = emptyList()
-                    } else {
-                        val targetSlot = computeShelfSlot(finalIdx)
-                        shelfReorderOffsetX[dragJournalId] = dragCardWorldX - targetSlot.centerX
+                    if (cancelled) {
+                        journals = resolveRestoredShelfJournalOrderLocked(journals, dragInitialJournalOrder)
+                        val maxIdx = (journals.size - 1).coerceAtLeast(0)
+                        val restoredTarget = (dragInitialShelfScrollTarget ?: shelfScroll.target)
+                            .coerceIn(0f, maxIdx.toFloat())
+                        shelfScroll.target = restoredTarget
+                        lastHapticBookIndex = restoredTarget.roundToInt().coerceIn(0, maxIdx)
+                        shelfReorderOffsetX.clear()
                         settlingDragJournalId = null
+                        draggingJournalId = null
+                        dragTargetIndex = -1
+                        dragShelfCurrentIndex = -1
+                        dragEdgeScrollDir = 0f
+                        dragInitialJournalOrder = emptyList()
+                        dragInitialShelfScrollTarget = null
+                        dragLiftSpring.target = 0f
+                        emitHudIfChanged(force = true)
+                    } else {
+                        val finalIdx = journals.indexOfFirst { it.id == dragJournalId }
+                            .coerceIn(0, (journals.size - 1).coerceAtLeast(0))
+                        val keepSettling = dragLiftSpring.value >= DRAG_SETTLE_CLEAR_THRESHOLD
+                        if (keepSettling) {
+                            // Visual pose (X/Y/Z lift, scale, tilt, shadow) settles smoothly via dragLiftSpring -> 0.
+                            shelfReorderOffsetX.remove(dragJournalId)
+                            settlingDragJournalId = dragJournalId
+                            settlingDragPageId = null
+                            settlingDragPageIds = emptyList()
+                        } else {
+                            val targetSlot = computeShelfSlot(finalIdx)
+                            shelfReorderOffsetX[dragJournalId] = dragCardWorldX - targetSlot.centerX
+                            settlingDragJournalId = null
+                        }
+                        shelfScroll.target = finalIdx.toFloat()
+                        lastHapticBookIndex = finalIdx
+                        draggingJournalId = null
+                        dragTargetIndex = -1
+                        dragShelfCurrentIndex = -1
+                        dragEdgeScrollDir = 0f
+                        dragInitialJournalOrder = emptyList()
+                        dragInitialShelfScrollTarget = null
+                        dragLiftSpring.target = 0f
+                        commitShelfPair = dragJournalId to finalIdx
+                        emitHudIfChanged(force = true)
                     }
-                    shelfScroll.target = finalIdx.toFloat()
-                    lastHapticBookIndex = finalIdx
-                    draggingJournalId = null
-                    dragTargetIndex = -1
-                    dragShelfCurrentIndex = -1
-                    dragEdgeScrollDir = 0f
-                    dragLiftSpring.target = 0f
-                    commitShelfPair = dragJournalId to finalIdx
-                    emitHudIfChanged(force = true)
                 }
                 dragPageId != null && isCrossJournalShelfDrag -> {
                     val sourceId = dragSourceJournalId
@@ -3991,6 +4038,8 @@ class Unified3DSceneController(
                 isPinching = false
                 pinchTargetJournalId = null
                 pinchTargetPageId = null
+                pinchStartShelfScrollTarget = null
+                pinchStartActiveJournalId = null
                 return
             }
             settlingDragPageId = null
@@ -4012,6 +4061,8 @@ class Unified3DSceneController(
             pinchStartZoom = canvasZoomSpring.value
             pinchAccumScale = 1f
             pinchTargetJournalId = null
+            pinchStartShelfScrollTarget = if (mode == SceneMode.SHELF) shelfScroll.target else null
+            pinchStartActiveJournalId = if (mode == SceneMode.SHELF) activeJournalId else null
 
             val ray = Math3D.screenPointToRay(focusX, focusY, viewportW, viewportH, invViewProjMatrix)
             pinchTargetPageId = when (mode) {
@@ -4182,6 +4233,10 @@ class Unified3DSceneController(
             isPinching = false
             val targetShelfJournalId = pinchTargetJournalId
             pinchTargetJournalId = null
+            val savedShelfScrollTarget = pinchStartShelfScrollTarget
+            val savedActiveJournalId = pinchStartActiveJournalId
+            pinchStartShelfScrollTarget = null
+            pinchStartActiveJournalId = null
 
             when (pinchStartMode) {
                 SceneMode.SHELF -> {
@@ -4195,10 +4250,16 @@ class Unified3DSceneController(
                     } else {
                         canvasZoomSpring.target = 0f
                         zoomingPageId = null
+                        if (savedShelfScrollTarget != null) {
+                            val maxIdx = (journals.size - 1).coerceAtLeast(0).toFloat()
+                            shelfScroll.target = savedShelfScrollTarget.coerceIn(0f, maxIdx)
+                        }
                         if (bookOpenSpring.value > 0.001f) {
                             launchBookOpenTransition(target = 0f, baseDurationSec = BOOK_CLOSE_DURATION_SEC)
                         } else {
-                            activeJournalId = null
+                            activeJournalId = savedActiveJournalId?.takeIf { savedId ->
+                                journals.any { it.id == savedId }
+                            }
                         }
                     }
                 }
