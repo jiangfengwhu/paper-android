@@ -22,6 +22,7 @@ import com.example.data.model.CoverArtType
 import com.example.data.model.CoverCatalog
 import com.example.engine.CollagePhotoRenderer
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -49,8 +50,22 @@ object CoverBitmapFactory {
     internal const val SPINE_SHEEN_HINGE_SHADOW_ALPHA = 24
     private const val THUMBNAIL_CACHE_MAX_ENTRIES = 24
     private val builtInThumbnailCache = LruCache<String, Bitmap>(THUMBNAIL_CACHE_MAX_ENTRIES)
-    private const val CUSTOM_PHOTO_CACHE_MAX_ENTRIES = 2
+    private const val CUSTOM_PHOTO_CACHE_MAX_ENTRIES = 4
     private val customPhotoDecodeCache = LruCache<String, Bitmap>(CUSTOM_PHOTO_CACHE_MAX_ENTRIES)
+    private const val CUSTOM_SPINE_COLOR_CACHE_MAX_ENTRIES = 32
+    private val customSpineColorCache = LruCache<String, Int>(CUSTOM_SPINE_COLOR_CACHE_MAX_ENTRIES)
+    private val spineColorExtractionCounter = AtomicInteger(0)
+
+    internal val spineColorExtractionCountForTest: Int
+        get() = spineColorExtractionCounter.get()
+
+    internal fun resetSpineColorExtractionCountForTest() {
+        spineColorExtractionCounter.set(0)
+    }
+
+    private fun customPhotoMetadataCacheKey(file: File): String {
+        return "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+    }
 
     data class ClampedCoverCrop(
         val scale: Float,
@@ -118,6 +133,7 @@ object CoverBitmapFactory {
     internal fun clearThumbnailCache() {
         builtInThumbnailCache.evictAll()
         customPhotoDecodeCache.evictAll()
+        customSpineColorCache.evictAll()
     }
 
     /**
@@ -145,6 +161,7 @@ object CoverBitmapFactory {
      * matte bookbinding cloth range so custom photo/page covers always pair with a harmonious spine.
      */
     fun extractCoordinatedSpineColor(bitmap: Bitmap): Int {
+        spineColorExtractionCounter.incrementAndGet()
         val w = bitmap.width
         val h = bitmap.height
         if (w <= 0 || h <= 0) return FALLBACK_CUSTOM_SPINE_COLOR
@@ -226,6 +243,21 @@ object CoverBitmapFactory {
         return Color.HSVToColor(255, hsv)
     }
 
+    internal fun resolveCachedCoordinatedSpineColor(file: File, bitmap: Bitmap): Int {
+        val cacheKey = customPhotoMetadataCacheKey(file)
+        customSpineColorCache.get(cacheKey)?.let { cachedColor ->
+            return cachedColor
+        }
+        return synchronized(customSpineColorCache) {
+            customSpineColorCache.get(cacheKey)?.let { cachedColor ->
+                return@synchronized cachedColor
+            }
+            extractCoordinatedSpineColor(bitmap).also { extracted ->
+                customSpineColorCache.put(cacheKey, extracted)
+            }
+        }
+    }
+
     /**
      * Resolves the exact spine ARGB color for both the 3D bookshelf renderer and the 2D Cover Studio
      * preview card so both surfaces remain 100% visually consistent.
@@ -238,9 +270,21 @@ object CoverBitmapFactory {
         val file = File(coverValue)
         if (!file.exists() || !file.isFile) return FALLBACK_CUSTOM_SPINE_COLOR
 
+        val cacheKey = customPhotoMetadataCacheKey(file)
+        customSpineColorCache.get(cacheKey)?.let { cachedColor ->
+            return cachedColor
+        }
+
         val sampled = decodeDownsampledBitmap(file, maxDim = 96) ?: return FALLBACK_CUSTOM_SPINE_COLOR
         return try {
-            extractCoordinatedSpineColor(sampled)
+            synchronized(customSpineColorCache) {
+                customSpineColorCache.get(cacheKey)?.let { cachedColor ->
+                    return@synchronized cachedColor
+                }
+                extractCoordinatedSpineColor(sampled).also { extracted ->
+                    customSpineColorCache.put(cacheKey, extracted)
+                }
+            }
         } finally {
             if (!sampled.isRecycled) sampled.recycle()
         }
@@ -320,6 +364,28 @@ object CoverBitmapFactory {
         }.getOrNull()
     }
 
+    internal fun decodeCachedCustomCoverPhoto(
+        file: File,
+        reqWidth: Int,
+        reqHeight: Int
+    ): Bitmap? {
+        if (!file.exists() || !file.isFile) return null
+        val safeReqW = reqWidth.coerceIn(1, 2048)
+        val safeReqH = reqHeight.coerceIn(1, 2048)
+        val cacheKey = "${customPhotoMetadataCacheKey(file)}|${safeReqW}x${safeReqH}"
+        val cached = customPhotoDecodeCache.get(cacheKey)
+        if (cached != null && !cached.isRecycled) {
+            return cached
+        }
+        return decodeDownsampledBitmapForSize(
+            file = file,
+            reqWidth = safeReqW,
+            reqHeight = safeReqH
+        )?.also { decoded ->
+            customPhotoDecodeCache.put(cacheKey, decoded)
+        }
+    }
+
     fun renderJournalCover(
         context: Context,
         journal: JournalEntity,
@@ -337,42 +403,32 @@ object CoverBitmapFactory {
 
         val isCustomPhoto = journal.coverType == "CUSTOM_PHOTO"
         val clampedScaleForDecode = sanitizeCropScale(journal.coverCropScale)
-        var customPhotoFromCache = false
-        val customPhoto: Bitmap? = if (isCustomPhoto && journal.coverValue.isNotBlank()) {
-            val file = File(journal.coverValue)
-            if (file.exists() && file.isFile) {
-                val decodeScaleBucket = when {
-                    clampedScaleForDecode <= 1.25f -> 1f
-                    clampedScaleForDecode <= 2.25f -> 2f
-                    else -> 3f
-                }
-                val reqW = (panelW * decodeScaleBucket).toInt().coerceIn(1, 2048)
-                val reqH = (h * decodeScaleBucket).toInt().coerceIn(1, 2048)
-                val cacheKey = "${file.absolutePath}|${file.lastModified()}|${file.length()}|${reqW}x${reqH}"
-                val cached = customPhotoDecodeCache.get(cacheKey)
-                if (cached != null && !cached.isRecycled) {
-                    customPhotoFromCache = true
-                    cached
-                } else {
-                    decodeDownsampledBitmapForSize(
-                        file = file,
-                        reqWidth = reqW,
-                        reqHeight = reqH
-                    )?.also { decoded ->
-                        customPhotoDecodeCache.put(cacheKey, decoded)
-                        customPhotoFromCache = true
-                    }
-                }
-            } else {
-                null
+        val customPhotoFile: File? = if (isCustomPhoto && journal.coverValue.isNotBlank()) {
+            File(journal.coverValue).takeIf { it.exists() && it.isFile }
+        } else {
+            null
+        }
+        val customPhoto: Bitmap? = if (customPhotoFile != null) {
+            val decodeScaleBucket = when {
+                clampedScaleForDecode <= 1.25f -> 1f
+                clampedScaleForDecode <= 2.25f -> 2f
+                else -> 3f
             }
+            val reqW = (panelW * decodeScaleBucket).toInt().coerceIn(1, 2048)
+            val reqH = (h * decodeScaleBucket).toInt().coerceIn(1, 2048)
+            decodeCachedCustomCoverPhoto(
+                file = customPhotoFile,
+                reqWidth = reqW,
+                reqHeight = reqH
+            )
         } else {
             null
         }
 
         val builtIn = if (!isCustomPhoto) CoverCatalog.findById(journal.coverValue) else null
         val resolvedSpineColor = when {
-            isCustomPhoto && customPhoto != null -> extractCoordinatedSpineColor(customPhoto)
+            isCustomPhoto && customPhoto != null && customPhotoFile != null ->
+                resolveCachedCoordinatedSpineColor(customPhotoFile, customPhoto)
             isCustomPhoto -> FALLBACK_CUSTOM_SPINE_COLOR
             else -> builtIn!!.spineColor.toArgb()
         }
@@ -411,9 +467,6 @@ object CoverBitmapFactory {
                     cropOffsetX = journal.coverCropOffsetX,
                     cropOffsetY = journal.coverCropOffsetY
                 )
-                if (!customPhotoFromCache && !customPhoto.isRecycled) {
-                    customPhoto.recycle()
-                }
             }
             isCustomPhoto -> {
                 drawNeutralFallbackCloth(canvas, panelW, h)

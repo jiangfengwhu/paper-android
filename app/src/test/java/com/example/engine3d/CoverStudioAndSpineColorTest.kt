@@ -11,6 +11,7 @@ import com.example.data.model.BuiltInCover
 import com.example.data.model.CoverArtType
 import com.example.data.model.CoverCatalog
 import com.example.data.model.PaperTemplate
+import com.example.ui.components.computeCoverLiveCropTransform
 import org.junit.Assert.assertSame
 import kotlin.math.abs
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -609,5 +610,147 @@ class CoverStudioAndSpineColorTest {
         manager.processPendingUploadsOnGlThread(maxPerFrame = 4)
         val thirdTex = manager.getCoverTexture(withTitle)
         assertNotEquals("Changing coverShowTitle must upload a fresh GL cover texture", secondTex, thirdTex)
+    }
+
+    @Test
+    fun extractCoordinatedSpineColor_cachesByFileMetadataAcrossCropChangesAndInvalidatesOnModification() {
+        CoverBitmapFactory.clearThumbnailCache()
+        CoverBitmapFactory.resetSpineColorExtractionCountForTest()
+        val photoFile = File(context.cacheDir, "spine_color_cache_test.png")
+        val blueBmp = createSolidBitmap(Color.rgb(32, 118, 214), width = 320, height = 440)
+        FileOutputStream(photoFile).use { out ->
+            blueBmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+        }
+        blueBmp.recycle()
+
+        try {
+            val resolvedSpine = CoverBitmapFactory.resolveSpineColorForCover(
+                coverType = "CUSTOM_PHOTO",
+                coverValue = photoFile.absolutePath
+            )
+            assertEquals(
+                "Initial resolveSpineColorForCover should extract spine color once",
+                1,
+                CoverBitmapFactory.spineColorExtractionCountForTest
+            )
+
+            val baseJournal = JournalEntity(
+                id = "j-spine-cache",
+                title = "书脊配色缓存测试",
+                coverType = "CUSTOM_PHOTO",
+                coverValue = photoFile.absolutePath,
+                defaultTemplate = PaperTemplate.PURE_WHITE.name,
+                sortOrder = 0,
+                createdAt = 1000L,
+                updatedAt = 1000L
+            )
+            val cropVariants = listOf(
+                Triple(1.0f, 0.0f, 0.0f),
+                Triple(1.5f, 0.12f, -0.08f),
+                Triple(2.4f, -0.20f, 0.15f),
+                Triple(3.2f, 0.05f, 0.10f)
+            )
+            cropVariants.forEach { (scale, offX, offY) ->
+                val rendered = CoverBitmapFactory.renderJournalCover(
+                    context = context,
+                    journal = baseJournal.copy(
+                        coverCropScale = scale,
+                        coverCropOffsetX = offX,
+                        coverCropOffsetY = offY
+                    ),
+                    width = 256,
+                    height = 350
+                )
+                rendered.recycle()
+            }
+            assertEquals(
+                "Repeated crop renders for the same photo must reuse cached spine color without rescanning",
+                1,
+                CoverBitmapFactory.spineColorExtractionCountForTest
+            )
+
+            // Overwrite file with warm orange artwork and advance mtime to invalidate metadata cache key
+            val previousModified = photoFile.lastModified()
+            val warmBmp = createSolidBitmap(Color.rgb(228, 108, 48), width = 360, height = 480)
+            FileOutputStream(photoFile).use { out ->
+                warmBmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+            }
+            warmBmp.recycle()
+            photoFile.setLastModified(previousModified + 5_000L)
+
+            val updatedSpine = CoverBitmapFactory.resolveSpineColorForCover(
+                coverType = "CUSTOM_PHOTO",
+                coverValue = photoFile.absolutePath
+            )
+            assertEquals(
+                "Modified photo metadata must miss cache and re-extract spine color",
+                2,
+                CoverBitmapFactory.spineColorExtractionCountForTest
+            )
+            assertNotEquals("Updated warm photo should yield a new spine color", resolvedSpine, updatedSpine)
+            assertTrue(Color.red(updatedSpine) > Color.blue(updatedSpine))
+        } finally {
+            photoFile.delete()
+            CoverBitmapFactory.clearThumbnailCache()
+        }
+    }
+
+    @Test
+    fun computeCoverLiveCropTransform_matchesDrawCroppedCoverBitmapGeometry() {
+        val panelW = 256f * (1f - CoverBitmapFactory.SPINE_WIDTH_RATIO)
+        val panelH = 350f
+        val testCases = listOf(
+            // Landscape, portrait, square, extreme out-of-bounds offsets
+            floatArrayOf(1600f, 900f, 1.0f, 0.25f, 0.0f),
+            floatArrayOf(1600f, 900f, 2.3f, -0.45f, 0.30f),
+            floatArrayOf(900f, 1600f, 1.8f, 0.15f, -0.35f),
+            floatArrayOf(1000f, 1000f, 3.5f, 2.0f, -2.0f)
+        )
+
+        testCases.forEach { tc ->
+            val srcW = tc[0]
+            val srcH = tc[1]
+            val scale = tc[2]
+            val offsetX = tc[3]
+            val offsetY = tc[4]
+
+            val clamped = CoverBitmapFactory.clampCoverCrop(
+                srcWidth = srcW,
+                srcHeight = srcH,
+                panelWidth = panelW,
+                panelHeight = panelH,
+                scale = scale,
+                offsetX = offsetX,
+                offsetY = offsetY
+            )
+            val gpuTransform = computeCoverLiveCropTransform(
+                srcWidth = srcW,
+                srcHeight = srcH,
+                panelWidth = panelW,
+                panelHeight = panelH,
+                cropScale = scale,
+                cropOffsetX = offsetX,
+                cropOffsetY = offsetY
+            )
+
+            // Simulate Compose ContentScale.Crop + graphicsLayer(scale, translation) around panel center
+            val baseScale = maxOf(panelW / srcW, panelH / srcH)
+            val cropLeft = (panelW - srcW * baseScale) * 0.5f
+            val cropTop = (panelH - srcH * baseScale) * 0.5f
+            val cropRight = cropLeft + srcW * baseScale
+            val cropBottom = cropTop + srcH * baseScale
+
+            val cx = panelW * 0.5f
+            val cy = panelH * 0.5f
+            val gpuLeft = cx + (cropLeft - cx) * gpuTransform.scale + gpuTransform.translationX
+            val gpuTop = cy + (cropTop - cy) * gpuTransform.scale + gpuTransform.translationY
+            val gpuRight = cx + (cropRight - cx) * gpuTransform.scale + gpuTransform.translationX
+            val gpuBottom = cy + (cropBottom - cy) * gpuTransform.scale + gpuTransform.translationY
+
+            assertEquals(clamped.dstRect.left, gpuLeft, 0.01f)
+            assertEquals(clamped.dstRect.top, gpuTop, 0.01f)
+            assertEquals(clamped.dstRect.right, gpuRight, 0.01f)
+            assertEquals(clamped.dstRect.bottom, gpuBottom, 0.01f)
+        }
     }
 }
