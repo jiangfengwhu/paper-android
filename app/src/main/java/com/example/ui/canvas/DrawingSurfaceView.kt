@@ -198,7 +198,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private data class LiftedStrokeSegment(
         val startIndex: Int,
         val endIndex: Int,
-        val isOpticalMultiply: Boolean
+        val isOpticalMultiply: Boolean,
+        val isEraser: Boolean = false
     )
 
     private data class LiftedSegmentSnapshot(
@@ -3650,14 +3651,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val segments = ArrayList<LiftedStrokeSegment>(4)
         var start = 0
         while (start < liftedStrokes.size) {
-            val isOpticalMultiply = StrokeRenderer.usesOpticalMultiplyComposite(liftedStrokes[start].tool)
+            val isEraser = liftedStrokes[start].tool == BrushTool.ERASER.name
+            val isOpticalMultiply = !isEraser && StrokeRenderer.usesOpticalMultiplyComposite(liftedStrokes[start].tool)
             var end = start + 1
-            while (end < liftedStrokes.size &&
-                StrokeRenderer.usesOpticalMultiplyComposite(liftedStrokes[end].tool) == isOpticalMultiply
-            ) {
+            while (end < liftedStrokes.size) {
+                val nextTool = liftedStrokes[end].tool
+                val nextIsEraser = nextTool == BrushTool.ERASER.name
+                val nextIsOpticalMultiply = !nextIsEraser && StrokeRenderer.usesOpticalMultiplyComposite(nextTool)
+                if (nextIsEraser != isEraser || nextIsOpticalMultiply != isOpticalMultiply) {
+                    break
+                }
                 end++
             }
-            segments.add(LiftedStrokeSegment(start, end, isOpticalMultiply))
+            segments.add(LiftedStrokeSegment(start, end, isOpticalMultiply, isEraser))
             start = end
         }
         return segments
@@ -3747,23 +3753,32 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val segments = partitionLiftedStrokeSegments(liftedStrokes)
         val useSegmentedOpticalMultiply = !PaperRenderer.isDarkColor(currentPaperBaseColor) &&
             segments.any { it.isOpticalMultiply }
+        val hasCrossSegmentEraser = useSegmentedOpticalMultiply &&
+            segments.size > 1 &&
+            segments.any { it.isEraser }
         lastLassoLiftedOpticalMultiplySegmentCountForTest = if (useSegmentedOpticalMultiply) {
             segments.count { it.isOpticalMultiply }
         } else {
             0
         }
 
-        // Mixed normal + optical-multiply segments over lifted photos: bake each contiguous segment
-        // into its own transparent tight-bounds snapshot bitmap (up to MAX_CACHED_LIFTED_SEGMENTS),
-        // skipping single-bitmap allocation and eliminating per-frame saveLayer + stroke rasterization.
-        if (useSegmentedOpticalMultiply && segments.size > 1 && hasSelectedPhotos) {
+        // Mixed normal + optical-multiply segments over lifted photos:
+        // - Without cross-segment erasers: bake each contiguous segment into its own transparent
+        //   tight-bounds snapshot bitmap (up to MAX_CACHED_LIFTED_SEGMENTS) to preserve exact
+        //   per-segment optical multiply over photos.
+        // - With cross-segment erasers and within budget: fall through to the unified transparent
+        //   ink snapshot so PorterDuff.Mode.CLEAR erases all prior segments and reveals the photo.
+        // - Over segment budget (with or without erasers): fall back to bounded direct draw.
+        if (useSegmentedOpticalMultiply && segments.size > 1 && hasSelectedPhotos &&
+            (!hasCrossSegmentEraser || segments.size > MAX_CACHED_LIFTED_SEGMENTS)
+        ) {
             lassoLiftedSnapshotBitmap?.let { if (!it.isRecycled) it.recycle() }
             lassoLiftedSnapshotBitmap = null
             lassoLiftedSnapshotCanvas = null
             recycleLassoLiftedSegmentSnapshots()
             clearLassoLiftedDirectDrawCache()
 
-            if (segments.size <= MAX_CACHED_LIFTED_SEGMENTS) {
+            if (!hasCrossSegmentEraser && segments.size <= MAX_CACHED_LIFTED_SEGMENTS) {
                 val builtSnapshots = ArrayList<LiftedSegmentSnapshot>(segments.size)
                 val segBounds = RectF()
                 var minBakeScale = 1f
@@ -3937,12 +3952,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
 
         val snapshotCvs = lassoLiftedSnapshotCanvas ?: Canvas(snapshotBmp).also { lassoLiftedSnapshotCanvas = it }
-        val bakeOverOpaquePaper = useSegmentedOpticalMultiply && segments.size > 1
-        if (bakeOverOpaquePaper) {
-            snapshotCvs.drawColor(currentPaperBaseColor)
-        } else {
-            snapshotCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        }
+        val useUnifiedSegmentedInkLayer = useSegmentedOpticalMultiply && segments.size > 1
+        snapshotCvs.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
 
         val smudgeSourceBmp = if (hasSmudge) {
             prepareLassoSmudgeSourceBitmap(dryInkBitmap)
@@ -3955,18 +3966,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
         val saveCount = snapshotCvs.save()
         snapshotCvs.scale(bakeScale, bakeScale)
         snapshotCvs.translate(-rawLeft, -rawTop)
-        if (bakeOverOpaquePaper) {
+        if (useUnifiedSegmentedInkLayer) {
             for (seg in segments) {
-                val segPaint = if (seg.isOpticalMultiply) {
-                    StrokeRenderer.configureWatercolorCompositePaint(
+                val segSave = if (seg.isOpticalMultiply) {
+                    val segPaint = StrokeRenderer.configureWatercolorCompositePaint(
                         paint = lassoSnapshotCompositePaint,
                         alpha = 255,
                         paperBaseColorArgb = currentPaperBaseColor
                     )
+                    snapshotCvs.saveLayer(null, segPaint)
                 } else {
-                    null
+                    -1
                 }
-                val segSave = snapshotCvs.saveLayer(null, segPaint)
                 for (k in seg.startIndex until seg.endIndex) {
                     val stroke = liftedStrokes[k]
                     val sourceForStroke = smudgeSourceBmp ?: dryInkBitmap
@@ -3993,7 +4004,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         )
                     }
                 }
-                snapshotCvs.restoreToCount(segSave)
+                if (segSave >= 0) {
+                    snapshotCvs.restoreToCount(segSave)
+                }
             }
         } else {
             for (stroke in liftedStrokes) {
@@ -4033,7 +4046,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         lassoLiftedSnapshotBakeScale = bakeScale
         lassoLiftedSnapshotHasInk = true
         lassoLiftedSnapshotHasSmudge = hasSmudge
-        lassoLiftedSnapshotIsOpticalMultiply = useSegmentedOpticalMultiply && segments.size == 1
+        val allNonEraserSegmentsOpticalMultiply = segments.none { !it.isEraser && !it.isOpticalMultiply }
+        lassoLiftedSnapshotIsOpticalMultiply = useSegmentedOpticalMultiply && allNonEraserSegmentsOpticalMultiply
         lassoLiftedSnapshotUsesDirectSegmentedDraw = false
         lassoLiftedSnapshotKey = LassoLiftedSnapshotKey(
             strokesVersion = strokesVersion,
@@ -4297,8 +4311,13 @@ class DrawingSurfaceView(context: Context) : View(context) {
         }
         lastLiftedDirectSaveLayerBoundsForTest = saveLayerBounds?.let { RectF(it) }
         totalLiftedDirectDrawsForTest++
-        for (seg in segments) {
-            val segPaint = if (seg.isOpticalMultiply) {
+        val useOpticalMultiply = !PaperRenderer.isDarkColor(currentPaperBaseColor) &&
+            segments.any { it.isOpticalMultiply }
+        val hasEraserSegment = segments.any { it.isEraser }
+        val allNonEraserSegmentsOpticalMultiply = useOpticalMultiply &&
+            segments.none { !it.isEraser && !it.isOpticalMultiply }
+        val parentInkSave = if (hasEraserSegment) {
+            val parentPaint = if (allNonEraserSegmentsOpticalMultiply) {
                 StrokeRenderer.configureWatercolorCompositePaint(
                     paint = lassoSnapshotCompositePaint,
                     alpha = 255,
@@ -4307,7 +4326,25 @@ class DrawingSurfaceView(context: Context) : View(context) {
             } else {
                 null
             }
-            val segSave = canvas.saveLayer(saveLayerBounds, segPaint)
+            canvas.saveLayer(saveLayerBounds, parentPaint)
+        } else {
+            -1
+        }
+        for (seg in segments) {
+            val segSave = if (seg.isEraser) {
+                -1
+            } else if (seg.isOpticalMultiply && useOpticalMultiply) {
+                val segPaint = StrokeRenderer.configureWatercolorCompositePaint(
+                    paint = lassoSnapshotCompositePaint,
+                    alpha = 255,
+                    paperBaseColorArgb = currentPaperBaseColor
+                )
+                canvas.saveLayer(saveLayerBounds, segPaint)
+            } else if (!hasEraserSegment) {
+                canvas.saveLayer(saveLayerBounds, null)
+            } else {
+                -1
+            }
             for (k in seg.startIndex until seg.endIndex) {
                 val stroke = liftedStrokes[k]
                 val sourceForStroke = if (stroke.tool == BrushTool.SMUDGE.name) {
@@ -4326,7 +4363,12 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     mutateSourceInkInPlace = false
                 )
             }
-            canvas.restoreToCount(segSave)
+            if (segSave >= 0) {
+                canvas.restoreToCount(segSave)
+            }
+        }
+        if (parentInkSave >= 0) {
+            canvas.restoreToCount(parentInkSave)
         }
     }
 
