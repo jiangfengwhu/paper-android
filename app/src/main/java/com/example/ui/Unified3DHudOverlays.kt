@@ -15,6 +15,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -28,6 +29,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -121,6 +124,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -137,12 +141,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -657,7 +668,7 @@ fun SpaceHudOverlay(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isCompactLandscape = maxWidth > maxHeight || maxHeight < 520.dp
         val viewportH = maxHeight.value.coerceAtLeast(320f)
-        val headerClearanceDp = if (isCompactLandscape) 62f else 112f
+        val headerClearanceDp = if (isCompactLandscape) 62f else if (journals.size > 1) 124f else 112f
         val dockClearanceDp = if (isCompactLandscape) 78f else 92f
         val safeTopRatio = ((statusTopDp.value + headerClearanceDp) / viewportH).coerceIn(0.08f, 0.28f)
         val safeBottomRatio = ((navBottomDp.value + dockClearanceDp) / viewportH).coerceIn(0.12f, 0.28f)
@@ -733,6 +744,14 @@ fun SpaceHudOverlay(
                             style = TextStyle(fontFeatureSettings = "tnum"),
                             maxLines = 1
                         )
+                        if (journals.size > 1) {
+                            Spacer(modifier = Modifier.width(10.dp))
+                            ShelfPositionIndicator(
+                                focusedIndex = focusedJournalIndex,
+                                totalCount = journals.size,
+                                compact = true
+                            )
+                        }
                     }
                 }
 
@@ -849,6 +868,14 @@ fun SpaceHudOverlay(
                             )
                         }
                     }
+                }
+                if (journals.size > 1) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    ShelfPositionIndicator(
+                        focusedIndex = focusedJournalIndex,
+                        totalCount = journals.size,
+                        compact = false
+                    )
                 }
             }
         }
@@ -1773,14 +1800,21 @@ fun PagesHudOverlay(
             isCompactHeader -> 58f
             else -> 118f
         }
-        val dockHeightDp = when {
-            isMultiSelectMode && isGridMode -> 144f
-            isLandscape && !isGridMode -> 62f
-            isCompactHeader -> 78f
-            else -> 104f
-        }
+        val showFanPageScrubber = shouldShowFanPageScrubber(
+            isGridMode = isGridMode,
+            isMultiSelectMode = isMultiSelectMode,
+            pageCount = pages.size
+        )
         val safeTopRatio = ((statusTopDp.value + headerHeightDp) / viewportH).coerceIn(0.08f, 0.28f)
-        val safeBottomRatio = ((navBottomDp.value + dockHeightDp) / viewportH).coerceIn(0.10f, 0.28f)
+        val safeBottomRatio = computePagesSafeBottomRatio(
+            navBottomDp = navBottomDp.value,
+            viewportHeightDp = viewportH,
+            isLandscape = isLandscape,
+            isCompactHeader = isCompactHeader,
+            isGridMode = isGridMode,
+            isMultiSelectMode = isMultiSelectMode,
+            pageCount = pages.size
+        )
 
         LaunchedEffect(safeTopRatio, safeBottomRatio) {
             onReportSafeAreaRatios(safeTopRatio, safeBottomRatio)
@@ -2142,6 +2176,16 @@ fun PagesHudOverlay(
                         }
                     }
                 }
+            }
+
+            if (showFanPageScrubber) {
+                PagesFanScrubber(
+                    hudProvider = hudProvider,
+                    currentPageIndex = currentIdx,
+                    totalPages = pages.size,
+                    isLandscape = isLandscape,
+                    onScrollToFanPage = onScrollToFanPage
+                )
             }
 
             AnimatedContent(
@@ -3459,3 +3503,474 @@ fun BatchDeletePagesConfirmDialog(
         Text(stringResource(R.string.pages_batch_delete_message, count))
     }
 }
+
+internal const val FAN_PAGE_SCRUBBER_MIN_PAGES = 5
+internal const val SHELF_DOTS_WINDOW_THRESHOLD = 9
+internal const val SHELF_DOTS_WINDOW_SIZE = 7
+private const val FAN_SCRUBBER_THROTTLE_MS = 16L
+private const val FAN_SCRUBBER_MIN_ACTIVE_ALPHA = 0.08f
+
+internal fun shouldShowFanPageScrubber(
+    isGridMode: Boolean,
+    isMultiSelectMode: Boolean,
+    pageCount: Int
+): Boolean = !isGridMode && !isMultiSelectMode && pageCount >= FAN_PAGE_SCRUBBER_MIN_PAGES
+
+internal fun computeScrubberPageIndex(
+    xPx: Float,
+    trackWidthPx: Float,
+    horizontalInsetPx: Float,
+    pageCount: Int
+): Int {
+    if (pageCount <= 1) return 0
+    val safeInset = horizontalInsetPx.coerceAtLeast(0f)
+    val usableWidth = trackWidthPx - safeInset * 2f
+    if (usableWidth <= 1f) {
+        return if (xPx <= trackWidthPx * 0.5f) 0 else pageCount - 1
+    }
+    val fraction = ((xPx - safeInset) / usableWidth).coerceIn(0f, 1f)
+    return (fraction * (pageCount - 1)).roundToInt().coerceIn(0, pageCount - 1)
+}
+
+internal fun computeScrubberFraction(
+    pageIndex: Int,
+    pageCount: Int
+): Float {
+    if (pageCount <= 1) return 0f
+    return (pageIndex.coerceIn(0, pageCount - 1).toFloat() / (pageCount - 1).toFloat()).coerceIn(0f, 1f)
+}
+
+internal fun computePagesSafeBottomRatio(
+    navBottomDp: Float,
+    viewportHeightDp: Float,
+    isLandscape: Boolean,
+    isCompactHeader: Boolean,
+    isGridMode: Boolean,
+    isMultiSelectMode: Boolean,
+    pageCount: Int
+): Float {
+    val safeViewportH = viewportHeightDp.coerceAtLeast(320f)
+    val showScrubber = shouldShowFanPageScrubber(
+        isGridMode = isGridMode,
+        isMultiSelectMode = isMultiSelectMode,
+        pageCount = pageCount
+    )
+    val baseDockHeightDp = when {
+        isMultiSelectMode && isGridMode -> 144f
+        isLandscape && !isGridMode -> 62f
+        isCompactHeader -> 78f
+        else -> 104f
+    }
+    val scrubberClearanceDp = when {
+        !showScrubber -> 0f
+        isLandscape -> 40f
+        else -> 44f
+    }
+    val maxRatio = if (showScrubber) 0.30f else 0.28f
+    return ((navBottomDp + baseDockHeightDp + scrubberClearanceDp) / safeViewportH)
+        .coerceIn(0.10f, maxRatio)
+}
+
+internal data class ShelfDotSpec(
+    val journalIndex: Int,
+    val isFocused: Boolean,
+    val scale: Float
+)
+
+internal data class ShelfIndicatorWindow(
+    val dots: List<ShelfDotSpec>,
+    val showCompactCounter: Boolean,
+    val currentNumber: Int,
+    val totalCount: Int
+)
+
+internal fun computeShelfIndicatorWindow(
+    focusedIndex: Int,
+    totalCount: Int,
+    maxUnwindowedCount: Int = SHELF_DOTS_WINDOW_THRESHOLD,
+    windowSize: Int = SHELF_DOTS_WINDOW_SIZE
+): ShelfIndicatorWindow {
+    if (totalCount <= 1) {
+        return ShelfIndicatorWindow(
+            dots = emptyList(),
+            showCompactCounter = false,
+            currentNumber = if (totalCount == 1) 1 else 0,
+            totalCount = totalCount.coerceAtLeast(0)
+        )
+    }
+    val safeFocused = focusedIndex.coerceIn(0, totalCount - 1)
+    if (totalCount <= maxUnwindowedCount) {
+        val dots = (0 until totalCount).map { idx ->
+            ShelfDotSpec(
+                journalIndex = idx,
+                isFocused = idx == safeFocused,
+                scale = 1f
+            )
+        }
+        return ShelfIndicatorWindow(
+            dots = dots,
+            showCompactCounter = false,
+            currentNumber = safeFocused + 1,
+            totalCount = totalCount
+        )
+    }
+
+    val effectiveWindow = windowSize.coerceIn(3, totalCount)
+    val half = effectiveWindow / 2
+    val start = (safeFocused - half).coerceIn(0, totalCount - effectiveWindow)
+    val endExclusive = start + effectiveWindow
+    val hasMoreLeft = start > 0
+    val hasMoreRight = endExclusive < totalCount
+
+    val dots = (0 until effectiveWindow).map { slotIdx ->
+        val journalIdx = start + slotIdx
+        val isFocused = journalIdx == safeFocused
+        val scale = when {
+            isFocused -> 1f
+            slotIdx == 0 && hasMoreLeft -> 0.55f
+            slotIdx == 1 && hasMoreLeft -> 0.78f
+            slotIdx == effectiveWindow - 1 && hasMoreRight -> 0.55f
+            slotIdx == effectiveWindow - 2 && hasMoreRight -> 0.78f
+            else -> 1f
+        }
+        ShelfDotSpec(
+            journalIndex = journalIdx,
+            isFocused = isFocused,
+            scale = scale
+        )
+    }
+    return ShelfIndicatorWindow(
+        dots = dots,
+        showCompactCounter = true,
+        currentNumber = safeFocused + 1,
+        totalCount = totalCount
+    )
+}
+
+private class FanScrubberGestureSession(
+    private val widthF: Float,
+    private val horizontalInsetPx: Float,
+    private val totalPages: Int,
+    initialHapticPage: Int,
+    private val onFractionChanged: (Float) -> Unit,
+    private val onScrubbingPageChanged: (Int) -> Unit,
+    private val onHapticTick: () -> Unit,
+    private val onScrollToFanPage: (Int) -> Unit
+) {
+    private var lastDispatchedPage = -1
+    private var lastHapticPage = initialHapticPage
+    private var lastDispatchUptimeMs = -1L
+    private var pendingPage = -1
+
+    fun updateForX(xPx: Float, uptimeMs: Long, forceDispatch: Boolean) {
+        val usableWidth = (widthF - horizontalInsetPx * 2f).coerceAtLeast(1f)
+        onFractionChanged(((xPx - horizontalInsetPx) / usableWidth).coerceIn(0f, 1f))
+        val targetIdx = computeScrubberPageIndex(
+            xPx = xPx,
+            trackWidthPx = widthF,
+            horizontalInsetPx = horizontalInsetPx,
+            pageCount = totalPages
+        )
+        onScrubbingPageChanged(targetIdx)
+        if (targetIdx != lastHapticPage) {
+            onHapticTick()
+            lastHapticPage = targetIdx
+        }
+        if (targetIdx != lastDispatchedPage) {
+            val elapsed = if (lastDispatchUptimeMs < 0L) {
+                FAN_SCRUBBER_THROTTLE_MS
+            } else {
+                uptimeMs - lastDispatchUptimeMs
+            }
+            if (forceDispatch || elapsed >= FAN_SCRUBBER_THROTTLE_MS) {
+                lastDispatchedPage = targetIdx
+                lastDispatchUptimeMs = uptimeMs
+                pendingPage = -1
+                onScrollToFanPage(targetIdx)
+            } else {
+                pendingPage = targetIdx
+            }
+        }
+    }
+
+    fun flushPending() {
+        if (pendingPage >= 0 && pendingPage != lastDispatchedPage) {
+            lastDispatchedPage = pendingPage
+            onScrollToFanPage(pendingPage)
+        }
+    }
+}
+
+@Composable
+private fun PagesFanScrubber(
+    hudProvider: () -> SceneHudSnapshot,
+    currentPageIndex: Int,
+    totalPages: Int,
+    isLandscape: Boolean,
+    onScrollToFanPage: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (totalPages < FAN_PAGE_SCRUBBER_MIN_PAGES) return
+
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val latestHudProvider by rememberUpdatedState(hudProvider)
+    val latestOnScrollToFanPage by rememberUpdatedState(onScrollToFanPage)
+
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubbingPageIndex by remember { mutableIntStateOf(currentPageIndex.coerceIn(0, totalPages - 1)) }
+    var scrubFraction by remember { mutableFloatStateOf(computeScrubberFraction(currentPageIndex, totalPages)) }
+    var trackWidthPx by remember { mutableIntStateOf(0) }
+    var bubbleWidthPx by remember { mutableIntStateOf(0) }
+
+    val safeCurrentIdx = currentPageIndex.coerceIn(0, totalPages - 1)
+    val activePageIndex = if (isScrubbing) scrubbingPageIndex.coerceIn(0, totalPages - 1) else safeCurrentIdx
+    val targetFraction = if (isScrubbing) scrubFraction else computeScrubberFraction(safeCurrentIdx, totalPages)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = if (isScrubbing) tween(durationMillis = 16) else spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+        label = "fanScrubberFraction"
+    )
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isScrubbing) 1.24f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "fanScrubberThumbScale"
+    )
+
+    val horizontalInsetPx = with(density) { 14.dp.toPx() }
+    val scrubberCd = stringResource(R.string.cd_pages_fan_scrubber, activePageIndex + 1, totalPages)
+    val bubbleLabel = stringResource(R.string.pages_counter_current, activePageIndex + 1, totalPages)
+
+    Box(
+        modifier = modifier
+            .widthIn(max = if (isLandscape) 340.dp else 300.dp)
+            .fillMaxWidth(if (isLandscape) 0.56f else 0.78f)
+            .height(36.dp)
+            .onSizeChanged { trackWidthPx = it.width }
+            .semantics { contentDescription = scrubberCd }
+            .testTag("pages_fan_scrubber")
+            .pointerInput(totalPages) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (computePagesChromeAlpha(latestHudProvider()) <= FAN_SCRUBBER_MIN_ACTIVE_ALPHA) {
+                        return@awaitEachGesture
+                    }
+                    down.consume()
+
+                    val session = FanScrubberGestureSession(
+                        widthF = size.width.toFloat(),
+                        horizontalInsetPx = horizontalInsetPx,
+                        totalPages = totalPages,
+                        initialHapticPage = safeCurrentIdx,
+                        onFractionChanged = { scrubFraction = it },
+                        onScrubbingPageChanged = { scrubbingPageIndex = it },
+                        onHapticTick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+                        onScrollToFanPage = { latestOnScrollToFanPage(it) }
+                    )
+
+                    isScrubbing = true
+                    try {
+                        session.updateForX(down.position.x, down.uptimeMillis, forceDispatch = true)
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (computePagesChromeAlpha(latestHudProvider()) <= FAN_SCRUBBER_MIN_ACTIVE_ALPHA) {
+                                break
+                            }
+                            if (!change.pressed) {
+                                session.flushPending()
+                                break
+                            }
+                            change.consume()
+                            session.updateForX(change.position.x, change.uptimeMillis, forceDispatch = false)
+                        }
+                    } finally {
+                        isScrubbing = false
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+        ) {
+            val inset = horizontalInsetPx.coerceAtMost(size.width * 0.25f)
+            val usableW = (size.width - inset * 2f).coerceAtLeast(1f)
+            val centerY = size.height * 0.5f
+            val trackHeight = 4.dp.toPx()
+            val trackCorner = CornerRadius(trackHeight * 0.5f, trackHeight * 0.5f)
+
+            // Frosted outer pill rail backdrop
+            val railHeight = 14.dp.toPx()
+            drawRoundRect(
+                color = Color(0x52171B26),
+                topLeft = Offset(inset - 8.dp.toPx(), centerY - railHeight * 0.5f),
+                size = Size(usableW + 16.dp.toPx(), railHeight),
+                cornerRadius = CornerRadius(railHeight * 0.5f, railHeight * 0.5f)
+            )
+
+            // Inactive track bar
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.26f),
+                topLeft = Offset(inset, centerY - trackHeight * 0.5f),
+                size = Size(usableW, trackHeight),
+                cornerRadius = trackCorner
+            )
+
+            // Subtle tick marks (capped density for large notebooks)
+            val tickSteps = (totalPages - 1).coerceIn(1, 24)
+            for (i in 0..tickSteps) {
+                val tx = inset + usableW * (i.toFloat() / tickSteps.toFloat())
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.28f),
+                    radius = 1.dp.toPx(),
+                    center = Offset(tx, centerY)
+                )
+            }
+
+            // Active progress bar
+            val thumbX = inset + usableW * animatedFraction.coerceIn(0f, 1f)
+            if (thumbX > inset) {
+                drawLine(
+                    color = Color.White.copy(alpha = 0.90f),
+                    start = Offset(inset, centerY),
+                    end = Offset(thumbX, centerY),
+                    strokeWidth = trackHeight,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Tactile thumb
+            val thumbRadius = 6.5.dp.toPx() * thumbScale
+            drawCircle(
+                color = Color(0x38000000),
+                radius = thumbRadius + 1.5.dp.toPx(),
+                center = Offset(thumbX, centerY + 0.8.dp.toPx())
+            )
+            drawCircle(
+                color = Color.White,
+                radius = thumbRadius,
+                center = Offset(thumbX, centerY)
+            )
+        }
+
+        if (isScrubbing) {
+            val inset = horizontalInsetPx.coerceAtMost(trackWidthPx * 0.25f)
+            val usableW = (trackWidthPx - inset * 2f).coerceAtLeast(1f)
+            val thumbCenterX = inset + usableW * animatedFraction.coerceIn(0f, 1f)
+            val maxBubbleX = (trackWidthPx - bubbleWidthPx).coerceAtLeast(0)
+            val bubbleOffsetX = (thumbCenterX - bubbleWidthPx * 0.5f)
+                .roundToInt()
+                .coerceIn(0, maxBubbleX)
+            val bubbleOffsetY = with(density) { (-38).dp.roundToPx() }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xEE1D2230),
+                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .onSizeChanged { bubbleWidthPx = it.width }
+                    .offset { IntOffset(bubbleOffsetX, bubbleOffsetY) }
+                    .testTag("pages_scrubber_bubble")
+            ) {
+                Text(
+                    text = bubbleLabel,
+                    fontFamily = PlusJakartaSansFont,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                    color = Color.White,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfPositionIndicator(
+    focusedIndex: Int,
+    totalCount: Int,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val window = remember(focusedIndex, totalCount) {
+        computeShelfIndicatorWindow(
+            focusedIndex = focusedIndex,
+            totalCount = totalCount
+        )
+    }
+    if (window.dots.isEmpty()) return
+
+    val indicatorCd = stringResource(
+        R.string.cd_shelf_position_indicator,
+        window.currentNumber,
+        window.totalCount
+    )
+    val dotHeight = if (compact) 5.dp else 6.dp
+    val activeDotWidth = if (compact) 15.dp else 18.dp
+    val dotSpacing = if (compact) 4.dp else 5.dp
+
+    Row(
+        modifier = modifier
+            .semantics(mergeDescendants = true) { contentDescription = indicatorCd }
+            .testTag("shelf_position_indicator"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(dotSpacing)
+        ) {
+            window.dots.forEachIndexed { slotIdx, dot ->
+                val targetWidth = if (dot.isFocused) activeDotWidth else dotHeight * dot.scale
+                val targetHeight = if (dot.isFocused) dotHeight else dotHeight * dot.scale
+                val animatedWidth by animateDpAsState(
+                    targetValue = targetWidth,
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                    label = "shelfDotWidth_$slotIdx"
+                )
+                val animatedHeight by animateDpAsState(
+                    targetValue = targetHeight,
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                    label = "shelfDotHeight_$slotIdx"
+                )
+                val animatedAlpha by animateFloatAsState(
+                    targetValue = if (dot.isFocused) 0.96f else (0.38f * dot.scale).coerceIn(0.22f, 0.42f),
+                    animationSpec = tween(durationMillis = 160),
+                    label = "shelfDotAlpha_$slotIdx"
+                )
+                Box(
+                    modifier = Modifier
+                        .width(animatedWidth)
+                        .height(animatedHeight)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = animatedAlpha))
+                        .testTag(if (dot.isFocused) "shelf_position_dot_focused" else "shelf_position_dot_${dot.journalIndex}")
+                )
+            }
+        }
+
+        if (window.showCompactCounter) {
+            Text(
+                text = stringResource(
+                    R.string.shelf_position_compact_counter,
+                    window.currentNumber,
+                    window.totalCount
+                ),
+                fontFamily = PlusJakartaSansFont,
+                fontWeight = FontWeight.Medium,
+                fontSize = if (compact) 11.sp else 12.sp,
+                color = Color.White.copy(alpha = 0.78f),
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                modifier = Modifier.testTag("shelf_position_compact_counter")
+            )
+        }
+    }
+}
+
