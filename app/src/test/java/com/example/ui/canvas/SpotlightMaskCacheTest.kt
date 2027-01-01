@@ -15,6 +15,7 @@ import com.example.data.model.CanvasStroke
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.data.model.SpotlightMode
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
 import com.example.engine.ExportEngine
@@ -134,7 +135,8 @@ class SpotlightMaskCacheTest {
         x0: Float = 0.15f,
         x1: Float = 0.85f,
         baseSize: Float = tool.defaultSize,
-        isSoftEraser: Boolean = true
+        isSoftEraser: Boolean = true,
+        spotlightEraseMask: Boolean = false
     ): CanvasStroke {
         val pts = listOf(
             StrokePoint(x0, y, 0.7f, 0f, 0f, 100L),
@@ -148,7 +150,8 @@ class SpotlightMaskCacheTest {
             baseSize = baseSize,
             opacity = 1f,
             points = pts,
-            isSoftEraser = isSoftEraser
+            isSoftEraser = isSoftEraser,
+            spotlightEraseMask = spotlightEraseMask
         )
     }
 
@@ -228,8 +231,8 @@ class SpotlightMaskCacheTest {
         val h = 320
         val openSpot = makeHorizontalStroke("spot_open", BrushTool.SPOTLIGHT, y = 0.28f, x0 = 0.15f, x1 = 0.85f, baseSize = 120f)
         val loopSpot = makeClosedLoopStroke("spot_loop", cx = 0.72f, cy = 0.72f, radius = 0.13f, baseSize = 60f)
-        val hardEraser = makeHorizontalStroke("eraser_hard", BrushTool.ERASER, y = 0.28f, x0 = 0.45f, x1 = 0.55f, baseSize = 60f, isSoftEraser = false)
-        val softEraser = makeHorizontalStroke("eraser_soft", BrushTool.ERASER, y = 0.72f, x0 = 0.68f, x1 = 0.76f, baseSize = 48f, isSoftEraser = true)
+        val hardEraser = makeHorizontalStroke("eraser_hard", BrushTool.SPOTLIGHT, y = 0.28f, x0 = 0.45f, x1 = 0.55f, baseSize = 60f, isSoftEraser = false, spotlightEraseMask = true)
+        val softEraser = makeHorizontalStroke("eraser_soft", BrushTool.SPOTLIGHT, y = 0.72f, x0 = 0.68f, x1 = 0.76f, baseSize = 48f, isSoftEraser = true, spotlightEraseMask = true)
         val strokes = listOf(openSpot, loopSpot, hardEraser, softEraser)
 
         // Build ground-truth reference via StrokeRenderer.renderSpotlightOverlay()
@@ -341,7 +344,8 @@ class SpotlightMaskCacheTest {
         assertNotNull("Expected live closed spotlight loop to commit", committedLoop)
 
         val afterLoopStrokes = listOf(committedSpot, committedLoop!!)
-        syncState(view = view, strokes = afterLoopStrokes, tool = BrushTool.ERASER, eraserSoftness = EraserSoftness.SOFT)
+        SpotlightModeSelection.select(SpotlightMode.RESTORE_DIM)
+        syncState(view = view, strokes = afterLoopStrokes, tool = BrushTool.SPOTLIGHT, eraserSoftness = EraserSoftness.SOFT)
         val committedBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(committedBmp))
         assertEquals("Committed spotlight stroke should trigger exactly one mask rebuild", 2, view.totalSpotlightMaskRebuildsForTest)
@@ -356,44 +360,47 @@ class SpotlightMaskCacheTest {
             height = h
         )
 
-        // Check closed-loop interior is illuminated (>= 245) in live, committed, and exported bitmaps
-        val loopCenterX = cx.toInt()
-        val loopCenterY = cy.toInt()
-        assertTrue("Live closed-loop interior must be auto-filled bright", Color.red(liveBmp.getPixel(loopCenterX, loopCenterY)) >= 245)
-        assertTrue("Committed closed-loop interior must be auto-filled bright", Color.red(committedBmp.getPixel(loopCenterX, loopCenterY)) >= 245)
-        assertTrue("Exported closed-loop interior must be auto-filled bright", Color.red(exportedBmp.getPixel(loopCenterX, loopCenterY)) >= 245)
-
-        // Check committed vs export match at dimmed corner, base spotlight, and closed loop
-        for ((px, py) in listOf(20 to 290, (0.50f * w).toInt() to (0.25f * h).toInt(), loopCenterX to loopCenterY)) {
-            val cPx = committedBmp.getPixel(px, py)
-            val ePx = exportedBmp.getPixel(px, py)
-            assertTrue(
-                "Committed vs ExportEngine mismatch at ($px,$py): committed=${Color.red(cPx)}, export=${Color.red(ePx)}",
-                abs(Color.red(cPx) - Color.red(ePx)) <= 2
-            )
-        }
-
-        // Now draw live soft eraser over the base spotlight and verify zero committed mask rebuilds during move
-        val t1 = SystemClock.uptimeMillis()
-        val eDown = MotionEvent.obtain(t1, t1, MotionEvent.ACTION_DOWN, 0.50f * w, 0.15f * h, 0)
-        val eMove = MotionEvent.obtain(t1, t1 + 16, MotionEvent.ACTION_MOVE, 0.50f * w, 0.35f * h, 0)
-        view.onTouchEvent(eDown)
-        view.onTouchEvent(eMove)
         val liveEraserBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        view.draw(Canvas(liveEraserBmp))
-        assertEquals("Live eraser must not rebuild committed spotlight mask", 2, view.totalSpotlightMaskRebuildsForTest)
-        val restoredCenter = liveEraserBmp.getPixel((0.50f * w).toInt(), (0.25f * h).toInt())
-        assertTrue("Live soft eraser must restore dimmed mask (~115), got R=${Color.red(restoredCenter)}", Color.red(restoredCenter) in 95..140)
+        try {
+            // Check closed-loop interior is illuminated (>= 245) in live, committed, and exported bitmaps
+            val loopCenterX = cx.toInt()
+            val loopCenterY = cy.toInt()
+            assertTrue("Live closed-loop interior must be auto-filled bright", Color.red(liveBmp.getPixel(loopCenterX, loopCenterY)) >= 245)
+            assertTrue("Committed closed-loop interior must be auto-filled bright", Color.red(committedBmp.getPixel(loopCenterX, loopCenterY)) >= 245)
+            assertTrue("Exported closed-loop interior must be auto-filled bright", Color.red(exportedBmp.getPixel(loopCenterX, loopCenterY)) >= 245)
 
-        val eUp = MotionEvent.obtain(t1, t1 + 32, MotionEvent.ACTION_UP, 0.50f * w, 0.35f * h, 0)
-        view.onTouchEvent(eUp)
-        listOf(eDown, eMove, eUp).forEach { it.recycle() }
+            // Check committed vs export match at dimmed corner, base spotlight, and closed loop
+            for ((px, py) in listOf(20 to 290, (0.50f * w).toInt() to (0.25f * h).toInt(), loopCenterX to loopCenterY)) {
+                val cPx = committedBmp.getPixel(px, py)
+                val ePx = exportedBmp.getPixel(px, py)
+                assertTrue(
+                    "Committed vs ExportEngine mismatch at ($px,$py): committed=${Color.red(cPx)}, export=${Color.red(ePx)}",
+                    abs(Color.red(cPx) - Color.red(ePx)) <= 2
+                )
+            }
 
-        primeBmp.recycle()
-        liveBmp.recycle()
-        committedBmp.recycle()
-        exportedBmp.recycle()
-        liveEraserBmp.recycle()
+            // Now draw live Spotlight restore-dim over the base spotlight and verify zero committed mask rebuilds during move
+            val t1 = SystemClock.uptimeMillis()
+            val eDown = MotionEvent.obtain(t1, t1, MotionEvent.ACTION_DOWN, 0.50f * w, 0.15f * h, 0)
+            val eMove = MotionEvent.obtain(t1, t1 + 16, MotionEvent.ACTION_MOVE, 0.50f * w, 0.35f * h, 0)
+            view.onTouchEvent(eDown)
+            view.onTouchEvent(eMove)
+            view.draw(Canvas(liveEraserBmp))
+            assertEquals("Live spotlight restore-dim must not rebuild committed spotlight mask", 2, view.totalSpotlightMaskRebuildsForTest)
+            val restoredCenter = liveEraserBmp.getPixel((0.50f * w).toInt(), (0.25f * h).toInt())
+            assertTrue("Live spotlight restore-dim must restore dimmed mask (~115), got R=${Color.red(restoredCenter)}", Color.red(restoredCenter) in 95..140)
+
+            val eUp = MotionEvent.obtain(t1, t1 + 32, MotionEvent.ACTION_UP, 0.50f * w, 0.35f * h, 0)
+            view.onTouchEvent(eUp)
+            listOf(eDown, eMove, eUp).forEach { it.recycle() }
+        } finally {
+            SpotlightModeSelection.resetForTest()
+            primeBmp.recycle()
+            liveBmp.recycle()
+            committedBmp.recycle()
+            exportedBmp.recycle()
+            liveEraserBmp.recycle()
+        }
     }
 
     @Test
