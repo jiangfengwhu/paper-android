@@ -1,0 +1,7 @@
+<resources>
+    <string name="cd_canvas_page_prev">Previous page</string>
+    <string name="cd_canvas_page_prev_disabled">First page, previous page unavailable</string>
+    <string name="cd_canvas_page_next">Next page</string>
+    <string name="cd_canvas_page_new_blank">New blank page</string>
+    <string name="cd_canvas_page_indicator">Page %1$d of %2$d</string>
+</resources>

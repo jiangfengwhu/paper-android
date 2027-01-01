@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.compose.ui.res.stringResource
@@ -41,6 +42,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -74,7 +77,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
@@ -1603,8 +1609,9 @@ fun CanvasScreen(
         }
 
         // 1:1 Ultra-Minimal Canvas Top Bar:
-        // Left: `×` Close | Center: adaptive Zoom Reset Pill & Loupe Controls | Right: Loupe + `↶ ↷` Undo/Redo
+        // Left: `×` Close | Center: Page Nav Pill & adaptive status badges | Right: Loupe + `↶ ↷` Undo/Redo
         CanvasTopBar(
+            pageIndexLabel = pageIndexLabel,
             isDrawingActive = toolState.isDrawingActive || live3DPinchHandoffActive,
             isNoteEditing = showNewNoteDialog || editingNote != null,
             viewportState = viewportState,
@@ -1620,6 +1627,7 @@ fun CanvasScreen(
             adaptiveBadgeBg = adaptiveBadgeBg,
             adaptiveBadgeBorder = adaptiveBadgeBorder,
             onBackToPages = onBackToPages,
+            onFlipPage = onFlipPage,
             onResetZoom = { drawingSurfaceViewRef[0]?.animateViewportBackToIdentity() },
             onEnterPhotoEditMode = { enterPhotoEditMode() },
             onPasteLassoFromClipboard = onPasteLassoFromClipboard?.let { pasteHandler ->
@@ -1651,7 +1659,16 @@ fun CanvasScreen(
             }
         )
 
-        // Unified Top-Center Floating Mode Arbitration (strictly at most one banner at top = 56.dp)
+        // Unified Top-Center Floating Mode Arbitration (strictly at most one banner below CanvasTopBar)
+        val topBarBannerTopDp = with(density) {
+            val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
+            val measuredHeightDp = if (measuredTopBarBottomPx > statusBarTopPx) {
+                (measuredTopBarBottomPx - statusBarTopPx).toDp()
+            } else {
+                0.dp
+            }
+            if (measuredHeightDp > 68.dp) measuredHeightDp else 56.dp
+        }
         val showEyedropperBanner = isEyedropperActive || isQuickEyedropperActive
         val showPhotoEditBanner = !showEyedropperBanner && isPhotoEditMode && content.photos.isNotEmpty()
         val showLassoBanner = !showEyedropperBanner && !showPhotoEditBanner && toolState.hasLassoSelection
@@ -1665,7 +1682,7 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 56.dp)
+                .padding(top = topBarBannerTopDp)
                 .onGloballyPositioned { coords ->
                     val bottomPx = coords.positionInParent().y + coords.size.height
                     if (bottomPx > 0f) {
@@ -1713,7 +1730,7 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 56.dp)
+                .padding(top = topBarBannerTopDp)
         ) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1761,7 +1778,7 @@ fun CanvasScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 56.dp, start = 8.dp, end = 8.dp)
+                .padding(top = topBarBannerTopDp, start = 8.dp, end = 8.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -2655,8 +2672,10 @@ internal fun CanvasExportSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CanvasTopBar(
+internal fun CanvasTopBar(
+    pageIndexLabel: String,
     isDrawingActive: Boolean,
     isNoteEditing: Boolean = false,
     viewportState: CanvasViewportState,
@@ -2672,6 +2691,7 @@ private fun CanvasTopBar(
     adaptiveBadgeBg: Color,
     adaptiveBadgeBorder: Color,
     onBackToPages: () -> Unit,
+    onFlipPage: (Int) -> Unit,
     onResetZoom: () -> Unit,
     onEnterPhotoEditMode: () -> Unit,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
@@ -2680,7 +2700,8 @@ private fun CanvasTopBar(
     onToggleLoupe: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    flipClockMs: () -> Long = { SystemClock.uptimeMillis() }
 ) {
     LocalHudRecompositionTracker.current?.invoke("CanvasTopBar")
     val isPinchedOut by remember(viewportState) {
@@ -2692,6 +2713,11 @@ private fun CanvasTopBar(
         animationSpec = tween(durationMillis = if (shouldHideChrome) 140 else 220),
         label = "paperChromeDissolve"
     )
+    val isZoomPillVisible by remember(viewportState) {
+        derivedStateOf { viewportState.scale > CanvasZoomMath.ZOOM_PILL_VISIBLE_THRESHOLD }
+    }
+    val showEditPhotosBadge = hasPhotos && !isPhotoEditMode
+    val showPasteLassoBadge = lassoClipboardCount > 0 && !isPhotoEditMode && onPasteLassoFromClipboard != null
 
     Row(
         modifier = modifier
@@ -2699,7 +2725,7 @@ private fun CanvasTopBar(
             .statusBarsPadding()
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .graphicsLayer { alpha = topBarAlphaState.value },
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         IconButton(
@@ -2726,16 +2752,35 @@ private fun CanvasTopBar(
             }
         }
 
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 6.dp),
+                .padding(horizontal = 4.dp),
             contentAlignment = Alignment.Center
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            val estimatedFullWidth = 136.dp +
+                (if (isZoomPillVisible) 58.dp else 0.dp) +
+                (if (showEditPhotosBadge) 96.dp else 0.dp) +
+                (if (showPasteLassoBadge) 74.dp else 0.dp) +
+                (if (isLoupeActive) 104.dp else 0.dp)
+            val compactBadgeLabels = maxWidth < estimatedFullWidth
+            val centerItemSpacing = if (compactBadgeLabels) 4.dp else 6.dp
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(centerItemSpacing, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
+                CanvasPageNavigationPill(
+                    pageIndexLabel = pageIndexLabel,
+                    enabled = !shouldHideChrome,
+                    chromeTint = chromeTint,
+                    adaptiveBadgeBg = adaptiveBadgeBg,
+                    adaptiveBadgeBorder = adaptiveBadgeBorder,
+                    onFlipPage = onFlipPage,
+                    clockMs = flipClockMs
+                )
+
                 CanvasZoomResetPill(
                     viewportState = viewportState,
                     enabled = !shouldHideChrome,
@@ -2746,7 +2791,7 @@ private fun CanvasTopBar(
                 )
 
                 AnimatedVisibility(
-                    visible = hasPhotos && !isPhotoEditMode,
+                    visible = showEditPhotosBadge,
                     enter = fadeIn(tween(150)),
                     exit = fadeOut(tween(150))
                 ) {
@@ -2777,7 +2822,10 @@ private fun CanvasTopBar(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(
+                                    horizontal = if (compactBadgeLabels) 9.dp else 10.dp,
+                                    vertical = 6.dp
+                                )
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.PhotoLibrary,
@@ -2785,19 +2833,23 @@ private fun CanvasTopBar(
                                     tint = chromeTint.copy(alpha = 0.86f),
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Text(
-                                    text = editPhotosLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = chromeTint.copy(alpha = 0.90f)
-                                )
+                                if (!compactBadgeLabels) {
+                                    Text(
+                                        text = editPhotosLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = chromeTint.copy(alpha = 0.90f),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
                 AnimatedVisibility(
-                    visible = lassoClipboardCount > 0 && !isPhotoEditMode && onPasteLassoFromClipboard != null,
+                    visible = showPasteLassoBadge,
                     enter = fadeIn(tween(150)),
                     exit = fadeOut(tween(150))
                 ) {
@@ -2829,7 +2881,10 @@ private fun CanvasTopBar(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(
+                                    horizontal = if (compactBadgeLabels) 9.dp else 10.dp,
+                                    vertical = 6.dp
+                                )
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentPaste,
@@ -2837,12 +2892,16 @@ private fun CanvasTopBar(
                                     tint = TerracottaPrimary,
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Text(
-                                    text = stringResource(R.string.canvas_paste),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = chromeTint.copy(alpha = 0.92f)
-                                )
+                                if (!compactBadgeLabels) {
+                                    Text(
+                                        text = stringResource(R.string.canvas_paste),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = chromeTint.copy(alpha = 0.92f),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }
@@ -3012,6 +3071,160 @@ private fun CanvasTopBar(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+internal const val CANVAS_PAGE_FLIP_THROTTLE_MS = 280L
+internal const val CANVAS_NEW_PAGE_THROTTLE_MS = 550L
+
+internal data class CanvasPageNavState(
+    val currentPage: Int,
+    val totalPages: Int
+) {
+    val isFirstPage: Boolean get() = currentPage <= 1
+    val isLastPage: Boolean get() = currentPage >= totalPages
+    val displayLabel: String get() = "$currentPage / $totalPages"
+}
+
+internal fun parseCanvasPageNavState(pageIndexLabel: String): CanvasPageNavState {
+    val parts = pageIndexLabel.split('/')
+    val current = parts.getOrNull(0)?.trim()?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    val total = parts.getOrNull(1)?.trim()?.toIntOrNull()?.coerceAtLeast(current) ?: current
+    return CanvasPageNavState(currentPage = current, totalPages = total)
+}
+
+@Composable
+internal fun CanvasPageNavigationPill(
+    pageIndexLabel: String,
+    enabled: Boolean,
+    chromeTint: Color,
+    adaptiveBadgeBg: Color,
+    adaptiveBadgeBorder: Color,
+    onFlipPage: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    clockMs: () -> Long = { SystemClock.uptimeMillis() }
+) {
+    val navState = remember(pageIndexLabel) { parseCanvasPageNavState(pageIndexLabel) }
+    var lastDispatchedAtMs by remember { mutableLongStateOf(Long.MIN_VALUE / 4) }
+    var lastDispatchWasCreate by remember { mutableStateOf(false) }
+
+    fun dispatchFlip(delta: Int, isCreate: Boolean) {
+        val nowMs = clockMs()
+        val requiredIntervalMs = if (isCreate || lastDispatchWasCreate) {
+            CANVAS_NEW_PAGE_THROTTLE_MS
+        } else {
+            CANVAS_PAGE_FLIP_THROTTLE_MS
+        }
+        if (nowMs - lastDispatchedAtMs < requiredIntervalMs) {
+            return
+        }
+        lastDispatchedAtMs = nowMs
+        lastDispatchWasCreate = isCreate
+        onFlipPage(delta)
+    }
+
+    val prevEnabled = enabled && !navState.isFirstPage
+    val nextEnabled = enabled
+    val prevDesc = stringResource(R.string.cd_canvas_page_prev)
+    val prevDisabledState = stringResource(R.string.cd_canvas_page_prev_disabled)
+    val nextDesc = if (navState.isLastPage) {
+        stringResource(R.string.cd_canvas_page_new_blank)
+    } else {
+        stringResource(R.string.cd_canvas_page_next)
+    }
+    val indicatorDesc = stringResource(
+        R.string.cd_canvas_page_indicator,
+        navState.currentPage,
+        navState.totalPages
+    )
+    val pillShape = RoundedCornerShape(18.dp)
+
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .testTag("canvas_page_nav_pill"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .padding(vertical = 6.dp)
+                .shadow(elevation = 2.dp, shape = pillShape, clip = false)
+                .background(color = adaptiveBadgeBg, shape = pillShape)
+                .border(width = 1.dp, color = adaptiveBadgeBorder, shape = pillShape)
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = prevDesc
+                        if (navState.isFirstPage) {
+                            stateDescription = prevDisabledState
+                        }
+                    }
+                    .clickable(
+                        enabled = prevEnabled,
+                        role = Role.Button,
+                        onClickLabel = prevDesc
+                    ) {
+                        dispatchFlip(delta = -1, isCreate = false)
+                    }
+                    .testTag("canvas_page_prev_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ChevronLeft,
+                    contentDescription = null,
+                    tint = chromeTint.copy(alpha = if (navState.isFirstPage) 0.28f else 0.84f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Text(
+                text = navState.displayLabel,
+                fontFamily = JetBrainsMonoFont,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp,
+                color = chromeTint.copy(alpha = 0.90f),
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = indicatorDesc
+                    }
+                    .testTag("canvas_page_index_label")
+            )
+
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = nextDesc
+                    }
+                    .clickable(
+                        enabled = nextEnabled,
+                        role = Role.Button,
+                        onClickLabel = nextDesc
+                    ) {
+                        dispatchFlip(delta = +1, isCreate = navState.isLastPage)
+                    }
+                    .testTag("canvas_page_next_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (navState.isLastPage) Icons.Rounded.Add else Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = if (navState.isLastPage) TerracottaPrimary else chromeTint.copy(alpha = 0.84f),
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }
