@@ -1,0 +1,14 @@
+<resources>
+    <string name="cd_canvas_photo_crop_handle_top_left">左上角裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_top">上边裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_top_right">右上角裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_right">右边裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_bottom_right">右下角裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_bottom">下边裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_bottom_left">左下角裁切手柄</string>
+    <string name="cd_canvas_photo_crop_handle_left">左边裁切手柄</string>
+    <string name="a11y_canvas_photo_crop_shrink_inward">向内裁切</string>
+    <string name="a11y_canvas_photo_crop_expand_outward">向外扩展</string>
+    <string name="a11y_canvas_photo_crop_state_percent">裁切区域宽 %1$d%%，高 %2$d%%</string>
+    <string name="a11y_canvas_photo_crop_boundary_reached">已到达裁切边界</string>
+</resources>

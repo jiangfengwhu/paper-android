@@ -1,0 +1,14 @@
+<resources>
+    <string name="cd_canvas_photo_crop_handle_top_left">Top-left crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_top">Top edge crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_top_right">Top-right crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_right">Right edge crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_bottom_right">Bottom-right crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_bottom">Bottom edge crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_bottom_left">Bottom-left crop handle</string>
+    <string name="cd_canvas_photo_crop_handle_left">Left edge crop handle</string>
+    <string name="a11y_canvas_photo_crop_shrink_inward">Crop inward</string>
+    <string name="a11y_canvas_photo_crop_expand_outward">Expand outward</string>
+    <string name="a11y_canvas_photo_crop_state_percent">Crop area width %1$d%%, height %2$d%%</string>
+    <string name="a11y_canvas_photo_crop_boundary_reached">Crop boundary reached</string>
+</resources>
