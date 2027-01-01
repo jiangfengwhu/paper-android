@@ -644,9 +644,9 @@ class LassoVisibleClipAndTapStampTest {
         )
         var tapStampCount = 0
         var selectionClearedCount = 0
-        view.onLassoTapStampRequested = { nx, ny ->
+        view.onLassoTapStampRequested = { nx, ny, sc, rot, px, py, aspect ->
             tapStampCount++
-            vm.stampSelectedStrokesAt(nx, ny)
+            vm.stampSelectedStrokesAt(nx, ny, sc, rot, px, py, aspect)
             syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
         }
         view.onLassoSelectionChanged = { ids ->
@@ -709,8 +709,8 @@ class LassoVisibleClipAndTapStampTest {
         )
         var undoGestureCount = 0
         view.onUndoRequested = { undoGestureCount++; true }
-        view.onLassoTapStampRequested = { nx, ny ->
-            vm.stampSelectedStrokesAt(nx, ny)
+        view.onLassoTapStampRequested = { nx, ny, sc, rot, px, py, aspect ->
+            vm.stampSelectedStrokesAt(nx, ny, sc, rot, px, py, aspect)
             syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
         }
         view.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspect ->
@@ -825,7 +825,7 @@ class LassoVisibleClipAndTapStampTest {
         var committedScale = 1f
         var committedRot = 0f
         var transformCount = 0
-        view.onLassoTapStampRequested = { _, _ -> tapStampCount++ }
+        view.onLassoTapStampRequested = { _, _, _, _, _, _, _ -> tapStampCount++ }
         view.onLassoTransformCommitted = { _, _, _, scale, rot, _, _, _ ->
             transformCount++
             committedScale = scale
@@ -888,7 +888,7 @@ class LassoVisibleClipAndTapStampTest {
         var undoCount = 0
         var redoCount = 0
         var lastSelection: Set<String>? = null
-        view.onLassoTapStampRequested = { _, _ -> tapStampCount++ }
+        view.onLassoTapStampRequested = { _, _, _, _, _, _, _ -> tapStampCount++ }
         view.onUndoRequested = { undoCount++; true }
         view.onRedoRequested = { redoCount++; true }
         view.onLassoSelectionChanged = { lastSelection = it }
@@ -1204,5 +1204,410 @@ class LassoVisibleClipAndTapStampTest {
             "Uniform offset stamp near bottom must flip upward when effective halfH exceeds LASSO_BOUNDS_MAX, got centerY=${offsetStamped.centerY}",
             offsetStamped.centerY < bottomPhoto.centerY
         )
+    }
+
+    @Test
+    fun stampSelectedStrokesAt_appliesScaleRotationPivotAndAspectRatioToStrokesPhotosAndNotesWithNewIds() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val canvasAspect = 1.6f
+        val canvasW = 1600f
+        val canvasH = 1000f
+        vm.updateActiveCanvasAspectRatio(canvasAspect)
+
+        val origStroke = CanvasStroke(
+            id = "s_transform_stamp",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 10f,
+            points = listOf(
+                StrokePoint(0.20f, 0.25f, 0.6f, 0f),
+                StrokePoint(0.30f, 0.25f, 0.6f, 0f)
+            )
+        )
+        val origPhoto = com.example.data.model.CollagePhotoItem(
+            id = "ph_transform_stamp",
+            filePath = "/tmp/stamp_transform.png",
+            centerX = 0.25f,
+            centerY = 0.25f,
+            widthNorm = 0.16f,
+            aspectRatio = 1.0f,
+            rotationDeg = 10f,
+            cropShape = com.example.engine.CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+            cropPolygon = listOf(
+                com.example.data.model.NormalizedPoint(0.1f, 0.1f),
+                com.example.data.model.NormalizedPoint(0.9f, 0.1f),
+                com.example.data.model.NormalizedPoint(0.5f, 0.9f)
+            ),
+            cutoutHoles = listOf(
+                listOf(
+                    com.example.data.model.NormalizedPoint(0.4f, 0.4f),
+                    com.example.data.model.NormalizedPoint(0.6f, 0.4f),
+                    com.example.data.model.NormalizedPoint(0.5f, 0.6f)
+                )
+            )
+        )
+        val origNote = com.example.data.model.CanvasTextNote(
+            id = "note_transform_stamp",
+            text = "Stamp",
+            x = 0.22f,
+            y = 0.24f,
+            colorArgb = 0xFF1F1C19L,
+            fontSizeSp = 20f
+        )
+        val entity = PageEntity(
+            id = "p_stamp_transform_all",
+            journalId = "j_lasso_clip",
+            pageIndex = 0,
+            title = "Stamp Transform All",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(
+                PageContent(
+                    strokes = listOf(origStroke),
+                    photos = listOf(origPhoto),
+                    notes = listOf(origNote)
+                )
+            ),
+            updatedAt = 1000L
+        )
+        vm.pageLoader = { entity }
+        vm.openPageCanvas("j_lasso_clip", "p_stamp_transform_all")
+        advanceUntilIdle()
+
+        val selectedStrokeIds = vm.selectStrokesByLassoPolygon(
+            polygon = rectPolygon(0.10f, 0.05f, 0.45f, 0.45f),
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(setOf("s_transform_stamp"), selectedStrokeIds)
+        assertEquals(setOf("ph_transform_stamp"), vm.toolState.value.selectedLassoPhotoIds)
+        assertEquals(setOf("note_transform_stamp"), vm.toolState.value.selectedLassoNoteIds)
+
+        val stamped = vm.stampSelectedStrokesAt(
+            targetCenterXNorm = 0.72f,
+            targetCenterYNorm = 0.62f,
+            scaleFactor = 1.5f,
+            rotationRad = (PI / 2.0).toFloat(),
+            pivotX = 0.25f,
+            pivotY = 0.25f,
+            aspectRatio = canvasAspect
+        )
+        assertTrue(stamped)
+        advanceUntilIdle()
+
+        val content = vm.livePageContent.value
+        assertEquals(2, content.strokes.size)
+        assertEquals(2, content.photos.size)
+        assertEquals(2, content.notes.size)
+
+        val stampedStroke = content.strokes.last()
+        val stampedPhoto = content.photos.last()
+        val stampedNote = content.notes.last()
+
+        assertNotEquals("s_transform_stamp", stampedStroke.id)
+        assertNotEquals("ph_transform_stamp", stampedPhoto.id)
+        assertNotEquals("note_transform_stamp", stampedNote.id)
+
+        // Stroke: baseSize scaled by 1.5x; horizontal dx=0.10 rotated 90 deg on aspect=1.6 -> vertical dy = 0.10 * 1.5 * 1.6 = 0.24
+        assertEquals(15f, stampedStroke.baseSize, 1e-3f)
+        val dxSpan = abs(stampedStroke.points[1].x - stampedStroke.points[0].x)
+        val dySpan = stampedStroke.points[1].y - stampedStroke.points[0].y
+        assertEquals(0f, dxSpan, 1e-3f)
+        assertEquals(0.24f, dySpan, 1e-3f)
+
+        // Photo: width scaled by 1.5x, rotation increased by +90 deg, polygon & holes deep-copied
+        assertEquals(0.24f, stampedPhoto.widthNorm, 1e-3f)
+        assertEquals(100f, stampedPhoto.rotationDeg, 0.1f)
+        assertEquals(origPhoto.cropPolygon, stampedPhoto.cropPolygon)
+        assertEquals(origPhoto.cutoutHoles, stampedPhoto.cutoutHoles)
+
+        // Note: fontSizeSp scaled by 1.5x
+        assertEquals(30f, stampedNote.fontSizeSp, 1e-3f)
+
+        // Original lifted objects and selection state must remain completely untouched
+        assertEquals(origStroke, content.strokes.first { it.id == "s_transform_stamp" })
+        assertEquals(origPhoto, content.photos.first { it.id == "ph_transform_stamp" })
+        assertEquals(origNote, content.notes.first { it.id == "note_transform_stamp" })
+        assertEquals(setOf("s_transform_stamp"), vm.toolState.value.selectedLassoStrokeIds)
+        assertEquals(setOf("ph_transform_stamp"), vm.toolState.value.selectedLassoPhotoIds)
+        assertEquals(setOf("note_transform_stamp"), vm.toolState.value.selectedLassoNoteIds)
+    }
+
+    @Test
+    fun stampSelectedStrokesAt_consecutiveStampsPreserveOriginalSelectionAndPushIndependentUndoSnapshots() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val origStroke = CanvasStroke(
+            id = "s_multi_stamp",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFFC85D3EL,
+            baseSize = 8f,
+            points = listOf(
+                StrokePoint(0.18f, 0.20f, 0.5f, 0f),
+                StrokePoint(0.26f, 0.20f, 0.5f, 0f)
+            )
+        )
+        val origPhoto = com.example.data.model.CollagePhotoItem(
+            id = "ph_multi_stamp",
+            filePath = "/tmp/multi_stamp.png",
+            centerX = 0.22f,
+            centerY = 0.20f,
+            widthNorm = 0.10f,
+            aspectRatio = 1.0f,
+            rotationDeg = 0f
+        )
+        val entity = PageEntity(
+            id = "p_multi_stamp",
+            journalId = "j_lasso_clip",
+            pageIndex = 0,
+            title = "Multi Stamp",
+            paperTemplate = PaperTemplate.PURE_WHITE.name,
+            contentJson = vm.repository.serializePageContent(
+                PageContent(strokes = listOf(origStroke), photos = listOf(origPhoto))
+            ),
+            updatedAt = 1000L
+        )
+        vm.pageLoader = { entity }
+        vm.openPageCanvas("j_lasso_clip", "p_multi_stamp")
+        advanceUntilIdle()
+
+        vm.selectStrokesByLassoPolygon(rectPolygon(0.10f, 0.10f, 0.35f, 0.35f), 1000f, 1000f)
+        assertEquals(setOf("s_multi_stamp"), vm.toolState.value.selectedLassoStrokeIds)
+        assertEquals(setOf("ph_multi_stamp"), vm.toolState.value.selectedLassoPhotoIds)
+
+        val targets = listOf(0.45f to 0.35f, 0.65f to 0.55f, 0.78f to 0.72f)
+        targets.forEach { (tx, ty) ->
+            assertTrue(
+                vm.stampSelectedStrokesAt(
+                    targetCenterXNorm = tx,
+                    targetCenterYNorm = ty,
+                    scaleFactor = 1.8f,
+                    rotationRad = 0.6f,
+                    pivotX = 0.22f,
+                    pivotY = 0.20f,
+                    aspectRatio = 1f
+                )
+            )
+        }
+        advanceUntilIdle()
+
+        val stampedStrokes = vm.livePageContent.value.strokes.filter { it.id != "s_multi_stamp" }
+        val stampedPhotos = vm.livePageContent.value.photos.filter { it.id != "ph_multi_stamp" }
+        assertEquals(3, stampedStrokes.size)
+        assertEquals(3, stampedPhotos.size)
+        assertEquals(3, stampedStrokes.map { it.id }.toSet().size)
+        assertEquals(3, stampedPhotos.map { it.id }.toSet().size)
+
+        // Every consecutive stamp must reflect identical 1.8x scale & 0.6 rad rotation without compounding
+        stampedStrokes.forEach { s ->
+            assertEquals(8f * 1.8f, s.baseSize, 1e-3f)
+        }
+        val expectedDeg = Math.toDegrees(0.6).toFloat()
+        stampedPhotos.forEach { p ->
+            assertEquals(0.10f * 1.8f, p.widthNorm, 1e-3f)
+            assertEquals(expectedDeg, p.rotationDeg, 0.1f)
+        }
+        // Original lifted objects remain unmodified
+        assertEquals(origStroke, vm.livePageContent.value.strokes.first { it.id == "s_multi_stamp" })
+        assertEquals(origPhoto, vm.livePageContent.value.photos.first { it.id == "ph_multi_stamp" })
+
+        // Each stamp has an independent undo snapshot
+        for (expectedRemaining in 3 downTo 1) {
+            assertTrue(vm.undo())
+            advanceUntilIdle()
+            assertEquals(expectedRemaining, vm.livePageContent.value.strokes.size)
+            assertEquals(expectedRemaining, vm.livePageContent.value.photos.size)
+            assertEquals(setOf("s_multi_stamp"), vm.toolState.value.selectedLassoStrokeIds)
+            assertEquals(setOf("ph_multi_stamp"), vm.toolState.value.selectedLassoPhotoIds)
+        }
+    }
+
+    @Test
+    fun stampSelectedStrokesAt_defensivelyClampsExtremeScaleAndHandlesNonFiniteInputs() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val origStroke = CanvasStroke(
+            id = "s_clamp_guard",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 10f,
+            points = listOf(
+                StrokePoint(0.45f, 0.48f, 0.5f, 0f),
+                StrokePoint(0.55f, 0.52f, 0.5f, 0f)
+            )
+        )
+        val page = pageEntity(vm, "page_stamp_guard", listOf(origStroke))
+        vm.pageLoader = { if (it == "page_stamp_guard") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_stamp_guard")
+        advanceUntilIdle()
+        vm.selectTool(BrushTool.CUT_LASSO)
+        vm.setLassoSelection(setOf("s_clamp_guard"))
+
+        // Non-finite target coordinates must fail safely without modifying content
+        assertFalse(vm.stampSelectedStrokesAt(Float.NaN, 0.5f, scaleFactor = 1.5f))
+        assertFalse(vm.stampSelectedStrokesAt(0.5f, Float.POSITIVE_INFINITY, scaleFactor = 1.5f))
+        assertEquals(1, vm.livePageContent.value.strokes.size)
+
+        // Non-finite scale, rotation, pivot, and aspectRatio must safely fall back to defaults
+        assertTrue(
+            vm.stampSelectedStrokesAt(
+                targetCenterXNorm = 0.70f,
+                targetCenterYNorm = 0.70f,
+                scaleFactor = Float.NaN,
+                rotationRad = Float.POSITIVE_INFINITY,
+                pivotX = Float.NaN,
+                pivotY = Float.NEGATIVE_INFINITY,
+                aspectRatio = Float.NaN
+            )
+        )
+        val fallbackCopy = vm.livePageContent.value.strokes.last()
+        assertEquals(10f, fallbackCopy.baseSize, 1e-3f)
+        assertTrue(fallbackCopy.points.all { it.x.isFinite() && it.y.isFinite() })
+        val fallbackCx = (fallbackCopy.points.minOf { it.x } + fallbackCopy.points.maxOf { it.x }) * 0.5f
+        val fallbackCy = (fallbackCopy.points.minOf { it.y } + fallbackCopy.points.maxOf { it.y }) * 0.5f
+        assertEquals(0.70f, fallbackCx, 1e-3f)
+        assertEquals(0.70f, fallbackCy, 1e-3f)
+
+        // Extreme low scale (< 0.2f) clamps to 0.2f
+        assertTrue(
+            vm.stampSelectedStrokesAt(
+                targetCenterXNorm = 0.30f,
+                targetCenterYNorm = 0.30f,
+                scaleFactor = 0.01f,
+                rotationRad = 0f
+            )
+        )
+        val minScaleCopy = vm.livePageContent.value.strokes.last()
+        assertEquals(2f, minScaleCopy.baseSize, 1e-3f)
+
+        // Extreme high scale (> 5.0f) clamps to 5.0f
+        assertTrue(
+            vm.stampSelectedStrokesAt(
+                targetCenterXNorm = 0.50f,
+                targetCenterYNorm = 0.50f,
+                scaleFactor = 12.0f,
+                rotationRad = 0f
+            )
+        )
+        val maxScaleCopy = vm.livePageContent.value.strokes.last()
+        assertEquals(50f, maxScaleCopy.baseSize, 1e-3f)
+    }
+
+    @Test
+    fun drawingSurfaceView_twoFingerScaleRotateThenSecondaryTapStamp_forwardsLiveTransformAndAspectRatio() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        val orig = CanvasStroke(
+            id = "s_live_gesture_stamp",
+            tool = BrushTool.FOUNTAIN_PEN.name,
+            colorArgb = 0xFF1F1C19L,
+            baseSize = 8f,
+            points = listOf(
+                StrokePoint(0.25f, 0.40f, 0.6f, 0f),
+                StrokePoint(0.35f, 0.40f, 0.6f, 0f)
+            )
+        )
+        val page = pageEntity(vm, "page_live_gesture_stamp", listOf(orig))
+        vm.pageLoader = { if (it == "page_live_gesture_stamp") page else null }
+        vm.openPageCanvas("j_lasso_clip", "page_live_gesture_stamp")
+        advanceUntilIdle()
+        vm.updateActiveCanvasAspectRatio(1.6f)
+        vm.selectTool(BrushTool.CUT_LASSO)
+        vm.setLassoSelection(setOf("s_live_gesture_stamp"))
+
+        val view = createDrawingView(
+            width = 1600,
+            height = 1000,
+            strokes = vm.livePageContent.value.strokes,
+            tool = BrushTool.CUT_LASSO,
+            selectedLassoIds = vm.toolState.value.selectedLassoStrokeIds
+        )
+
+        var capturedScale = 1f
+        var capturedRot = 0f
+        var capturedPivotX = Float.NaN
+        var capturedPivotY = Float.NaN
+        var capturedAspect = 0f
+        var tapStampCount = 0
+
+        view.onLassoTapStampRequested = { nx, ny, sc, rot, px, py, aspect ->
+            tapStampCount++
+            capturedScale = sc
+            capturedRot = rot
+            capturedPivotX = px
+            capturedPivotY = py
+            capturedAspect = aspect
+            vm.stampSelectedStrokesAt(nx, ny, sc, rot, px, py, aspect)
+            syncView(view, vm.livePageContent.value.strokes, BrushTool.CUT_LASSO, vm.toolState.value.selectedLassoStrokeIds)
+        }
+
+        val t0 = 6000L
+        // 1. Primary finger holds inside selection center (480, 400)
+        view.onTouchEvent(multiTouch(t0, t0, MotionEvent.ACTION_DOWN, Triple(0, 480f, 400f)))
+        // 2. Secondary finger touches down and pinches + rotates
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 120L,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 480f, 400f),
+                Triple(1, 580f, 400f)
+            )
+        )
+        // Promote out of stamp candidate into two-finger transform
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 150L,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 450f, 380f),
+                Triple(1, 630f, 460f)
+            )
+        )
+        // Continue scaling and rotating
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 190L,
+                MotionEvent.ACTION_MOVE,
+                Triple(0, 420f, 350f),
+                Triple(1, 680f, 520f)
+            )
+        )
+        // 3. Lift secondary finger while primary finger keeps holding the scaled & rotated selection
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 220L,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 420f, 350f),
+                Triple(1, 680f, 520f)
+            )
+        )
+        // 4. Drag with primary finger to stamp destination
+        view.onTouchEvent(multiTouch(t0, t0 + 270L, MotionEvent.ACTION_MOVE, Triple(0, 1000f, 620f)))
+        // 5. Secondary finger quick-taps to stamp with the live scale & rotation
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 300L,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 1000f, 620f),
+                Triple(2, 1180f, 620f)
+            )
+        )
+        view.onTouchEvent(
+            multiTouch(
+                t0, t0 + 350L,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                Triple(0, 1000f, 620f),
+                Triple(2, 1180f, 620f)
+            )
+        )
+        advanceUntilIdle()
+
+        assertEquals("Expected secondary quick tap after scale/rotate to trigger 1 stamp", 1, tapStampCount)
+        assertTrue("Expected live scale > 1.3f to be forwarded, got $capturedScale", capturedScale > 1.3f)
+        assertTrue("Expected non-zero rotation to be forwarded, got $capturedRot", abs(capturedRot) > 0.2f)
+        assertEquals(0.30f, capturedPivotX, 0.02f)
+        assertEquals(0.40f, capturedPivotY, 0.02f)
+        assertEquals(1.6f, capturedAspect, 1e-3f)
+
+        assertEquals(2, vm.livePageContent.value.strokes.size)
+        val stampedStroke = vm.livePageContent.value.strokes.last()
+        assertNotEquals("s_live_gesture_stamp", stampedStroke.id)
+        assertEquals(8f * capturedScale, stampedStroke.baseSize, 1e-2f)
+        assertEquals(orig, vm.livePageContent.value.strokes.first { it.id == "s_live_gesture_stamp" })
     }
 }

@@ -1561,8 +1561,8 @@ internal fun CanvasLayerHost(
         onLassoPolygonCommitted = { polygon, wF, hF, noteTopSafeOffsetsNormY ->
             viewModel.selectStrokesByLassoPolygon(polygon, wF, hF, noteTopSafeOffsetsNormY)
         },
-        onTapStampLassoAt = { nx, ny ->
-            viewModel.stampSelectedStrokesAt(nx, ny)
+        onTapStampLassoAt = { nx, ny, sc, rot, px, py, aspectRatio ->
+            viewModel.stampSelectedStrokesAt(nx, ny, sc, rot, px, py, aspectRatio)
         },
         onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->
             viewModel.transformSelectedStrokes(ids, dx, dy, sc, rot, px, py, aspectRatio)
