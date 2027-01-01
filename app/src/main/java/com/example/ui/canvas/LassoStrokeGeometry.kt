@@ -166,11 +166,14 @@ object LassoStrokeGeometry {
             return LassoClipResult(strokes, emptySet(), didModifyStrokes = false)
         }
 
-        // Precompute per-segment dynamic-width geometry for all eraser strokes
-        val erasers = ArrayList<EraserGeometry>()
+        // Precompute per-segment dynamic-width geometry separately for ink erasers and spotlight mask restorers
+        val inkErasers = ArrayList<EraserGeometry>()
+        val spotlightErasers = ArrayList<EraserGeometry>()
         for (idx in strokes.indices) {
             val s = strokes[idx]
-            if (s.tool != BrushTool.ERASER.name || s.points.isEmpty()) continue
+            val isInkEraser = s.tool == BrushTool.ERASER.name
+            val isSpotlightRestorer = s.tool == BrushTool.SPOTLIGHT.name && s.spotlightEraseMask
+            if ((!isInkEraser && !isSpotlightRestorer) || s.points.isEmpty()) continue
             val smoothed = StrokeRenderer.smoothPoints(s.points)
             if (smoothed.isEmpty()) continue
             val radiiPx = StrokeRenderer.computeEraserPointRadiiPx(
@@ -199,19 +202,22 @@ object LassoStrokeGeometry {
                 if (ey + rk > maxY) maxY = ey + rk
                 if (rk > maxRadiusPx) maxRadiusPx = rk
             }
-            erasers.add(
-                EraserGeometry(
-                    index = idx,
-                    radiiPx = radiiPx,
-                    maxRadiusPx = maxRadiusPx,
-                    minX = minX,
-                    minY = minY,
-                    maxX = maxX,
-                    maxY = maxY,
-                    xs = xs,
-                    ys = ys
-                )
+            val geom = EraserGeometry(
+                index = idx,
+                radiiPx = radiiPx,
+                maxRadiusPx = maxRadiusPx,
+                minX = minX,
+                minY = minY,
+                maxX = maxX,
+                maxY = maxY,
+                xs = xs,
+                ys = ys
             )
+            if (isSpotlightRestorer) {
+                spotlightErasers.add(geom)
+            } else {
+                inkErasers.add(geom)
+            }
         }
 
         val inPlaceResult = ArrayList<CanvasStroke>(strokes.size + 4)
@@ -222,7 +228,12 @@ object LassoStrokeGeometry {
 
         for (idx in strokes.indices) {
             val stroke = strokes[idx]
-            if (stroke.tool == BrushTool.ERASER.name || stroke.tool == BrushTool.CUT_LASSO.name || stroke.points.isEmpty()) {
+            if (
+                stroke.tool == BrushTool.ERASER.name ||
+                stroke.tool == BrushTool.CUT_LASSO.name ||
+                stroke.spotlightEraseMask ||
+                stroke.points.isEmpty()
+            ) {
                 inPlaceResult.add(stroke)
                 continue
             }
@@ -247,11 +258,12 @@ object LassoStrokeGeometry {
                 continue
             }
 
-            // Gather chronologically subsequent erasers whose AABB overlaps this stroke
-            val subsequentErasers = if (erasers.isEmpty()) {
+            val relevantErasers = if (stroke.tool == BrushTool.SPOTLIGHT.name) spotlightErasers else inkErasers
+            // Gather chronologically subsequent erasers on the same layer whose AABB overlaps this stroke
+            val subsequentErasers = if (relevantErasers.isEmpty()) {
                 emptyList()
             } else {
-                erasers.filter { e ->
+                relevantErasers.filter { e ->
                     e.index > idx &&
                         e.maxX >= sMinX && e.minX <= sMaxX &&
                         e.maxY >= sMinY && e.minY <= sMaxY
@@ -309,7 +321,7 @@ object LassoStrokeGeometry {
                             )
                         )
                     }
-                    val hasSubsequentErasersOnCanvas = erasers.any { it.index > idx }
+                    val hasSubsequentErasersOnCanvas = relevantErasers.any { it.index > idx }
                     for (selPoly in fillResult.selectedPolygons) {
                         val frag = stroke.copy(
                             id = "s_${UUID.randomUUID()}",
@@ -409,7 +421,7 @@ object LassoStrokeGeometry {
 
             // Place selected visible segments; if subsequent erasers existed, lift selected segments
             // above the erasers so moving/stamping over old erased regions never re-erases them.
-            val hasSubsequentErasersOnCanvas = erasers.any { it.index > idx }
+            val hasSubsequentErasersOnCanvas = relevantErasers.any { it.index > idx }
             for (run in selectedRuns) {
                 val frag = stroke.copy(
                     id = "s_${UUID.randomUUID()}",
@@ -1356,7 +1368,7 @@ object LassoStrokeGeometry {
         wF: Float,
         hF: Float
     ): Boolean {
-        if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.points.size < 4) return false
+        if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.spotlightEraseMask || stroke.points.size < 4) return false
         if (!wF.isFinite() || !hF.isFinite() || wF <= 0f || hF <= 0f) return false
         val smoothed = StrokeRenderer.smoothPoints(stroke.points)
         if (smoothed.size < 4) return false

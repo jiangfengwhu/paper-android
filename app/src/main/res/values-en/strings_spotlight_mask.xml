@@ -1,0 +1,8 @@
+<resources>
+    <string name="spotlight_mode_highlight">Highlight</string>
+    <string name="spotlight_mode_restore_dim">Restore dim</string>
+    <string name="cd_spotlight_mode_highlight">Spotlight: highlight focus mode</string>
+    <string name="cd_spotlight_mode_restore_dim">Spotlight: restore dimming mask mode</string>
+    <string name="tray_spotlight_whisper_highlight">Spotlight · Highlight focus, hold to snap shapes</string>
+    <string name="tray_spotlight_whisper_restore_dim">Spotlight · Restore dim mask without erasing ink</string>
+</resources>

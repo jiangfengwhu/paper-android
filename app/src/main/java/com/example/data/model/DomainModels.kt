@@ -30,6 +30,15 @@ enum class EraserSoftness(val label: String) {
     HARD("硬边橡皮")
 }
 
+enum class SpotlightMode(val id: String) {
+    HIGHLIGHT("highlight"),
+    RESTORE_DIM("restore_dim");
+
+    companion object {
+        val DEFAULT: SpotlightMode = HIGHLIGHT
+    }
+}
+
 enum class PaperTemplate(val label: String, val description: String) {
     PURE_WHITE("纯白素描纸", "经典冷压水彩素描白纸"),
     CREAM_JOURNAL("米黄手帐纸", "温润护眼手帐道林纸"),
@@ -373,7 +382,8 @@ data class CanvasStroke(
     val isSoftEraser: Boolean = true,
     val isSmartShape: Boolean = false,
     val points: List<StrokePoint>,
-    val patternId: String? = null
+    val patternId: String? = null,
+    val spotlightEraseMask: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)

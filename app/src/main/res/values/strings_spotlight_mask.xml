@@ -1,0 +1,8 @@
+<resources>
+    <string name="spotlight_mode_highlight">打亮聚焦</string>
+    <string name="spotlight_mode_restore_dim">恢复暗幕</string>
+    <string name="cd_spotlight_mode_highlight">聚光标注：打亮聚焦模式</string>
+    <string name="cd_spotlight_mode_restore_dim">聚光标注：恢复暗幕模式</string>
+    <string name="tray_spotlight_whisper_highlight">聚光标注 · 打亮聚焦，画完停顿可吸附规则图形</string>
+    <string name="tray_spotlight_whisper_restore_dim">聚光标注 · 恢复暗幕，仅擦回遮罩不伤底层墨迹</string>
+</resources>

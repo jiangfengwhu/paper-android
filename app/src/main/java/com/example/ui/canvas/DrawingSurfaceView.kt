@@ -42,6 +42,7 @@ import com.example.data.model.NoteLayoutMetrics
 import com.example.data.model.PaperNoteFormatter
 import com.example.data.model.PaperNoteLayoutSpec
 import com.example.data.model.PaperTemplate
+import com.example.data.model.SpotlightMode
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
 import com.example.engine.CollagePhotoRenderer
@@ -749,6 +750,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
     private var gestureSawStylus = false
     private var activeDrawingTool: BrushTool = BrushTool.FOUNTAIN_PEN
     private var activeRollerPatternId: String? = null
+    private var activeSpotlightEraseMask: Boolean = false
     private var smartShapeApplied = false
     private var smartShapePoints: List<StrokePoint>? = null
     private var smartShapeBaseResult: SmartShapeRecognizer.RecognitionResult? = null
@@ -945,19 +947,26 @@ class DrawingSurfaceView(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun isSmartShapeActiveForCurrentStroke(): Boolean {
+        if (!smartShapeEnabled) return false
+        if (activeDrawingTool !in SMART_SHAPE_TOOLS) return false
+        if (activeDrawingTool == BrushTool.SPOTLIGHT && activeSpotlightEraseMask) return false
+        return true
+    }
+
     private val smartShapeRunnable = Runnable {
-        if (!isDrawingStroke || quickEyedropperPending || photoLongPressPending || !smartShapeEnabled || smartShapeApplied) return@Runnable
-        if (activeDrawingTool !in SMART_SHAPE_TOOLS) return@Runnable
+        if (!isDrawingStroke || quickEyedropperPending || photoLongPressPending || !isSmartShapeActiveForCurrentStroke() || smartShapeApplied) return@Runnable
         val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0.75f
-        val precomputedTargets = if (activeDrawingTool == BrushTool.FILL) {
-            null
-        } else {
+        val allowConnectorSnap = activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS
+        val precomputedTargets = if (allowConnectorSnap) {
             getOrBuildConnectorSnapTargets(aspect)
+        } else {
+            null
         }
         val recognized = SmartShapeRecognizer.recognize(
             raw = activePoints.toList(),
             canvasAspectRatio = aspect,
-            existingStrokes = strokes,
+            existingStrokes = if (allowConnectorSnap) strokes else emptyList(),
             closedShapesOnly = activeDrawingTool == BrushTool.FILL,
             precomputedTargets = precomputedTargets
         )
@@ -1149,7 +1158,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             val hasSpotlight = StrokeRenderer.hasSpotlightStrokes(strokes)
             this.hasSpotlightStrokes = hasSpotlight
             this.spotlightOverlayStrokes = if (hasSpotlight) {
-                strokes.filter { it.tool == BrushTool.SPOTLIGHT.name || it.tool == BrushTool.ERASER.name }
+                strokes.filter { it.tool == BrushTool.SPOTLIGHT.name }
             } else {
                 emptyList()
             }
@@ -1599,7 +1608,10 @@ class DrawingSurfaceView(context: Context) : View(context) {
 
     internal fun hasActiveSpotlightOverlay(): Boolean {
         if (hasSpotlightStrokes) return true
-        return isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()
+        return isDrawingStroke &&
+            activeDrawingTool == BrushTool.SPOTLIGHT &&
+            !activeSpotlightEraseMask &&
+            activePoints.isNotEmpty()
     }
 
     private fun shouldDeferSpotlightAndAssistantOverlaysToTopLayer(): Boolean {
@@ -4607,30 +4619,38 @@ class DrawingSurfaceView(context: Context) : View(context) {
     }
 
     private fun drawSpotlightOverlayLayer(canvas: Canvas, wF: Float, hF: Float) {
-        val liveSpotlightPoints = if (isDrawingStroke && activeDrawingTool == BrushTool.SPOTLIGHT && activePoints.isNotEmpty()) {
-            smartShapePoints ?: activePoints
-        } else {
-            null
-        }
-        val liveEraserPointsForSpotlight = if (
-            hasSpotlightStrokes &&
+        val liveSpotlightHighlightPoints = if (
             isDrawingStroke &&
-            activeDrawingTool == BrushTool.ERASER &&
+            activeDrawingTool == BrushTool.SPOTLIGHT &&
+            !activeSpotlightEraseMask &&
             activePoints.isNotEmpty()
         ) {
             smartShapePoints ?: activePoints
         } else {
             null
         }
-        if (!hasSpotlightStrokes && liveSpotlightPoints == null) return
+        val liveSpotlightRestorePoints = if (
+            hasSpotlightStrokes &&
+            isDrawingStroke &&
+            activeDrawingTool == BrushTool.SPOTLIGHT &&
+            activeSpotlightEraseMask &&
+            activePoints.isNotEmpty()
+        ) {
+            activePoints
+        } else {
+            null
+        }
+        if (!hasSpotlightStrokes && liveSpotlightHighlightPoints == null) return
         if (!wF.isFinite() || !hF.isFinite() || wF <= 0f || hF <= 0f) return
 
         val isLassoDraggingSpotlight = isDraggingLasso &&
             selectedLassoIds.isNotEmpty() &&
-            spotlightOverlayStrokes.any { it.tool == BrushTool.SPOTLIGHT.name && it.id in selectedLassoIds }
+            spotlightOverlayStrokes.any {
+                it.tool == BrushTool.SPOTLIGHT.name && !it.spotlightEraseMask && it.id in selectedLassoIds
+            }
 
-        val isSteadyState = liveSpotlightPoints == null &&
-            liveEraserPointsForSpotlight == null &&
+        val isSteadyState = liveSpotlightHighlightPoints == null &&
+            liveSpotlightRestorePoints == null &&
             !isLassoDraggingSpotlight
 
         if (isSteadyState) {
@@ -4644,7 +4664,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         if (isLassoDraggingSpotlight) {
             val excludedIds = HashSet<String>()
             for (stroke in spotlightOverlayStrokes) {
-                if (stroke.tool == BrushTool.SPOTLIGHT.name && stroke.id in selectedLassoIds) {
+                if (stroke.tool == BrushTool.SPOTLIGHT.name && !stroke.spotlightEraseMask && stroke.id in selectedLassoIds) {
                     excludedIds.add(stroke.id)
                 }
             }
@@ -4665,7 +4685,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val dyPx = lassoDragDy * hF
                 val safeScale = lassoScale.coerceAtLeast(0.1f)
                 for (stroke in spotlightOverlayStrokes) {
-                    if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.id !in excludedIds) continue
+                    if (stroke.tool != BrushTool.SPOTLIGHT.name || stroke.spotlightEraseMask || stroke.id !in excludedIds) continue
                     val transformedPoints = stroke.points.map { pt ->
                         val relX = pt.x * wF - pivotPxX
                         val relY = pt.y * hF - pivotPxY
@@ -4687,7 +4707,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
             return
         }
 
-        // Incremental live Spotlight or live Eraser over cached committed mask (or opaque black if first spotlight)
+        // Incremental live Spotlight highlight or live Spotlight restore-dim over cached committed mask
         val baseMaskBmp = if (hasSpotlightStrokes) rebuildSpotlightMaskIfNeeded(emptySet()) else null
         val saveCount = canvas.saveLayer(0f, 0f, wF, hF, spotlightMaskLayerPaint)
         try {
@@ -4697,20 +4717,20 @@ class DrawingSurfaceView(context: Context) : View(context) {
             } else {
                 canvas.drawRect(0f, 0f, wF, hF, spotlightMaskFillPaint)
             }
-            if (liveSpotlightPoints != null) {
+            if (liveSpotlightHighlightPoints != null) {
                 StrokeRenderer.punchSpotlightStrokeToMask(
                     canvas = canvas,
-                    rawPoints = liveSpotlightPoints,
+                    rawPoints = liveSpotlightHighlightPoints,
                     baseSize = BrushTool.SPOTLIGHT.defaultSize,
                     width = wF,
                     height = hF
                 )
-            } else if (liveEraserPointsForSpotlight != null && hasSpotlightStrokes) {
+            } else if (liveSpotlightRestorePoints != null && hasSpotlightStrokes) {
                 StrokeRenderer.restoreSpotlightMaskStrokeToMask(
                     canvas = canvas,
-                    rawPoints = liveEraserPointsForSpotlight,
-                    baseSize = BrushTool.ERASER.defaultSize,
-                    isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                    rawPoints = liveSpotlightRestorePoints,
+                    baseSize = BrushTool.SPOTLIGHT.defaultSize,
+                    isSoftEraser = true,
                     width = wF,
                     height = hF
                 )
@@ -9098,6 +9118,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             null
         }
+        activeSpotlightEraseMask = activeDrawingTool == BrushTool.SPOTLIGHT &&
+            SpotlightModeSelection.current == SpotlightMode.RESTORE_DIM
         val screenRulerState = if (isRulerEffective()) {
             activeRulerStateForStroke(strokeStartedInLoupe)
         } else {
@@ -9591,20 +9613,22 @@ class DrawingSurfaceView(context: Context) : View(context) {
         } else {
             val committedId = activeStrokeId ?: "s_${UUID.randomUUID()}"
             activeStrokeId = null
+            val isSpotlightMaskRestore = activeDrawingTool == BrushTool.SPOTLIGHT && activeSpotlightEraseMask
             val committed = CanvasStroke(
                 id = committedId,
                 tool = activeDrawingTool.name,
                 colorArgb = activeColorArgb,
                 baseSize = activeDrawingTool.defaultSize,
                 opacity = 1f,
-                isSoftEraser = eraserSoftness == EraserSoftness.SOFT,
+                isSoftEraser = if (isSpotlightMaskRestore) true else eraserSoftness == EraserSoftness.SOFT,
                 isSmartShape = smartShapeApplied,
                 points = finalPts,
                 patternId = if (activeDrawingTool == BrushTool.ROLLER) {
                     activeRollerPatternId ?: RollerPatternSelection.current.id
                 } else {
                     null
-                }
+                },
+                spotlightEraseMask = isSpotlightMaskRestore
             )
             val smartShapeCallback = onSmartShapeStrokeCompleted
             if (smartShapeApplied && smartShapePoints != null && activePoints.isNotEmpty() && smartShapeCallback != null) {
@@ -9630,6 +9654,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
         activeStrokePointerId = MotionEvent.INVALID_POINTER_ID
         isActiveStrokeStylus = false
         activeRollerPatternId = null
+        activeSpotlightEraseMask = false
         activeStrokeId = null
         if (isDrawingStroke) {
             val wasDrawingActiveNotified = drawingActiveNotified
@@ -9759,6 +9784,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 val startPt = base.startPoint ?: base.points.firstOrNull() ?: return
                 val avgPressure = base.points.firstOrNull()?.pressure ?: cur.pressure
                 val t0 = base.points.firstOrNull()?.timestamp ?: cur.timestamp
+                val allowConnectorSnap = activeDrawingTool in SMART_SHAPE_CONNECTOR_TOOLS
                 val adjusted = SmartShapeRecognizer.adjustConnector(
                     kind = base.shapeKind,
                     start = startPt,
@@ -9766,9 +9792,9 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     avgPressure = avgPressure,
                     t0 = t0,
                     canvasAspectRatio = aspect,
-                    existingStrokes = strokes,
-                    preserveStartSnap = base.snappedStart,
-                    precomputedTargets = getOrBuildConnectorSnapTargets(aspect)
+                    existingStrokes = if (allowConnectorSnap) strokes else emptyList(),
+                    preserveStartSnap = allowConnectorSnap && base.snappedStart,
+                    precomputedTargets = if (allowConnectorSnap) getOrBuildConnectorSnapTargets(aspect) else null
                 ) ?: return
                 val hadEndSnap = smartShapeSnapAnchors.size > (if (base.snappedStart) 1 else 0)
                 smartShapePoints = adjusted.points
@@ -9781,6 +9807,7 @@ class DrawingSurfaceView(context: Context) : View(context) {
                     onSmartShapeRecognized?.invoke(adjusted.shapeLabel)
                 }
                 rebuildWetInkLayer(adjusted.points, isSmartShape = true)
+                notifySpotlightOverlayChangedIfNeeded()
             }
             SmartShapeRecognizer.ShapeKind.CLOSED_SHAPE -> {
                 if (smartShapeAdjustBaseDist < 0.015f) return
@@ -9800,13 +9827,14 @@ class DrawingSurfaceView(context: Context) : View(context) {
                 )
                 smartShapePoints = transformed
                 rebuildWetInkLayer(transformed, isSmartShape = true)
+                notifySpotlightOverlayChangedIfNeeded()
             }
         }
     }
 
     private fun scheduleSmartShapeCheck() {
         handler.removeCallbacks(smartShapeRunnable)
-        if (smartShapeEnabled && activeDrawingTool in SMART_SHAPE_TOOLS) {
+        if (isSmartShapeActiveForCurrentStroke()) {
             handler.postDelayed(smartShapeRunnable, 400L)
         }
     }
@@ -10424,7 +10452,8 @@ class DrawingSurfaceView(context: Context) : View(context) {
             BrushTool.FOUNTAIN_PEN,
             BrushTool.PENCIL,
             BrushTool.MARKER,
-            BrushTool.FILL
+            BrushTool.FILL,
+            BrushTool.SPOTLIGHT
         )
         private val SMART_SHAPE_CONNECTOR_TOOLS = setOf(
             BrushTool.FOUNTAIN_PEN,

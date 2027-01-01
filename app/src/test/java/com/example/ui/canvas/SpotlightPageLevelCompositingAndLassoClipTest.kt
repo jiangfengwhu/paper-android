@@ -691,10 +691,10 @@ class SpotlightPageLevelCompositingAndLassoClipTest {
             LassoStrokeGeometry.isClosedSpotlightStroke(openSpotlight, w.toFloat(), h.toFloat())
         )
 
-        // Subsequent eraser cuts across the bottom middle segment around x=0.50, y=0.75
+        // Subsequent spotlight mask-restore stroke cuts across the bottom middle segment around x=0.50, y=0.75
         val eraser = CanvasStroke(
             id = "eraser_mid",
-            tool = BrushTool.ERASER.name,
+            tool = BrushTool.SPOTLIGHT.name,
             colorArgb = 0xFFFFFFFFL,
             baseSize = 48f,
             opacity = 1f,
@@ -702,7 +702,8 @@ class SpotlightPageLevelCompositingAndLassoClipTest {
                 StrokePoint(0.50f, 0.65f, 0.8f, timestamp = 100L),
                 StrokePoint(0.50f, 0.85f, 0.8f, timestamp = 110L)
             ),
-            isSoftEraser = false
+            isSoftEraser = false,
+            spotlightEraseMask = true
         )
 
         // Lasso selects right arm [0.45, 0.90] x [0.15, 0.85]

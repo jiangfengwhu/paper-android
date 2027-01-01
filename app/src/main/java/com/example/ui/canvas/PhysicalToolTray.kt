@@ -155,6 +155,7 @@ import com.example.data.model.EraserSoftness
 import com.example.data.model.PageTintCatalog
 import com.example.data.model.PaletteCatalog
 import com.example.data.model.PaperTemplate
+import com.example.data.model.SpotlightMode
 import com.example.engine.PaperRenderer
 import com.example.engine.RollerPattern
 import com.example.ui.CanvasToolState
@@ -481,6 +482,7 @@ fun PhysicalToolTray(
     val swatchEdgePagingZonePx = with(density) { SWATCH_DRAG_EDGE_PAGING_ZONE_DP.toPx() }
     val activeColor = Color(toolState.activeColorArgb)
     val activeRollerPattern by RollerPatternSelection.activePattern.collectAsState()
+    val activeSpotlightMode by SpotlightModeSelection.activeMode.collectAsState()
     val isRulerActive by CanvasRulerSelection.isActive.collectAsState()
     LaunchedEffect(isPhotoEditMode) {
         CanvasRulerSelection.setPhotoEditMode(isPhotoEditMode)
@@ -592,10 +594,15 @@ fun PhysicalToolTray(
         }
     }
 
-    LaunchedEffect(toolState.activeTool, toolState.eraserSoftness, activeRollerPattern) {
+    LaunchedEffect(toolState.activeTool, toolState.eraserSoftness, activeRollerPattern, activeSpotlightMode) {
         whisperLabel = when (toolState.activeTool) {
             BrushTool.ERASER -> context.getString(R.string.tray_eraser_whisper, toolState.eraserSoftness.label)
             BrushTool.ROLLER -> "${BrushTool.ROLLER.displayName} · ${activeRollerPattern.displayName}"
+            BrushTool.SPOTLIGHT -> if (activeSpotlightMode == SpotlightMode.RESTORE_DIM) {
+                context.getString(R.string.tray_spotlight_whisper_restore_dim)
+            } else {
+                context.getString(R.string.tray_spotlight_whisper_highlight)
+            }
             else -> "${toolState.activeTool.displayName} · ${toolState.activeTool.shortHint}"
         }
         delay(1200)
@@ -2904,6 +2911,30 @@ fun PhysicalToolTray(
                     )
                 }
 
+                // SPOTLIGHT SUB-MODE QUICK-SWITCH BAR (visible when Spotlight is active & no drawer is open)
+                AnimatedVisibility(
+                    visible = toolState.activeTool == BrushTool.SPOTLIGHT &&
+                        openDrawer == TrayDrawer.NONE &&
+                        !toolState.showColorMixer &&
+                        !toolState.isDrawingActive,
+                    enter = fadeIn(tween(140)) + expandVertically(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                        expandFrom = Alignment.Bottom
+                    ),
+                    exit = fadeOut(tween(110)) + shrinkVertically(
+                        animationSpec = tween(120),
+                        shrinkTowards = Alignment.Bottom
+                    )
+                ) {
+                    SpotlightModeQuickBar(
+                        activeMode = activeSpotlightMode,
+                        onSelectMode = { mode ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            SpotlightModeSelection.select(mode)
+                        }
+                    )
+                }
+
                 // FLUSH-BOTTOM 1:1 MATTE DARK CHARCOAL RECESSED INSTRUMENT BAR (00:29–00:42)
                 val hideTrayDesc = stringResource(R.string.action_hide_tray)
                 Box(
@@ -4891,6 +4922,115 @@ private fun RollerPatternQuickBar(
                     Text(
                         text = pattern.displayName,
                         fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isSelected) Color.White else Color.White.copy(alpha = 0.82f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpotlightModeQuickBar(
+    activeMode: SpotlightMode,
+    onSelectMode: (SpotlightMode) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = DrawerDarkSurface,
+        modifier = Modifier
+            .padding(bottom = 8.dp, start = 12.dp, end = 12.dp)
+            .shadow(8.dp, RoundedCornerShape(22.dp), ambientColor = Color(0x55000000))
+            .border(0.7.dp, DrawerHairline, RoundedCornerShape(22.dp))
+            .testTag("spotlight_mode_bar")
+    ) {
+        Row(
+            modifier = Modifier
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SpotlightMode.entries.forEach { mode ->
+                val isSelected = mode == activeMode
+                val label = when (mode) {
+                    SpotlightMode.HIGHLIGHT -> stringResource(R.string.spotlight_mode_highlight)
+                    SpotlightMode.RESTORE_DIM -> stringResource(R.string.spotlight_mode_restore_dim)
+                }
+                val modeDesc = when (mode) {
+                    SpotlightMode.HIGHLIGHT -> stringResource(R.string.cd_spotlight_mode_highlight)
+                    SpotlightMode.RESTORE_DIM -> stringResource(R.string.cd_spotlight_mode_restore_dim)
+                }
+                Row(
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (isSelected) Color(0xFF3E3E46) else Color(0xFF2A2A30))
+                        .border(
+                            width = if (isSelected) 1.4.dp else 0.7.dp,
+                            color = if (isSelected) Color.White else Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                        .clickable { onSelectMode(mode) }
+                        .semantics {
+                            contentDescription = modeDesc
+                            selected = isSelected
+                            role = Role.Tab
+                        }
+                        .testTag("spotlight_mode_${mode.id}")
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Canvas(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                    ) {
+                        val r = size.minDimension * 0.5f
+                        val c = Offset(size.width * 0.5f, size.height * 0.5f)
+                        when (mode) {
+                            SpotlightMode.HIGHLIGHT -> {
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(Color(0xFFFFF5CC), Color(0xFFFFD166), Color(0xFF3C3C42)),
+                                        center = c,
+                                        radius = r
+                                    ),
+                                    radius = r,
+                                    center = c
+                                )
+                                drawCircle(
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    radius = r * 0.42f,
+                                    center = c
+                                )
+                            }
+                            SpotlightMode.RESTORE_DIM -> {
+                                drawCircle(
+                                    color = Color(0xFF1A1A1F),
+                                    radius = r,
+                                    center = c
+                                )
+                                drawCircle(
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    radius = r * 0.72f,
+                                    center = c,
+                                    style = Stroke(width = 1.6f)
+                                )
+                                drawLine(
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    start = Offset(c.x - r * 0.45f, c.y + r * 0.45f),
+                                    end = Offset(c.x + r * 0.45f, c.y - r * 0.45f),
+                                    strokeWidth = 1.8f,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (isSelected) Color.White else Color.White.copy(alpha = 0.82f)
                     )

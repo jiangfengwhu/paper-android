@@ -14,9 +14,11 @@ import com.example.data.model.CanvasStroke
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
+import com.example.data.model.SpotlightMode
 import com.example.data.model.StrokePoint
 import com.example.data.model.StylusPreset
 import com.example.ui.canvas.DrawingSurfaceView
+import com.example.ui.canvas.SpotlightModeSelection
 import com.squareup.moshi.Moshi
 import kotlin.math.PI
 import kotlin.math.abs
@@ -775,10 +777,10 @@ class RollerAndSpotlightRendererTest {
                 StrokePoint(0.85f, 0.50f, 0.6f, 0f, 0f, 200L)
             )
         )
-        // Vertical hard eraser cutting through spotlight at x=0.50 AND extending into already-dimmed exterior (y=0.10..0.90)
+        // Vertical hard spotlight mask-restore cutting through spotlight at x=0.50 AND extending into already-dimmed exterior (y=0.10..0.90)
         val hardEraser = CanvasStroke(
             id = "eraser_hard",
-            tool = BrushTool.ERASER.name,
+            tool = BrushTool.SPOTLIGHT.name,
             colorArgb = 0xFFFFFFFFL,
             baseSize = 48f,
             opacity = 1f,
@@ -787,12 +789,13 @@ class RollerAndSpotlightRendererTest {
                 StrokePoint(0.50f, 0.10f, 0.8f, 0f, 0f, 300L),
                 StrokePoint(0.50f, 0.50f, 0.8f, 0f, 0f, 350L),
                 StrokePoint(0.50f, 0.90f, 0.8f, 0f, 0f, 400L)
-            )
+            ),
+            spotlightEraseMask = true
         )
-        // Soft eraser cutting through spotlight at x=0.70
+        // Soft spotlight mask-restore cutting through spotlight at x=0.70
         val softEraser = CanvasStroke(
             id = "eraser_soft",
-            tool = BrushTool.ERASER.name,
+            tool = BrushTool.SPOTLIGHT.name,
             colorArgb = 0xFFFFFFFFL,
             baseSize = 48f,
             opacity = 1f,
@@ -800,7 +803,8 @@ class RollerAndSpotlightRendererTest {
             points = listOf(
                 StrokePoint(0.70f, 0.30f, 0.8f, 0f, 0f, 450L),
                 StrokePoint(0.70f, 0.70f, 0.8f, 0f, 0f, 500L)
-            )
+            ),
+            spotlightEraseMask = true
         )
 
         // 1. Render [spotlight1, hardEraser, softEraser]
@@ -894,90 +898,96 @@ class RollerAndSpotlightRendererTest {
             )
         )
         val initialStrokes = listOf(spotlightStroke)
+        SpotlightModeSelection.select(SpotlightMode.RESTORE_DIM)
         val surfaceView = createMeasuredSurfaceView(
             context = context,
             w = w,
             h = h,
             strokes = initialStrokes,
-            tool = BrushTool.ERASER,
+            tool = BrushTool.SPOTLIGHT,
             eraserSoftness = EraserSoftness.HARD
         )
 
-        var committedEraser: CanvasStroke? = null
-        surfaceView.onStrokeCompleted = { committedEraser = it }
+        var committedRestore: CanvasStroke? = null
+        surfaceView.onStrokeCompleted = { committedRestore = it }
 
         val t0 = SystemClock.uptimeMillis()
         val e0 = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 0.50f * w, 0.25f * h, 0)
         val e1 = MotionEvent.obtain(t0, t0 + 16, MotionEvent.ACTION_MOVE, 0.50f * w, 0.50f * h, 0)
         val e2 = MotionEvent.obtain(t0, t0 + 32, MotionEvent.ACTION_MOVE, 0.50f * w, 0.75f * h, 0)
-        surfaceView.onTouchEvent(e0)
-        surfaceView.onTouchEvent(e1)
-        surfaceView.onTouchEvent(e2)
-
-        // Capture live preview while pen is still down
         val liveBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        surfaceView.draw(Canvas(liveBmp))
-
-        // Lift pen to commit the eraser stroke
-        val e3 = MotionEvent.obtain(t0, t0 + 48, MotionEvent.ACTION_UP, 0.50f * w, 0.75f * h, 0)
-        surfaceView.onTouchEvent(e3)
-        listOf(e0, e1, e2, e3).forEach { it.recycle() }
-
-        assertNotNull("Expected eraser stroke to be committed", committedEraser)
-        assertEquals(BrushTool.ERASER.name, committedEraser!!.tool)
-
-        val finalStrokes = initialStrokes + committedEraser!!
-        surfaceView.updateState(
-            strokes = finalStrokes,
-            photos = emptyList(),
-            template = PaperTemplate.PURE_WHITE,
-            grainEnabled = false,
-            spreadGutter = false,
-            pageBackgroundArgb = 0xFFFFFFFFL,
-            tool = BrushTool.ERASER,
-            colorArgb = 0xFF1F1C19L,
-            eraserSoftness = EraserSoftness.HARD,
-            palmRejection = false,
-            rewindEnabled = true,
-            smartShape = false,
-            barrelEraser = true,
-            preset = StylusPreset.STANDARD,
-            selectedLassoIds = emptySet(),
-            eyedropperActive = false
-        )
-
         val committedBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        surfaceView.draw(Canvas(committedBmp))
-        val exportedBmp = ExportEngine.renderPageToBitmap(
-            context = context,
-            content = PageContent(strokes = finalStrokes, pageBackgroundArgb = 0xFFFFFFFFL),
-            template = PaperTemplate.PURE_WHITE,
-            grainEnabled = false,
-            transparentBackground = false,
-            width = w,
-            height = h
-        )
+        var exportedBmp: Bitmap? = null
+        try {
+            surfaceView.onTouchEvent(e0)
+            surfaceView.onTouchEvent(e1)
+            surfaceView.onTouchEvent(e2)
 
-        val centerX = (0.50f * w).toInt()
-        val centerY = (0.50f * h).toInt()
-        val liveCenter = liveBmp.getPixel(centerX, centerY)
-        val committedCenter = committedBmp.getPixel(centerX, centerY)
-        val exportedCenter = exportedBmp.getPixel(centerX, centerY)
+            // Capture live preview while pen is still down
+            surfaceView.draw(Canvas(liveBmp))
 
-        assertTrue("Live eraser preview must restore dim mask (~115), got R=${Color.red(liveCenter)}", Color.red(liveCenter) in 95..135)
-        assertTrue("Committed eraser must keep dim mask (~115), got R=${Color.red(committedCenter)}", Color.red(committedCenter) in 95..135)
-        assertTrue(
-            "Live preview and committed result must match with zero jump (live=${Color.red(liveCenter)}, committed=${Color.red(committedCenter)})",
-            abs(Color.red(liveCenter) - Color.red(committedCenter)) <= 4
-        )
-        assertTrue(
-            "Committed canvas and ExportEngine must match pixel-for-pixel (committed=${Color.red(committedCenter)}, exported=${Color.red(exportedCenter)})",
-            abs(Color.red(committedCenter) - Color.red(exportedCenter)) <= 4
-        )
+            // Lift pen to commit the spotlight restore-dim stroke
+            val e3 = MotionEvent.obtain(t0, t0 + 48, MotionEvent.ACTION_UP, 0.50f * w, 0.75f * h, 0)
+            surfaceView.onTouchEvent(e3)
+            listOf(e0, e1, e2, e3).forEach { it.recycle() }
 
-        liveBmp.recycle()
-        committedBmp.recycle()
-        exportedBmp.recycle()
+            assertNotNull("Expected spotlight restore-dim stroke to be committed", committedRestore)
+            assertEquals(BrushTool.SPOTLIGHT.name, committedRestore!!.tool)
+            assertTrue("Expected spotlightEraseMask == true", committedRestore!!.spotlightEraseMask)
+
+            val finalStrokes = initialStrokes + committedRestore!!
+            surfaceView.updateState(
+                strokes = finalStrokes,
+                photos = emptyList(),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                spreadGutter = false,
+                pageBackgroundArgb = 0xFFFFFFFFL,
+                tool = BrushTool.SPOTLIGHT,
+                colorArgb = 0xFF1F1C19L,
+                eraserSoftness = EraserSoftness.HARD,
+                palmRejection = false,
+                rewindEnabled = true,
+                smartShape = false,
+                barrelEraser = true,
+                preset = StylusPreset.STANDARD,
+                selectedLassoIds = emptySet(),
+                eyedropperActive = false
+            )
+
+            surfaceView.draw(Canvas(committedBmp))
+            exportedBmp = ExportEngine.renderPageToBitmap(
+                context = context,
+                content = PageContent(strokes = finalStrokes, pageBackgroundArgb = 0xFFFFFFFFL),
+                template = PaperTemplate.PURE_WHITE,
+                grainEnabled = false,
+                transparentBackground = false,
+                width = w,
+                height = h
+            )
+
+            val centerX = (0.50f * w).toInt()
+            val centerY = (0.50f * h).toInt()
+            val liveCenter = liveBmp.getPixel(centerX, centerY)
+            val committedCenter = committedBmp.getPixel(centerX, centerY)
+            val exportedCenter = exportedBmp.getPixel(centerX, centerY)
+
+            assertTrue("Live spotlight restore preview must restore dim mask (~115), got R=${Color.red(liveCenter)}", Color.red(liveCenter) in 95..135)
+            assertTrue("Committed spotlight restore must keep dim mask (~115), got R=${Color.red(committedCenter)}", Color.red(committedCenter) in 95..135)
+            assertTrue(
+                "Live preview and committed result must match with zero jump (live=${Color.red(liveCenter)}, committed=${Color.red(committedCenter)})",
+                abs(Color.red(liveCenter) - Color.red(committedCenter)) <= 4
+            )
+            assertTrue(
+                "Committed canvas and ExportEngine must match pixel-for-pixel (committed=${Color.red(committedCenter)}, exported=${Color.red(exportedCenter)})",
+                abs(Color.red(committedCenter) - Color.red(exportedCenter)) <= 4
+            )
+        } finally {
+            SpotlightModeSelection.resetForTest()
+            liveBmp.recycle()
+            committedBmp.recycle()
+            exportedBmp?.recycle()
+        }
     }
 
     @Test

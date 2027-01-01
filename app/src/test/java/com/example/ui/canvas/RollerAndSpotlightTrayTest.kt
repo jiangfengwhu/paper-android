@@ -7,25 +7,32 @@ import android.view.View
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.example.R
 import com.example.data.model.BrushTool
 import com.example.data.model.CanvasStroke
 import com.example.data.model.EraserSoftness
 import com.example.data.model.PaperTemplate
+import com.example.data.model.SpotlightMode
 import com.example.data.model.StylusPreset
 import com.example.engine.RollerPattern
 import com.example.ui.CanvasToolState
 import com.example.ui.theme.InkPaperTheme
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -45,11 +52,13 @@ class RollerAndSpotlightTrayTest {
     @Before
     fun setUp() {
         RollerPatternSelection.resetForTest()
+        SpotlightModeSelection.resetForTest()
     }
 
     @After
     fun tearDown() {
         RollerPatternSelection.resetForTest()
+        SpotlightModeSelection.resetForTest()
     }
 
     @Test
@@ -88,8 +97,9 @@ class RollerAndSpotlightTrayTest {
             }
         }
 
-        // Initially Fountain Pen is active -> roller pattern bar is hidden
+        // Initially Fountain Pen is active -> roller pattern bar and spotlight mode bar are hidden
         composeRule.onNodeWithTag("roller_pattern_bar").assertDoesNotExist()
+        composeRule.onNodeWithTag("spotlight_mode_bar").assertDoesNotExist()
 
         // Select Roller tool via testTag and verify Chinese accessibility label
         composeRule.onNodeWithContentDescription("纹理滚轮").assertExists()
@@ -108,11 +118,38 @@ class RollerAndSpotlightTrayTest {
             .performClick()
         assertEquals(RollerPattern.HALFTONE_GRID, RollerPatternSelection.current)
 
-        // Select Spotlight tool and verify Chinese accessibility label & roller bar closes
+        // Select Spotlight tool and verify Chinese accessibility label, roller bar closes, spotlight sub-mode bar opens
         composeRule.onNodeWithContentDescription("聚光标注").assertExists()
         composeRule.onNodeWithTag("tool_spotlight").performScrollTo().performClick()
         assertEquals(BrushTool.SPOTLIGHT, toolState.activeTool)
         composeRule.onNodeWithTag("roller_pattern_bar").assertDoesNotExist()
+        composeRule.onNodeWithTag("spotlight_mode_bar").assertIsDisplayed()
+
+        // Verify both sub-modes exist with >= 48dp touch targets and accessibility semantics
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        composeRule.onNodeWithTag("spotlight_mode_highlight")
+            .assertIsDisplayed()
+            .assertIsSelected()
+            .assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithTag("spotlight_mode_restore_dim")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithContentDescription(
+            context.getString(R.string.cd_spotlight_mode_highlight)
+        ).assertExists()
+        composeRule.onNodeWithContentDescription(
+            context.getString(R.string.cd_spotlight_mode_restore_dim)
+        ).assertExists()
+
+        // Switch to RESTORE_DIM mode and verify state updates
+        composeRule.onNodeWithTag("spotlight_mode_restore_dim").performClick()
+        assertEquals(SpotlightMode.RESTORE_DIM, SpotlightModeSelection.current)
+        composeRule.onNodeWithTag("spotlight_mode_restore_dim").assertIsSelected()
+
+        // Switch back to HIGHLIGHT mode
+        composeRule.onNodeWithTag("spotlight_mode_highlight").performClick()
+        assertEquals(SpotlightMode.HIGHLIGHT, SpotlightModeSelection.current)
+        composeRule.onNodeWithTag("spotlight_mode_highlight").assertIsSelected()
     }
 
     @Test
@@ -200,5 +237,24 @@ class RollerAndSpotlightTrayTest {
         assertNotNull("Expected Spotlight stroke to be committed", lastCommitted)
         assertEquals(BrushTool.SPOTLIGHT.name, lastCommitted!!.tool)
         assertNull("Spotlight stroke should not carry a Roller patternId", lastCommitted!!.patternId)
+        assertFalse("Highlight mode must commit spotlightEraseMask == false", lastCommitted!!.spotlightEraseMask)
+
+        // 3. Switch Spotlight to RESTORE_DIM sub-mode and verify committed stroke sets spotlightEraseMask = true
+        lastCommitted = null
+        SpotlightModeSelection.select(SpotlightMode.RESTORE_DIM)
+        val t3 = now + 200
+        val down3 = MotionEvent.obtain(t3, t3, MotionEvent.ACTION_DOWN, 120f, 300f, 0)
+        val move3 = MotionEvent.obtain(t3, t3 + 16, MotionEvent.ACTION_MOVE, 240f, 305f, 0)
+        val up3 = MotionEvent.obtain(t3, t3 + 32, MotionEvent.ACTION_UP, 280f, 305f, 0)
+        view.onTouchEvent(down3)
+        view.onTouchEvent(move3)
+        view.onTouchEvent(up3)
+        down3.recycle()
+        move3.recycle()
+        up3.recycle()
+
+        assertNotNull("Expected Spotlight restore-dim stroke to be committed", lastCommitted)
+        assertEquals(BrushTool.SPOTLIGHT.name, lastCommitted!!.tool)
+        assertTrue("Restore-dim mode must commit spotlightEraseMask == true", lastCommitted!!.spotlightEraseMask)
     }
 }
