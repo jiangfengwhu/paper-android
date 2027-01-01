@@ -1582,8 +1582,16 @@ internal fun CanvasLayerHost(
             viewModel.togglePageGrain(canvasTier.pageId, enabled)
             paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
         },
+        onTogglePaperGrain = { enabled, wholeJournal ->
+            viewModel.togglePageGrain(canvasTier.pageId, enabled, wholeJournal)
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+        },
         onSetPageBackgroundTint = { tint ->
             viewModel.setPageBackgroundTint(canvasTier.pageId, tint)
+            paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
+        },
+        onSetPageBackgroundTintWithScope = { tint, wholeJournal ->
+            viewModel.setPageBackgroundTint(canvasTier.pageId, tint, wholeJournal)
             paper3DView.lodTextures.invalidatePage(canvasTier.pageId)
         },
         onAddCollagePhoto = { uri -> viewModel.addCollagePhoto(uri) },

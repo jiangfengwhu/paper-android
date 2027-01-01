@@ -1,0 +1,10 @@
+<resources>
+    <string name="tray_paper_scope_current_page">仅当前页</string>
+    <string name="tray_paper_scope_whole_journal">整本与新页</string>
+    <string name="cd_tray_paper_scope_current_page">仅应用到当前页</string>
+    <string name="cd_tray_paper_scope_whole_journal">应用到整本和后续新建页面</string>
+    <string name="snackbar_journal_grain_enabled">已为整本开启冷压纸纹</string>
+    <string name="snackbar_journal_grain_disabled">已为整本关闭冷压纸纹</string>
+    <string name="snackbar_journal_tint_applied">已为整本应用纸张底色</string>
+    <string name="snackbar_journal_tint_reset">已为整本恢复默认纸色</string>
+</resources>

@@ -77,7 +77,9 @@ data class BackupJournalDto(
     val coverCropOffsetX: Float = 0f,
     val coverCropOffsetY: Float = 0f,
     val coverShowTitle: Boolean = false,
-    val coverSpineColorArgb: Long? = null
+    val coverSpineColorArgb: Long? = null,
+    val defaultPageBackgroundArgb: Long? = null,
+    val defaultPaperGrainEnabled: Boolean = true
 )
 
 @JsonClass(generateAdapter = true)
@@ -155,6 +157,18 @@ data class JournalTemplateSnapshot(
     val journalId: String,
     val defaultTemplate: PaperTemplate,
     val pageTemplates: Map<String, PaperTemplate>
+)
+
+data class JournalGrainSnapshot(
+    val journalId: String,
+    val defaultPaperGrainEnabled: Boolean,
+    val pageGrains: Map<String, Boolean>
+)
+
+data class JournalBackgroundTintSnapshot(
+    val journalId: String,
+    val defaultPageBackgroundArgb: Long?,
+    val pageBackgrounds: Map<String, Long?>
 )
 
 data class BackupRestoreLimits(
@@ -761,9 +775,9 @@ class InkPaperRepository(
             journalId = journal.id,
             pageIndex = 0,
             title = "第 1 页",
-            paperTemplate = defaultTemplate.name,
-            paperGrainEnabled = true,
-            contentJson = serializePageContent(PageContent()),
+            paperTemplate = journal.defaultTemplate,
+            paperGrainEnabled = journal.defaultPaperGrainEnabled,
+            contentJson = serializePageContent(PageContent(pageBackgroundArgb = journal.defaultPageBackgroundArgb)),
             noteSearchText = "",
             updatedAt = now
         )
@@ -870,6 +884,8 @@ class InkPaperRepository(
         val journal = dao.getJournalById(journalId)
         val existingPages = dao.getPageIndexProjectionsForJournalOnce(journalId)
         val targetTemplate = template?.name ?: journal?.defaultTemplate ?: PaperTemplate.PURE_WHITE.name
+        val targetGrainEnabled = journal?.defaultPaperGrainEnabled ?: true
+        val targetBackgroundArgb = journal?.defaultPageBackgroundArgb
         val insertIndex = if (insertAfterIndex != null && insertAfterIndex in 0 until existingPages.size) {
             insertAfterIndex + 1
         } else {
@@ -881,8 +897,8 @@ class InkPaperRepository(
             pageIndex = insertIndex,
             title = "第 ${existingPages.size + 1} 页",
             paperTemplate = targetTemplate,
-            paperGrainEnabled = true,
-            contentJson = serializePageContent(PageContent()),
+            paperGrainEnabled = targetGrainEnabled,
+            contentJson = serializePageContent(PageContent(pageBackgroundArgb = targetBackgroundArgb)),
             noteSearchText = "",
             updatedAt = now
         )
@@ -1315,18 +1331,141 @@ class InkPaperRepository(
             invalidateSearchCache()
         }
 
-    suspend fun setPageGrain(pageId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun getJournalGrainSnapshot(journalId: String): JournalGrainSnapshot? =
+        withContext(Dispatchers.IO) {
+            val journal = dao.getJournalById(journalId) ?: return@withContext null
+            val pageGrains = dao.getPageGrainsForJournalOnce(journalId).associate { page ->
+                page.id to page.paperGrainEnabled
+            }
+            JournalGrainSnapshot(
+                journalId = journalId,
+                defaultPaperGrainEnabled = journal.defaultPaperGrainEnabled,
+                pageGrains = pageGrains
+            )
+        }
+
+    suspend fun restoreJournalGrainSnapshot(snapshot: JournalGrainSnapshot) =
+        withContext(Dispatchers.IO) {
+            val now = clock()
+            inTransaction {
+                val existingPageIds = dao.getPageIdsForJournalOnce(snapshot.journalId).toHashSet()
+                val groupedByGrain = linkedMapOf<Boolean, MutableList<String>>()
+                snapshot.pageGrains.forEach { (pageId, enabled) ->
+                    if (pageId in existingPageIds) {
+                        groupedByGrain.getOrPut(enabled) { mutableListOf() }.add(pageId)
+                    }
+                }
+                groupedByGrain.forEach { (enabled, pageIds) ->
+                    pageIds.chunked(SQLITE_DELETE_CHUNK_SIZE).forEach { chunk ->
+                        dao.updatePagesGrainByIds(chunk, enabled, now)
+                    }
+                }
+                dao.getJournalById(snapshot.journalId)?.let { journal ->
+                    dao.updateJournal(
+                        journal.copy(
+                            defaultPaperGrainEnabled = snapshot.defaultPaperGrainEnabled,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+            invalidateSearchCache()
+        }
+
+    suspend fun setPageGrain(
+        pageId: String,
+        enabled: Boolean,
+        applyToJournalId: String? = null
+    ) = withContext(Dispatchers.IO) {
         val now = clock()
-        inTransaction {
-            dao.updatePageGrain(pageId, enabled, now)
-            dao.getPageJournalId(pageId)?.let { jId ->
-                dao.getJournalById(jId)?.let { journal ->
-                    dao.updateJournal(journal.copy(updatedAt = now))
+        if (applyToJournalId != null) {
+            inTransaction {
+                dao.updateJournalPagesGrain(applyToJournalId, enabled, now)
+                dao.getJournalById(applyToJournalId)?.let { journal ->
+                    dao.updateJournal(
+                        journal.copy(
+                            defaultPaperGrainEnabled = enabled,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+        } else {
+            inTransaction {
+                dao.updatePageGrain(pageId, enabled, now)
+                dao.getPageJournalId(pageId)?.let { jId ->
+                    dao.getJournalById(jId)?.let { journal ->
+                        dao.updateJournal(journal.copy(updatedAt = now))
+                    }
                 }
             }
         }
         invalidateSearchCache()
     }
+
+    suspend fun getJournalBackgroundTintSnapshot(journalId: String): JournalBackgroundTintSnapshot? =
+        withContext(Dispatchers.IO) {
+            val journal = dao.getJournalById(journalId) ?: return@withContext null
+            val pageBackgrounds = dao.getPageContentsForJournalOnce(journalId).associate { page ->
+                page.id to parsePageContent(page.contentJson).pageBackgroundArgb
+            }
+            JournalBackgroundTintSnapshot(
+                journalId = journalId,
+                defaultPageBackgroundArgb = journal.defaultPageBackgroundArgb,
+                pageBackgrounds = pageBackgrounds
+            )
+        }
+
+    suspend fun setJournalBackgroundTint(journalId: String, tintArgb: Long?) =
+        withContext(Dispatchers.IO) {
+            val now = clock()
+            inTransaction {
+                val pages = dao.getPageContentsForJournalOnce(journalId)
+                pages.forEach { page ->
+                    val parsed = parsePageContent(page.contentJson)
+                    if (parsed.pageBackgroundArgb != tintArgb) {
+                        val updatedJson = serializePageContent(parsed.copy(pageBackgroundArgb = tintArgb))
+                        dao.updatePageContentJsonOnly(page.id, updatedJson, now)
+                    }
+                }
+                dao.getJournalById(journalId)?.let { journal ->
+                    dao.updateJournal(
+                        journal.copy(
+                            defaultPageBackgroundArgb = tintArgb,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+            invalidateSearchCache()
+        }
+
+    suspend fun restoreJournalBackgroundTintSnapshot(snapshot: JournalBackgroundTintSnapshot) =
+        withContext(Dispatchers.IO) {
+            val now = clock()
+            inTransaction {
+                val pages = dao.getPageContentsForJournalOnce(snapshot.journalId)
+                pages.forEach { page ->
+                    if (page.id in snapshot.pageBackgrounds) {
+                        val targetBg = snapshot.pageBackgrounds[page.id]
+                        val parsed = parsePageContent(page.contentJson)
+                        if (parsed.pageBackgroundArgb != targetBg) {
+                            val updatedJson = serializePageContent(parsed.copy(pageBackgroundArgb = targetBg))
+                            dao.updatePageContentJsonOnly(page.id, updatedJson, now)
+                        }
+                    }
+                }
+                dao.getJournalById(snapshot.journalId)?.let { journal ->
+                    dao.updateJournal(
+                        journal.copy(
+                            defaultPageBackgroundArgb = snapshot.defaultPageBackgroundArgb,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+            invalidateSearchCache()
+        }
 
     /**
      * Imports a user-picked photo (from zero-permission Android Photo Picker) into app-private storage,
@@ -1855,7 +1994,9 @@ class InkPaperRepository(
                             coverCropOffsetX = journal.coverCropOffsetX,
                             coverCropOffsetY = journal.coverCropOffsetY,
                             coverShowTitle = journal.coverShowTitle,
-                            coverSpineColorArgb = journal.coverSpineColorArgb
+                            coverSpineColorArgb = journal.coverSpineColorArgb,
+                            defaultPageBackgroundArgb = journal.defaultPageBackgroundArgb,
+                            defaultPaperGrainEnabled = journal.defaultPaperGrainEnabled
                         )
                     )
                 }
@@ -2642,7 +2783,9 @@ class InkPaperRepository(
                     coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(dto.coverCropOffsetX),
                     coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(dto.coverCropOffsetY),
                     coverShowTitle = dto.coverShowTitle,
-                    coverSpineColorArgb = dto.coverSpineColorArgb
+                    coverSpineColorArgb = dto.coverSpineColorArgb,
+                    defaultPageBackgroundArgb = dto.defaultPageBackgroundArgb,
+                    defaultPaperGrainEnabled = dto.defaultPaperGrainEnabled
                 ) to referencedCoverRelPath
             }
 

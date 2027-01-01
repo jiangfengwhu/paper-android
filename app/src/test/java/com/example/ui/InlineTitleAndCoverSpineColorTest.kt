@@ -350,7 +350,8 @@ class InlineTitleAndCoverSpineColorTest {
                 InkPaperDatabase.MIGRATION_3_4,
                 InkPaperDatabase.MIGRATION_4_5,
                 InkPaperDatabase.MIGRATION_5_6,
-                InkPaperDatabase.MIGRATION_6_7
+                InkPaperDatabase.MIGRATION_6_7,
+                InkPaperDatabase.MIGRATION_7_8
             )
             .allowMainThreadQueries()
             .build()
