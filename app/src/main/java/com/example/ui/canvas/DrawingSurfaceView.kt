@@ -105,7 +105,17 @@ class DrawingSurfaceView(context: Context) : View(context) {
     var onPhotoLongPressed: ((String) -> Unit)? = null
     var onLassoSelectionChanged: ((Set<String>) -> Unit)? = null
     var onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null
-    var onLassoTapStampRequested: ((Float, Float) -> Unit)? = null
+    var onLassoTapStampRequested: (
+        (
+            targetCenterXNorm: Float,
+            targetCenterYNorm: Float,
+            scaleFactor: Float,
+            rotationRad: Float,
+            pivotX: Float,
+            pivotY: Float,
+            aspectRatio: Float
+        ) -> Unit
+    )? = null
     var onLassoTransformCommitted: ((Set<String>, Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
     var onViewportChanged: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null
     var onViewportTransformingChanged: ((Boolean) -> Unit)? = null
@@ -8556,10 +8566,19 @@ class DrawingSurfaceView(context: Context) : View(context) {
                         val baseCenterY = if (bounds != null) (bounds.top + bounds.bottom) * 0.5f else lassoPivotY
                         val stampX = (baseCenterX + lassoDragDx).coerceIn(0f, 1f)
                         val stampY = (baseCenterY + lassoDragDy).coerceIn(0f, 1f)
+                        val aspectRatio = if (height > 0) width.toFloat() / height.toFloat() else 1f
                         lassoHoldStampTriggeredInGesture = true
                         gestureMoved = true
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onLassoTapStampRequested?.invoke(stampX, stampY)
+                        onLassoTapStampRequested?.invoke(
+                            stampX,
+                            stampY,
+                            lassoScale,
+                            lassoRotationRad,
+                            lassoPivotX,
+                            lassoPivotY,
+                            aspectRatio
+                        )
                         invalidate()
                         return true
                     }

@@ -3101,7 +3101,12 @@ class InkPaperViewModel internal constructor(
      */
     fun stampSelectedStrokesAt(
         targetCenterXNorm: Float,
-        targetCenterYNorm: Float
+        targetCenterYNorm: Float,
+        scaleFactor: Float = 1f,
+        rotationRad: Float = 0f,
+        pivotX: Float = Float.NaN,
+        pivotY: Float = Float.NaN,
+        aspectRatio: Float = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
     ): Boolean {
         if (!targetCenterXNorm.isFinite() || !targetCenterYNorm.isFinite()) return false
         val ids = _toolState.value.selectedLassoStrokeIds
@@ -3114,35 +3119,116 @@ class InkPaperViewModel internal constructor(
         val selectedNotes = current.notes.filter { it.id in noteIds }
         if (selectedStrokes.isEmpty() && selectedPhotos.isEmpty() && selectedNotes.isEmpty()) return false
 
+        val safeScale = if (scaleFactor.isFinite()) scaleFactor.coerceIn(0.2f, 5.0f) else 1f
+        val safeRotationRad = if (rotationRad.isFinite()) rotationRad else 0f
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) {
+            aspectRatio
+        } else {
+            CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
+        }
+        val estW = 1000f
+        val estH = (1000f / safeAspect).coerceAtLeast(100f)
+
+        var origMinX = Float.MAX_VALUE
+        var origMinY = Float.MAX_VALUE
+        var origMaxX = -Float.MAX_VALUE
+        var origMaxY = -Float.MAX_VALUE
+        for (stroke in selectedStrokes) {
+            for (pt in stroke.points) {
+                if (pt.x < origMinX) origMinX = pt.x
+                if (pt.y < origMinY) origMinY = pt.y
+                if (pt.x > origMaxX) origMaxX = pt.x
+                if (pt.y > origMaxY) origMaxY = pt.y
+            }
+        }
+        for (photo in selectedPhotos) {
+            val halfW = (photo.widthNorm * 0.5f).coerceAtLeast(0.02f)
+            val halfH = (halfW * safeAspect / CollagePhotoRenderer.effectiveAspectRatio(photo)).coerceAtLeast(0.02f)
+            if (photo.centerX - halfW < origMinX) origMinX = photo.centerX - halfW
+            if (photo.centerY - halfH < origMinY) origMinY = photo.centerY - halfH
+            if (photo.centerX + halfW > origMaxX) origMaxX = photo.centerX + halfW
+            if (photo.centerY + halfH > origMaxY) origMaxY = photo.centerY + halfH
+        }
+        for (note in selectedNotes) {
+            val b = LassoStrokeGeometry.estimateNoteNormalizedBounds(note, estW, estH)
+            if (b[0] < origMinX) origMinX = b[0]
+            if (b[1] < origMinY) origMinY = b[1]
+            if (b[2] > origMaxX) origMaxX = b[2]
+            if (b[3] > origMaxY) origMaxY = b[3]
+        }
+        if (origMinX > origMaxX || origMinY > origMaxY) return false
+
+        val origCenterX = (origMinX + origMaxX) * 0.5f
+        val origCenterY = (origMinY + origMaxY) * 0.5f
+        val safePivotX = if (pivotX.isFinite()) pivotX else origCenterX
+        val safePivotY = if (pivotY.isFinite()) pivotY else origCenterY
+
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE
         var maxY = -Float.MAX_VALUE
         for (stroke in selectedStrokes) {
-            for (pt in stroke.points) {
+            val transformed = LassoStrokeGeometry.transformStroke(
+                stroke = stroke,
+                dxNorm = 0f,
+                dyNorm = 0f,
+                scaleFactor = safeScale,
+                rotationRad = safeRotationRad,
+                pivotX = safePivotX,
+                pivotY = safePivotY,
+                aspectRatio = safeAspect
+            )
+            for (pt in transformed.points) {
                 if (pt.x < minX) minX = pt.x
                 if (pt.y < minY) minY = pt.y
                 if (pt.x > maxX) maxX = pt.x
                 if (pt.y > maxY) maxY = pt.y
             }
         }
-        val aspect = CanvasAspectRatioSpec.resolveOrDefault(currentCanvasAspectRatio)
         for (photo in selectedPhotos) {
-            val halfW = (photo.widthNorm * 0.5f).coerceAtLeast(0.02f)
-            val halfH = (halfW * aspect / CollagePhotoRenderer.effectiveAspectRatio(photo)).coerceAtLeast(0.02f)
-            if (photo.centerX - halfW < minX) minX = photo.centerX - halfW
-            if (photo.centerY - halfH < minY) minY = photo.centerY - halfH
-            if (photo.centerX + halfW > maxX) maxX = photo.centerX + halfW
-            if (photo.centerY + halfH > maxY) maxY = photo.centerY + halfH
+            val transformed = LassoStrokeGeometry.transformPhoto(
+                photo = photo,
+                dxNorm = 0f,
+                dyNorm = 0f,
+                scaleFactor = safeScale,
+                rotationRad = safeRotationRad,
+                pivotX = safePivotX,
+                pivotY = safePivotY,
+                aspectRatio = safeAspect
+            )
+            val baseHalfW = (transformed.widthNorm * 0.5f).coerceAtLeast(0.02f)
+            val baseHalfH = (baseHalfW * safeAspect / CollagePhotoRenderer.effectiveAspectRatio(transformed)).coerceAtLeast(0.02f)
+            val rotRad = Math.toRadians(transformed.rotationDeg.toDouble())
+            val absCos = kotlin.math.abs(kotlin.math.cos(rotRad)).toFloat()
+            val absSin = kotlin.math.abs(kotlin.math.sin(rotRad)).toFloat()
+            val pxHalfW = baseHalfW * safeAspect
+            val halfW = ((pxHalfW * absCos + baseHalfH * absSin) / safeAspect).coerceAtLeast(0.02f)
+            val halfH = (pxHalfW * absSin + baseHalfH * absCos).coerceAtLeast(0.02f)
+            if (transformed.centerX - halfW < minX) minX = transformed.centerX - halfW
+            if (transformed.centerY - halfH < minY) minY = transformed.centerY - halfH
+            if (transformed.centerX + halfW > maxX) maxX = transformed.centerX + halfW
+            if (transformed.centerY + halfH > maxY) maxY = transformed.centerY + halfH
         }
-        val estW = 1000f
-        val estH = (1000f / aspect).coerceAtLeast(100f)
+        val cosA = kotlin.math.cos(safeRotationRad)
+        val sinA = kotlin.math.sin(safeRotationRad)
         for (note in selectedNotes) {
             val b = LassoStrokeGeometry.estimateNoteNormalizedBounds(note, estW, estH)
-            if (b[0] < minX) minX = b[0]
-            if (b[1] < minY) minY = b[1]
-            if (b[2] > maxX) maxX = b[2]
-            if (b[3] > maxY) maxY = b[3]
+            val halfW = (b[2] - b[0]) * 0.5f
+            val halfH = (b[3] - b[1]) * 0.5f
+            val cx = b[0] + halfW
+            val cy = b[1] + halfH
+            val rx = (cx - safePivotX) * safeAspect * safeScale
+            val ry = (cy - safePivotY) * safeScale
+            val nextCx = (rx * cosA - ry * sinA) / safeAspect + safePivotX
+            val nextCy = rx * sinA + ry * cosA + safePivotY
+            val nextFontSizeSp = (note.fontSizeSp * safeScale).coerceIn(12f, 64f)
+            val effectiveFontScale = if (note.fontSizeSp > 0f) nextFontSizeSp / note.fontSizeSp else 1f
+            val scaledHalfW = halfW * effectiveFontScale
+            val scaledHalfH = halfH * effectiveFontScale
+            if (nextCx - scaledHalfW < minX) minX = nextCx - scaledHalfW
+            if (nextCy - scaledHalfH < minY) minY = nextCy - scaledHalfH
+            if (nextCx + scaledHalfW > maxX) maxX = nextCx + scaledHalfW
+            if (nextCy + scaledHalfH > maxY) maxY = nextCy + scaledHalfH
         }
         if (minX > maxX || minY > maxY) return false
 
@@ -3162,9 +3248,48 @@ class InkPaperViewModel internal constructor(
             rawDy
         }
 
-        val strokeCopies = cloneStrokesWithNewIds(selectedStrokes, dx, dy)
-        val photoCopies = clonePhotosWithNewIds(selectedPhotos, dx, dy)
-        val noteCopies = cloneNotesWithNewIds(selectedNotes, dx, dy)
+        val strokeCopies = selectedStrokes.map { stroke ->
+            LassoStrokeGeometry.transformStroke(
+                stroke = stroke,
+                dxNorm = dx,
+                dyNorm = dy,
+                scaleFactor = safeScale,
+                rotationRad = safeRotationRad,
+                pivotX = safePivotX,
+                pivotY = safePivotY,
+                aspectRatio = safeAspect
+            ).copy(id = "s_${UUID.randomUUID()}")
+        }
+        val photoCopies = selectedPhotos.map { photo ->
+            LassoStrokeGeometry.transformPhoto(
+                photo = photo,
+                dxNorm = dx,
+                dyNorm = dy,
+                scaleFactor = safeScale,
+                rotationRad = safeRotationRad,
+                pivotX = safePivotX,
+                pivotY = safePivotY,
+                aspectRatio = safeAspect
+            ).copy(
+                id = "ph_${UUID.randomUUID()}",
+                cropPolygon = photo.cropPolygon?.map { it.copy() },
+                cutoutHoles = photo.cutoutHoles.map { hole -> hole.map { it.copy() } }
+            )
+        }
+        val noteCopies = selectedNotes.map { note ->
+            LassoStrokeGeometry.transformNote(
+                note = note,
+                dxNorm = dx,
+                dyNorm = dy,
+                scaleFactor = safeScale,
+                rotationRad = safeRotationRad,
+                pivotX = safePivotX,
+                pivotY = safePivotY,
+                aspectRatio = safeAspect,
+                canvasWidth = estW,
+                canvasHeight = estH
+            ).copy(id = "note_${UUID.randomUUID()}")
+        }
         return commitContentMutation(
             current.copy(
                 strokes = current.strokes + strokeCopies,

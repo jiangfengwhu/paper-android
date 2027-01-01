@@ -651,7 +651,7 @@ fun CanvasScreen(
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
     onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null,
-    onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
+    onTapStampLassoAt: ((Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null,
     onPinchExitStart: (() -> Unit)? = null,
     onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
     onPinchExitEnd: ((committed: Boolean, finalScale: Float, releaseZoomVelocity: Float) -> Unit)? = null,
@@ -803,7 +803,7 @@ fun CanvasScreen(
     onCopyLassoToClipboard: (() -> Unit)? = null,
     onPasteLassoFromClipboard: (() -> Unit)? = null,
     onLassoPolygonCommitted: ((List<StrokePoint>, Float, Float, Map<String, Float>) -> Unit)? = null,
-    onTapStampLassoAt: ((Float, Float) -> Unit)? = null,
+    onTapStampLassoAt: ((Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null,
     onPinchExitStart: (() -> Unit)? = null,
     onPinchExitUpdate: ((scale: Float, offsetX: Float, offsetY: Float) -> Unit)? = null,
     onPinchExitEnd: ((committed: Boolean, finalScale: Float, releaseZoomVelocity: Float) -> Unit)? = null,
@@ -1270,9 +1270,9 @@ fun CanvasScreen(
                         }
                     }
                     this.onLassoTapStampRequested = onTapStampLassoAt?.let { handler ->
-                        { nx, ny ->
+                        { nx, ny, sc, rot, px, py, aspectRatio ->
                             gestureHintController.onEditCompleted()
-                            handler(nx, ny)
+                            handler(nx, ny, sc, rot, px, py, aspectRatio)
                         }
                     }
                     this.onLassoTransformCommitted = { ids, dx, dy, sc, rot, px, py, aspectRatio ->

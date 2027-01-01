@@ -75,7 +75,7 @@ class CanvasGestureRegressionTest {
         surface.onViewportTransformingChanged = { active ->
             if (active) viewportTransformed = true
         }
-        surface.onLassoTapStampRequested = { nx, ny ->
+        surface.onLassoTapStampRequested = { nx, ny, _, _, _, _, _ ->
             tapStamps.add(nx to ny)
         }
         surface.onLassoSelectionChanged = { ids ->
