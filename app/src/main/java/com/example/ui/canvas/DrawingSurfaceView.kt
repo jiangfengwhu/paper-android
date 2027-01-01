@@ -8822,12 +8822,18 @@ class DrawingSurfaceView(context: Context) : View(context) {
                             !gestureMoved &&
                             lassoTapMaxDisplacementPx <= lassoTapSlopPx()
                         if (isOutsideLassoTapDrop) {
+                            val hadPhotoSelection = selectedLassoPhotoIds.isNotEmpty()
                             selectedLassoIds = emptySet()
                             selectedLassoPhotoIds = emptySet()
                             selectedLassoNoteIds = emptySet()
                             selectedLassoPolygon = emptyList()
                             resetLassoTransformState()
                             dryInkDirty = true
+                            if (hadPhotoSelection) {
+                                flattenedCompositeDirty = true
+                                invalidateDoubleBufferSnapshotsInCheckpoints()
+                                invalidateLoupeSmudgeBaseCacheKey()
+                            }
                             onLassoSelectionChanged?.invoke(emptySet())
                             invalidate()
                         } else {

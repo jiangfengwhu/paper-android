@@ -112,6 +112,8 @@ object CollagePhotoRenderer {
             style = Paint.Style.FILL
         }
         val clipPath = Path()
+        val holePath = Path()
+        val frameCutoutClipPath = Path()
         val outerRect = RectF()
         val innerRect = RectF()
         val fullRect = RectF()
@@ -342,6 +344,135 @@ object CollagePhotoRenderer {
             (item.cropShape == CROP_SHAPE_RECT && !item.preservePolygonInactive)
     }
 
+    fun hasValidCutoutHoles(item: CollagePhotoItem): Boolean {
+        if (item.cutoutHoles.isEmpty()) return false
+        for (hole in item.cutoutHoles) {
+            var validCount = 0
+            for (pt in hole) {
+                if (pt.x.isFinite() && pt.y.isFinite()) {
+                    validCount++
+                    if (validCount >= 3) return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns true when normalized photo-local coordinate ([localU], [localV]) lies inside
+     * any valid polygon in [item.cutoutHoles].
+     */
+    fun isPointInsideAnyCutoutHole(
+        item: CollagePhotoItem,
+        localU: Float,
+        localV: Float
+    ): Boolean {
+        if (item.cutoutHoles.isEmpty() || !localU.isFinite() || !localV.isFinite()) return false
+        for (hole in item.cutoutHoles) {
+            if (hole.size < 3) continue
+            var validCount = 0
+            var minU = Float.MAX_VALUE
+            var minV = Float.MAX_VALUE
+            var maxU = -Float.MAX_VALUE
+            var maxV = -Float.MAX_VALUE
+            for (pt in hole) {
+                if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+                val ux = pt.x.coerceIn(0f, 1f)
+                val vy = pt.y.coerceIn(0f, 1f)
+                if (ux < minU) minU = ux
+                if (vy < minV) minV = vy
+                if (ux > maxU) maxU = ux
+                if (vy > maxV) maxV = vy
+                validCount++
+            }
+            if (validCount < 3) continue
+            if (localU < minU || localU > maxU || localV < minV || localV > maxV) continue
+
+            val xs = FloatArray(validCount)
+            val ys = FloatArray(validCount)
+            var idx = 0
+            for (pt in hole) {
+                if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+                xs[idx] = pt.x.coerceIn(0f, 1f)
+                ys[idx] = pt.y.coerceIn(0f, 1f)
+                idx++
+            }
+            var inside = false
+            var j = validCount - 1
+            for (i in 0 until validCount) {
+                val xi = xs[i]
+                val yi = ys[i]
+                val xj = xs[j]
+                val yj = ys[j]
+                val intersects = ((yi > localV) != (yj > localV)) &&
+                    (localU < (xj - xi) * (localV - yi) / ((yj - yi).takeIf { it != 0f } ?: 1e-6f) + xi)
+                if (intersects) inside = !inside
+                j = i
+            }
+            if (inside) return true
+        }
+        return false
+    }
+
+    /**
+     * Populates [outPath] with the union of all valid [item.cutoutHoles] polygons in photo-local
+     * pixel coordinates (`[-photoW/2, +photoW/2] x [-photoH/2, +photoH/2]`). Each contour is
+     * normalized to consistent clockwise winding so overlapping holes union cleanly under
+     * [Path.FillType.WINDING].
+     */
+    fun buildCutoutHolesPath(
+        item: CollagePhotoItem,
+        photoW: Float,
+        photoH: Float,
+        outPath: Path,
+        originX: Float = -photoW * 0.5f,
+        originY: Float = -photoH * 0.5f
+    ): Boolean {
+        outPath.reset()
+        outPath.fillType = Path.FillType.WINDING
+        if (item.cutoutHoles.isEmpty() || !photoW.isFinite() || !photoH.isFinite() || photoW <= 0f || photoH <= 0f) {
+            return false
+        }
+        var addedAny = false
+        for (hole in item.cutoutHoles) {
+            if (hole.size < 3) continue
+            val xs = ArrayList<Float>(hole.size)
+            val ys = ArrayList<Float>(hole.size)
+            for (pt in hole) {
+                if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+                xs.add(originX + pt.x.coerceIn(0f, 1f) * photoW)
+                ys.add(originY + pt.y.coerceIn(0f, 1f) * photoH)
+            }
+            val n = xs.size
+            if (n < 3) continue
+            // Normalize contour winding to positive signed area in screen coordinates (CW)
+            // so overlapping holes always union under FillType.WINDING instead of canceling.
+            var signedArea2 = 0.0
+            for (i in 0 until n) {
+                val j = (i + 1) % n
+                signedArea2 += xs[i].toDouble() * ys[j].toDouble() - xs[j].toDouble() * ys[i].toDouble()
+            }
+            if (kotlin.math.abs(signedArea2) < 1e-4) continue
+            if (signedArea2 > 0.0) {
+                outPath.moveTo(xs[0], ys[0])
+                for (i in 1 until n) {
+                    outPath.lineTo(xs[i], ys[i])
+                }
+            } else {
+                outPath.moveTo(xs[n - 1], ys[n - 1])
+                for (i in n - 2 downTo 0) {
+                    outPath.lineTo(xs[i], ys[i])
+                }
+            }
+            outPath.close()
+            addedAny = true
+        }
+        if (!addedAny) {
+            outPath.reset()
+        }
+        return addedAny
+    }
+
     fun hasPolaroidBorder(
         item: CollagePhotoItem,
         canvasWidth: Float,
@@ -429,6 +560,14 @@ object CollagePhotoRenderer {
         val sinR = kotlin.math.sin(rad).toFloat()
         val localX = dx * cosR - dy * sinR
         val localY = dx * sinR + dy * cosR
+
+        if (item.cutoutHoles.isNotEmpty()) {
+            val localU = (localX / geom.photoW) + 0.5f
+            val localV = (localY / geom.photoH) + 0.5f
+            if (isPointInsideAnyCutoutHole(item, localU, localV)) {
+                return false
+            }
+        }
 
         if (hasValidFreehandPolygon(item)) {
             if (!geom.outerRect.contains(localX, localY)) return false
@@ -766,7 +905,7 @@ object CollagePhotoRenderer {
         canvasHeight: Float,
         tolerancePx: Float = 1.0f
     ): Boolean {
-        if (item.cropShape != CROP_SHAPE_RECT || hasValidFreehandPolygon(item) || canvasWidth <= 0f || canvasHeight <= 0f) return false
+        if (item.cropShape != CROP_SHAPE_RECT || hasValidFreehandPolygon(item) || hasValidCutoutHoles(item) || canvasWidth <= 0f || canvasHeight <= 0f) return false
         val normalizedRot = ((item.rotationDeg % 360f) + 360f) % 360f
         val is0Or180 = normalizedRot < 0.01f ||
             kotlin.math.abs(normalizedRot - 360f) < 0.01f ||
@@ -990,37 +1129,83 @@ object CollagePhotoRenderer {
                     canvas.drawRect(state.fullRect, state.ghostScrimPaint)
                 }
 
+                val hasCutoutHoles = buildCutoutHolesPath(item, photoW, photoH, state.holePath)
+                val framePad = if (drawShadow) width * 0.03f + border * 2f else border * 2f + 2f
+
+                fun drawFrameRespectingHoles(drawFrame: () -> Unit) {
+                    if (!hasCutoutHoles) {
+                        drawFrame()
+                        return
+                    }
+                    state.frameCutoutClipPath.reset()
+                    state.frameCutoutClipPath.addRect(
+                        state.outerRect.left - framePad,
+                        state.outerRect.top - framePad,
+                        state.outerRect.right + framePad,
+                        state.outerRect.bottom + framePad,
+                        Path.Direction.CW
+                    )
+                    state.frameCutoutClipPath.op(state.holePath, Path.Op.DIFFERENCE)
+                    val frameSave = canvas.save()
+                    canvas.clipPath(state.frameCutoutClipPath)
+                    drawFrame()
+                    canvas.restoreToCount(frameSave)
+                }
+
                 when {
                     isFreehand && buildFreehandClipPath(item, photoW, photoH, state.clipPath) -> {
                         if (isPolaroid) {
                             stickerFramePaint.strokeWidth = border * 2f
-                            canvas.drawPath(state.clipPath, stickerFramePaint)
+                            drawFrameRespectingHoles {
+                                canvas.drawPath(state.clipPath, stickerFramePaint)
+                            }
+                        }
+                        if (hasCutoutHoles) {
+                            state.clipPath.op(state.holePath, Path.Op.DIFFERENCE)
                         }
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                     item.cropShape == CROP_SHAPE_FREEHAND_OVAL -> {
                         if (isPolaroid) {
-                            canvas.drawOval(state.outerRect, framePaint)
+                            drawFrameRespectingHoles {
+                                canvas.drawOval(state.outerRect, framePaint)
+                            }
                         }
                         state.clipPath.reset()
                         state.clipPath.addOval(state.innerRect, Path.Direction.CW)
+                        if (hasCutoutHoles) {
+                            state.clipPath.op(state.holePath, Path.Op.DIFFERENCE)
+                        }
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                     item.cropShape == CROP_SHAPE_ROUNDED -> {
                         val r = photoW * 0.08f
                         if (isPolaroid) {
-                            canvas.drawRoundRect(state.outerRect, r, r, framePaint)
+                            drawFrameRespectingHoles {
+                                canvas.drawRoundRect(state.outerRect, r, r, framePaint)
+                            }
                         }
                         state.clipPath.reset()
                         state.clipPath.addRoundRect(state.innerRect, r * 0.8f, r * 0.8f, Path.Direction.CW)
+                        if (hasCutoutHoles) {
+                            state.clipPath.op(state.holePath, Path.Op.DIFFERENCE)
+                        }
                         canvas.clipPath(state.clipPath)
                         canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }
                     else -> {
                         if (isPolaroid) {
-                            canvas.drawRoundRect(state.outerRect, width * 0.006f, width * 0.006f, framePaint)
+                            drawFrameRespectingHoles {
+                                canvas.drawRoundRect(state.outerRect, width * 0.006f, width * 0.006f, framePaint)
+                            }
+                        }
+                        if (hasCutoutHoles) {
+                            state.clipPath.reset()
+                            state.clipPath.addRect(state.innerRect, Path.Direction.CW)
+                            state.clipPath.op(state.holePath, Path.Op.DIFFERENCE)
+                            canvas.clipPath(state.clipPath)
                         }
                         canvas.drawBitmap(bmp, srcRectOrNull, state.innerRect, bitmapPaint)
                     }

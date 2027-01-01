@@ -291,9 +291,15 @@ class LassoPaperLiftAndPhotoCropTest {
             canvasWidth = 1000f,
             canvasHeight = 1000f
         )
-        assertEquals(setOf("ph_1"), partialResult.selectedPhotoIds)
+        assertEquals(setOf("ph_1"), partialResult.hitOriginalPhotoIds)
+        assertEquals(1, partialResult.selectedPhotoIds.size)
         assertTrue(partialResult.didModifyPhotos)
-        val cropped = partialResult.updatedPhotos.single()
+        assertEquals(2, partialResult.updatedPhotos.size)
+        val remnant = partialResult.updatedPhotos.first { it.id == "ph_1" }
+        assertEquals("ROUNDED", remnant.cropShape)
+        assertEquals(1, remnant.cutoutHoles.size)
+        val cropped = partialResult.updatedPhotos.first { it.id in partialResult.selectedPhotoIds }
+        assertTrue("Cutout must receive a distinct id", cropped.id != "ph_1")
         assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, cropped.cropShape)
         val croppedPolygon = cropped.cropPolygon
         assertNotNull(croppedPolygon)
@@ -382,12 +388,15 @@ class LassoPaperLiftAndPhotoCropTest {
 
         val afterSelect = vm.toolState.value
         assertEquals(setOf("ink_1"), afterSelect.selectedLassoStrokeIds)
-        assertEquals(setOf("ph_cross"), afterSelect.selectedLassoPhotoIds)
+        assertEquals(1, afterSelect.selectedLassoPhotoIds.size)
+        val cutoutId = afterSelect.selectedLassoPhotoIds.single()
+        assertTrue("Cutout id should be distinct from original photo id", cutoutId != "ph_cross")
         assertTrue(afterSelect.hasLassoSelection)
-        assertEquals(
-            CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
-            vm.livePageContent.value.photos.single().cropShape
-        )
+        assertEquals(2, vm.livePageContent.value.photos.size)
+        val initialRemnant = vm.livePageContent.value.photos.first { it.id == "ph_cross" }
+        val initialCutout = vm.livePageContent.value.photos.first { it.id == cutoutId }
+        assertEquals(1, initialRemnant.cutoutHoles.size)
+        assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, initialCutout.cropShape)
 
         // Unified transform: translate (+0.12, -0.08), scale 1.2x, rotate +20 deg
         val rotRad = (20.0 * PI / 180.0).toFloat()
@@ -403,12 +412,15 @@ class LassoPaperLiftAndPhotoCropTest {
         )
         advanceUntilIdle()
 
-        val movedPhoto = vm.livePageContent.value.photos.single()
+        val movedPhoto = vm.livePageContent.value.photos.first { it.id == cutoutId }
         assertEquals(0.62f, movedPhoto.centerX, 0.01f)
         assertEquals(0.42f, movedPhoto.centerY, 0.01f)
         assertEquals(0.48f, movedPhoto.widthNorm, 0.01f)
         assertEquals(20f, movedPhoto.rotationDeg, 0.5f)
         assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, movedPhoto.cropShape)
+        val stayedRemnant = vm.livePageContent.value.photos.first { it.id == "ph_cross" }
+        assertEquals(0.50f, stayedRemnant.centerX, 0.001f)
+        assertEquals(0.50f, stayedRemnant.centerY, 0.001f)
 
         val movedInk = vm.livePageContent.value.strokes.single()
         assertTrue("Ink stroke should have moved right", movedInk.points.first().x > 0.50f)
@@ -420,10 +432,10 @@ class LassoPaperLiftAndPhotoCropTest {
         )
         advanceUntilIdle()
         assertEquals(2, vm.livePageContent.value.strokes.size)
-        assertEquals(2, vm.livePageContent.value.photos.size)
+        assertEquals(3, vm.livePageContent.value.photos.size)
         assertTrue(
             "Stamped photo should preserve FREEHAND_POLYGON crop",
-            vm.livePageContent.value.photos.all {
+            vm.livePageContent.value.photos.filter { it.id != "ph_cross" }.all {
                 it.cropShape == CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON &&
                     !it.cropPolygon.isNullOrEmpty()
             }
@@ -436,33 +448,32 @@ class LassoPaperLiftAndPhotoCropTest {
         vm.pasteLassoClipboardStrokes()
         advanceUntilIdle()
         assertEquals(3, vm.livePageContent.value.strokes.size)
-        assertEquals(3, vm.livePageContent.value.photos.size)
+        assertEquals(4, vm.livePageContent.value.photos.size)
 
         // Step-by-step Undo back to initial uncropped photo & original ink
         vm.undo() // undo paste
         advanceUntilIdle()
-        assertEquals(2, vm.livePageContent.value.photos.size)
+        assertEquals(3, vm.livePageContent.value.photos.size)
 
         vm.undo() // undo stamp
         advanceUntilIdle()
-        assertEquals(1, vm.livePageContent.value.photos.size)
+        assertEquals(2, vm.livePageContent.value.photos.size)
 
-        vm.undo() // undo transform
-        advanceUntilIdle()
-        assertEquals(0.50f, vm.livePageContent.value.photos.single().centerX, 0.001f)
-
-        vm.undo() // undo initial lasso photo crop
+        vm.undo() // single-step undo reverts both split and transform back to original intact photo
         advanceUntilIdle()
         val restoredPhoto = vm.livePageContent.value.photos.single()
+        assertEquals("ph_cross", restoredPhoto.id)
         assertEquals("RECT", restoredPhoto.cropShape)
         assertNull(restoredPhoto.cropPolygon)
+        assertTrue(restoredPhoto.cutoutHoles.isEmpty())
 
-        // Redo re-applies the crop
+        // Redo re-applies the dual-object split + transform
         vm.redo()
         advanceUntilIdle()
+        assertEquals(2, vm.livePageContent.value.photos.size)
         assertEquals(
             CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
-            vm.livePageContent.value.photos.single().cropShape
+            vm.livePageContent.value.photos.first { it.id == cutoutId }.cropShape
         )
     }
 
@@ -714,9 +725,11 @@ class LassoPaperLiftAndPhotoCropTest {
             canvasWidth = canvasW,
             canvasHeight = canvasH
         )
-        assertEquals("Lasso over visible lower band of rotated rect-cropped photo must hit", setOf("ph_tall_rot"), hitResult.selectedPhotoIds)
+        assertEquals("Lasso over visible lower band of rotated rect-cropped photo must hit", setOf("ph_tall_rot"), hitResult.hitOriginalPhotoIds)
+        assertEquals(1, hitResult.selectedPhotoIds.size)
         assertTrue(hitResult.didModifyPhotos)
-        val clipped = hitResult.updatedPhotos.single()
+        assertEquals(2, hitResult.updatedPhotos.size)
+        val clipped = hitResult.updatedPhotos.first { it.id in hitResult.selectedPhotoIds }
         assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, clipped.cropShape)
         val poly = clipped.cropPolygon
         assertNotNull(poly)
