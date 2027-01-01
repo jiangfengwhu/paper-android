@@ -11,6 +11,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.media.ExifInterface
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NormalizedPoint
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -37,6 +39,9 @@ object CollagePhotoRenderer {
     const val MAX_BASE_PHOTO_WIDTH_NORM = 2.0f
     const val MAX_PHOTO_WIDTH_NORM = 12.0f
     const val MIN_CROP_SPAN = 0.10f
+    const val ACCESSIBILITY_CROP_STEP = 0.05f
+    private const val MIN_CLIPPED_POLYGON_AREA = 1e-4f
+    private const val MIN_RESET_POLYGON_AREA = 1e-6f
 
     enum class RectCropHandle {
         LEFT,
@@ -266,20 +271,257 @@ object CollagePhotoRenderer {
         val nextCx = startItem.centerX + canvasShiftX / canvasWidth
         val nextCy = startItem.centerY + canvasShiftY / canvasHeight
 
+        val nextCrop = NormalizedCropRect(
+            left = nextL,
+            top = nextT,
+            right = nextR,
+            bottom = nextB
+        )
+        var nextCropShape = startItem.cropShape
+        var nextCropPolygon = startItem.cropPolygon
+        var nextPreservePolygonInactive = startItem.preservePolygonInactive
+        if (hasValidCropPolygonData(startItem)) {
+            val remappedPolygon = remapAndClipPolygonForCrop(
+                polygon = startItem.cropPolygon!!,
+                fromCrop = startCrop,
+                toCrop = nextCrop,
+                minArea = MIN_CLIPPED_POLYGON_AREA
+            )
+            if (remappedPolygon != null) {
+                nextCropPolygon = remappedPolygon
+            } else {
+                nextCropPolygon = null
+                nextPreservePolygonInactive = false
+                if (hasValidFreehandPolygon(startItem)) {
+                    nextCropShape = CROP_SHAPE_RECT
+                }
+            }
+        }
+        val nextCutoutHoles = if (startItem.cutoutHoles.isNotEmpty()) {
+            remapAndClipCutoutHoles(
+                holes = startItem.cutoutHoles,
+                fromCrop = startCrop,
+                toCrop = nextCrop,
+                minArea = MIN_CLIPPED_POLYGON_AREA
+            )
+        } else {
+            startItem.cutoutHoles
+        }
+
         return startItem.copy(
             centerX = nextCx,
             centerY = nextCy,
             widthNorm = nextWidthNorm,
+            cropShape = nextCropShape,
+            cropPolygon = nextCropPolygon,
+            preservePolygonInactive = nextPreservePolygonInactive,
             cropLeft = nextL,
             cropTop = nextT,
             cropRight = nextR,
-            cropBottom = nextB
+            cropBottom = nextB,
+            cutoutHoles = nextCutoutHoles
         )
     }
 
     /**
+     * Applies a discrete accessibility crop adjustment of [stepNorm] along [handle] (either
+     * shrinking [inward] or expanding outward) by delegating to [applyRectCropDrag] so rotation,
+     * clamping, anchor stability, and polygon/cutout-hole remapping stay 100% consistent.
+     */
+    fun applyRectCropAccessibilityStep(
+        item: CollagePhotoItem,
+        handle: RectCropHandle,
+        inward: Boolean,
+        canvasWidth: Float,
+        canvasHeight: Float,
+        stepNorm: Float = ACCESSIBILITY_CROP_STEP
+    ): CollagePhotoItem {
+        if (!canvasWidth.isFinite() || !canvasHeight.isFinite() ||
+            canvasWidth <= 0f || canvasHeight <= 0f ||
+            !stepNorm.isFinite() || stepNorm <= 0f
+        ) {
+            return item
+        }
+        val startCrop = sanitizeCropRect(item)
+        val startGeom = computePhotoGeometry(item, canvasWidth, canvasHeight)
+        val fullW = (startGeom.photoW / startCrop.width).coerceAtLeast(1f)
+        val fullH = (startGeom.photoH / startCrop.height).coerceAtLeast(1f)
+        val dir = if (inward) 1f else -1f
+        val (signX, signY) = when (handle) {
+            RectCropHandle.LEFT -> dir to 0f
+            RectCropHandle.RIGHT -> -dir to 0f
+            RectCropHandle.TOP -> 0f to dir
+            RectCropHandle.BOTTOM -> 0f to -dir
+            RectCropHandle.TOP_LEFT -> dir to dir
+            RectCropHandle.TOP_RIGHT -> -dir to dir
+            RectCropHandle.BOTTOM_LEFT -> dir to -dir
+            RectCropHandle.BOTTOM_RIGHT -> -dir to -dir
+        }
+        val localDx = signX * stepNorm * fullW
+        val localDy = signY * stepNorm * fullH
+        val rad = Math.toRadians(item.rotationDeg.toDouble())
+        val cosR = cos(rad).toFloat()
+        val sinR = sin(rad).toFloat()
+        val screenDx = localDx * cosR - localDy * sinR
+        val screenDy = localDx * sinR + localDy * cosR
+        return applyRectCropDrag(
+            startItem = item,
+            handle = handle,
+            screenDeltaX = screenDx,
+            screenDeltaY = screenDy,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight,
+            viewScale = 1f
+        )
+    }
+
+    /**
+     * Remaps a normalized `[0..1] x [0..1]` polygon from [fromCrop] local space into [toCrop]
+     * local space via full-image coordinates and clips it to `[0f, 1f] x [0f, 1f]` using
+     * Sutherland-Hodgman polygon clipping. Returns `null` if fewer than 3 vertices remain or the
+     * clipped area falls below [minArea].
+     */
+    fun remapAndClipPolygonForCrop(
+        polygon: List<NormalizedPoint>,
+        fromCrop: NormalizedCropRect,
+        toCrop: NormalizedCropRect,
+        minArea: Float = MIN_CLIPPED_POLYGON_AREA
+    ): List<NormalizedPoint>? {
+        if (polygon.size < 3) return null
+        val fromW = fromCrop.width
+        val fromH = fromCrop.height
+        val toW = toCrop.width
+        val toH = toCrop.height
+        if (!fromW.isFinite() || !fromH.isFinite() || !toW.isFinite() || !toH.isFinite() ||
+            fromW <= 1e-6f || fromH <= 1e-6f || toW <= 1e-6f || toH <= 1e-6f
+        ) {
+            return null
+        }
+
+        val mapped = ArrayList<NormalizedPoint>(polygon.size)
+        for (pt in polygon) {
+            if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+            val fullX = fromCrop.left + pt.x.coerceIn(0f, 1f) * fromW
+            val fullY = fromCrop.top + pt.y.coerceIn(0f, 1f) * fromH
+            val nx = ((fullX - toCrop.left) / toW)
+            val ny = ((fullY - toCrop.top) / toH)
+            if (nx.isFinite() && ny.isFinite()) {
+                mapped.add(NormalizedPoint(nx, ny))
+            }
+        }
+        if (mapped.size < 3) return null
+
+        var clipped: List<NormalizedPoint> = mapped
+        clipped = clipPolygonHalfPlane(clipped, axisX = true, minBound = true, limit = 0f)
+        if (clipped.size < 3) return null
+        clipped = clipPolygonHalfPlane(clipped, axisX = true, minBound = false, limit = 1f)
+        if (clipped.size < 3) return null
+        clipped = clipPolygonHalfPlane(clipped, axisX = false, minBound = true, limit = 0f)
+        if (clipped.size < 3) return null
+        clipped = clipPolygonHalfPlane(clipped, axisX = false, minBound = false, limit = 1f)
+        if (clipped.size < 3) return null
+
+        val deduped = ArrayList<NormalizedPoint>(clipped.size)
+        for (pt in clipped) {
+            val clamped = NormalizedPoint(pt.x.coerceIn(0f, 1f), pt.y.coerceIn(0f, 1f))
+            val prev = deduped.lastOrNull()
+            if (prev == null ||
+                (clamped.x - prev.x) * (clamped.x - prev.x) +
+                (clamped.y - prev.y) * (clamped.y - prev.y) > 1e-10f
+            ) {
+                deduped.add(clamped)
+            }
+        }
+        if (deduped.size >= 2) {
+            val first = deduped.first()
+            val last = deduped.last()
+            if ((first.x - last.x) * (first.x - last.x) +
+                (first.y - last.y) * (first.y - last.y) <= 1e-10f
+            ) {
+                deduped.removeAt(deduped.lastIndex)
+            }
+        }
+        if (deduped.size < 3) return null
+
+        var area2 = 0.0
+        for (i in deduped.indices) {
+            val a = deduped[i]
+            val b = deduped[(i + 1) % deduped.size]
+            area2 += a.x.toDouble() * b.y.toDouble() - b.x.toDouble() * a.y.toDouble()
+        }
+        val area = (abs(area2) * 0.5).toFloat()
+        if (!area.isFinite() || area < minArea) return null
+        return deduped
+    }
+
+    /**
+     * Remaps and clips every polygon in [holes] from [fromCrop] into [toCrop], discarding any
+     * hole that becomes degenerate (`< 3` vertices or area `< minArea`).
+     */
+    fun remapAndClipCutoutHoles(
+        holes: List<List<NormalizedPoint>>,
+        fromCrop: NormalizedCropRect,
+        toCrop: NormalizedCropRect,
+        minArea: Float = MIN_CLIPPED_POLYGON_AREA
+    ): List<List<NormalizedPoint>> {
+        if (holes.isEmpty()) return emptyList()
+        val result = ArrayList<List<NormalizedPoint>>(holes.size)
+        for (hole in holes) {
+            val remapped = remapAndClipPolygonForCrop(hole, fromCrop, toCrop, minArea)
+            if (remapped != null) {
+                result.add(remapped)
+            }
+        }
+        return result
+    }
+
+    private fun clipPolygonHalfPlane(
+        input: List<NormalizedPoint>,
+        axisX: Boolean,
+        minBound: Boolean,
+        limit: Float
+    ): List<NormalizedPoint> {
+        if (input.isEmpty()) return emptyList()
+        fun isInside(pt: NormalizedPoint): Boolean {
+            val v = if (axisX) pt.x else pt.y
+            return if (minBound) v >= limit else v <= limit
+        }
+        fun intersect(s: NormalizedPoint, e: NormalizedPoint): NormalizedPoint {
+            return if (axisX) {
+                val dx = (e.x - s.x).toDouble()
+                val t = if (abs(dx) < 1e-12) 0.0 else ((limit - s.x).toDouble() / dx).coerceIn(0.0, 1.0)
+                val iy = (s.y.toDouble() + t * (e.y - s.y).toDouble()).toFloat()
+                NormalizedPoint(limit, iy)
+            } else {
+                val dy = (e.y - s.y).toDouble()
+                val t = if (abs(dy) < 1e-12) 0.0 else ((limit - s.y).toDouble() / dy).coerceIn(0.0, 1.0)
+                val ix = (s.x.toDouble() + t * (e.x - s.x).toDouble()).toFloat()
+                NormalizedPoint(ix, limit)
+            }
+        }
+        val output = ArrayList<NormalizedPoint>(input.size + 2)
+        var s = input.last()
+        var sInside = isInside(s)
+        for (e in input) {
+            val eInside = isInside(e)
+            when {
+                sInside && eInside -> output.add(e)
+                sInside && !eInside -> output.add(intersect(s, e))
+                !sInside && eInside -> {
+                    output.add(intersect(s, e))
+                    output.add(e)
+                }
+            }
+            s = e
+            sInside = eInside
+        }
+        return output
+    }
+
+    /**
      * Restores [item] to full uncropped bounds `(0, 0, 1, 1)` while expanding its frame in place
-     * back to the original uncropped footprint on the canvas.
+     * back to the original uncropped footprint on the canvas and remapping any freehand polygon
+     * and cutout holes into full-image normalized coordinates.
      */
     fun resetRectCrop(
         item: CollagePhotoItem,
@@ -290,8 +532,48 @@ object CollagePhotoRenderer {
         if (!crop.isCropped) {
             return item.copy(cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f)
         }
+        val fullCrop = NormalizedCropRect(0f, 0f, 1f, 1f)
+        var nextCropShape = item.cropShape
+        var nextCropPolygon = item.cropPolygon
+        var nextPreservePolygonInactive = item.preservePolygonInactive
+        if (hasValidCropPolygonData(item)) {
+            val remappedPolygon = remapAndClipPolygonForCrop(
+                polygon = item.cropPolygon!!,
+                fromCrop = crop,
+                toCrop = fullCrop,
+                minArea = MIN_RESET_POLYGON_AREA
+            )
+            if (remappedPolygon != null) {
+                nextCropPolygon = remappedPolygon
+            } else {
+                nextCropPolygon = null
+                nextPreservePolygonInactive = false
+                if (hasValidFreehandPolygon(item)) {
+                    nextCropShape = CROP_SHAPE_RECT
+                }
+            }
+        }
+        val nextCutoutHoles = if (item.cutoutHoles.isNotEmpty()) {
+            remapAndClipCutoutHoles(
+                holes = item.cutoutHoles,
+                fromCrop = crop,
+                toCrop = fullCrop,
+                minArea = MIN_RESET_POLYGON_AREA
+            )
+        } else {
+            item.cutoutHoles
+        }
         if (!canvasWidth.isFinite() || !canvasHeight.isFinite() || canvasWidth <= 0f || canvasHeight <= 0f) {
-            return item.copy(cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f)
+            return item.copy(
+                cropShape = nextCropShape,
+                cropPolygon = nextCropPolygon,
+                preservePolygonInactive = nextPreservePolygonInactive,
+                cropLeft = 0f,
+                cropTop = 0f,
+                cropRight = 1f,
+                cropBottom = 1f,
+                cutoutHoles = nextCutoutHoles
+            )
         }
         val geom = computePhotoGeometry(item, canvasWidth, canvasHeight)
         val fullW = geom.photoW / crop.width
@@ -313,10 +595,14 @@ object CollagePhotoRenderer {
             centerX = restoredCx,
             centerY = restoredCy,
             widthNorm = restoredWidthNorm,
+            cropShape = nextCropShape,
+            cropPolygon = nextCropPolygon,
+            preservePolygonInactive = nextPreservePolygonInactive,
             cropLeft = 0f,
             cropTop = 0f,
             cropRight = 1f,
-            cropBottom = 1f
+            cropBottom = 1f,
+            cutoutHoles = nextCutoutHoles
         )
     }
 

@@ -3711,7 +3711,7 @@ private fun PhotoEditSelectionOverlay(
     )
 }
 
-private data class PhotoCropScreenQuad(
+internal data class PhotoCropScreenQuad(
     val topLeft: Offset,
     val topRight: Offset,
     val bottomRight: Offset,
@@ -3732,6 +3732,58 @@ private data class PhotoCropScreenQuad(
         CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT -> bottomLeft
         CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT -> bottomRight
     }
+}
+
+private fun isCornerRectCropHandle(handle: CollagePhotoRenderer.RectCropHandle): Boolean =
+    handle == CollagePhotoRenderer.RectCropHandle.TOP_LEFT ||
+        handle == CollagePhotoRenderer.RectCropHandle.TOP_RIGHT ||
+        handle == CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT ||
+        handle == CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT
+
+/**
+ * Evaluates all 8 crop handles by true screen-space Euclidean distance and selects the nearest
+ * handle within [hitRadiusPx]. Never short-circuits on the first corner so small or narrow crop
+ * frames remain reliably adjustable from every corner and edge midpoint. When a corner and an
+ * edge midpoint are nearly equidistant (within [cornerTieEpsilonPx]), prefers the corner.
+ */
+internal fun hitTestPhotoRectCropHandle(
+    quad: PhotoCropScreenQuad,
+    touchPos: Offset,
+    hitRadiusPx: Float,
+    cornerTieEpsilonPx: Float = 1.5f
+): CollagePhotoRenderer.RectCropHandle? {
+    if (!touchPos.x.isFinite() || !touchPos.y.isFinite() ||
+        !hitRadiusPx.isFinite() || hitRadiusPx <= 0f
+    ) {
+        return null
+    }
+    var bestHandle: CollagePhotoRenderer.RectCropHandle? = null
+    var bestDist = Float.POSITIVE_INFINITY
+    var bestIsCorner = false
+    for (candidate in CollagePhotoRenderer.RectCropHandle.entries) {
+        val pos = quad.positionFor(candidate)
+        val dist = hypot(touchPos.x - pos.x, touchPos.y - pos.y)
+        if (!dist.isFinite() || dist > hitRadiusPx) continue
+        val candidateIsCorner = isCornerRectCropHandle(candidate)
+        val isBetter = when {
+            bestHandle == null -> true
+            dist < bestDist - cornerTieEpsilonPx -> true
+            abs(dist - bestDist) <= cornerTieEpsilonPx -> {
+                when {
+                    candidateIsCorner && !bestIsCorner -> true
+                    !candidateIsCorner && bestIsCorner -> false
+                    else -> dist < bestDist
+                }
+            }
+            else -> false
+        }
+        if (isBetter) {
+            bestHandle = candidate
+            bestDist = dist
+            bestIsCorner = candidateIsCorner
+        }
+    }
+    return bestHandle
 }
 
 private fun computePhotoCropScreenQuad(
@@ -3770,6 +3822,7 @@ private fun PhotoRectCropOverlay(
     onUpdate: (CollagePhotoItem) -> Unit
 ) {
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val latestItem by rememberUpdatedState(item)
     val latestContainerWidthPx by rememberUpdatedState(containerWidthPx)
     val latestContainerHeightPx by rememberUpdatedState(containerHeightPx)
@@ -3799,23 +3852,68 @@ private fun PhotoRectCropOverlay(
         viewOffsetY = viewport.offsetY
     )
 
-    val handleOrderForHitTest = remember {
-        listOf(
-            CollagePhotoRenderer.RectCropHandle.TOP_LEFT,
-            CollagePhotoRenderer.RectCropHandle.TOP_RIGHT,
-            CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT,
-            CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT,
-            CollagePhotoRenderer.RectCropHandle.LEFT,
-            CollagePhotoRenderer.RectCropHandle.TOP,
-            CollagePhotoRenderer.RectCropHandle.RIGHT,
-            CollagePhotoRenderer.RectCropHandle.BOTTOM
-        )
+    val cropOverlayLabel = stringResource(R.string.cd_canvas_photo_crop_handle)
+    val topLeftHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_top_left)
+    val topHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_top)
+    val topRightHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_top_right)
+    val rightHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_right)
+    val bottomRightHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_bottom_right)
+    val bottomHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_bottom)
+    val bottomLeftHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_bottom_left)
+    val leftHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle_left)
+    val shrinkInwardActionLabel = stringResource(R.string.a11y_canvas_photo_crop_shrink_inward)
+    val expandOutwardActionLabel = stringResource(R.string.a11y_canvas_photo_crop_expand_outward)
+    val boundaryReachedStateLabel = stringResource(R.string.a11y_canvas_photo_crop_boundary_reached)
+
+    val sanitizedCrop = CollagePhotoRenderer.sanitizeCropRect(activeItem)
+    val cropWidthPercent = (sanitizedCrop.width * 100f).roundToInt().coerceIn(1, 100)
+    val cropHeightPercent = (sanitizedCrop.height * 100f).roundToInt().coerceIn(1, 100)
+    val cropStatePercentLabel = stringResource(
+        R.string.a11y_canvas_photo_crop_state_percent,
+        cropWidthPercent,
+        cropHeightPercent
+    )
+
+    var boundaryHitHandle by remember(
+        item.id,
+        item.cropLeft,
+        item.cropTop,
+        item.cropRight,
+        item.cropBottom
+    ) {
+        mutableStateOf<CollagePhotoRenderer.RectCropHandle?>(null)
     }
-    val cropHandleLabel = stringResource(R.string.cd_canvas_photo_crop_handle)
+
+    fun performAccessibilityCropStep(
+        handle: CollagePhotoRenderer.RectCropHandle,
+        inward: Boolean
+    ): Boolean {
+        val current = latestPreviewStateProvider().resolve(latestItem)
+        val updated = CollagePhotoRenderer.applyRectCropAccessibilityStep(
+            item = current,
+            handle = handle,
+            inward = inward,
+            canvasWidth = latestContainerWidthPx,
+            canvasHeight = latestContainerHeightPx
+        )
+        return if (hasPhotoGeometryChanged(current, updated)) {
+            boundaryHitHandle = null
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            latestOnUpdate(updated)
+            true
+        } else {
+            boundaryHitHandle = handle
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            false
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .semantics {
+                contentDescription = cropOverlayLabel
+            }
             .pointerInput(item.id) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -3829,24 +3927,11 @@ private fun PhotoRectCropOverlay(
                         viewOffsetX = vp.offsetX,
                         viewOffsetY = vp.offsetY
                     )
-                    var hitHandle: CollagePhotoRenderer.RectCropHandle? = null
-                    var bestDist = handleHitRadiusPx
-                    for (candidate in handleOrderForHitTest) {
-                        val pos = startQuad.positionFor(candidate)
-                        val dist = hypot(down.position.x - pos.x, down.position.y - pos.y)
-                        val isCorner = candidate == CollagePhotoRenderer.RectCropHandle.TOP_LEFT ||
-                            candidate == CollagePhotoRenderer.RectCropHandle.TOP_RIGHT ||
-                            candidate == CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT ||
-                            candidate == CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT
-                        if (dist <= bestDist) {
-                            bestDist = dist
-                            hitHandle = candidate
-                            if (isCorner && dist <= handleHitRadiusPx * 0.85f) {
-                                break
-                            }
-                        }
-                    }
-                    val activeHandle = hitHandle ?: return@awaitEachGesture
+                    val activeHandle = hitTestPhotoRectCropHandle(
+                        quad = startQuad,
+                        touchPos = down.position,
+                        hitRadiusPx = handleHitRadiusPx
+                    ) ?: return@awaitEachGesture
                     down.consume()
 
                     val downPos = down.position
@@ -4001,6 +4086,21 @@ private fun PhotoRectCropOverlay(
         // Semantic 48dp handle anchors aligned to each screen handle position for accessibility & UI testing
         for (handle in CollagePhotoRenderer.RectCropHandle.entries) {
             val pos = quad.positionFor(handle)
+            val handleDescription = when (handle) {
+                CollagePhotoRenderer.RectCropHandle.TOP_LEFT -> topLeftHandleLabel
+                CollagePhotoRenderer.RectCropHandle.TOP -> topHandleLabel
+                CollagePhotoRenderer.RectCropHandle.TOP_RIGHT -> topRightHandleLabel
+                CollagePhotoRenderer.RectCropHandle.RIGHT -> rightHandleLabel
+                CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT -> bottomRightHandleLabel
+                CollagePhotoRenderer.RectCropHandle.BOTTOM -> bottomHandleLabel
+                CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT -> bottomLeftHandleLabel
+                CollagePhotoRenderer.RectCropHandle.LEFT -> leftHandleLabel
+            }
+            val handleStateDescription = if (boundaryHitHandle == handle) {
+                boundaryReachedStateLabel
+            } else {
+                cropStatePercentLabel
+            }
             Box(
                 modifier = Modifier
                     .offset {
@@ -4011,7 +4111,16 @@ private fun PhotoRectCropOverlay(
                     }
                     .size(handleSizeDp)
                     .semantics {
-                        contentDescription = cropHandleLabel
+                        contentDescription = handleDescription
+                        stateDescription = handleStateDescription
+                        customActions = listOf(
+                            CustomAccessibilityAction(label = shrinkInwardActionLabel) {
+                                performAccessibilityCropStep(handle = handle, inward = true)
+                            },
+                            CustomAccessibilityAction(label = expandOutwardActionLabel) {
+                                performAccessibilityCropStep(handle = handle, inward = false)
+                            }
+                        )
                     }
                     .testTag("photo_crop_handle_${handle.name.lowercase()}")
             )

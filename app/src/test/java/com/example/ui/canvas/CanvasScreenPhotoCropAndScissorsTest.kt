@@ -5,6 +5,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -12,6 +15,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import com.example.R
 import com.example.data.local.StudioSettings
 import com.example.data.model.BrushTool
 import com.example.data.model.CollagePhotoItem
@@ -248,5 +252,179 @@ class CanvasScreenPhotoCropAndScissorsTest {
         assertFalse(toolState.trayExpanded)
         composeRule.onNodeWithTag("photo_edit_banner").assertDoesNotExist()
         composeRule.onNodeWithTag("photo_edit_frame_ph_cut").assertDoesNotExist()
+    }
+
+    @Test
+    fun hitTestPhotoRectCropHandle_smallNarrowAndRotatedFrames_selectsNearestWithoutTopLeftHijack() {
+        val hitRadiusPx = 70f
+
+        // 1. Narrow vertical strip (24px wide x 120px tall) where TOP_LEFT is within hitRadiusPx of TOP_RIGHT & RIGHT
+        val narrowQuad = PhotoCropScreenQuad(
+            topLeft = Offset(100f, 100f),
+            topRight = Offset(124f, 100f),
+            bottomRight = Offset(124f, 220f),
+            bottomLeft = Offset(100f, 220f)
+        )
+        for (handle in CollagePhotoRenderer.RectCropHandle.entries) {
+            val pos = narrowQuad.positionFor(handle)
+            assertEquals(
+                "Expected exact nearest handle $handle on narrow quad",
+                handle,
+                hitTestPhotoRectCropHandle(narrowQuad, pos, hitRadiusPx)
+            )
+        }
+        // Slightly outside right edge midpoint should still pick RIGHT, never TOP_LEFT
+        assertEquals(
+            CollagePhotoRenderer.RectCropHandle.RIGHT,
+            hitTestPhotoRectCropHandle(narrowQuad, narrowQuad.rightMid + Offset(12f, 0f), hitRadiusPx)
+        )
+
+        // 2. Very small square (16px x 16px) where all 8 handles lie well inside hitRadiusPx of TOP_LEFT
+        val tinyQuad = PhotoCropScreenQuad(
+            topLeft = Offset(200f, 200f),
+            topRight = Offset(216f, 200f),
+            bottomRight = Offset(216f, 216f),
+            bottomLeft = Offset(200f, 216f)
+        )
+        for (handle in CollagePhotoRenderer.RectCropHandle.entries) {
+            val pos = tinyQuad.positionFor(handle)
+            assertEquals(
+                "Expected exact nearest handle $handle on tiny 16x16 quad",
+                handle,
+                hitTestPhotoRectCropHandle(tinyQuad, pos, hitRadiusPx)
+            )
+        }
+
+        // 3. 45-degree rotated narrow quad
+        val rotatedQuad = PhotoCropScreenQuad(
+            topLeft = Offset(300f, 300f),
+            topRight = Offset(314f, 314f),
+            bottomRight = Offset(254f, 374f),
+            bottomLeft = Offset(240f, 360f)
+        )
+        for (handle in CollagePhotoRenderer.RectCropHandle.entries) {
+            val pos = rotatedQuad.positionFor(handle)
+            assertEquals(
+                "Expected exact nearest handle $handle on rotated quad",
+                handle,
+                hitTestPhotoRectCropHandle(rotatedQuad, pos, hitRadiusPx)
+            )
+        }
+
+        // 4. Touch beyond hit radius returns null
+        assertEquals(null, hitTestPhotoRectCropHandle(narrowQuad, Offset(500f, 500f), hitRadiusPx))
+    }
+
+    @Test
+    fun inPlaceCropSubMode_allEightHandlesHaveDirectionalDescriptionsAndWorkingCustomActions() {
+        var content by mutableStateOf(PageContent(photos = listOf(makePhoto("ph_a11y"))))
+        var toolState by mutableStateOf(CanvasToolState(trayExpanded = false))
+        var updateCommitCount = 0
+
+        composeRule.setContent {
+            InkPaperTheme {
+                CanvasScreen(
+                    page = null,
+                    pageIndexLabel = "1/1",
+                    content = content,
+                    toolState = toolState,
+                    settings = StudioSettings(),
+                    canUndo = false,
+                    canRedo = false,
+                    onBackToPages = {},
+                    onFlipPage = {},
+                    onStrokeCompleted = {},
+                    onUndo = { true },
+                    onRedo = { true },
+                    onClearCanvas = {},
+                    onSelectTool = { toolState = toolState.copy(activeTool = it) },
+                    onToggleEraserSoftness = {},
+                    onSelectColor = {},
+                    onSelectPaletteIndex = {},
+                    onSetTrayExpanded = { toolState = toolState.copy(trayExpanded = it) },
+                    onToggleSpreadMode = {},
+                    onSetDrawingActive = {},
+                    onSetColorMixerVisible = {},
+                    onSaveFavoriteColor = {},
+                    onSmartShapeBanner = {},
+                    onRewindDelta = {},
+                    onLassoSelectionChanged = {},
+                    onLassoTransformCommitted = { _, _, _, _, _, _, _, _ -> },
+                    onDuplicateLasso = {},
+                    onDeleteLasso = {},
+                    onTogglePalmRejection = {},
+                    onApplyTemplate = { _, _ -> },
+                    onToggleGrain = {},
+                    onSetPageBackgroundTint = {},
+                    onAddCollagePhoto = {},
+                    onUpdateCollagePhoto = { updated ->
+                        updateCommitCount++
+                        content = content.copy(
+                            photos = content.photos.map { if (it.id == updated.id) updated else it }
+                        )
+                    },
+                    onDeleteCollagePhoto = {},
+                    onSaveTextNote = { _, _, _, _, _, _ -> },
+                    onMoveTextNote = { _, _, _ -> },
+                    onDeleteTextNote = {},
+                    onExportImage = { _, _ -> },
+                    autoEditPhotoId = "ph_a11y"
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("photo_edit_rect_crop_ph_a11y").performClick()
+        composeRule.waitForIdle()
+
+        val res = composeRule.activity
+        val expectedDescriptions = mapOf(
+            CollagePhotoRenderer.RectCropHandle.TOP_LEFT to res.getString(R.string.cd_canvas_photo_crop_handle_top_left),
+            CollagePhotoRenderer.RectCropHandle.TOP to res.getString(R.string.cd_canvas_photo_crop_handle_top),
+            CollagePhotoRenderer.RectCropHandle.TOP_RIGHT to res.getString(R.string.cd_canvas_photo_crop_handle_top_right),
+            CollagePhotoRenderer.RectCropHandle.RIGHT to res.getString(R.string.cd_canvas_photo_crop_handle_right),
+            CollagePhotoRenderer.RectCropHandle.BOTTOM_RIGHT to res.getString(R.string.cd_canvas_photo_crop_handle_bottom_right),
+            CollagePhotoRenderer.RectCropHandle.BOTTOM to res.getString(R.string.cd_canvas_photo_crop_handle_bottom),
+            CollagePhotoRenderer.RectCropHandle.BOTTOM_LEFT to res.getString(R.string.cd_canvas_photo_crop_handle_bottom_left),
+            CollagePhotoRenderer.RectCropHandle.LEFT to res.getString(R.string.cd_canvas_photo_crop_handle_left)
+        )
+        assertEquals(8, expectedDescriptions.values.toSet().size)
+        val shrinkLabel = res.getString(R.string.a11y_canvas_photo_crop_shrink_inward)
+        val expandLabel = res.getString(R.string.a11y_canvas_photo_crop_expand_outward)
+        val boundaryLabel = res.getString(R.string.a11y_canvas_photo_crop_boundary_reached)
+
+        for ((handle, expectedLabel) in expectedDescriptions) {
+            val node = composeRule.onNodeWithTag("photo_crop_handle_${handle.name.lowercase()}")
+            node.assertIsDisplayed()
+            node.assertContentDescriptionEquals(expectedLabel)
+            val customActions = node.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+            assertEquals(listOf(shrinkLabel, expandLabel), customActions.map { it.label })
+        }
+
+        // Execute shrink-inward action on LEFT handle
+        val leftActions = composeRule.onNodeWithTag("photo_crop_handle_left")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertTrue(leftActions.first { it.label == shrinkLabel }.action())
+        composeRule.waitForIdle()
+        assertEquals(1, updateCommitCount)
+        assertEquals(CollagePhotoRenderer.ACCESSIBILITY_CROP_STEP, content.photos.first().cropLeft, 1e-3f)
+
+        // Execute expand-outward action on LEFT handle -> returns to 0f
+        val leftActionsAfterShrink = composeRule.onNodeWithTag("photo_crop_handle_left")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertTrue(leftActionsAfterShrink.first { it.label == expandLabel }.action())
+        composeRule.waitForIdle()
+        assertEquals(2, updateCommitCount)
+        assertEquals(0f, content.photos.first().cropLeft, 1e-3f)
+
+        // Execute expand-outward action again at 0f boundary -> returns false, no extra commit, boundary stateDescription set
+        val leftActionsAtBoundary = composeRule.onNodeWithTag("photo_crop_handle_left")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertFalse(leftActionsAtBoundary.first { it.label == expandLabel }.action())
+        composeRule.waitForIdle()
+        assertEquals(2, updateCommitCount)
+        val boundaryState = composeRule.onNodeWithTag("photo_crop_handle_left")
+            .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        assertEquals(boundaryLabel, boundaryState)
     }
 }

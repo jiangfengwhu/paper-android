@@ -7,12 +7,14 @@ import android.graphics.Color
 import android.graphics.Rect
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.CollagePhotoItem
+import com.example.data.model.NormalizedPoint
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.squareup.moshi.Moshi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -344,5 +346,277 @@ class PhotoRectCropTest {
             ghostOut.recycle()
             sourceBmp.recycle()
         }
+    }
+
+    @Test
+    fun applyRectCropDrag_remapsAndClipsFreehandPolygonAndResetRestoresFullImageAlignment() {
+        val canvasW = 1000f
+        val canvasH = 1000f
+        // Square freehand polygon covering [0.25..0.75] x [0.25..0.75] of the full image
+        val initialPolygon = listOf(
+            NormalizedPoint(0.25f, 0.25f),
+            NormalizedPoint(0.75f, 0.25f),
+            NormalizedPoint(0.75f, 0.75f),
+            NormalizedPoint(0.25f, 0.75f)
+        )
+        val photo = CollagePhotoItem(
+            id = "ph_freehand_crop",
+            filePath = "mem://freehand_crop",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f, // 500x500 px on 1000x1000 canvas
+            aspectRatio = 1.0f,
+            rotationDeg = 0f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+            cropPolygon = initialPolygon,
+            borderStyle = CollagePhotoRenderer.BORDER_STYLE_NONE
+        )
+
+        // Drag LEFT edge inward by +250 canvas px -> cropLeft = 0.50f (right half [0.50..1.00] x [0..1])
+        val cropped = CollagePhotoRenderer.applyRectCropDrag(
+            startItem = photo,
+            handle = CollagePhotoRenderer.RectCropHandle.LEFT,
+            screenDeltaX = 250f,
+            screenDeltaY = 0f,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH,
+            viewScale = 1f
+        )
+        assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, cropped.cropShape)
+        assertEquals(0.50f, cropped.cropLeft, 1e-4f)
+        assertEquals(1.00f, cropped.cropRight, 1e-4f)
+        val clippedPoly = cropped.cropPolygon
+        assertNotNull(clippedPoly)
+        assertTrue("Expected at least 3 clipped vertices", clippedPoly!!.size >= 3)
+        // Clipped polygon in [0.5..1.0] x [0..1] local space must span x in [0.0, 0.5], y in [0.25, 0.75]
+        val minX = clippedPoly.minOf { it.x }
+        val maxX = clippedPoly.maxOf { it.x }
+        val minY = clippedPoly.minOf { it.y }
+        val maxY = clippedPoly.maxOf { it.y }
+        assertEquals(0.0f, minX, 1e-4f)
+        assertEquals(0.5f, maxX, 1e-4f)
+        assertEquals(0.25f, minY, 1e-4f)
+        assertEquals(0.75f, maxY, 1e-4f)
+
+        // Verify pixel-level rendering alignment on 4-quadrant bitmap (Top-Right=Green, Bottom-Right=Yellow)
+        val sourceBmp = createFourQuadrantBitmap(200, 200)
+        val rendered = Bitmap.createBitmap(1000, 1000, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(rendered)
+            canvas.drawColor(Color.WHITE)
+            CollagePhotoRenderer.drawCollagePhotos(
+                canvas = canvas,
+                photos = listOf(cropped),
+                width = canvasW,
+                height = canvasH,
+                drawShadow = false
+            ) { sourceBmp }
+            // Full image occupied canvas [250..750] x [250..750]; cropped right half is [500..750] x [250..750].
+            // Clipped polygon occupies canvas [500..625] x [375..625]:
+            // - (560, 440) is inside polygon & top-right quadrant -> Green
+            val insideTopRight = rendered.getPixel(560, 440)
+            assertTrue(
+                "Expected Green pixel inside top-right of clipped polygon, got ${Integer.toHexString(insideTopRight)}",
+                Color.green(insideTopRight) > 160 && Color.red(insideTopRight) < 60
+            )
+            // - (560, 560) is inside polygon & bottom-right quadrant -> Yellow
+            val insideBottomRight = rendered.getPixel(560, 560)
+            assertTrue(
+                "Expected Yellow pixel inside bottom-right of clipped polygon, got ${Integer.toHexString(insideBottomRight)}",
+                Color.red(insideBottomRight) > 180 && Color.green(insideBottomRight) > 160 && Color.blue(insideBottomRight) < 80
+            )
+            // - (700, 440) is inside cropped rect [500..750] but outside polygon [500..625] -> White
+            val outsidePoly = rendered.getPixel(700, 440)
+            assertTrue(
+                "Expected paper White outside clipped polygon, got ${Integer.toHexString(outsidePoly)}",
+                Color.red(outsidePoly) > 240 && Color.green(outsidePoly) > 240 && Color.blue(outsidePoly) > 240
+            )
+        } finally {
+            rendered.recycle()
+            sourceBmp.recycle()
+        }
+
+        // Reset rect crop -> remaps polygon back to full image [0.50..0.75] x [0.25..0.75]
+        val reset = CollagePhotoRenderer.resetRectCrop(cropped, canvasW, canvasH)
+        assertEquals(0f, reset.cropLeft, 1e-4f)
+        assertEquals(0f, reset.cropTop, 1e-4f)
+        assertEquals(1f, reset.cropRight, 1e-4f)
+        assertEquals(1f, reset.cropBottom, 1e-4f)
+        assertEquals(CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON, reset.cropShape)
+        val resetPoly = reset.cropPolygon
+        assertNotNull(resetPoly)
+        assertEquals(0.50f, resetPoly!!.minOf { it.x }, 1e-4f)
+        assertEquals(0.75f, resetPoly.maxOf { it.x }, 1e-4f)
+        assertEquals(0.25f, resetPoly.minOf { it.y }, 1e-4f)
+        assertEquals(0.75f, resetPoly.maxOf { it.y }, 1e-4f)
+    }
+
+    @Test
+    fun applyRectCropDrag_freehandPolygonClippedOutOfBounds_safelyDegradesToRect() {
+        val canvasW = 1000f
+        val canvasH = 1000f
+        // Polygon strictly in left strip [0.05..0.30] x [0.20..0.80]
+        val leftOnlyPoly = listOf(
+            NormalizedPoint(0.05f, 0.20f),
+            NormalizedPoint(0.30f, 0.20f),
+            NormalizedPoint(0.30f, 0.80f),
+            NormalizedPoint(0.05f, 0.80f)
+        )
+        val activeFreehand = CollagePhotoItem(
+            id = "ph_out_of_bounds",
+            filePath = "mem://oob",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
+            cropPolygon = leftOnlyPoly
+        )
+
+        // Drag LEFT edge to cropLeft = 0.50f -> completely excludes [0.05..0.30]
+        val degraded = CollagePhotoRenderer.applyRectCropDrag(
+            startItem = activeFreehand,
+            handle = CollagePhotoRenderer.RectCropHandle.LEFT,
+            screenDeltaX = 250f,
+            screenDeltaY = 0f,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH,
+            viewScale = 1f
+        )
+        assertEquals(CollagePhotoRenderer.CROP_SHAPE_RECT, degraded.cropShape)
+        assertNull(degraded.cropPolygon)
+        assertFalse(degraded.preservePolygonInactive)
+        assertEquals(0.50f, degraded.cropLeft, 1e-4f)
+
+        // Inactive preserved polygon under ROUNDED shape clears polygon without clobbering ROUNDED
+        val inactiveRounded = activeFreehand.copy(
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_ROUNDED,
+            preservePolygonInactive = true
+        )
+        val degradedRounded = CollagePhotoRenderer.applyRectCropDrag(
+            startItem = inactiveRounded,
+            handle = CollagePhotoRenderer.RectCropHandle.LEFT,
+            screenDeltaX = 250f,
+            screenDeltaY = 0f,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH,
+            viewScale = 1f
+        )
+        assertEquals(CollagePhotoRenderer.CROP_SHAPE_ROUNDED, degradedRounded.cropShape)
+        assertNull(degradedRounded.cropPolygon)
+        assertFalse(degradedRounded.preservePolygonInactive)
+    }
+
+    @Test
+    fun applyRectCropDragAndReset_remapsClipsAndDiscardsCutoutHoles() {
+        val canvasW = 1000f
+        val canvasH = 1000f
+        val leftHole = listOf(
+            NormalizedPoint(0.05f, 0.20f),
+            NormalizedPoint(0.20f, 0.20f),
+            NormalizedPoint(0.20f, 0.40f),
+            NormalizedPoint(0.05f, 0.40f)
+        )
+        val centerHole = listOf(
+            NormalizedPoint(0.40f, 0.40f),
+            NormalizedPoint(0.70f, 0.40f),
+            NormalizedPoint(0.70f, 0.70f),
+            NormalizedPoint(0.40f, 0.70f)
+        )
+        val photoWithHoles = CollagePhotoItem(
+            id = "ph_holes",
+            filePath = "mem://holes",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f,
+            cropShape = CollagePhotoRenderer.CROP_SHAPE_RECT,
+            cutoutHoles = listOf(leftHole, centerHole)
+        )
+
+        // Drag LEFT edge to cropLeft = 0.50f -> leftHole is discarded, centerHole is clipped to [0.0..0.4] x [0.4..0.7]
+        val cropped = CollagePhotoRenderer.applyRectCropDrag(
+            startItem = photoWithHoles,
+            handle = CollagePhotoRenderer.RectCropHandle.LEFT,
+            screenDeltaX = 250f,
+            screenDeltaY = 0f,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH,
+            viewScale = 1f
+        )
+        assertEquals(1, cropped.cutoutHoles.size)
+        val remappedHole = cropped.cutoutHoles.single()
+        assertEquals(0.0f, remappedHole.minOf { it.x }, 1e-4f)
+        assertEquals(0.4f, remappedHole.maxOf { it.x }, 1e-4f)
+        assertEquals(0.4f, remappedHole.minOf { it.y }, 1e-4f)
+        assertEquals(0.7f, remappedHole.maxOf { it.y }, 1e-4f)
+
+        // Reset rect crop -> remaining hole remaps to exact full-image coordinates [0.50..0.70] x [0.40..0.70]
+        val reset = CollagePhotoRenderer.resetRectCrop(cropped, canvasW, canvasH)
+        assertEquals(1, reset.cutoutHoles.size)
+        val resetHole = reset.cutoutHoles.single()
+        assertEquals(0.50f, resetHole.minOf { it.x }, 1e-4f)
+        assertEquals(0.70f, resetHole.maxOf { it.x }, 1e-4f)
+        assertEquals(0.40f, resetHole.minOf { it.y }, 1e-4f)
+        assertEquals(0.70f, resetHole.maxOf { it.y }, 1e-4f)
+    }
+
+    @Test
+    fun applyRectCropAccessibilityStep_stepsInwardOutwardAndClampsAtBoundaries() {
+        val canvasW = 1000f
+        val canvasH = 1000f
+        val base = CollagePhotoItem(
+            id = "ph_a11y_step",
+            filePath = "mem://a11y",
+            centerX = 0.5f,
+            centerY = 0.5f,
+            widthNorm = 0.5f,
+            aspectRatio = 1.0f,
+            rotationDeg = 30f
+        )
+
+        // Outward at full boundary (0f) is a no-op
+        val atEdge = CollagePhotoRenderer.applyRectCropAccessibilityStep(
+            item = base,
+            handle = CollagePhotoRenderer.RectCropHandle.LEFT,
+            inward = false,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(0f, atEdge.cropLeft, 1e-4f)
+
+        // Inward step on TOP_LEFT moves both cropLeft and cropTop by +ACCESSIBILITY_CROP_STEP
+        val shrunk = CollagePhotoRenderer.applyRectCropAccessibilityStep(
+            item = base,
+            handle = CollagePhotoRenderer.RectCropHandle.TOP_LEFT,
+            inward = true,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(CollagePhotoRenderer.ACCESSIBILITY_CROP_STEP, shrunk.cropLeft, 1e-3f)
+        assertEquals(CollagePhotoRenderer.ACCESSIBILITY_CROP_STEP, shrunk.cropTop, 1e-3f)
+
+        // Outward step restores back to (0f, 0f)
+        val expanded = CollagePhotoRenderer.applyRectCropAccessibilityStep(
+            item = shrunk,
+            handle = CollagePhotoRenderer.RectCropHandle.TOP_LEFT,
+            inward = false,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(0f, expanded.cropLeft, 1e-3f)
+        assertEquals(0f, expanded.cropTop, 1e-3f)
+
+        // Clamping at MIN_CROP_SPAN
+        val nearMin = base.copy(cropLeft = 0.88f, cropRight = 1.0f)
+        val clamped = CollagePhotoRenderer.applyRectCropAccessibilityStep(
+            item = nearMin,
+            handle = CollagePhotoRenderer.RectCropHandle.LEFT,
+            inward = true,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH
+        )
+        assertEquals(0.90f, clamped.cropLeft, 1e-3f)
+        assertTrue(clamped.cropRight - clamped.cropLeft >= CollagePhotoRenderer.MIN_CROP_SPAN - 1e-4f)
     }
 }
