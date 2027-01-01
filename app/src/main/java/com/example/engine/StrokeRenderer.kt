@@ -4308,16 +4308,13 @@ object StrokeRenderer {
         private var rollerNextQuadIndex: Int = 1
         private var rollerLastX: Float = 0f
         private var rollerLastY: Float = 0f
-        private var rollerRenderedQuadIndex: Int = 1
-        private var rollerRenderedLastX: Float = 0f
-        private var rollerRenderedLastY: Float = 0f
-        private var rollerRenderedDot: Boolean = false
-        private var rollerRenderedTail: Boolean = false
         private var rollerStrokeWidthPx: Float = 16f
         private var rollerCachedWidthPx: Float = -1f
         private var rollerLastRebuildFlushCount: Int = -PRESSURE_REBUILD_MIN_FLUSH_INTERVAL
         private var rollerTailAppended: Boolean = false
         private val rollerFullPath = Path()
+        private val rollerTailClipOutPath = Path()
+        private var rollerTailClipOutDirty: Boolean = true
         private val rollerStrokeBounds = RectF()
         private val rollerPrevDirtyRect = RectF()
         private var rollerHasBounds: Boolean = false
@@ -4614,15 +4611,12 @@ object StrokeRenderer {
                     rollerNextQuadIndex = 1
                     rollerLastX = 0f
                     rollerLastY = 0f
-                    rollerRenderedQuadIndex = 1
-                    rollerRenderedLastX = 0f
-                    rollerRenderedLastY = 0f
-                    rollerRenderedDot = false
-                    rollerRenderedTail = false
                     rollerCachedWidthPx = -1f
                     rollerLastRebuildFlushCount = -PRESSURE_REBUILD_MIN_FLUSH_INTERVAL
                     rollerTailAppended = false
                     rollerFullPath.reset()
+                    rollerTailClipOutPath.reset()
+                    rollerTailClipOutDirty = true
                     rollerStrokeBounds.setEmpty()
                     rollerPrevDirtyRect.setEmpty()
                     rollerHasBounds = false
@@ -4804,15 +4798,12 @@ object StrokeRenderer {
             rollerNextQuadIndex = 1
             rollerLastX = 0f
             rollerLastY = 0f
-            rollerRenderedQuadIndex = 1
-            rollerRenderedLastX = 0f
-            rollerRenderedLastY = 0f
-            rollerRenderedDot = false
-            rollerRenderedTail = false
             rollerCachedWidthPx = -1f
             rollerLastRebuildFlushCount = -PRESSURE_REBUILD_MIN_FLUSH_INTERVAL
             rollerTailAppended = false
             rollerFullPath.reset()
+            rollerTailClipOutPath.reset()
+            rollerTailClipOutDirty = true
             rollerStrokeBounds.setEmpty()
             rollerPrevDirtyRect.setEmpty()
             rollerHasBounds = false
@@ -5718,9 +5709,18 @@ object StrokeRenderer {
                     }
                     canvas.save()
                     canvas.scale(ratioX, ratioY)
-                    rollerPaint.style = Paint.Style.STROKE
-                    canvas.drawPath(reusablePath, rollerPaint)
-                    canvas.restore()
+                    try {
+                        rollerPaint.style = Paint.Style.STROKE
+                        if (initialDotDrawn) {
+                            ensureRollerTailClipOutPath()
+                            if (!rollerTailClipOutPath.isEmpty) {
+                                clipOutPathCompat(canvas, rollerTailClipOutPath)
+                            }
+                        }
+                        canvas.drawPath(reusablePath, rollerPaint)
+                    } finally {
+                        canvas.restore()
+                    }
                 }
                 else -> Unit
             }
@@ -5836,6 +5836,7 @@ object StrokeRenderer {
                 rollerCachedWidthPx = widthPx
                 rollerStrokeWidthPx = widthPx
                 rollerPaint.strokeWidth = widthPx
+                rollerTailClipOutDirty = true
                 return
             }
             val delta = abs(widthPx - rollerCachedWidthPx)
@@ -5845,11 +5846,31 @@ object StrokeRenderer {
                 rollerCachedWidthPx = widthPx
                 rollerStrokeWidthPx = widthPx
                 rollerPaint.strokeWidth = widthPx
+                rollerTailClipOutDirty = true
                 if (rollerHasBounds) {
                     pendingFullRedraw = true
                     hasPendingWork = true
                 }
             }
+        }
+
+        private fun ensureRollerTailClipOutPath() {
+            if (!rollerTailClipOutDirty) return
+            rollerTailClipOutPath.reset()
+            val radius = rollerStrokeWidthPx * 0.5f
+            if (radius.isFinite() && radius > 0f) {
+                if (rollerNextQuadIndex == 1 && !rollerTailAppended) {
+                    rollerTailClipOutPath.addCircle(rollerLastX, rollerLastY, radius, Path.Direction.CW)
+                } else {
+                    rollerPaint.style = Paint.Style.STROKE
+                    val generated = rollerPaint.getFillPath(rollerFullPath, rollerTailClipOutPath)
+                    if (!generated || rollerTailClipOutPath.isEmpty) {
+                        rollerTailClipOutPath.reset()
+                        rollerTailClipOutPath.addCircle(rollerLastX, rollerLastY, radius, Path.Direction.CW)
+                    }
+                }
+            }
+            rollerTailClipOutDirty = false
         }
 
         private fun includeRollerBounds(x: Float, y: Float) {
@@ -5876,6 +5897,7 @@ object StrokeRenderer {
                 rollerNextQuadIndex = 1
                 rollerFullPath.reset()
                 rollerFullPath.moveTo(x0, y0)
+                rollerTailClipOutDirty = true
                 includeRollerBounds(x0, y0)
                 val pad = rollerStrokeWidthPx * 1.25f
                 unionPendingDirtyRect(x0 - pad, y0 - pad, x0 + pad, y0 + pad)
@@ -5896,6 +5918,7 @@ object StrokeRenderer {
                 val segStartX = rollerLastX
                 val segStartY = rollerLastY
                 rollerFullPath.quadTo(ctrlX, ctrlY, midX, midY)
+                rollerTailClipOutDirty = true
                 includeRollerBounds(ctrlX, ctrlY)
                 includeRollerBounds(midX, midY)
 
@@ -5921,6 +5944,7 @@ object StrokeRenderer {
                 val segStartX = rollerLastX
                 val segStartY = rollerLastY
                 rollerFullPath.lineTo(lx, ly)
+                rollerTailClipOutDirty = true
                 includeRollerBounds(lx, ly)
                 val pad = rollerStrokeWidthPx * 1.25f
                 unionPendingDirtyRect(
@@ -5939,120 +5963,9 @@ object StrokeRenderer {
 
         private fun flushRoller(canvas: Canvas) {
             if (!rollerHasBounds) return
-            val isOpaque = rollerPaint.alpha >= 255
-            if (isOpaque && !pendingFullRedraw) {
-                // Fast incremental path (like appendEraser): draw only newly appended quad segments
-                // into their local clip rect without clearing or redrawing rollerFullPath.
-                val pad = rollerStrokeWidthPx * 1.25f
-                if (!rollerRenderedDot && initialDotDrawn) {
-                    val p0 = smoothedPoints[0]
-                    val x0 = sanitizeCoord(p0.x) * width
-                    val y0 = sanitizeCoord(p0.y) * height
-                    rollerRenderedLastX = x0
-                    rollerRenderedLastY = y0
-                    rollerRenderedQuadIndex = 1
-                    rollerRenderedDot = true
-                    dirtyRect.set(
-                        (x0 - pad).coerceAtLeast(0f),
-                        (y0 - pad).coerceAtLeast(0f),
-                        (x0 + pad).coerceAtMost(width),
-                        (y0 + pad).coerceAtMost(height)
-                    )
-                    val dotSave = canvas.save()
-                    canvas.clipRect(dirtyRect)
-                    rollerPaint.style = Paint.Style.FILL
-                    canvas.drawCircle(x0, y0, rollerStrokeWidthPx * 0.5f, rollerPaint)
-                    rollerPaint.style = Paint.Style.STROKE
-                    canvas.restoreToCount(dotSave)
-                    if (rollerPrevDirtyRect.isEmpty) {
-                        rollerPrevDirtyRect.set(dirtyRect)
-                    } else {
-                        rollerPrevDirtyRect.union(dirtyRect)
-                    }
-                }
-
-                var hasNewPath = false
-                var minX = Float.MAX_VALUE
-                var minY = Float.MAX_VALUE
-                var maxX = -Float.MAX_VALUE
-                var maxY = -Float.MAX_VALUE
-
-                while (rollerRenderedQuadIndex < rollerNextQuadIndex) {
-                    val i = rollerRenderedQuadIndex
-                    val ctrlX = sanitizeCoord(smoothedPoints[i].x) * width
-                    val ctrlY = sanitizeCoord(smoothedPoints[i].y) * height
-                    val nextX = sanitizeCoord(smoothedPoints[i + 1].x) * width
-                    val nextY = sanitizeCoord(smoothedPoints[i + 1].y) * height
-                    val midX = (ctrlX + nextX) * 0.5f
-                    val midY = (ctrlY + nextY) * 0.5f
-                    if (!hasNewPath) {
-                        reusablePath.reset()
-                        reusablePath.moveTo(rollerRenderedLastX, rollerRenderedLastY)
-                        minX = rollerRenderedLastX
-                        maxX = rollerRenderedLastX
-                        minY = rollerRenderedLastY
-                        maxY = rollerRenderedLastY
-                        hasNewPath = true
-                    }
-                    reusablePath.quadTo(ctrlX, ctrlY, midX, midY)
-                    if (ctrlX < minX) minX = ctrlX
-                    if (ctrlY < minY) minY = ctrlY
-                    if (ctrlX > maxX) maxX = ctrlX
-                    if (ctrlY > maxY) maxY = ctrlY
-                    if (midX < minX) minX = midX
-                    if (midY < minY) minY = midY
-                    if (midX > maxX) maxX = midX
-                    if (midY > maxY) maxY = midY
-                    rollerRenderedLastX = midX
-                    rollerRenderedLastY = midY
-                    rollerRenderedQuadIndex++
-                }
-
-                if (rollerTailAppended && !rollerRenderedTail && finalizedSmoothCount >= 2) {
-                    val last = smoothedPoints[finalizedSmoothCount - 1]
-                    val lx = sanitizeCoord(last.x) * width
-                    val ly = sanitizeCoord(last.y) * height
-                    if (!hasNewPath) {
-                        reusablePath.reset()
-                        reusablePath.moveTo(rollerRenderedLastX, rollerRenderedLastY)
-                        minX = rollerRenderedLastX
-                        maxX = rollerRenderedLastX
-                        minY = rollerRenderedLastY
-                        maxY = rollerRenderedLastY
-                        hasNewPath = true
-                    }
-                    reusablePath.lineTo(lx, ly)
-                    if (lx < minX) minX = lx
-                    if (ly < minY) minY = ly
-                    if (lx > maxX) maxX = lx
-                    if (ly > maxY) maxY = ly
-                    rollerRenderedLastX = lx
-                    rollerRenderedLastY = ly
-                    rollerRenderedTail = true
-                }
-
-                if (hasNewPath) {
-                    dirtyRect.set(
-                        (minX - pad).coerceAtLeast(0f),
-                        (minY - pad).coerceAtLeast(0f),
-                        (maxX + pad).coerceAtMost(width),
-                        (maxY + pad).coerceAtMost(height)
-                    )
-                    val drawSave = canvas.save()
-                    canvas.clipRect(dirtyRect)
-                    rollerPaint.style = Paint.Style.STROKE
-                    canvas.drawPath(reusablePath, rollerPaint)
-                    canvas.restoreToCount(drawSave)
-                    if (rollerPrevDirtyRect.isEmpty) {
-                        rollerPrevDirtyRect.set(dirtyRect)
-                    } else {
-                        rollerPrevDirtyRect.union(dirtyRect)
-                    }
-                }
-                return
-            }
-
-            // Bounded full redraw when translucent roller or average-pressure width crossed threshold
+            // All 4 procedural RollerPattern masks have max alpha < 255 plus translucent AA/grain
+            // pixels. Always perform a bounded dirty-rect clear and single-pass draw so wet ink
+            // matches dry-ink drawRoller single-coverage semantics without self-overlap darkening.
             val pad = rollerStrokeWidthPx * 1.25f
             dirtyRect.set(
                 (rollerStrokeBounds.left - pad).coerceAtLeast(0f),
@@ -6082,11 +5995,6 @@ object StrokeRenderer {
             }
             canvas.restoreToCount(drawSave)
             rollerPrevDirtyRect.set(dirtyRect)
-            rollerRenderedDot = initialDotDrawn
-            rollerRenderedQuadIndex = rollerNextQuadIndex
-            rollerRenderedLastX = rollerLastX
-            rollerRenderedLastY = rollerLastY
-            rollerRenderedTail = rollerTailAppended
             rollerLastRebuildFlushCount = totalFlushCount
         }
 
