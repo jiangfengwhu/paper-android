@@ -1127,6 +1127,19 @@ internal fun SpaceHudHost(
                 coverShowTitle = showTitle
             )
         },
+        onCreateJournalWithFullMeta = { t, ct, cv, tmpl, scale, offX, offY, showTitle, spineColorArgb ->
+            viewModel.createJournal(
+                title = t,
+                coverType = ct,
+                coverValue = cv,
+                template = tmpl,
+                coverCropScale = scale,
+                coverCropOffsetX = offX,
+                coverCropOffsetY = offY,
+                coverShowTitle = showTitle,
+                coverSpineColorArgb = spineColorArgb
+            )
+        },
         onCreatePageWithPhotoInJournal = { jId, uri ->
             viewModel.createPageWithPhoto(jId, uri, openImmediately = true)
         },
@@ -1176,6 +1189,27 @@ internal fun SpaceHudHost(
                 newCoverCropOffsetY = offY,
                 newCoverShowTitle = showTitle
             )
+            paper3DView.lodTextures.invalidateCover(j.id)
+            paper3DView.requestRender()
+        },
+        onUpdateJournalWithFullMeta = { j, t, ct, cv, tmpl, scale, offX, offY, showTitle, spineColorArgb ->
+            viewModel.updateJournal(
+                journal = j,
+                newTitle = t,
+                newCoverType = ct,
+                newCoverValue = cv,
+                newTemplate = tmpl,
+                newCoverCropScale = scale,
+                newCoverCropOffsetX = offX,
+                newCoverCropOffsetY = offY,
+                newCoverShowTitle = showTitle,
+                newCoverSpineColorArgb = spineColorArgb
+            )
+            paper3DView.lodTextures.invalidateCover(j.id)
+            paper3DView.requestRender()
+        },
+        onRenameJournal = { j, newTitle ->
+            viewModel.renameJournal(j, newTitle)
             paper3DView.lodTextures.invalidateCover(j.id)
             paper3DView.requestRender()
         },
@@ -1274,6 +1308,11 @@ internal fun PagesHudHost(
         settings = settings,
         parsePageContent = viewModel.repository::parsePageContentAsync,
         onBackToShelf = { sceneController.backToShelf() },
+        onRenameJournal = { j, newTitle ->
+            viewModel.renameJournal(j, newTitle)
+            paper3DView.lodTextures.invalidateCover(j.id)
+            paper3DView.requestRender()
+        },
         onToggleGridAndFan = { sceneController.toggleGridAndFanMode() },
         onSetMultiSelect = { sceneController.setMultiSelectEnabled(it) },
         onScrollToFanPage = { idx -> sceneController.scrollToFanPage(idx) },

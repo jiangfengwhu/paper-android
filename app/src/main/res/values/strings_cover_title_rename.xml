@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cd_edit_journal_title">点击重命名笔记本</string>
+    <string name="cd_inline_title_confirm">确认重命名</string>
+    <string name="cd_inline_title_cancel">取消重命名</string>
+    <string name="inline_title_placeholder">输入笔记本名称</string>
+    <string name="cover_studio_spine_color_title">书脊配色</string>
+    <string name="cover_studio_spine_color_auto">自动</string>
+    <string name="cd_cover_studio_spine_color_swatch">选择书脊配色</string>
+</resources>

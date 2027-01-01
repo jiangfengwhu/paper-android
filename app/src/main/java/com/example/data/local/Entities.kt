@@ -22,7 +22,8 @@ data class JournalEntity(
     val coverCropScale: Float = 1f,
     val coverCropOffsetX: Float = 0f,
     val coverCropOffsetY: Float = 0f,
-    val coverShowTitle: Boolean = false
+    val coverShowTitle: Boolean = false,
+    val coverSpineColorArgb: Long? = null
 )
 
 @Entity(

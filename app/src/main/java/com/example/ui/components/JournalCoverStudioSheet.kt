@@ -89,6 +89,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -98,6 +100,7 @@ import com.example.R
 import com.example.data.local.JournalEntity
 import com.example.data.local.PageEntity
 import com.example.data.model.CoverCatalog
+import com.example.data.model.CoverSpineColorCatalog
 import com.example.data.model.PageContent
 import com.example.data.model.PaperTemplate
 import com.example.engine.ExportEngine
@@ -381,7 +384,8 @@ private data class CoverPreviewRenderRequest(
     val coverCropScale: Float,
     val coverCropOffsetX: Float,
     val coverCropOffsetY: Float,
-    val coverShowTitle: Boolean
+    val coverShowTitle: Boolean,
+    val coverSpineColorArgb: Long?
 )
 
 private suspend fun PointerInputScope.detectCoverCropTransformGestures(
@@ -554,6 +558,7 @@ internal fun JournalCoverStudioSheet(
     initialCoverCropOffsetX: Float = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET,
     initialCoverCropOffsetY: Float = CoverBitmapFactory.DEFAULT_COVER_CROP_OFFSET,
     initialCoverShowTitle: Boolean = false,
+    initialCoverSpineColorArgb: Long? = null,
     onImportCameraCover: ((Uri, (String) -> Unit, () -> Unit) -> Unit)? = null,
     onShowMessage: (String) -> Unit = {},
     onConfirmWithMeta: ((
@@ -565,6 +570,17 @@ internal fun JournalCoverStudioSheet(
         coverCropOffsetX: Float,
         coverCropOffsetY: Float,
         coverShowTitle: Boolean
+    ) -> Unit)? = null,
+    onConfirmWithFullMeta: ((
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean,
+        coverSpineColorArgb: Long?
     ) -> Unit)? = null,
     journalPages: List<PageEntity> = emptyList(),
     onSelectPageAsCover: ((PageEntity, (String?) -> Unit) -> Unit)? = null,
@@ -599,6 +615,9 @@ internal fun JournalCoverStudioSheet(
     }
     var coverShowTitle by rememberSaveable(initialCoverShowTitle) {
         mutableStateOf(initialCoverShowTitle)
+    }
+    var coverSpineColorArgb by rememberSaveable(initialCoverSpineColorArgb) {
+        mutableStateOf(initialCoverSpineColorArgb)
     }
     var inlineFeedbackMessage by remember { mutableStateOf<String?>(null) }
     var renderingPageCoverId by remember { mutableStateOf<String?>(null) }
@@ -694,7 +713,8 @@ internal fun JournalCoverStudioSheet(
                     coverCropScale = coverCropScale,
                     coverCropOffsetX = coverCropOffsetX,
                     coverCropOffsetY = coverCropOffsetY,
-                    coverShowTitle = coverShowTitle
+                    coverShowTitle = coverShowTitle,
+                    coverSpineColorArgb = coverSpineColorArgb
                 )
             }
         }
@@ -710,6 +730,7 @@ internal fun JournalCoverStudioSheet(
                     previous.coverCropOffsetX == request.coverCropOffsetX &&
                     previous.coverCropOffsetY == request.coverCropOffsetY &&
                     previous.coverShowTitle == request.coverShowTitle &&
+                    previous.coverSpineColorArgb == request.coverSpineColorArgb &&
                     previous.title != request.title
                 val isCropOnlyChange = previous != null &&
                     previewBitmap != null &&
@@ -717,6 +738,7 @@ internal fun JournalCoverStudioSheet(
                     previous.coverType == request.coverType &&
                     previous.coverValue == request.coverValue &&
                     previous.coverShowTitle == request.coverShowTitle &&
+                    previous.coverSpineColorArgb == request.coverSpineColorArgb &&
                     (previous.coverCropScale != request.coverCropScale ||
                         previous.coverCropOffsetX != request.coverCropOffsetX ||
                         previous.coverCropOffsetY != request.coverCropOffsetY)
@@ -739,7 +761,8 @@ internal fun JournalCoverStudioSheet(
                     coverCropScale = request.coverCropScale,
                     coverCropOffsetX = request.coverCropOffsetX,
                     coverCropOffsetY = request.coverCropOffsetY,
-                    coverShowTitle = request.coverShowTitle
+                    coverShowTitle = request.coverShowTitle,
+                    coverSpineColorArgb = request.coverSpineColorArgb
                 )
                 val rendered = coverPreviewRenderer(context, previewJournal)
                 if (isActive) {
@@ -816,10 +839,13 @@ internal fun JournalCoverStudioSheet(
             )
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Live 2D Cover Preview Card (synced with 3D cover + coordinated cloth spine)
+            // Live 2D Cover Preview Card (synced with 3D cover + coordinated/custom cloth spine)
             val isCustomCover = coverType == "CUSTOM_PHOTO"
             val builtInCover = remember(coverValue) { CoverCatalog.findById(coverValue) }
-            val isProceduralClothCover = !isCustomCover && builtInCover.isProceduralCloth
+            val supportsCoverTitleToggle = !isCustomCover && builtInCover.supportsCoverTitleToggle
+            val effectiveSpineColor = remember(coverSpineColorArgb, resolvedSpineColor) {
+                coverSpineColorArgb?.let { Color(it) } ?: resolvedSpineColor
+            }
             val isCropAdjusted = isCustomCover && (
                 abs(coverCropScale - CoverBitmapFactory.DEFAULT_COVER_CROP_SCALE) > 0.001f ||
                     abs(coverCropOffsetX) > 0.001f ||
@@ -904,6 +930,7 @@ internal fun JournalCoverStudioSheet(
                         syncedRequest != null &&
                         syncedRequest.coverType == coverType &&
                         syncedRequest.coverValue == coverValue &&
+                        syncedRequest.coverSpineColorArgb == coverSpineColorArgb &&
                         abs(syncedRequest.coverCropScale - coverCropScale) < 1e-4f &&
                         abs(syncedRequest.coverCropOffsetX - coverCropOffsetX) < 1e-4f &&
                         abs(syncedRequest.coverCropOffsetY - coverCropOffsetY) < 1e-4f
@@ -922,7 +949,7 @@ internal fun JournalCoverStudioSheet(
                         if (showGpuLivePreview && liveSourceBmp != null) {
                             CustomCoverGpuLivePreview(
                                 sourceBitmap = liveSourceBmp,
-                                spineColor = resolvedSpineColor,
+                                spineColor = effectiveSpineColor,
                                 cropScale = coverCropScale,
                                 cropOffsetX = coverCropOffsetX,
                                 cropOffsetY = coverCropOffsetY,
@@ -956,7 +983,7 @@ internal fun JournalCoverStudioSheet(
                                     modifier = Modifier
                                         .width(10.dp)
                                         .fillMaxHeight()
-                                        .background(resolvedSpineColor)
+                                        .background(effectiveSpineColor)
                                         .testTag("cover_studio_preview_spine")
                                 )
                                 Box(
@@ -1119,7 +1146,7 @@ internal fun JournalCoverStudioSheet(
                 }
             }
 
-            if (isProceduralClothCover) {
+            if (supportsCoverTitleToggle) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -1162,6 +1189,15 @@ internal fun JournalCoverStudioSheet(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Spine Color Selector: Auto + 7 Curated Bookbinding Cloth Swatches
+            CoverSpineColorSelectorSection(
+                selectedSpineColorArgb = coverSpineColorArgb,
+                autoSpineColor = resolvedSpineColor,
+                onSelectSpineColor = { coverSpineColorArgb = it }
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -1423,24 +1459,40 @@ internal fun JournalCoverStudioSheet(
             Button(
                 onClick = {
                     val resolvedTitle = title.ifBlank { context.getString(R.string.common_untitled_journal) }
-                    if (onConfirmWithMeta != null) {
-                        onConfirmWithMeta(
-                            resolvedTitle,
-                            coverType,
-                            coverValue,
-                            template,
-                            coverCropScale,
-                            coverCropOffsetX,
-                            coverCropOffsetY,
-                            coverShowTitle
-                        )
-                    } else {
-                        onConfirm(
-                            resolvedTitle,
-                            coverType,
-                            coverValue,
-                            template
-                        )
+                    when {
+                        onConfirmWithFullMeta != null -> {
+                            onConfirmWithFullMeta(
+                                resolvedTitle,
+                                coverType,
+                                coverValue,
+                                template,
+                                coverCropScale,
+                                coverCropOffsetX,
+                                coverCropOffsetY,
+                                coverShowTitle,
+                                coverSpineColorArgb
+                            )
+                        }
+                        onConfirmWithMeta != null -> {
+                            onConfirmWithMeta(
+                                resolvedTitle,
+                                coverType,
+                                coverValue,
+                                template,
+                                coverCropScale,
+                                coverCropOffsetX,
+                                coverCropOffsetY,
+                                coverShowTitle
+                            )
+                        }
+                        else -> {
+                            onConfirm(
+                                resolvedTitle,
+                                coverType,
+                                coverValue,
+                                template
+                            )
+                        }
                     }
                 },
                 modifier = Modifier
@@ -1460,3 +1512,92 @@ internal fun JournalCoverStudioSheet(
         }
     }
 }
+
+@Composable
+private fun CoverSpineColorSelectorSection(
+    selectedSpineColorArgb: Long?,
+    autoSpineColor: Color,
+    onSelectSpineColor: (Long?) -> Unit
+) {
+    val spineSwatchContentDesc = stringResource(R.string.cd_cover_studio_spine_color_swatch)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cover_studio_spine_color_section")
+    ) {
+        Text(
+            text = stringResource(R.string.cover_studio_spine_color_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = InkCharcoal
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val isAutoSelected = selectedSpineColorArgb == null
+            Surface(
+                onClick = { onSelectSpineColor(null) },
+                shape = RoundedCornerShape(999.dp),
+                color = if (isAutoSelected) TerracottaPrimary.copy(alpha = 0.12f) else Color.White,
+                border = BorderStroke(
+                    width = if (isAutoSelected) 2.dp else 1.dp,
+                    color = if (isAutoSelected) TerracottaPrimary else StudioTrayBorder
+                ),
+                modifier = Modifier.testTag("cover_studio_spine_auto")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(autoSpineColor)
+                            .border(0.75.dp, Color.Black.copy(alpha = 0.18f), CircleShape)
+                    )
+                    Text(
+                        text = stringResource(R.string.cover_studio_spine_color_auto),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isAutoSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isAutoSelected) TerracottaPrimary else InkCharcoal
+                    )
+                }
+            }
+
+            CoverSpineColorCatalog.curatedSpineColorsArgb.forEachIndexed { index, argb ->
+                val isSelected = selectedSpineColorArgb == argb
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) TerracottaPrimary else Color.Black.copy(alpha = 0.18f),
+                            shape = CircleShape
+                        )
+                        .clickable { onSelectSpineColor(argb) }
+                        .semantics { contentDescription = spineSwatchContentDesc }
+                        .testTag("cover_studio_spine_color_$index")
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

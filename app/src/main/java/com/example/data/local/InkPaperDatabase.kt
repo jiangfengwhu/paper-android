@@ -15,7 +15,7 @@ import com.squareup.moshi.Moshi
 
 @Database(
     entities = [JournalEntity::class, PageEntity::class, PageSearchIndexEntity::class],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class InkPaperDatabase : RoomDatabase() {
@@ -266,6 +266,14 @@ abstract class InkPaperDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `journals` ADD COLUMN `coverSpineColorArgb` INTEGER DEFAULT NULL"
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: InkPaperDatabase? = null
 
@@ -281,7 +289,8 @@ abstract class InkPaperDatabase : RoomDatabase() {
                         MIGRATION_2_3,
                         MIGRATION_3_4,
                         MIGRATION_4_5,
-                        MIGRATION_5_6
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
                     )
                     .addCallback(SEARCH_INDEX_CALLBACK)
                     .build()

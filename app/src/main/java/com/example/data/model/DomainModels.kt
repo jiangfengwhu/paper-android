@@ -487,6 +487,11 @@ enum class CoverArtType {
             this == LINEN_STRIPE ||
             this == BOTANICAL_MINIMAL ||
             this == ARCH_MINIMAL
+
+    val supportsCoverTitleToggle: Boolean
+        get() = isProceduralCloth ||
+            this == VIDEO_2023_DIARY ||
+            this == VIDEO_2022_TIGER
 }
 
 data class BuiltInCover(
@@ -502,6 +507,24 @@ data class BuiltInCover(
 ) {
     val isProceduralCloth: Boolean
         get() = type.isProceduralCloth
+
+    val supportsCoverTitleToggle: Boolean
+        get() = type.supportsCoverTitleToggle
+}
+
+/**
+ * Curated bookbinding cloth spine color swatches for manual override in Cover Studio.
+ */
+object CoverSpineColorCatalog {
+    val curatedSpineColorsArgb: List<Long> = listOf(
+        0xFF232220L, // Charcoal cloth
+        0xFF2B4338L, // Deep forest cloth
+        0xFF2E4057L, // Navy indigo cloth
+        0xFF6B2D2CL, // Burgundy cloth
+        0xFF5C4033L, // Espresso brown cloth
+        0xFF8C6239L, // Warm camel cloth
+        0xFF6C6A64L  // Linen slate cloth
+    )
 }
 
 object CoverCatalog {
