@@ -545,6 +545,13 @@ class InkPaperViewModel internal constructor(
     private var lassoClipboardSourcePageId: String? = null
     private var lassoClipboardPasteStepOnPage: Int = 0
 
+    private data class PendingTransientLassoSplit(
+        val pageId: String,
+        val preSplitContent: PageContent,
+        val splitContent: PageContent
+    )
+    private var pendingTransientLassoSplit: PendingTransientLassoSplit? = null
+
     private var currentPageTemplate: PaperTemplate = PaperTemplate.PURE_WHITE
     private var currentPageGrainEnabled: Boolean = true
     private var pendingQuickNoteDraft: PendingQuickNoteDraft? = null
@@ -1426,7 +1433,18 @@ class InkPaperViewModel internal constructor(
 
     // region Navigation across the 3 minimalist tiers
 
+    private fun rollbackPendingTransientLassoSplitIfNeeded(): Boolean {
+        val pending = pendingTransientLassoSplit ?: return false
+        pendingTransientLassoSplit = null
+        if (_loadedPageId.value == pending.pageId) {
+            _livePageContent.value = pending.preSplitContent
+            return true
+        }
+        return false
+    }
+
     private fun resetTransientCanvasToolState() {
+        rollbackPendingTransientLassoSplitIfNeeded()
         _toolState.update {
             it.copy(
                 selectedLassoStrokeIds = emptySet(),
@@ -2493,8 +2511,11 @@ class InkPaperViewModel internal constructor(
         if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
 
         val current = _livePageContent.value
+        val pendingSplit = pendingTransientLassoSplit?.takeIf { it.pageId == pageId }
+        val historyBaseContent = pendingSplit?.preSplitContent ?: current
+        pendingTransientLassoSplit = null
         val resolvedAspectRatio = resolveCanvasAspectRatioForMutation(
-            previous = current,
+            previous = historyBaseContent,
             mutated = newContent
         )
         val contentToCommit = if (newContent.canvasAspectRatio == resolvedAspectRatio) {
@@ -2504,13 +2525,13 @@ class InkPaperViewModel internal constructor(
         }
 
         val previous = PageHistorySnapshot(
-            content = current,
+            content = historyBaseContent,
             paperTemplate = currentPageTemplate,
             paperGrainEnabled = currentPageGrainEnabled
         )
         val snapshotsToPush = if (intermediateContent != null) {
             val resolvedIntermediateAspectRatio = resolveCanvasAspectRatioForMutation(
-                previous = current,
+                previous = historyBaseContent,
                 mutated = intermediateContent
             )
             val intermediateToCommit = if (intermediateContent.canvasAspectRatio == resolvedIntermediateAspectRatio) {
@@ -2563,6 +2584,11 @@ class InkPaperViewModel internal constructor(
         val selectedPhotoIds = _toolState.value.selectedLassoPhotoIds
         val selectedNoteIds = _toolState.value.selectedLassoNoteIds
         if (selectedIds.isEmpty() && selectedPhotoIds.isEmpty() && selectedNoteIds.isEmpty()) return
+        val isNoOpTransform = kotlin.math.abs(dxNorm) < 1e-6f &&
+            kotlin.math.abs(dyNorm) < 1e-6f &&
+            kotlin.math.abs(scaleFactor - 1f) < 1e-5f &&
+            kotlin.math.abs(rotationRad) < 1e-5f
+        if (isNoOpTransform) return
         val current = _livePageContent.value
         val updatedStrokes = if (selectedIds.isEmpty()) {
             current.strokes
@@ -2673,6 +2699,7 @@ class InkPaperViewModel internal constructor(
         canvasHeight: Float,
         noteTopSafeOffsetsNormY: Map<String, Float> = emptyMap()
     ): Set<String> {
+        rollbackPendingTransientLassoSplitIfNeeded()
         val current = _livePageContent.value
         val strokeClipResult = LassoStrokeGeometry.clipStrokesForLassoPolygon(
             strokes = current.strokes,
@@ -2693,10 +2720,24 @@ class InkPaperViewModel internal constructor(
             canvasHeight = canvasHeight,
             noteTopSafeOffsetsNormY = noteTopSafeOffsetsNormY
         )
-        if (strokeClipResult.didModifyStrokes || photoClipResult.didModifyPhotos) {
+        if (photoClipResult.didModifyPhotos) {
+            val pageId = _loadedPageId.value
+            if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) {
+                return emptySet()
+            }
             val nextContent = current.copy(
                 strokes = if (strokeClipResult.didModifyStrokes) strokeClipResult.updatedStrokes else current.strokes,
-                photos = if (photoClipResult.didModifyPhotos) photoClipResult.updatedPhotos else current.photos
+                photos = photoClipResult.updatedPhotos
+            )
+            pendingTransientLassoSplit = PendingTransientLassoSplit(
+                pageId = pageId,
+                preSplitContent = current,
+                splitContent = nextContent
+            )
+            _livePageContent.value = nextContent
+        } else if (strokeClipResult.didModifyStrokes) {
+            val nextContent = current.copy(
+                strokes = strokeClipResult.updatedStrokes
             )
             if (!commitContentMutation(nextContent)) {
                 return emptySet()
@@ -2810,7 +2851,8 @@ class InkPaperViewModel internal constructor(
                 id = "ph_${UUID.randomUUID()}",
                 centerX = photo.centerX + dx,
                 centerY = photo.centerY + dy,
-                cropPolygon = photo.cropPolygon?.map { it.copy() }
+                cropPolygon = photo.cropPolygon?.map { it.copy() },
+                cutoutHoles = photo.cutoutHoles.map { hole -> hole.map { it.copy() } }
             )
         }
     }
@@ -2990,7 +3032,12 @@ class InkPaperViewModel internal constructor(
             .map { stroke -> stroke.copy(points = stroke.points.map { it.copy() }) }
         val selectedPhotos = current.photos
             .filter { it.id in photoIds }
-            .map { photo -> photo.copy(cropPolygon = photo.cropPolygon?.map { it.copy() }) }
+            .map { photo ->
+                photo.copy(
+                    cropPolygon = photo.cropPolygon?.map { it.copy() },
+                    cutoutHoles = photo.cutoutHoles.map { hole -> hole.map { it.copy() } }
+                )
+            }
         val selectedNotes = current.notes
             .filter { it.id in noteIds }
             .map { note -> note.copy() }
@@ -3025,7 +3072,12 @@ class InkPaperViewModel internal constructor(
             .map { stroke -> stroke.copy(points = stroke.points.map { it.copy() }) }
         val selectedPhotos = current.photos
             .filter { it.id in photoIds }
-            .map { photo -> photo.copy(cropPolygon = photo.cropPolygon?.map { it.copy() }) }
+            .map { photo ->
+                photo.copy(
+                    cropPolygon = photo.cropPolygon?.map { it.copy() },
+                    cutoutHoles = photo.cutoutHoles.map { hole -> hole.map { it.copy() } }
+                )
+            }
         val selectedNotes = current.notes
             .filter { it.id in noteIds }
             .map { note -> note.copy() }
@@ -3155,24 +3207,42 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun setLassoSelection(ids: Set<String>) {
+    fun clearLassoSelection() {
+        rollbackPendingTransientLassoSplitIfNeeded()
         _toolState.update { state ->
-            if (ids.isEmpty()) {
-                state.copy(
-                    selectedLassoStrokeIds = emptySet(),
-                    selectedLassoPhotoIds = emptySet(),
-                    selectedLassoNoteIds = emptySet(),
-                    selectedLassoPolygon = emptyList()
-                )
-            } else {
-                state.copy(selectedLassoStrokeIds = ids)
-            }
+            state.copy(
+                selectedLassoStrokeIds = emptySet(),
+                selectedLassoPhotoIds = emptySet(),
+                selectedLassoNoteIds = emptySet(),
+                selectedLassoPolygon = emptyList()
+            )
+        }
+    }
+
+    fun setLassoSelection(ids: Set<String>) {
+        if (ids.isEmpty()) {
+            clearLassoSelection()
+            return
+        }
+        _toolState.update { state ->
+            state.copy(selectedLassoStrokeIds = ids)
         }
     }
 
     fun undo(): Boolean {
         val pageId = _loadedPageId.value
         if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
+        if (rollbackPendingTransientLassoSplitIfNeeded()) {
+            _toolState.update { state ->
+                state.copy(
+                    selectedLassoStrokeIds = emptySet(),
+                    selectedLassoPhotoIds = emptySet(),
+                    selectedLassoNoteIds = emptySet(),
+                    selectedLassoPolygon = emptyList()
+                )
+            }
+            return true
+        }
         val stack = _undoStack.value
         if (stack.isEmpty()) return false
         val previous = stack.last()
@@ -3194,6 +3264,7 @@ class InkPaperViewModel internal constructor(
         if (pageId == null || pageId != _activePageId.value || _isPageLoading.value) return false
         val stack = _redoStack.value
         if (stack.isEmpty()) return false
+        rollbackPendingTransientLassoSplitIfNeeded()
         val next = stack.last()
         val current = PageHistorySnapshot(
             content = _livePageContent.value,
@@ -3557,6 +3628,9 @@ class InkPaperViewModel internal constructor(
     // Tool Tray & Color State
     fun selectTool(tool: BrushTool) {
         hasUserModifiedTool = true
+        if (tool != BrushTool.CUT_LASSO) {
+            rollbackPendingTransientLassoSplitIfNeeded()
+        }
         _toolState.update { state ->
             if (tool != BrushTool.CUT_LASSO) {
                 state.copy(

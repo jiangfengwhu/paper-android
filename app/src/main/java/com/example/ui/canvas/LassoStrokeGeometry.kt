@@ -42,6 +42,8 @@ object LassoStrokeGeometry {
     internal const val MIN_PHOTO_CROP_AREA_PX2 = 400f
     private const val FULL_PHOTO_ENCLOSURE_RATIO = 0.92f
     private const val MAX_CROP_POLYGON_VERTICES = 128
+    internal const val MAX_CUTOUT_HOLE_VERTICES = 64
+    internal const val MAX_CUTOUT_HOLES_PER_PHOTO = 24
     private const val MAX_OUTLINE_POLYGON_VERTICES = 160
     private const val MAX_FILL_CLIP_VERTICES = 192
     private const val MAX_FILL_INPUT_VERTICES = 96
@@ -843,7 +845,18 @@ object LassoStrokeGeometry {
             }
 
             val existingPoly = buildExistingPhotoLocalPolygon(photo)
-            val existingArea = computePolygonArea(existingPoly).coerceAtLeast(1e-5f)
+            val validHoles = sanitizePhotoCutoutHoles(photo.cutoutHoles)
+            val visibleExistingArea = if (validHoles.isEmpty()) {
+                computePolygonArea(existingPoly)
+            } else {
+                computeEffectiveAreaExcludingHoles(existingPoly, validHoles)
+            }
+            if (visibleExistingArea < MIN_PHOTO_CROP_AREA_FRACTION ||
+                visibleExistingArea * photoW * photoH < MIN_PHOTO_CROP_AREA_PX2
+            ) {
+                updatedPhotos.add(photo)
+                continue
+            }
 
             // Check if the lasso completely encloses the existing photo shape -> select without re-cropping
             val allExistingInsideLasso = existingPoly.all { pt ->
@@ -901,27 +914,48 @@ object LassoStrokeGeometry {
                 continue
             }
 
-            val clippedAreaLocal = computePolygonArea(clipped)
-            val clippedAreaPx2 = clippedAreaLocal * photoW * photoH
-            if (clippedAreaLocal < MIN_PHOTO_CROP_AREA_FRACTION || clippedAreaPx2 < MIN_PHOTO_CROP_AREA_PX2) {
+            val effectiveClippedAreaLocal = if (validHoles.isEmpty()) {
+                computePolygonArea(clipped)
+            } else {
+                computeEffectiveAreaExcludingHoles(clipped, validHoles)
+            }
+            val effectiveClippedAreaPx2 = effectiveClippedAreaLocal * photoW * photoH
+            if (effectiveClippedAreaLocal < MIN_PHOTO_CROP_AREA_FRACTION ||
+                effectiveClippedAreaPx2 < MIN_PHOTO_CROP_AREA_PX2
+            ) {
                 updatedPhotos.add(photo)
                 continue
             }
 
-            val areaRatio = clippedAreaLocal / existingArea
+            val areaRatio = effectiveClippedAreaLocal / visibleExistingArea.coerceAtLeast(1e-5f)
             if (areaRatio >= FULL_PHOTO_ENCLOSURE_RATIO) {
-                // Covers almost the entire photo: select in-place preserving existing cropShape
+                // Covers almost the entire remaining photo: select in-place preserving existing cropShape
                 updatedPhotos.add(photo)
                 selectedPhotoIds.add(photo.id)
                 hitOriginalPhotoIds.add(photo.id)
             } else {
-                val cropped = photo.copy(
+                val holePolygon = simplifyClosedPolygon(
+                    clipped,
+                    epsilon = 0.004f,
+                    maxVertices = MAX_CUTOUT_HOLE_VERTICES
+                )
+                if (holePolygon.size < 3) {
+                    updatedPhotos.add(photo)
+                    continue
+                }
+                val updatedHoles = (validHoles + listOf(holePolygon)).takeLast(MAX_CUTOUT_HOLES_PER_PHOTO)
+                val remnant = photo.copy(cutoutHoles = updatedHoles)
+                val overlappingHoles = filterOverlappingCutoutHoles(validHoles, clipped)
+                val cutout = photo.copy(
+                    id = "ph_${UUID.randomUUID()}",
                     cropShape = CollagePhotoRenderer.CROP_SHAPE_FREEHAND_POLYGON,
                     cropPolygon = clipped,
-                    preservePolygonInactive = false
+                    preservePolygonInactive = false,
+                    cutoutHoles = overlappingHoles
                 )
-                updatedPhotos.add(cropped)
-                selectedPhotoIds.add(cropped.id)
+                updatedPhotos.add(remnant)
+                updatedPhotos.add(cutout)
+                selectedPhotoIds.add(cutout.id)
                 hitOriginalPhotoIds.add(photo.id)
                 didModifyPhotos = true
             }
@@ -981,6 +1015,100 @@ object LassoStrokeGeometry {
             j = i
         }
         return inside
+    }
+
+    private fun sanitizePhotoCutoutHoles(
+        holes: List<List<NormalizedPoint>>
+    ): List<List<NormalizedPoint>> {
+        if (holes.isEmpty()) return emptyList()
+        val result = ArrayList<List<NormalizedPoint>>(holes.size)
+        for (hole in holes) {
+            if (hole.size < 3) continue
+            val clean = hole.mapNotNull { pt ->
+                if (pt.x.isFinite() && pt.y.isFinite()) {
+                    NormalizedPoint(pt.x.coerceIn(0f, 1f), pt.y.coerceIn(0f, 1f))
+                } else null
+            }
+            if (clean.size >= 3 && computePolygonArea(clean) > 1e-5f) {
+                result.add(clean)
+            }
+        }
+        return result
+    }
+
+    private fun filterOverlappingCutoutHoles(
+        holes: List<List<NormalizedPoint>>,
+        subject: List<NormalizedPoint>
+    ): List<List<NormalizedPoint>> {
+        if (holes.isEmpty() || subject.size < 3) return emptyList()
+        val sb = computeNormalizedBounds(subject)
+        return holes.filter { hole ->
+            val hb = computeNormalizedBounds(hole)
+            hb[2] > sb[0] && hb[0] < sb[2] && hb[3] > sb[1] && hb[1] < sb[3]
+        }
+    }
+
+    /**
+     * Computes the effective remaining area of [subject] in normalized `[0, 1] x [0, 1]` space
+     * after subtracting all [holes]. Uses exact 2D convex-piece boolean subtraction when
+     * triangulation succeeds, and falls back to deterministic grid sampling for degenerate or
+     * self-intersecting polygons.
+     */
+    internal fun computeEffectiveAreaExcludingHoles(
+        subject: List<NormalizedPoint>,
+        holes: List<List<NormalizedPoint>>
+    ): Float {
+        if (subject.size < 3) return 0f
+        val subjectArea = computePolygonArea(subject)
+        if (subjectArea <= 1e-6f || holes.isEmpty()) return subjectArea
+        val overlappingHoles = filterOverlappingCutoutHoles(holes, subject)
+        if (overlappingHoles.isEmpty()) return subjectArea
+
+        val scale = 1000.0
+        val subjectVecs = subject.map { Vec2(it.x.toDouble() * scale, it.y.toDouble() * scale) }
+        var pieces = triangulateSimplePolygon(ensureCcwVec2(subjectVecs))
+        if (pieces.isNotEmpty()) {
+            var allHolesTriangulated = true
+            for (hole in overlappingHoles) {
+                if (pieces.isEmpty()) break
+                val holeVecs = hole.map { Vec2(it.x.toDouble() * scale, it.y.toDouble() * scale) }
+                val holePieces = triangulateSimplePolygon(ensureCcwVec2(holeVecs))
+                if (holePieces.isEmpty()) {
+                    allHolesTriangulated = false
+                    break
+                }
+                for (hp in holePieces) {
+                    if (pieces.isEmpty()) break
+                    pieces = subtractConvexFromPieces(pieces, hp.verts)
+                }
+            }
+            if (allHolesTriangulated) {
+                val areaScaled = pieces.sumOf { abs(signedPolygonAreaDouble(it.verts)) }
+                return (areaScaled / (scale * scale)).toFloat().coerceIn(0f, subjectArea)
+            }
+        }
+
+        // Deterministic grid-sampling fallback for non-simple / self-intersecting polygons
+        val bounds = computeNormalizedBounds(subject)
+        val bw = (bounds[2] - bounds[0]).coerceAtLeast(0f)
+        val bh = (bounds[3] - bounds[1]).coerceAtLeast(0f)
+        if (bw <= 1e-5f || bh <= 1e-5f) return 0f
+        val gridN = 40
+        val stepX = bw / gridN
+        val stepY = bh / gridN
+        var visibleCells = 0
+        for (iy in 0 until gridN) {
+            val py = bounds[1] + (iy + 0.5f) * stepY
+            for (ix in 0 until gridN) {
+                val px = bounds[0] + (ix + 0.5f) * stepX
+                if (isPointInsideNormalizedPolygon(px, py, subject) &&
+                    overlappingHoles.none { isPointInsideNormalizedPolygon(px, py, it) }
+                ) {
+                    visibleCells++
+                }
+            }
+        }
+        return ((visibleCells.toFloat() / (gridN * gridN).toFloat()) * bw * bh).coerceIn(0f, subjectArea)
     }
 
     private fun buildExistingPhotoLocalPolygon(photo: CollagePhotoItem): List<NormalizedPoint> {
