@@ -76,7 +76,8 @@ data class BackupJournalDto(
     val coverCropScale: Float = 1f,
     val coverCropOffsetX: Float = 0f,
     val coverCropOffsetY: Float = 0f,
-    val coverShowTitle: Boolean = false
+    val coverShowTitle: Boolean = false,
+    val coverSpineColorArgb: Long? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -733,7 +734,8 @@ class InkPaperRepository(
         coverCropScale: Float = 1f,
         coverCropOffsetX: Float = 0f,
         coverCropOffsetY: Float = 0f,
-        coverShowTitle: Boolean = false
+        coverShowTitle: Boolean = false,
+        coverSpineColorArgb: Long? = null
     ): JournalEntity = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val existing = dao.getAllJournalsOnce()
@@ -750,7 +752,8 @@ class InkPaperRepository(
             coverCropScale = com.example.engine3d.CoverBitmapFactory.sanitizeCropScale(coverCropScale),
             coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(coverCropOffsetX),
             coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(coverCropOffsetY),
-            coverShowTitle = coverShowTitle
+            coverShowTitle = coverShowTitle,
+            coverSpineColorArgb = coverSpineColorArgb
         )
         dao.upsertJournal(journal)
         val firstPage = PageEntity(
@@ -778,7 +781,8 @@ class InkPaperRepository(
         newCoverCropScale: Float = journal.coverCropScale,
         newCoverCropOffsetX: Float = journal.coverCropOffsetX,
         newCoverCropOffsetY: Float = journal.coverCropOffsetY,
-        newCoverShowTitle: Boolean = journal.coverShowTitle
+        newCoverShowTitle: Boolean = journal.coverShowTitle,
+        newCoverSpineColorArgb: Long? = journal.coverSpineColorArgb
     ) = withContext(Dispatchers.IO) {
         val now = clock()
         val replacedCustomCover = journal.coverType == "CUSTOM_PHOTO" &&
@@ -792,13 +796,32 @@ class InkPaperRepository(
             coverCropScale = com.example.engine3d.CoverBitmapFactory.sanitizeCropScale(newCoverCropScale),
             coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(newCoverCropOffsetX),
             coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(newCoverCropOffsetY),
-            coverShowTitle = newCoverShowTitle
+            coverShowTitle = newCoverShowTitle,
+            coverSpineColorArgb = newCoverSpineColorArgb
         )
         dao.updateJournal(updated)
         invalidateSearchCache()
         if (replacedCustomCover) {
             pruneOrphanedMediaFiles()
         }
+    }
+
+    suspend fun renameJournal(
+        journal: JournalEntity,
+        newTitle: String,
+        maxLength: Int = 60
+    ): JournalEntity? = withContext(Dispatchers.IO) {
+        val sanitized = newTitle.trim().take(maxLength.coerceAtLeast(1)).trimEnd()
+        if (sanitized.isEmpty() || sanitized == journal.title) {
+            return@withContext null
+        }
+        val updated = journal.copy(
+            title = sanitized,
+            updatedAt = clock()
+        )
+        dao.updateJournal(updated)
+        invalidateSearchCache()
+        updated
     }
 
     suspend fun reorderJournals(orderedIds: List<String>) = withContext(Dispatchers.IO) {
@@ -1831,7 +1854,8 @@ class InkPaperRepository(
                             coverCropScale = journal.coverCropScale,
                             coverCropOffsetX = journal.coverCropOffsetX,
                             coverCropOffsetY = journal.coverCropOffsetY,
-                            coverShowTitle = journal.coverShowTitle
+                            coverShowTitle = journal.coverShowTitle,
+                            coverSpineColorArgb = journal.coverSpineColorArgb
                         )
                     )
                 }
@@ -2617,7 +2641,8 @@ class InkPaperRepository(
                     coverCropScale = com.example.engine3d.CoverBitmapFactory.sanitizeCropScale(dto.coverCropScale),
                     coverCropOffsetX = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(dto.coverCropOffsetX),
                     coverCropOffsetY = com.example.engine3d.CoverBitmapFactory.sanitizeCropOffset(dto.coverCropOffsetY),
-                    coverShowTitle = dto.coverShowTitle
+                    coverShowTitle = dto.coverShowTitle,
+                    coverSpineColorArgb = dto.coverSpineColorArgb
                 ) to referencedCoverRelPath
             }
 

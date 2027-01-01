@@ -68,6 +68,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
@@ -120,6 +123,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -141,11 +145,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -153,7 +160,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -163,6 +174,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -206,6 +218,162 @@ private fun computeSpaceChromeAlpha(hud: SceneHudSnapshot): Float =
 
 private const val EDITING_JOURNAL_LOAD_GRACE_MS = 2_500L
 
+internal const val MAX_INLINE_JOURNAL_TITLE_LENGTH = 60
+
+internal fun sanitizeInlineJournalTitle(raw: String): String? =
+    raw.trim().take(MAX_INLINE_JOURNAL_TITLE_LENGTH).trimEnd().takeIf { it.isNotEmpty() }
+
+@Stable
+private class InlineJournalTitleController {
+    var editingJournalId by mutableStateOf<String?>(null)
+    var draft by mutableStateOf("")
+
+    val isEditing: Boolean
+        get() = editingJournalId != null
+
+    fun isEditingJournal(journalId: String?): Boolean =
+        journalId != null && editingJournalId == journalId
+
+    fun start(target: JournalEntity) {
+        editingJournalId = target.id
+        draft = target.title.take(MAX_INLINE_JOURNAL_TITLE_LENGTH)
+    }
+
+    fun cancel(
+        focusManager: FocusManager,
+        keyboardController: SoftwareKeyboardController?
+    ) {
+        editingJournalId = null
+        draft = ""
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
+
+    fun commit(
+        target: JournalEntity?,
+        focusManager: FocusManager,
+        keyboardController: SoftwareKeyboardController?,
+        onCommit: (JournalEntity, String) -> Unit
+    ) {
+        val resolvedTarget = target?.takeIf { it.id == editingJournalId }
+        val sanitized = sanitizeInlineJournalTitle(draft)
+        if (resolvedTarget != null && sanitized != null && sanitized != resolvedTarget.title) {
+            onCommit(resolvedTarget, sanitized)
+        }
+        cancel(focusManager, keyboardController)
+    }
+}
+
+@Composable
+private fun InlineJournalTitleEditor(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val canSubmit = sanitizeInlineJournalTitle(value) != null
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+        keyboardController?.show()
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xCC1E1C1A),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+        modifier = modifier.testTag("inline_title_editor_container")
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                start = if (compact) 10.dp else 12.dp,
+                end = 4.dp,
+                top = if (compact) 3.dp else 5.dp,
+                bottom = if (compact) 3.dp else 5.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.inline_title_placeholder),
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = if (compact) 14.sp else 16.sp,
+                        color = Color.White.copy(alpha = 0.45f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = { incoming ->
+                        val singleLine = incoming.replace("\n", "").replace("\r", "")
+                        onValueChange(singleLine.take(MAX_INLINE_JOURNAL_TITLE_LENGTH))
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontFamily = PlusJakartaSansFont,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = if (compact) 14.sp else 16.sp,
+                        color = Color.White
+                    ),
+                    cursorBrush = SolidColor(Color.White),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (canSubmit) {
+                                onConfirm()
+                            }
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .testTag("inline_title_input")
+                )
+            }
+
+            IconButton(
+                onClick = onConfirm,
+                enabled = canSubmit,
+                modifier = Modifier
+                    .size(if (compact) 28.dp else 32.dp)
+                    .testTag("inline_title_confirm_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = stringResource(R.string.cd_inline_title_confirm),
+                    tint = if (canSubmit) Color.White else Color.White.copy(alpha = 0.35f),
+                    modifier = Modifier.size(if (compact) 16.dp else 18.dp)
+                )
+            }
+
+            IconButton(
+                onClick = onCancel,
+                modifier = Modifier
+                    .size(if (compact) 28.dp else 32.dp)
+                    .testTag("inline_title_cancel_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.cd_inline_title_cancel),
+                    tint = Color.White.copy(alpha = 0.82f),
+                    modifier = Modifier.size(if (compact) 16.dp else 18.dp)
+                )
+            }
+        }
+    }
+}
+
 internal data class EditingJournalCoverSnapshot(
     val id: String,
     val title: String,
@@ -215,7 +383,8 @@ internal data class EditingJournalCoverSnapshot(
     val coverCropScale: Float,
     val coverCropOffsetX: Float,
     val coverCropOffsetY: Float,
-    val coverShowTitle: Boolean
+    val coverShowTitle: Boolean,
+    val coverSpineColorArgb: Long? = null
 ) {
     companion object {
         fun fromJournal(journal: JournalEntity): EditingJournalCoverSnapshot =
@@ -228,7 +397,8 @@ internal data class EditingJournalCoverSnapshot(
                 coverCropScale = journal.coverCropScale,
                 coverCropOffsetX = journal.coverCropOffsetX,
                 coverCropOffsetY = journal.coverCropOffsetY,
-                coverShowTitle = journal.coverShowTitle
+                coverShowTitle = journal.coverShowTitle,
+                coverSpineColorArgb = journal.coverSpineColorArgb
             )
 
         val Saver: Saver<EditingJournalCoverSnapshot?, Any> = listSaver(
@@ -245,7 +415,8 @@ internal data class EditingJournalCoverSnapshot(
                         snapshot.coverCropScale,
                         snapshot.coverCropOffsetX,
                         snapshot.coverCropOffsetY,
-                        snapshot.coverShowTitle
+                        snapshot.coverShowTitle,
+                        snapshot.coverSpineColorArgb
                     )
                 }
             },
@@ -262,6 +433,7 @@ internal data class EditingJournalCoverSnapshot(
                     val coverCropOffsetX = (saved[6] as? Number)?.toFloat()
                     val coverCropOffsetY = (saved[7] as? Number)?.toFloat()
                     val coverShowTitle = saved[8] as? Boolean
+                    val coverSpineColorArgb = (saved.getOrNull(9) as? Number)?.toLong()
                     if (
                         id.isNullOrBlank() ||
                         title == null ||
@@ -284,7 +456,8 @@ internal data class EditingJournalCoverSnapshot(
                             coverCropScale = coverCropScale,
                             coverCropOffsetX = coverCropOffsetX,
                             coverCropOffsetY = coverCropOffsetY,
-                            coverShowTitle = coverShowTitle
+                            coverShowTitle = coverShowTitle,
+                            coverSpineColorArgb = coverSpineColorArgb
                         )
                     }
                 }
@@ -377,6 +550,30 @@ fun SpaceHudOverlay(
         coverCropOffsetY: Float,
         coverShowTitle: Boolean
     ) -> Unit)? = null,
+    onCreateJournalWithFullMeta: ((
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean,
+        coverSpineColorArgb: Long?
+    ) -> Unit)? = null,
+    onUpdateJournalWithFullMeta: ((
+        journal: JournalEntity,
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean,
+        coverSpineColorArgb: Long?
+    ) -> Unit)? = null,
+    onRenameJournal: ((JournalEntity, String) -> Unit)? = null,
     isSyncBusy: Boolean = false,
     syncFeedback: SettingsSyncFeedback? = null,
     onDismissSyncFeedback: () -> Unit = {}
@@ -434,6 +631,9 @@ fun SpaceHudOverlay(
         onImportCameraCover = onImportCameraCover,
         onCreateJournalWithMeta = onCreateJournalWithMeta,
         onUpdateJournalWithMeta = onUpdateJournalWithMeta,
+        onCreateJournalWithFullMeta = onCreateJournalWithFullMeta,
+        onUpdateJournalWithFullMeta = onUpdateJournalWithFullMeta,
+        onRenameJournal = onRenameJournal,
         isSyncBusy = isSyncBusy,
         syncFeedback = syncFeedback,
         onDismissSyncFeedback = onDismissSyncFeedback
@@ -513,6 +713,30 @@ fun SpaceHudOverlay(
         coverCropOffsetY: Float,
         coverShowTitle: Boolean
     ) -> Unit)? = null,
+    onCreateJournalWithFullMeta: ((
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean,
+        coverSpineColorArgb: Long?
+    ) -> Unit)? = null,
+    onUpdateJournalWithFullMeta: ((
+        journal: JournalEntity,
+        title: String,
+        coverType: String,
+        coverValue: String,
+        template: PaperTemplate,
+        coverCropScale: Float,
+        coverCropOffsetX: Float,
+        coverCropOffsetY: Float,
+        coverShowTitle: Boolean,
+        coverSpineColorArgb: Long?
+    ) -> Unit)? = null,
+    onRenameJournal: ((JournalEntity, String) -> Unit)? = null,
     isSyncBusy: Boolean = false,
     syncFeedback: SettingsSyncFeedback? = null,
     onDismissSyncFeedback: () -> Unit = {}
@@ -520,11 +744,14 @@ fun SpaceHudOverlay(
     LocalHudRecompositionTracker.current?.invoke("SpaceHudOverlay")
 
     val context = androidx.compose.ui.platform.LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var showCreateSheet by rememberSaveable { mutableStateOf(false) }
     var editingJournalId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingJournalSnapshot by rememberSaveable(stateSaver = EditingJournalCoverSnapshot.Saver) {
         mutableStateOf<EditingJournalCoverSnapshot?>(null)
     }
+    val titleEditController = remember { InlineJournalTitleController() }
     var confirmingTrashJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var confirmingPermanentDeleteJournal by remember { mutableStateOf<JournalEntity?>(null) }
     var exportingJournal by remember { mutableStateOf<JournalEntity?>(null) }
@@ -576,6 +803,16 @@ fun SpaceHudOverlay(
     val focusedJournal = journals.getOrNull(focusedJournalIndex)
     val focusedPageCount = focusedJournal?.let { journalPageCounts[it.id] ?: 0 } ?: 0
 
+    BackHandler(enabled = titleEditController.isEditing) {
+        titleEditController.cancel(focusManager, keyboardController)
+    }
+
+    LaunchedEffect(focusedJournal?.id) {
+        if (titleEditController.isEditing && !titleEditController.isEditingJournal(focusedJournal?.id)) {
+            titleEditController.cancel(focusManager, keyboardController)
+        }
+    }
+
     val latestOnCoverMenuRequestConsumed by rememberUpdatedState(onCoverMenuRequestConsumed)
 
     LaunchedEffect(coverMenuRequestToken) {
@@ -583,6 +820,7 @@ fun SpaceHudOverlay(
             val snap = hudProvider()
             val canShowOnShelf = snap.mode == SceneMode.SHELF && computeSpaceChromeAlpha(snap) > 0.08f
             if (canShowOnShelf && focusedJournal != null) {
+                if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
                 showTopUtilityMenu = false
                 showJournalMenu = true
             }
@@ -598,6 +836,7 @@ fun SpaceHudOverlay(
             .distinctUntilChanged()
             .collect { isInteractive ->
                 if (!isInteractive) {
+                    if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
                     if (showJournalMenu) showJournalMenu = false
                     if (showTopUtilityMenu) showTopUtilityMenu = false
                 }
@@ -705,52 +944,84 @@ fun SpaceHudOverlay(
 
                 // In landscape, place Title + ✓ N 页 right in the center of the single top row!
                 if (isCompactLandscape && focusedJournal != null) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Text(
-                            text = focusedJournal.title,
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                    if (titleEditController.isEditingJournal(focusedJournal.id)) {
+                        InlineJournalTitleEditor(
+                            value = titleEditController.draft,
+                            onValueChange = { titleEditController.draft = it },
+                            onConfirm = {
+                                titleEditController.commit(focusedJournal, focusManager, keyboardController) { target, title ->
+                                    if (onRenameJournal != null) {
+                                        onRenameJournal(target, title)
+                                    } else {
+                                        onUpdateJournal(target, title, target.coverType, target.coverValue)
+                                    }
+                                }
+                            },
+                            onCancel = { titleEditController.cancel(focusManager, keyboardController) },
+                            compact = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .widthIn(max = 360.dp)
+                                .padding(horizontal = 10.dp)
                         )
-                        Text(
-                            text = "  ·  ",
-                            fontFamily = PlusJakartaSansFont,
-                            fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.52f)
-                        )
-                        Icon(
-                            imageVector = Icons.Outlined.CheckCircle,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.86f),
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.size(4.dp))
-                        Text(
-                            text = stringResource(R.string.common_page_count, focusedPageCount),
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.88f),
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            maxLines = 1
-                        )
-                        if (journals.size > 1) {
-                            Spacer(modifier = Modifier.width(10.dp))
-                            ShelfPositionIndicator(
-                                focusedIndex = focusedJournalIndex,
-                                totalCount = journals.size,
-                                compact = true
+                    } else {
+                        val editTitleCd = stringResource(R.string.cd_edit_journal_title)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = focusedJournal.title,
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(onClickLabel = editTitleCd) {
+                                        showJournalMenu = false
+                                        showTopUtilityMenu = false
+                                        titleEditController.start(focusedJournal)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("space_header_title")
                             )
+                            Text(
+                                text = "  ·  ",
+                                fontFamily = PlusJakartaSansFont,
+                                fontSize = 13.sp,
+                                color = Color.White.copy(alpha = 0.52f)
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.CheckCircle,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.86f),
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = stringResource(R.string.common_page_count, focusedPageCount),
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = Color.White.copy(alpha = 0.88f),
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1
+                            )
+                            if (journals.size > 1) {
+                                Spacer(modifier = Modifier.width(10.dp))
+                                ShelfPositionIndicator(
+                                    focusedIndex = focusedJournalIndex,
+                                    totalCount = journals.size,
+                                    compact = true
+                                )
+                            }
                         }
                     }
                 }
@@ -758,6 +1029,7 @@ fun SpaceHudOverlay(
                 Box {
                     IconButton(
                         onClick = {
+                            if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
                             showJournalMenu = false
                             showTopUtilityMenu = true
                         },
@@ -825,27 +1097,26 @@ fun SpaceHudOverlay(
 
             // Portrait: Clean centered Journal Title + subtle ✓ N 页 subtitle right below top bar
             if (!isCompactLandscape && focusedJournal != null) {
-                AnimatedContent(
-                    targetState = Triple(focusedJournal.id, focusedJournal.title, focusedPageCount),
-                    transitionSpec = {
-                        (fadeIn(tween(170)) togetherWith fadeOut(tween(120)))
-                            .using(SizeTransform(clip = false))
-                    },
-                    label = "space3dTitle"
-                ) { (_, targetTitle, targetPageCount) ->
+                if (titleEditController.isEditingJournal(focusedJournal.id)) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(top = 2.dp, bottom = 2.dp, start = 24.dp, end = 24.dp)
                     ) {
-                        Text(
-                            text = targetTitle,
-                            fontFamily = PlusJakartaSansFont,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 20.sp,
-                            letterSpacing = 0.25.sp,
-                            color = Color.White.copy(alpha = 0.97f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        InlineJournalTitleEditor(
+                            value = titleEditController.draft,
+                            onValueChange = { titleEditController.draft = it },
+                            onConfirm = {
+                                titleEditController.commit(focusedJournal, focusManager, keyboardController) { target, title ->
+                                    if (onRenameJournal != null) {
+                                        onRenameJournal(target, title)
+                                    } else {
+                                        onUpdateJournal(target, title, target.coverType, target.coverValue)
+                                    }
+                                }
+                            },
+                            onCancel = { titleEditController.cancel(focusManager, keyboardController) },
+                            compact = false,
+                            modifier = Modifier.widthIn(min = 200.dp, max = 320.dp)
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(
@@ -859,13 +1130,68 @@ fun SpaceHudOverlay(
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = stringResource(R.string.common_page_count, targetPageCount),
+                                text = stringResource(R.string.common_page_count, focusedPageCount),
                                 fontFamily = PlusJakartaSansFont,
                                 fontWeight = FontWeight.Medium,
                                 fontSize = 13.sp,
                                 color = Color.White.copy(alpha = 0.84f),
                                 style = TextStyle(fontFeatureSettings = "tnum")
                             )
+                        }
+                    }
+                } else {
+                    val editTitleCd = stringResource(R.string.cd_edit_journal_title)
+                    AnimatedContent(
+                        targetState = Triple(focusedJournal.id, focusedJournal.title, focusedPageCount),
+                        transitionSpec = {
+                            (fadeIn(tween(170)) togetherWith fadeOut(tween(120)))
+                                .using(SizeTransform(clip = false))
+                        },
+                        label = "space3dTitle"
+                    ) { (_, targetTitle, targetPageCount) ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 2.dp, start = 24.dp, end = 24.dp)
+                        ) {
+                            Text(
+                                text = targetTitle,
+                                fontFamily = PlusJakartaSansFont,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 20.sp,
+                                letterSpacing = 0.25.sp,
+                                color = Color.White.copy(alpha = 0.97f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(onClickLabel = editTitleCd) {
+                                        showJournalMenu = false
+                                        showTopUtilityMenu = false
+                                        titleEditController.start(focusedJournal)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .testTag("space_header_title")
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CheckCircle,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.82f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.common_page_count, targetPageCount),
+                                    fontFamily = PlusJakartaSansFont,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = Color.White.copy(alpha = 0.84f),
+                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                )
+                            }
                         }
                     }
                 }
@@ -1060,6 +1386,14 @@ fun SpaceHudOverlay(
                 }
             } else {
                 null
+            },
+            onConfirmWithFullMeta = if (onCreateJournalWithFullMeta != null) {
+                { title, cType, cVal, tmpl, scale, offX, offY, showTitle, spineColorArgb ->
+                    clearCoverStudioState()
+                    onCreateJournalWithFullMeta(title, cType, cVal, tmpl, scale, offX, offY, showTitle, spineColorArgb)
+                }
+            } else {
+                null
             }
         )
     } else if (activeEditingSnapshot != null) {
@@ -1081,6 +1415,7 @@ fun SpaceHudOverlay(
                 initialCoverCropOffsetX = activeEditingSnapshot.coverCropOffsetX,
                 initialCoverCropOffsetY = activeEditingSnapshot.coverCropOffsetY,
                 initialCoverShowTitle = activeEditingSnapshot.coverShowTitle,
+                initialCoverSpineColorArgb = activeEditingSnapshot.coverSpineColorArgb,
                 onDismiss = { clearCoverStudioState() },
                 onImportCustomCover = onImportCustomCover,
                 onImportCameraCover = onImportCameraCover,
@@ -1114,6 +1449,32 @@ fun SpaceHudOverlay(
                                 offX,
                                 offY,
                                 showTitle
+                            )
+                            clearCoverStudioState()
+                        } else if (latestHasObservedJournalsLoaded) {
+                            clearCoverStudioState()
+                            com.example.ui.components.cleanupCameraTempFilesNow(context)
+                            notifySpaceUser(context.getString(R.string.cover_studio_editing_journal_missing))
+                        }
+                    }
+                } else {
+                    null
+                },
+                onConfirmWithFullMeta = if (onUpdateJournalWithFullMeta != null) {
+                    { title, cType, cVal, tmpl, scale, offX, offY, showTitle, spineColorArgb ->
+                        val resolvedTarget = latestLiveEditingJournal
+                        if (resolvedTarget != null) {
+                            onUpdateJournalWithFullMeta(
+                                resolvedTarget,
+                                title,
+                                cType,
+                                cVal,
+                                tmpl,
+                                scale,
+                                offX,
+                                offY,
+                                showTitle,
+                                spineColorArgb
                             )
                             clearCoverStudioState()
                         } else if (latestHasObservedJournalsLoaded) {
@@ -1599,6 +1960,7 @@ fun PagesHudOverlay(
     onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
     onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null,
+    onRenameJournal: ((JournalEntity, String) -> Unit)? = null,
     isSyncBusy: Boolean = false,
     syncFeedback: SettingsSyncFeedback? = null,
     onDismissSyncFeedback: () -> Unit = {}
@@ -1659,6 +2021,7 @@ fun PagesHudOverlay(
         onCreatePageWithCameraPhoto = onCreatePageWithCameraPhoto,
         onShowUserMessage = onShowUserMessage,
         onExportPageImageWithAction = onExportPageImageWithAction,
+        onRenameJournal = onRenameJournal,
         isSyncBusy = isSyncBusy,
         syncFeedback = syncFeedback,
         onDismissSyncFeedback = onDismissSyncFeedback
@@ -1722,6 +2085,7 @@ fun PagesHudOverlay(
     onCreatePageWithCameraPhoto: ((uri: Uri, onImportFinished: () -> Unit) -> Unit)? = null,
     onShowUserMessage: ((String) -> Unit)? = null,
     onExportPageImageWithAction: ((PageEntity, Boolean, Boolean, ExportAction) -> Unit)? = null,
+    onRenameJournal: ((JournalEntity, String) -> Unit)? = null,
     isSyncBusy: Boolean = false,
     syncFeedback: SettingsSyncFeedback? = null,
     onDismissSyncFeedback: () -> Unit = {}
@@ -1729,6 +2093,8 @@ fun PagesHudOverlay(
     LocalHudRecompositionTracker.current?.invoke("PagesHudOverlay")
 
     val context = androidx.compose.ui.platform.LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     val isGridMode by remember(hudProvider) {
         derivedStateOf { hudProvider().gridFanBlend >= 0.5f }
@@ -1756,6 +2122,23 @@ fun PagesHudOverlay(
     var showGridPhotoMenu by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    val titleEditController = remember { InlineJournalTitleController() }
+
+    LaunchedEffect(journal?.id, isGridMode) {
+        if (titleEditController.isEditing) {
+            titleEditController.cancel(focusManager, keyboardController)
+        }
+    }
+
+    LaunchedEffect(hudProvider) {
+        snapshotFlow { computePagesChromeAlpha(hudProvider()) > 0.08f }
+            .distinctUntilChanged()
+            .collect { isInteractive ->
+                if (!isInteractive && titleEditController.isEditing) {
+                    titleEditController.cancel(focusManager, keyboardController)
+                }
+            }
+    }
 
     fun notifyGridUser(message: String) {
         if (onShowUserMessage != null) {
@@ -1778,7 +2161,9 @@ fun PagesHudOverlay(
     )
 
     BackHandler {
-        if (isMultiSelectMode) {
+        if (titleEditController.isEditing) {
+            titleEditController.cancel(focusManager, keyboardController)
+        } else if (isMultiSelectMode) {
             onSetMultiSelect(false)
         } else {
             onBackToShelf()
@@ -1859,7 +2244,10 @@ fun PagesHudOverlay(
                     horizontalArrangement = Arrangement.spacedBy(if (isPortraitAccordion) 0.dp else 2.dp)
                 ) {
                     IconButton(
-                        onClick = onBackToShelf,
+                        onClick = {
+                            if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
+                            onBackToShelf()
+                        },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -1871,7 +2259,10 @@ fun PagesHudOverlay(
                         )
                     }
                     IconButton(
-                        onClick = onToggleGridAndFan,
+                        onClick = {
+                            if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
+                            onToggleGridAndFan()
+                        },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -1888,6 +2279,8 @@ fun PagesHudOverlay(
                 // Centered header in Landscape or Accordion mode:
                 // - Portrait Accordion: 2-line compact Column (Title on top, ✓ page counter below) so title gets full center width (~200dp+) without colliding with counter or expanding bar height beyond 48dp.
                 // - Landscape / Wide Accordion: sleek single-line Title · ✓ page counter.
+                val isEditingCurrentJournalTitle = titleEditController.isEditingJournal(journal?.id)
+                val editPagesTitleCd = stringResource(R.string.cd_edit_journal_title)
                 if (isCompactHeader) {
                     if (isPortraitAccordion) {
                         Column(
@@ -1897,18 +2290,45 @@ fun PagesHudOverlay(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
-                            Text(
-                                text = journal?.title ?: stringResource(R.string.common_journal_default),
-                                fontFamily = PlusJakartaSansFont,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp,
-                                lineHeight = 19.sp,
-                                letterSpacing = 0.15.sp,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("pages_header_title")
-                            )
+                            if (isEditingCurrentJournalTitle) {
+                                InlineJournalTitleEditor(
+                                    value = titleEditController.draft,
+                                    onValueChange = { titleEditController.draft = it },
+                                    onConfirm = {
+                                        titleEditController.commit(journal, focusManager, keyboardController) { target, title ->
+                                            onRenameJournal?.invoke(target, title)
+                                        }
+                                    },
+                                    onCancel = { titleEditController.cancel(focusManager, keyboardController) },
+                                    compact = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                Text(
+                                    text = journal?.title ?: stringResource(R.string.common_journal_default),
+                                    fontFamily = PlusJakartaSansFont,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                    lineHeight = 19.sp,
+                                    letterSpacing = 0.15.sp,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .then(
+                                            if (journal != null) {
+                                                Modifier.clickable(onClickLabel = editPagesTitleCd) {
+                                                    titleEditController.start(journal)
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                        .testTag("pages_header_title")
+                                )
+                            }
                             Spacer(modifier = Modifier.height(1.dp))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1933,6 +2353,22 @@ fun PagesHudOverlay(
                                 )
                             }
                         }
+                    } else if (isEditingCurrentJournalTitle) {
+                        InlineJournalTitleEditor(
+                            value = titleEditController.draft,
+                            onValueChange = { titleEditController.draft = it },
+                            onConfirm = {
+                                titleEditController.commit(journal, focusManager, keyboardController) { target, title ->
+                                    onRenameJournal?.invoke(target, title)
+                                }
+                            },
+                            onCancel = { titleEditController.cancel(focusManager, keyboardController) },
+                            compact = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .widthIn(max = 360.dp)
+                                .padding(horizontal = 10.dp)
+                        )
                     } else {
                         Row(
                             modifier = Modifier
@@ -1952,6 +2388,17 @@ fun PagesHudOverlay(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
                                     .weight(1f, fill = false)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .then(
+                                        if (journal != null) {
+                                            Modifier.clickable(onClickLabel = editPagesTitleCd) {
+                                                titleEditController.start(journal)
+                                            }
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
                                     .testTag("pages_header_title")
                             )
                             Text(
@@ -1985,7 +2432,10 @@ fun PagesHudOverlay(
                     horizontalArrangement = Arrangement.spacedBy(if (isPortraitAccordion) 0.dp else 2.dp)
                 ) {
                     IconButton(
-                        onClick = { showSearchDialog = true },
+                        onClick = {
+                            if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
+                            showSearchDialog = true
+                        },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -1994,7 +2444,10 @@ fun PagesHudOverlay(
                         FrostedTopCircle(icon = Icons.Rounded.Search, contentDescription = stringResource(R.string.common_search_journals_and_pages))
                     }
                     IconButton(
-                        onClick = { showSettingsSheet = true },
+                        onClick = {
+                            if (titleEditController.isEditing) titleEditController.cancel(focusManager, keyboardController)
+                            showSettingsSheet = true
+                        },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -2006,20 +2459,50 @@ fun PagesHudOverlay(
             }
 
             if (!isCompactHeader) {
+                val isEditingCurrentJournalTitle = titleEditController.isEditingJournal(journal?.id)
+                val editPagesTitleCd = stringResource(R.string.cd_edit_journal_title)
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(top = 2.dp, bottom = 4.dp, start = 24.dp, end = 24.dp)
                 ) {
-                    Text(
-                        text = journal?.title ?: stringResource(R.string.common_journal_default),
-                        fontFamily = PlusJakartaSansFont,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 21.sp,
-                        letterSpacing = 0.3.sp,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (isEditingCurrentJournalTitle) {
+                        InlineJournalTitleEditor(
+                            value = titleEditController.draft,
+                            onValueChange = { titleEditController.draft = it },
+                            onConfirm = {
+                                titleEditController.commit(journal, focusManager, keyboardController) { target, title ->
+                                    onRenameJournal?.invoke(target, title)
+                                }
+                            },
+                            onCancel = { titleEditController.cancel(focusManager, keyboardController) },
+                            compact = false,
+                            modifier = Modifier.widthIn(min = 200.dp, max = 320.dp)
+                        )
+                    } else {
+                        Text(
+                            text = journal?.title ?: stringResource(R.string.common_journal_default),
+                            fontFamily = PlusJakartaSansFont,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 21.sp,
+                            letterSpacing = 0.3.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .then(
+                                    if (journal != null) {
+                                        Modifier.clickable(onClickLabel = editPagesTitleCd) {
+                                            titleEditController.start(journal)
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .testTag("pages_header_title")
+                        )
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

@@ -262,7 +262,14 @@ object CoverBitmapFactory {
      * Resolves the exact spine ARGB color for both the 3D bookshelf renderer and the 2D Cover Studio
      * preview card so both surfaces remain 100% visually consistent.
      */
-    fun resolveSpineColorForCover(coverType: String, coverValue: String): Int {
+    fun resolveSpineColorForCover(
+        coverType: String,
+        coverValue: String,
+        customSpineColorArgb: Long? = null
+    ): Int {
+        if (customSpineColorArgb != null) {
+            return customSpineColorArgb.toInt()
+        }
         if (coverType != "CUSTOM_PHOTO") {
             return CoverCatalog.findById(coverValue).spineColor.toArgb()
         }
@@ -426,7 +433,7 @@ object CoverBitmapFactory {
         }
 
         val builtIn = if (!isCustomPhoto) CoverCatalog.findById(journal.coverValue) else null
-        val resolvedSpineColor = when {
+        val resolvedSpineColor = journal.coverSpineColorArgb?.toInt() ?: when {
             isCustomPhoto && customPhoto != null && customPhotoFile != null ->
                 resolveCachedCoordinatedSpineColor(customPhotoFile, customPhoto)
             isCustomPhoto -> FALLBACK_CUSTOM_SPINE_COLOR
@@ -473,8 +480,22 @@ object CoverBitmapFactory {
             }
             builtIn!!.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
             builtIn.type == CoverArtType.VIDEO_2024_MEADOW -> draw2024Meadow(context, canvas, panelW, h)
-            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h, journal.title)
-            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h, journal.title)
+            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(
+                context = context,
+                canvas = canvas,
+                w = panelW,
+                h = h,
+                title = journal.title,
+                includeTitle = journal.coverShowTitle
+            )
+            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(
+                context = context,
+                canvas = canvas,
+                w = panelW,
+                h = h,
+                title = journal.title,
+                includeTitle = journal.coverShowTitle
+            )
             builtIn.type == CoverArtType.VIDEO_2021_MINIMAL -> draw2021Minimal(context, canvas, panelW, h)
             builtIn.type == CoverArtType.DRAWABLE && builtIn.drawableRes != null -> {
                 val resBmp = runCatching { BitmapFactory.decodeResource(context.resources, builtIn.drawableRes) }.getOrNull()
@@ -573,8 +594,22 @@ object CoverBitmapFactory {
         when {
             builtIn.type == CoverArtType.VIDEO_2025_APPLE -> draw2025Apple(context, canvas, panelW, h)
             builtIn.type == CoverArtType.VIDEO_2024_MEADOW -> draw2024Meadow(context, canvas, panelW, h)
-            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(context, canvas, panelW, h, normalizedTitle)
-            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(context, canvas, panelW, h, normalizedTitle)
+            builtIn.type == CoverArtType.VIDEO_2023_DIARY -> draw2023Diary(
+                context = context,
+                canvas = canvas,
+                w = panelW,
+                h = h,
+                title = normalizedTitle,
+                includeTitle = includeTitle
+            )
+            builtIn.type == CoverArtType.VIDEO_2022_TIGER -> draw2022Tiger(
+                context = context,
+                canvas = canvas,
+                w = panelW,
+                h = h,
+                title = normalizedTitle,
+                includeTitle = includeTitle
+            )
             builtIn.type == CoverArtType.VIDEO_2021_MINIMAL -> draw2021Minimal(context, canvas, panelW, h)
             builtIn.type == CoverArtType.DRAWABLE && builtIn.drawableRes != null -> {
                 val resBmp = runCatching { BitmapFactory.decodeResource(context.resources, builtIn.drawableRes) }.getOrNull()
@@ -1069,7 +1104,8 @@ object CoverBitmapFactory {
         canvas: Canvas,
         w: Float,
         h: Float,
-        title: String
+        title: String,
+        includeTitle: Boolean = false
     ) {
         val primary = Color.parseColor("#F5BF2B")
         val secondary = Color.parseColor("#EBAD1D")
@@ -1089,7 +1125,9 @@ object CoverBitmapFactory {
             canvas.drawLine(0f, y, w, y, weave)
             y += 9f
         }
-        drawClothCoverTitle(canvas, title, w, h, primary, secondary)
+        if (includeTitle) {
+            drawClothCoverTitle(canvas, title, w, h, primary, secondary)
+        }
     }
 
     /**
@@ -1100,7 +1138,8 @@ object CoverBitmapFactory {
         canvas: Canvas,
         w: Float,
         h: Float,
-        title: String
+        title: String,
+        includeTitle: Boolean = false
     ) {
         val primary = Color.parseColor("#DF4A2B")
         val secondary = Color.parseColor("#D13F23")
@@ -1119,7 +1158,9 @@ object CoverBitmapFactory {
             canvas.drawLine(0f, y, w, y, weave)
             y += 9f
         }
-        drawClothCoverTitle(canvas, title, w, h, primary, secondary)
+        if (includeTitle) {
+            drawClothCoverTitle(canvas, title, w, h, primary, secondary)
+        }
     }
 
     /**

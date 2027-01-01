@@ -512,14 +512,15 @@ class BatchPageTransactionAndMigrationTest {
         }
         v1Helper.close()
 
-        // 2. Open with Room at latest version (6) using MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4 + MIGRATION_4_5 + MIGRATION_5_6 (without destructive fallback)
+        // 2. Open with Room at latest version (7) using MIGRATION_1_2 .. MIGRATION_6_7 (without destructive fallback)
         val migratedDb = Room.databaseBuilder(context, InkPaperDatabase::class.java, dbName)
             .addMigrations(
                 InkPaperDatabase.MIGRATION_1_2,
                 InkPaperDatabase.MIGRATION_2_3,
                 InkPaperDatabase.MIGRATION_3_4,
                 InkPaperDatabase.MIGRATION_4_5,
-                InkPaperDatabase.MIGRATION_5_6
+                InkPaperDatabase.MIGRATION_5_6,
+                InkPaperDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -684,7 +685,8 @@ class BatchPageTransactionAndMigrationTest {
                 InkPaperDatabase.MIGRATION_2_3,
                 InkPaperDatabase.MIGRATION_3_4,
                 InkPaperDatabase.MIGRATION_4_5,
-                InkPaperDatabase.MIGRATION_5_6
+                InkPaperDatabase.MIGRATION_5_6,
+                InkPaperDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -805,7 +807,8 @@ class BatchPageTransactionAndMigrationTest {
                 InkPaperDatabase.MIGRATION_2_3,
                 InkPaperDatabase.MIGRATION_3_4,
                 InkPaperDatabase.MIGRATION_4_5,
-                InkPaperDatabase.MIGRATION_5_6
+                InkPaperDatabase.MIGRATION_5_6,
+                InkPaperDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -1045,7 +1048,8 @@ class BatchPageTransactionAndMigrationTest {
                 InkPaperDatabase.MIGRATION_2_3,
                 InkPaperDatabase.MIGRATION_3_4,
                 InkPaperDatabase.MIGRATION_4_5,
-                InkPaperDatabase.MIGRATION_5_6
+                InkPaperDatabase.MIGRATION_5_6,
+                InkPaperDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -1714,7 +1718,8 @@ class BatchPageTransactionAndMigrationTest {
                 InkPaperDatabase.MIGRATION_2_3,
                 InkPaperDatabase.MIGRATION_3_4,
                 InkPaperDatabase.MIGRATION_4_5,
-                InkPaperDatabase.MIGRATION_5_6
+                InkPaperDatabase.MIGRATION_5_6,
+                InkPaperDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()

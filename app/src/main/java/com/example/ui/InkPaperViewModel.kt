@@ -1738,7 +1738,8 @@ class InkPaperViewModel internal constructor(
         coverCropScale: Float = 1f,
         coverCropOffsetX: Float = 0f,
         coverCropOffsetY: Float = 0f,
-        coverShowTitle: Boolean = false
+        coverShowTitle: Boolean = false,
+        coverSpineColorArgb: Long? = null
     ) {
         viewModelScope.launch {
             val created = repository.createJournal(
@@ -1749,7 +1750,8 @@ class InkPaperViewModel internal constructor(
                 coverCropScale = coverCropScale,
                 coverCropOffsetX = coverCropOffsetX,
                 coverCropOffsetY = coverCropOffsetY,
-                coverShowTitle = coverShowTitle
+                coverShowTitle = coverShowTitle,
+                coverSpineColorArgb = coverSpineColorArgb
             )
             showSnackbar("已创建笔记本《${created.title}》")
             openJournalPages(created.id)
@@ -1765,7 +1767,8 @@ class InkPaperViewModel internal constructor(
         newCoverCropScale: Float = journal.coverCropScale,
         newCoverCropOffsetX: Float = journal.coverCropOffsetX,
         newCoverCropOffsetY: Float = journal.coverCropOffsetY,
-        newCoverShowTitle: Boolean = journal.coverShowTitle
+        newCoverShowTitle: Boolean = journal.coverShowTitle,
+        newCoverSpineColorArgb: Long? = journal.coverSpineColorArgb
     ) {
         viewModelScope.launch {
             repository.updateJournalMeta(
@@ -1777,9 +1780,19 @@ class InkPaperViewModel internal constructor(
                 newCoverCropScale = newCoverCropScale,
                 newCoverCropOffsetX = newCoverCropOffsetX,
                 newCoverCropOffsetY = newCoverCropOffsetY,
-                newCoverShowTitle = newCoverShowTitle
+                newCoverShowTitle = newCoverShowTitle,
+                newCoverSpineColorArgb = newCoverSpineColorArgb
             )
             showSnackbar("已更新《$newTitle》")
+        }
+    }
+
+    fun renameJournal(
+        journal: JournalEntity,
+        newTitle: String
+    ) {
+        viewModelScope.launch {
+            repository.renameJournal(journal = journal, newTitle = newTitle)
         }
     }
 
