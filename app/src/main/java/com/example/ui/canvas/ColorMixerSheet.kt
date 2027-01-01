@@ -461,11 +461,23 @@ internal fun sampleSubtractiveSwirlColor(anchors: SubtractiveSwirlAnchors, t: Fl
     }
 }
 
-internal data class MixerBowlSnapshot(
+data class MixerBowlSnapshot(
     val colorA: Color,
     val colorB: Color?,
     val mixRatio: Float,
     val activeSlot: Int
+)
+
+data class InlineColorMixerSessionSnapshot(
+    val sessionInitialColorArgb: Long,
+    val targetColorA: Color,
+    val targetColorB: Color?,
+    val mixRatio: Float,
+    val activeSlot: Int,
+    val history: List<MixerBowlSnapshot>,
+    val lastEmittedArgb: Long,
+    val lastConsumedExternalInjectToken: Int = 0,
+    val lastConsumedExternalSelectToken: Int = 0
 )
 
 internal fun MixerBowlSnapshot.isEquivalentTo(other: MixerBowlSnapshot): Boolean {
@@ -521,25 +533,43 @@ fun InlineColorMixerPanel(
     onCenterBeadDragStart: ((argb: Long, pointerInRoot: Offset) -> Unit)? = null,
     onCenterBeadDragMove: ((pointerInRoot: Offset) -> Unit)? = null,
     onCenterBeadDragEnd: ((argb: Long, pointerInRoot: Offset) -> Boolean)? = null,
-    onCenterBeadDragCancel: (() -> Unit)? = null
+    onCenterBeadDragCancel: (() -> Unit)? = null,
+    restoredSessionState: InlineColorMixerSessionSnapshot? = null,
+    onSessionSnapshotChanged: ((InlineColorMixerSessionSnapshot) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
 
     // Authoritative logical pigment state (exact, no animation lag)
-    val sessionInitialColorArgb = remember { initialColorArgb }
+    val initialSession = remember { restoredSessionState }
+    val sessionInitialColorArgb = remember { initialSession?.sessionInitialColorArgb ?: initialColorArgb }
     val sessionInitialColor = remember(sessionInitialColorArgb) { Color(sessionInitialColorArgb) }
-    var targetColorA by remember { mutableStateOf(Color(initialColorArgb)) }
-    var targetColorB by remember { mutableStateOf<Color?>(null) }
-    var activeSlot by remember { mutableIntStateOf(1) } // 0 = A, 1 = B
-    var mixRatio by remember { mutableFloatStateOf(0f) } // 0 = pure A, 1 = pure B
+    var targetColorA by remember { mutableStateOf(initialSession?.targetColorA ?: Color(initialColorArgb)) }
+    var targetColorB by remember { mutableStateOf(initialSession?.targetColorB) }
+    var activeSlot by remember { mutableIntStateOf(initialSession?.activeSlot ?: 1) } // 0 = A, 1 = B
+    var mixRatio by remember { mutableFloatStateOf(initialSession?.mixRatio ?: 0f) } // 0 = pure A, 1 = pure B
     var swirlAngleDeg by remember { mutableFloatStateOf(0f) }
     var isSwirlDragging by remember { mutableStateOf(false) }
-    val mixerHistory = remember { mutableStateListOf<MixerBowlSnapshot>() }
-    var lastEmittedArgb by remember { mutableStateOf(initialColorArgb) }
+    val mixerHistory = remember {
+        mutableStateListOf<MixerBowlSnapshot>().apply {
+            if (initialSession != null) {
+                addAll(initialSession.history)
+            }
+        }
+    }
+    var lastEmittedArgb by remember { mutableStateOf(initialSession?.lastEmittedArgb ?: initialColorArgb) }
     val pendingEmittedArgbs = remember { ArrayDeque<Long>() }
     val currentOnColorChanged by rememberUpdatedState(onColorChanged)
+    val currentOnSessionSnapshotChanged by rememberUpdatedState(onSessionSnapshotChanged)
+    val currentExternalInjectedColor by rememberUpdatedState(externalInjectedColor)
+    val currentExternalSelectedColorEvent by rememberUpdatedState(externalSelectedColorEvent)
+    var lastConsumedExternalInjectToken by remember {
+        mutableIntStateOf(initialSession?.lastConsumedExternalInjectToken ?: 0)
+    }
+    var lastConsumedExternalSelectToken by remember {
+        mutableIntStateOf(initialSession?.lastConsumedExternalSelectToken ?: 0)
+    }
     var savedFeedbackPulse by remember { mutableIntStateOf(0) }
     var savedFeedbackLabel by remember { mutableStateOf(context.getString(R.string.mixer_feedback_saved)) }
     var savedFeedbackTone by remember { mutableStateOf(MixerFeedbackTone.SUCCESS) }
@@ -583,12 +613,17 @@ fun InlineColorMixerPanel(
 
     // Sync base color A when external color changes (e.g., eyedropper or external swatch selection)
     LaunchedEffect(initialColorArgb) {
+        val pendingSelect = currentExternalSelectedColorEvent
+        val pendingInject = currentExternalInjectedColor
+        val hasPendingExternalEvent =
+            (pendingSelect != null && pendingSelect.first > lastConsumedExternalSelectToken) ||
+                (pendingInject != null && pendingInject.first > lastConsumedExternalInjectToken)
         if (initialColorArgb == lastEmittedArgb) {
             pendingEmittedArgbs.clear()
         } else if (pendingEmittedArgbs.remove(initialColorArgb)) {
             // In-flight self-emitted color arriving asynchronously; ignore to avoid resetting mixRatio
-        } else if (isSwirlDragging) {
-            // Active swirl drag in progress; ignore stale async echo to avoid resetting targetColorB/mixRatio
+        } else if (isSwirlDragging || hasPendingExternalEvent) {
+            // Active swirl drag or pending targeted external color event; ignore to avoid resetting targetColorB/mixRatio/activeSlot
         } else {
             pendingEmittedArgbs.clear()
             lastEmittedArgb = initialColorArgb
@@ -685,9 +720,35 @@ fun InlineColorMixerPanel(
             }
     }
 
+    fun captureSessionSnapshot(): InlineColorMixerSessionSnapshot = InlineColorMixerSessionSnapshot(
+        sessionInitialColorArgb = sessionInitialColorArgb,
+        targetColorA = targetColorA,
+        targetColorB = targetColorB,
+        mixRatio = mixRatio,
+        activeSlot = activeSlot,
+        history = mixerHistory.toList(),
+        lastEmittedArgb = lastEmittedArgb,
+        lastConsumedExternalInjectToken = lastConsumedExternalInjectToken,
+        lastConsumedExternalSelectToken = lastConsumedExternalSelectToken
+    )
+
+    LaunchedEffect(
+        targetColorA,
+        targetColorB,
+        mixRatio,
+        activeSlot,
+        mixerHistory.size,
+        lastEmittedArgb,
+        lastConsumedExternalInjectToken,
+        lastConsumedExternalSelectToken
+    ) {
+        currentOnSessionSnapshotChanged?.invoke(captureSessionSnapshot())
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             commitMixedColor(mixedArgbState.value)
+            currentOnSessionSnapshotChanged?.invoke(captureSessionSnapshot())
         }
     }
 
@@ -981,14 +1042,13 @@ fun InlineColorMixerPanel(
     val currentOnCenterBeadDragCancel by rememberUpdatedState(onCenterBeadDragCancel)
     val currentOnExternalInjectedColorConsumed by rememberUpdatedState(onExternalInjectedColorConsumed)
     val currentOnExternalSelectedColorEventConsumed by rememberUpdatedState(onExternalSelectedColorEventConsumed)
-    var lastConsumedExternalInjectToken by remember { mutableIntStateOf(0) }
-    var lastConsumedExternalSelectToken by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(externalInjectedColor) {
         val event = externalInjectedColor ?: return@LaunchedEffect
         if (event.first > 0 && event.first > lastConsumedExternalInjectToken) {
             lastConsumedExternalInjectToken = event.first
             currentDropIntoBowl(event.second)
+            commitMixedColor(mixedArgbState.value)
             currentOnExternalInjectedColorConsumed?.invoke(event.first)
         }
     }
@@ -998,6 +1058,7 @@ fun InlineColorMixerPanel(
         if (event.first > 0 && event.first > lastConsumedExternalSelectToken) {
             lastConsumedExternalSelectToken = event.first
             currentTapSwatch(event.second)
+            commitMixedColor(mixedArgbState.value)
             currentOnExternalSelectedColorEventConsumed?.invoke(event.first)
         }
     }

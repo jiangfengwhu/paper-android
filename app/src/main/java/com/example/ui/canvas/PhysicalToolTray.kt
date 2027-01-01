@@ -438,6 +438,8 @@ fun PhysicalToolTray(
     onToggleGrain: (Boolean) -> Unit,
     onSetPageTint: (Long?) -> Unit,
     preferencesRepository: PreferencesRepository? = null,
+    eyedropperSelectedColorEvent: Pair<Int, Long>? = null,
+    onEyedropperSelectedColorEventConsumed: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val recompositionTracker = LocalTrayRecompositionTracker.current
@@ -514,6 +516,8 @@ fun PhysicalToolTray(
     var inlineMixerBowlBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var pendingExternalMixerInject by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     var pendingExternalMixerSelect by remember { mutableStateOf<Pair<Int, Long>?>(null) }
+    val preservedInlineMixerSessionRef = remember { arrayOfNulls<InlineColorMixerSessionSnapshot>(1) }
+    var lastForwardedEyedropperToken by remember { mutableIntStateOf(0) }
     val nextExternalMixerEventTokens = remember { intArrayOf(0, 0) } // [0]=inject, [1]=select
     val customSlotBoundsInRoot = remember { mutableStateMapOf<Pair<Int, Int>, Rect>() }
     val nextTrayDragSessionId = remember { longArrayOf(0L) }
@@ -568,9 +572,12 @@ fun PhysicalToolTray(
     )
 
     val latestShowColorMixer by rememberUpdatedState(toolState.showColorMixer)
+    val latestIsEyedropperActive by rememberUpdatedState(isEyedropperActive)
+    val latestOnToggleEyedropper by rememberUpdatedState(onToggleEyedropper)
     val latestOnSelectColor by rememberUpdatedState(onSelectColor)
     val latestOnCloseColorMixer by rememberUpdatedState(onCloseColorMixer)
     val latestOnSetTrayExpanded by rememberUpdatedState(onSetTrayExpanded)
+    val latestOnEyedropperSelectedColorEventConsumed by rememberUpdatedState(onEyedropperSelectedColorEventConsumed)
 
     val collapseTray: () -> Unit = {
         activeTrayDragSession = null
@@ -595,13 +602,29 @@ fun PhysicalToolTray(
         whisperLabel = null
     }
 
-    // Keep color drawer open when inline color mixer is toggled on; clear stale transient events when closed
+    // Keep color drawer open when inline color mixer is toggled on; clear stale transient events & snapshot when closed
     LaunchedEffect(toolState.showColorMixer) {
         if (toolState.showColorMixer) {
             openDrawer = TrayDrawer.COLOR
         } else {
             pendingExternalMixerInject = null
             pendingExternalMixerSelect = null
+            preservedInlineMixerSessionRef[0] = null
+        }
+    }
+
+    // Route eyedropper color pick events into the active mixer slot (when mixer is open) or global brush color
+    LaunchedEffect(eyedropperSelectedColorEvent, toolState.showColorMixer) {
+        val event = eyedropperSelectedColorEvent ?: return@LaunchedEffect
+        if (event.first > 0 && event.first > lastForwardedEyedropperToken) {
+            lastForwardedEyedropperToken = event.first
+            if (toolState.showColorMixer) {
+                val token = ++nextExternalMixerEventTokens[1]
+                pendingExternalMixerSelect = token to event.second
+            } else {
+                latestOnSelectColor(event.second)
+            }
+            latestOnEyedropperSelectedColorEventConsumed?.invoke(event.first)
         }
     }
 
@@ -631,7 +654,7 @@ fun PhysicalToolTray(
     )
     val effectiveTrayAutoHidden = toolState.trayExpanded && rawShouldAutoHideTray
     val isMainTrayVisible = toolState.trayExpanded && !effectiveTrayAutoHidden
-    val isColorDrawerActive = openDrawer == TrayDrawer.COLOR || toolState.showColorMixer
+    val isColorDrawerActive = !isEyedropperActive && (openDrawer == TrayDrawer.COLOR || toolState.showColorMixer)
     val canShowTraySwatchDrag = isMainTrayVisible && !rawShouldAutoHideTray && isColorDrawerActive
 
     // Auto-close drawers and clear active swatch drag when tray auto-hides for drawing or chrome-hide (keep inline color mixer open for live swatch testing)
@@ -1304,8 +1327,10 @@ fun PhysicalToolTray(
                             DisposableEffect(Unit) {
                                 onDispose {
                                     inlineMixerBowlBoundsInRoot = Rect.Zero
-                                    pendingExternalMixerInject = null
-                                    pendingExternalMixerSelect = null
+                                    if (!latestShowColorMixer) {
+                                        pendingExternalMixerInject = null
+                                        pendingExternalMixerSelect = null
+                                    }
                                     activeMixerBeadDragSessionId?.let {
                                         clearTraySwatchDrag(it)
                                         activeMixerBeadDragSessionId = null
@@ -1371,6 +1396,12 @@ fun PhysicalToolTray(
                                     onExternalSelectedColorEventConsumed = { consumedToken ->
                                         if (pendingExternalMixerSelect?.first == consumedToken) {
                                             pendingExternalMixerSelect = null
+                                        }
+                                    },
+                                    restoredSessionState = preservedInlineMixerSessionRef[0],
+                                    onSessionSnapshotChanged = { snapshot ->
+                                        if (latestShowColorMixer) {
+                                            preservedInlineMixerSessionRef[0] = snapshot
                                         }
                                     },
                                     showInternalPaletteStrips = false,
@@ -3239,7 +3270,10 @@ fun PhysicalToolTray(
                             var colorWellRootPos by remember { mutableStateOf(Offset.Zero) }
                             val toggleColorDrawer: () -> Unit = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (openDrawer == TrayDrawer.COLOR || latestShowColorMixer) {
+                                if (latestIsEyedropperActive) {
+                                    latestOnToggleEyedropper()
+                                    openDrawer = TrayDrawer.COLOR
+                                } else if (openDrawer == TrayDrawer.COLOR || latestShowColorMixer) {
                                     openDrawer = TrayDrawer.NONE
                                     if (latestShowColorMixer) latestOnCloseColorMixer()
                                 } else {
