@@ -853,6 +853,15 @@ fun CanvasScreen(
     var hasSyncedInitialPhotos by remember(pageId) { mutableStateOf(false) }
     var isEyedropperActive by remember { mutableStateOf(false) }
     var isQuickEyedropperActive by remember { mutableStateOf(false) }
+    var pendingEyedropperMixerColorEvent by remember { mutableStateOf<Pair<Int, Long>?>(null) }
+    val nextEyedropperMixerColorToken = remember { intArrayOf(0) }
+    val latestShowColorMixer by rememberUpdatedState(toolState.showColorMixer)
+    val latestOnSelectColor by rememberUpdatedState(onSelectColor)
+    LaunchedEffect(toolState.showColorMixer) {
+        if (!toolState.showColorMixer) {
+            pendingEyedropperMixerColorEvent = null
+        }
+    }
     var isLoupeActive by remember { mutableStateOf(false) }
     var loupeMagnification by remember { mutableFloatStateOf(CanvasZoomMath.DEFAULT_LOUPE_MAGNIFICATION) }
     var rewindDialAngleDeg by remember { mutableFloatStateOf(0f) }
@@ -946,10 +955,10 @@ fun CanvasScreen(
     }
 
     BackHandler {
-        if (toolState.showColorMixer) {
-            onSetColorMixerVisible(false)
-        } else if (isEyedropperActive) {
+        if (isEyedropperActive) {
             isEyedropperActive = false
+        } else if (toolState.showColorMixer) {
+            onSetColorMixerVisible(false)
         } else if (isLoupeActive) {
             isLoupeActive = false
         } else if (isPhotoCropMode) {
@@ -978,6 +987,7 @@ fun CanvasScreen(
     LaunchedEffect(pageId) {
         drawingSurfaceViewRef[0]?.resetViewport()
         viewportState.reset()
+        pendingEyedropperMixerColorEvent = null
         loupeOverlayState.reset()
         rewindDialAngleDeg = 0f
         isRewindActive = false
@@ -1220,7 +1230,12 @@ fun CanvasScreen(
                     this.onEyedropperColorPicked = { argb ->
                         isEyedropperActive = false
                         isQuickEyedropperActive = false
-                        onSelectColor(argb)
+                        if (latestShowColorMixer) {
+                            val token = ++nextEyedropperMixerColorToken[0]
+                            pendingEyedropperMixerColorEvent = token to argb
+                        } else {
+                            latestOnSelectColor(argb)
+                        }
                     }
                     this.onQuickEyedropperActiveChanged = { active ->
                         isQuickEyedropperActive = active
@@ -2118,6 +2133,12 @@ fun CanvasScreen(
                     onLassoSelectionChanged(emptySet())
                 }
                 isEyedropperActive = nextEyedropper
+            },
+            eyedropperSelectedColorEvent = pendingEyedropperMixerColorEvent,
+            onEyedropperSelectedColorEventConsumed = { consumedToken ->
+                if (pendingEyedropperMixerColorEvent?.first == consumedToken) {
+                    pendingEyedropperMixerColorEvent = null
+                }
             },
             onSelectTool = {
                 isEyedropperActive = false
