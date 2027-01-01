@@ -664,7 +664,9 @@ fun CanvasScreen(
     onConsumeAutoEditPhotoId: (() -> Unit)? = null,
     onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null,
     onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null,
-    onSaveTextNoteWithAnchor: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float?, Float?) -> Unit)? = null
+    onSaveTextNoteWithAnchor: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float?, Float?) -> Unit)? = null,
+    onTogglePaperGrain: ((Boolean, Boolean) -> Unit)? = null,
+    onSetPageBackgroundTintWithScope: ((Long?, Boolean) -> Unit)? = null
 ) {
     CanvasScreen(
         pageMetadata = page?.toActivePageMetadata(),
@@ -736,7 +738,9 @@ fun CanvasScreen(
         autoEditPhotoId = autoEditPhotoId,
         onConsumeAutoEditPhotoId = onConsumeAutoEditPhotoId,
         onSmartShapeStrokeCompleted = onSmartShapeStrokeCompleted,
-        onSaveTextNoteWithAnchor = onSaveTextNoteWithAnchor
+        onSaveTextNoteWithAnchor = onSaveTextNoteWithAnchor,
+        onTogglePaperGrain = onTogglePaperGrain,
+        onSetPageBackgroundTintWithScope = onSetPageBackgroundTintWithScope
     )
 }
 
@@ -812,7 +816,9 @@ fun CanvasScreen(
     onConsumeAutoEditPhotoId: (() -> Unit)? = null,
     onExportImageWithAction: ((asPng: Boolean, transparentBg: Boolean, action: ExportAction) -> Unit)? = null,
     onSmartShapeStrokeCompleted: ((rawStroke: com.example.data.model.CanvasStroke, snappedStroke: com.example.data.model.CanvasStroke) -> Unit)? = null,
-    onSaveTextNoteWithAnchor: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float?, Float?) -> Unit)? = null
+    onSaveTextNoteWithAnchor: ((String?, String, NoteFontStyle, Long, Float, Long, NoteBlockStyle, Float?, Float?) -> Unit)? = null,
+    onTogglePaperGrain: ((Boolean, Boolean) -> Unit)? = null,
+    onSetPageBackgroundTintWithScope: ((Long?, Boolean) -> Unit)? = null
 ) {
     val pageId = pageMetadata?.id
     val context = LocalContext.current
@@ -2264,6 +2270,8 @@ fun CanvasScreen(
             onApplyTemplate = onApplyTemplate,
             onToggleGrain = onToggleGrain,
             onSetPageTint = onSetPageBackgroundTint,
+            onTogglePaperGrain = onTogglePaperGrain,
+            onSetPageBackgroundTint = onSetPageBackgroundTintWithScope,
             preferencesRepository = activePrefsRepository,
             modifier = Modifier
                 .align(Alignment.BottomCenter)

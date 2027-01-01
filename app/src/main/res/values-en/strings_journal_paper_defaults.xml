@@ -1,0 +1,10 @@
+<resources>
+    <string name="tray_paper_scope_current_page">Current page</string>
+    <string name="tray_paper_scope_whole_journal">Whole journal</string>
+    <string name="cd_tray_paper_scope_current_page">Apply to current page only</string>
+    <string name="cd_tray_paper_scope_whole_journal">Apply to whole journal and new pages</string>
+    <string name="snackbar_journal_grain_enabled">Cold-press paper grain enabled for whole journal</string>
+    <string name="snackbar_journal_grain_disabled">Cold-press paper grain disabled for whole journal</string>
+    <string name="snackbar_journal_tint_applied">Paper tint applied to whole journal</string>
+    <string name="snackbar_journal_tint_reset">Default paper tint restored for whole journal</string>
+</resources>

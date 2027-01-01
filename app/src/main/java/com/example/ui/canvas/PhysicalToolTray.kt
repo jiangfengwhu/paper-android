@@ -438,6 +438,8 @@ fun PhysicalToolTray(
     onApplyTemplate: (PaperTemplate, Boolean) -> Unit,
     onToggleGrain: (Boolean) -> Unit,
     onSetPageTint: (Long?) -> Unit,
+    onTogglePaperGrain: ((Boolean, Boolean) -> Unit)? = null,
+    onSetPageBackgroundTint: ((Long?, Boolean) -> Unit)? = null,
     preferencesRepository: PreferencesRepository? = null,
     eyedropperSelectedColorEvent: Pair<Int, Long>? = null,
     onEyedropperSelectedColorEventConsumed: ((Int) -> Unit)? = null,
@@ -526,6 +528,7 @@ fun PhysicalToolTray(
     var activeTrayDragSession by remember { mutableStateOf<ActiveTraySwatchDragSession?>(null) }
     var activeMixerBeadDragSessionId by remember { mutableStateOf<Long?>(null) }
     var trayDragPointerInRoot by remember { mutableStateOf(Offset.Zero) }
+    var paperApplyToWholeJournal by remember { mutableStateOf(false) }
 
     fun startTraySwatchDrag(
         source: TraySwatchDragSource,
@@ -585,7 +588,14 @@ fun PhysicalToolTray(
         activeTrayDragSession = null
         if (latestShowColorMixer) latestOnCloseColorMixer()
         openDrawer = TrayDrawer.NONE
+        paperApplyToWholeJournal = false
         latestOnSetTrayExpanded(false)
+    }
+
+    LaunchedEffect(openDrawer) {
+        if (openDrawer != TrayDrawer.TEMPLATE) {
+            paperApplyToWholeJournal = false
+        }
     }
 
     LaunchedEffect(toolState.trayExpanded) {
@@ -2554,6 +2564,130 @@ fun PhysicalToolTray(
                             onDragOffsetChange = { dragOffsetY = it },
                             onCollapseTray = collapseTray
                         )
+                        val dispatchToggleGrain: (Boolean) -> Unit = { enabled ->
+                            if (onTogglePaperGrain != null) {
+                                onTogglePaperGrain(enabled, paperApplyToWholeJournal)
+                            } else {
+                                onToggleGrain(enabled)
+                            }
+                        }
+                        val dispatchSetPageTint: (Long?) -> Unit = { tintArgb ->
+                            if (onSetPageBackgroundTint != null) {
+                                onSetPageBackgroundTint(tintArgb, paperApplyToWholeJournal)
+                            } else {
+                                onSetPageTint(tintArgb)
+                            }
+                        }
+                        // Compact dual-state scope toggle capsule: Current Page vs Whole Journal & New Pages
+                        val currentPageScopeLabel = stringResource(R.string.tray_paper_scope_current_page)
+                        val wholeJournalScopeLabel = stringResource(R.string.tray_paper_scope_whole_journal)
+                        val currentPageScopeCd = stringResource(R.string.cd_tray_paper_scope_current_page)
+                        val wholeJournalScopeCd = stringResource(R.string.cd_tray_paper_scope_whole_journal)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(Color(0xFF2D2D34))
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+                                    .padding(horizontal = 3.dp)
+                                    .testTag("template_scope_toggle"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            paperApplyToWholeJournal = false
+                                        }
+                                        .semantics(mergeDescendants = true) {
+                                            role = Role.Tab
+                                            selected = !paperApplyToWholeJournal
+                                            contentDescription = currentPageScopeCd
+                                        }
+                                        .testTag("template_scope_current_page"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (!paperApplyToWholeJournal) {
+                                                    TemplateActiveGreen.copy(alpha = 0.28f)
+                                                } else {
+                                                    Color.Transparent
+                                                }
+                                            )
+                                            .border(
+                                                width = if (!paperApplyToWholeJournal) 1.dp else 0.dp,
+                                                color = if (!paperApplyToWholeJournal) TemplateActiveGreen else Color.Transparent,
+                                                shape = RoundedCornerShape(14.dp)
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = currentPageScopeLabel,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (!paperApplyToWholeJournal) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (!paperApplyToWholeJournal) Color.White else Color.White.copy(alpha = 0.70f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            paperApplyToWholeJournal = true
+                                        }
+                                        .semantics(mergeDescendants = true) {
+                                            role = Role.Tab
+                                            selected = paperApplyToWholeJournal
+                                            contentDescription = wholeJournalScopeCd
+                                        }
+                                        .testTag("template_scope_whole_journal"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (paperApplyToWholeJournal) {
+                                                    TemplateActiveGreen.copy(alpha = 0.28f)
+                                                } else {
+                                                    Color.Transparent
+                                                }
+                                            )
+                                            .border(
+                                                width = if (paperApplyToWholeJournal) 1.dp else 0.dp,
+                                                color = if (paperApplyToWholeJournal) TemplateActiveGreen else Color.Transparent,
+                                                shape = RoundedCornerShape(14.dp)
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = wholeJournalScopeLabel,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (paperApplyToWholeJournal) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (paperApplyToWholeJournal) Color.White else Color.White.copy(alpha = 0.70f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         // Optional Rainbow Page Tint & Cold-Press Grain Sub-Row toggled by Blue `+` Card
                         AnimatedVisibility(visible = showTintSubRow) {
                             val isCustomNonPresetTint = pageBackgroundArgb != null &&
@@ -2585,8 +2719,9 @@ fun PhysicalToolTray(
                                                 if (grainEnabled) TemplateActiveGreen else Color.White.copy(alpha = 0.16f),
                                                 RoundedCornerShape(14.dp)
                                             )
-                                            .clickable { onToggleGrain(!grainEnabled) }
+                                            .clickable { dispatchToggleGrain(!grainEnabled) }
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            .testTag("template_grain_toggle")
                                     ) {
                                         Text(
                                             text = if (grainEnabled) {
@@ -2609,7 +2744,7 @@ fun PhysicalToolTray(
                                                 if (pageBackgroundArgb == toolState.activeColorArgb) TemplateActiveGreen else Color.White.copy(alpha = 0.16f),
                                                 RoundedCornerShape(14.dp)
                                             )
-                                            .clickable { onSetPageTint(toolState.activeColorArgb) }
+                                            .clickable { dispatchSetPageTint(toolState.activeColorArgb) }
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
                                             .testTag("template_tint_use_brush"),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -2694,7 +2829,7 @@ fun PhysicalToolTray(
                                                     color = if (selected) TemplateActiveGreen else Color.White.copy(alpha = 0.35f),
                                                     shape = CircleShape
                                                 )
-                                                .clickable { onSetPageTint(tintArgb) }
+                                                .clickable { dispatchSetPageTint(tintArgb) }
                                                 .semantics { contentDescription = label }
                                         )
                                     }
@@ -2740,7 +2875,7 @@ fun PhysicalToolTray(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(10.dp))
                                                     .background(TemplateActiveGreen)
-                                                    .clickable { onSetPageTint(previewCustomArgb) }
+                                                    .clickable { dispatchSetPageTint(previewCustomArgb) }
                                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                                                     .testTag("template_custom_tint_apply")
                                             ) {
@@ -2762,7 +2897,7 @@ fun PhysicalToolTray(
                                                 value = customTintHue,
                                                 onValueChange = { customTintHue = it },
                                                 onValueChangeFinished = {
-                                                    onSetPageTint(
+                                                    dispatchSetPageTint(
                                                         PaperRenderer.hslToOpaqueArgb(
                                                             customTintHue,
                                                             customTintSat,
@@ -2786,7 +2921,7 @@ fun PhysicalToolTray(
                                                 value = customTintLight,
                                                 onValueChange = { customTintLight = it },
                                                 onValueChangeFinished = {
-                                                    onSetPageTint(
+                                                    dispatchSetPageTint(
                                                         PaperRenderer.hslToOpaqueArgb(
                                                             customTintHue,
                                                             customTintSat,
@@ -2879,7 +3014,7 @@ fun PhysicalToolTray(
                                 PaperTemplateVisualCard(
                                     template = tmpl,
                                     isActive = isActive,
-                                    onClick = { onApplyTemplate(tmpl, false) }
+                                    onClick = { onApplyTemplate(tmpl, paperApplyToWholeJournal) }
                                 )
                             }
                         }
@@ -3532,6 +3667,7 @@ fun PhysicalToolTray(
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         if (toolState.showColorMixer) onCloseColorMixer()
+                                        paperApplyToWholeJournal = false
                                         openDrawer = if (openDrawer == TrayDrawer.TEMPLATE) TrayDrawer.NONE else TrayDrawer.TEMPLATE
                                     }
                                     .testTag("canvas_template_drawer_button")

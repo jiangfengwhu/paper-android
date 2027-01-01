@@ -6,13 +6,16 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.data.local.CUSTOM_PALETTE_SLOTS_PER_PAGE
 import com.example.data.local.CustomPaletteWriteResult
 import com.example.data.local.DeletedPagesSnapshot
 import com.example.data.local.PagePhotoPathExtractor
 import com.example.data.local.InkPaperDatabase
 import com.example.data.local.InkPaperRepository
+import com.example.data.local.JournalBackgroundTintSnapshot
 import com.example.data.local.JournalEntity
+import com.example.data.local.JournalGrainSnapshot
 import com.example.data.local.JournalTemplateSnapshot
 import com.example.data.local.PageEntity
 import com.example.data.local.PageSearchPage
@@ -242,11 +245,27 @@ class InkPaperViewModel internal constructor(
         val appliedTemplate: PaperTemplate
     )
 
+    private data class JournalGrainHistoryChange(
+        val journalId: String,
+        val previousDefaultGrainEnabled: Boolean,
+        val previousPageGrains: Map<String, Boolean>,
+        val appliedGrainEnabled: Boolean
+    )
+
+    private data class JournalBackgroundTintHistoryChange(
+        val journalId: String,
+        val previousDefaultBackgroundArgb: Long?,
+        val previousPageBackgrounds: Map<String, Long?>,
+        val appliedBackgroundArgb: Long?
+    )
+
     private data class PageHistorySnapshot(
         val content: PageContent,
         val paperTemplate: PaperTemplate,
         val paperGrainEnabled: Boolean,
-        val journalTemplateChange: JournalTemplateHistoryChange? = null
+        val journalTemplateChange: JournalTemplateHistoryChange? = null,
+        val journalGrainChange: JournalGrainHistoryChange? = null,
+        val journalBackgroundTintChange: JournalBackgroundTintHistoryChange? = null
     )
 
     private data class PendingQuickNoteDraft(
@@ -632,6 +651,26 @@ class InkPaperViewModel internal constructor(
     internal var pageGrainSaver: suspend (String, Boolean) -> Unit = { pageId, enabled ->
         repository.setPageGrain(pageId, enabled)
     }
+    internal var journalGrainSaver: suspend (String, Boolean) -> Unit = { journalId, enabled ->
+        repository.setPageGrain("", enabled, applyToJournalId = journalId)
+    }
+    internal var journalGrainSnapshotReader: suspend (String) -> JournalGrainSnapshot? = { journalId ->
+        repository.getJournalGrainSnapshot(journalId)
+    }
+    internal var journalGrainSnapshotRestorer: suspend (JournalGrainSnapshot) -> Unit = { snapshot ->
+        repository.restoreJournalGrainSnapshot(snapshot)
+    }
+    internal var journalBackgroundTintSaver: suspend (String, Long?) -> Unit = { journalId, tintArgb ->
+        repository.setJournalBackgroundTint(journalId, tintArgb)
+    }
+    internal var journalBackgroundTintSnapshotReader: suspend (String) -> JournalBackgroundTintSnapshot? =
+        { journalId ->
+            repository.getJournalBackgroundTintSnapshot(journalId)
+        }
+    internal var journalBackgroundTintSnapshotRestorer: suspend (JournalBackgroundTintSnapshot) -> Unit =
+        { snapshot ->
+            repository.restoreJournalBackgroundTintSnapshot(snapshot)
+        }
     internal var photoImporter: suspend (Uri) -> Pair<String, Float>? = { uri ->
         repository.importPickedImage(uri, "collage")
     }
@@ -2443,43 +2482,148 @@ class InkPaperViewModel internal constructor(
         }
     }
 
-    fun togglePageGrain(pageId: String, enabled: Boolean) {
-        if (_loadedPageId.value == pageId && _activePageId.value == pageId && !_isPageLoading.value) {
-            val previousGrain = currentPageGrainEnabled
-            if (previousGrain != enabled) {
-                pushPageHistorySnapshot(
-                    PageHistorySnapshot(
-                        content = _livePageContent.value,
-                        paperTemplate = currentPageTemplate,
-                        paperGrainEnabled = previousGrain
+    fun togglePageGrain(pageId: String, enabled: Boolean, applyToWholeJournal: Boolean = false) {
+        val journalId = if (applyToWholeJournal) _activeJournalId.value else null
+        if (!applyToWholeJournal || journalId == null) {
+            if (_loadedPageId.value == pageId && _activePageId.value == pageId && !_isPageLoading.value) {
+                val previousGrain = currentPageGrainEnabled
+                if (previousGrain != enabled) {
+                    pushPageHistorySnapshot(
+                        PageHistorySnapshot(
+                            content = _livePageContent.value,
+                            paperTemplate = currentPageTemplate,
+                            paperGrainEnabled = previousGrain
+                        )
                     )
-                )
-                currentPageGrainEnabled = enabled
-                updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = enabled) }
+                    currentPageGrainEnabled = enabled
+                    updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = enabled) }
+                    clearPendingQuickNoteIfMatches(pageId)
+                }
+            } else if (pendingQuickNoteDraft?.let { it.pageId == pageId && it.initialPaperGrainEnabled != enabled } == true) {
                 clearPendingQuickNoteIfMatches(pageId)
             }
-        } else if (pendingQuickNoteDraft?.let { it.pageId == pageId && it.initialPaperGrainEnabled != enabled } == true) {
-            clearPendingQuickNoteIfMatches(pageId)
+            viewModelScope.launch {
+                pageGrainSaver(pageId, enabled)
+            }
+            return
         }
+
         viewModelScope.launch {
-            pageGrainSaver(pageId, enabled)
+            val snapshot = journalGrainSnapshotReader(journalId)
+            val isSameActiveLoadedPage = _loadedPageId.value == pageId &&
+                _activePageId.value == pageId &&
+                _activeJournalId.value == journalId &&
+                !_isPageLoading.value
+            if (isSameActiveLoadedPage) {
+                val previousGrain = currentPageGrainEnabled
+                val previousDefaultGrain = snapshot?.defaultPaperGrainEnabled ?: previousGrain
+                val previousPageGrains = snapshot?.pageGrains ?: mapOf(pageId to previousGrain)
+                val hasJournalWideDifference = previousGrain != enabled ||
+                    previousDefaultGrain != enabled ||
+                    previousPageGrains.values.any { it != enabled }
+                if (hasJournalWideDifference) {
+                    val journalChange = snapshot?.let {
+                        JournalGrainHistoryChange(
+                            journalId = journalId,
+                            previousDefaultGrainEnabled = it.defaultPaperGrainEnabled,
+                            previousPageGrains = it.pageGrains,
+                            appliedGrainEnabled = enabled
+                        )
+                    }
+                    pushPageHistorySnapshot(
+                        PageHistorySnapshot(
+                            content = _livePageContent.value,
+                            paperTemplate = currentPageTemplate,
+                            paperGrainEnabled = previousGrain,
+                            journalGrainChange = journalChange
+                        )
+                    )
+                    currentPageGrainEnabled = enabled
+                    updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = enabled) }
+                    clearPendingQuickNoteIfMatches(pageId)
+                }
+            } else if (pendingQuickNoteDraft?.let { it.pageId == pageId && it.initialPaperGrainEnabled != enabled } == true) {
+                clearPendingQuickNoteIfMatches(pageId)
+            }
+            journalGrainSaver(journalId, enabled)
+            val app = getApplication<Application>()
+            showSnackbar(
+                if (enabled) {
+                    app.getString(R.string.snackbar_journal_grain_enabled)
+                } else {
+                    app.getString(R.string.snackbar_journal_grain_disabled)
+                }
+            )
         }
     }
 
-    fun setPageBackgroundTint(pageId: String, tintArgb: Long?) {
-        if (_activePageId.value == pageId) {
-            val current = _livePageContent.value
-            commitContentMutation(current.copy(pageBackgroundArgb = tintArgb))
-        } else {
-            viewModelScope.launch {
-                flushPendingPageSaveAndAwait()
-                val page = pageLoader(pageId) ?: return@launch
-                val content = repository.parsePageContentAsync(page.contentJson)
-                if (content.pageBackgroundArgb != tintArgb) {
+    fun setPageBackgroundTint(pageId: String, tintArgb: Long?, applyToWholeJournal: Boolean = false) {
+        val journalId = if (applyToWholeJournal) _activeJournalId.value else null
+        if (!applyToWholeJournal || journalId == null) {
+            if (_activePageId.value == pageId) {
+                val current = _livePageContent.value
+                commitContentMutation(current.copy(pageBackgroundArgb = tintArgb))
+            } else {
+                viewModelScope.launch {
+                    flushPendingPageSaveAndAwait()
+                    val page = pageLoader(pageId) ?: return@launch
+                    val content = repository.parsePageContentAsync(page.contentJson)
+                    if (content.pageBackgroundArgb != tintArgb) {
+                        clearPendingQuickNoteIfMatches(pageId)
+                    }
+                    enqueuePageSave(pageId, content.copy(pageBackgroundArgb = tintArgb))
+                }
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            flushPendingPageSaveAndAwait()
+            val snapshot = journalBackgroundTintSnapshotReader(journalId)
+            val isSameActiveLoadedPage = _loadedPageId.value == pageId &&
+                _activePageId.value == pageId &&
+                _activeJournalId.value == journalId &&
+                !_isPageLoading.value
+            if (isSameActiveLoadedPage) {
+                val previousContent = _livePageContent.value
+                val previousTint = previousContent.pageBackgroundArgb
+                val previousDefaultTint = snapshot?.defaultPageBackgroundArgb
+                val previousPageBackgrounds = snapshot?.pageBackgrounds ?: mapOf(pageId to previousTint)
+                val hasJournalWideDifference = previousTint != tintArgb ||
+                    previousDefaultTint != tintArgb ||
+                    previousPageBackgrounds.values.any { it != tintArgb }
+                if (hasJournalWideDifference) {
+                    val journalChange = snapshot?.let {
+                        JournalBackgroundTintHistoryChange(
+                            journalId = journalId,
+                            previousDefaultBackgroundArgb = it.defaultPageBackgroundArgb,
+                            previousPageBackgrounds = it.pageBackgrounds,
+                            appliedBackgroundArgb = tintArgb
+                        )
+                    }
+                    pushPageHistorySnapshot(
+                        PageHistorySnapshot(
+                            content = previousContent,
+                            paperTemplate = currentPageTemplate,
+                            paperGrainEnabled = currentPageGrainEnabled,
+                            journalBackgroundTintChange = journalChange
+                        )
+                    )
+                    _livePageContent.value = previousContent.copy(pageBackgroundArgb = tintArgb)
                     clearPendingQuickNoteIfMatches(pageId)
                 }
-                enqueuePageSave(pageId, content.copy(pageBackgroundArgb = tintArgb))
+            } else if (pendingQuickNoteDraft?.pageId == pageId) {
+                clearPendingQuickNoteIfMatches(pageId)
             }
+            journalBackgroundTintSaver(journalId, tintArgb)
+            val app = getApplication<Application>()
+            showSnackbar(
+                if (tintArgb == null) {
+                    app.getString(R.string.snackbar_journal_tint_reset)
+                } else {
+                    app.getString(R.string.snackbar_journal_tint_applied)
+                }
+            )
         }
     }
 
@@ -3263,7 +3407,9 @@ class InkPaperViewModel internal constructor(
             content = _livePageContent.value,
             paperTemplate = currentPageTemplate,
             paperGrainEnabled = currentPageGrainEnabled,
-            journalTemplateChange = previous.journalTemplateChange
+            journalTemplateChange = previous.journalTemplateChange,
+            journalGrainChange = previous.journalGrainChange,
+            journalBackgroundTintChange = previous.journalBackgroundTintChange
         )
         _undoStack.value = stack.dropLast(1)
         _redoStack.value = (_redoStack.value + current).takeLast(maxHistorySteps)
@@ -3283,7 +3429,9 @@ class InkPaperViewModel internal constructor(
             content = _livePageContent.value,
             paperTemplate = currentPageTemplate,
             paperGrainEnabled = currentPageGrainEnabled,
-            journalTemplateChange = next.journalTemplateChange
+            journalTemplateChange = next.journalTemplateChange,
+            journalGrainChange = next.journalGrainChange,
+            journalBackgroundTintChange = next.journalBackgroundTintChange
         )
         _redoStack.value = stack.dropLast(1)
         _undoStack.value = (_undoStack.value + current).takeLast(maxHistorySteps)
@@ -3334,7 +3482,32 @@ class InkPaperViewModel internal constructor(
                     }
                 }
             }
-            persistLiveContentAsync(to.content)
+            if (to.journalBackgroundTintChange == null) {
+                persistLiveContentAsync(to.content)
+            }
+        }
+        val journalTintChange = to.journalBackgroundTintChange
+        if (journalTintChange != null) {
+            if (isUndo) {
+                viewModelScope.launch {
+                    flushPendingPageSaveAndAwait()
+                    journalBackgroundTintSnapshotRestorer(
+                        JournalBackgroundTintSnapshot(
+                            journalId = journalTintChange.journalId,
+                            defaultPageBackgroundArgb = journalTintChange.previousDefaultBackgroundArgb,
+                            pageBackgrounds = journalTintChange.previousPageBackgrounds
+                        )
+                    )
+                }
+            } else {
+                viewModelScope.launch {
+                    flushPendingPageSaveAndAwait()
+                    journalBackgroundTintSaver(
+                        journalTintChange.journalId,
+                        journalTintChange.appliedBackgroundArgb
+                    )
+                }
+            }
         }
         val journalTemplateChange = to.journalTemplateChange
         if (journalTemplateChange != null) {
@@ -3370,7 +3543,33 @@ class InkPaperViewModel internal constructor(
                 pageTemplateSaver(pageId, to.paperTemplate, null)
             }
         }
-        if (to.paperGrainEnabled != from.paperGrainEnabled) {
+        val journalGrainChange = to.journalGrainChange
+        if (journalGrainChange != null) {
+            if (isUndo) {
+                currentPageGrainEnabled = to.paperGrainEnabled
+                updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = to.paperGrainEnabled) }
+                viewModelScope.launch {
+                    journalGrainSnapshotRestorer(
+                        JournalGrainSnapshot(
+                            journalId = journalGrainChange.journalId,
+                            defaultPaperGrainEnabled = journalGrainChange.previousDefaultGrainEnabled,
+                            pageGrains = journalGrainChange.previousPageGrains
+                        )
+                    )
+                }
+            } else {
+                currentPageGrainEnabled = journalGrainChange.appliedGrainEnabled
+                updateActivePageMetadataIfMatches(pageId) {
+                    it.copy(paperGrainEnabled = journalGrainChange.appliedGrainEnabled)
+                }
+                viewModelScope.launch {
+                    journalGrainSaver(
+                        journalGrainChange.journalId,
+                        journalGrainChange.appliedGrainEnabled
+                    )
+                }
+            }
+        } else if (to.paperGrainEnabled != from.paperGrainEnabled) {
             currentPageGrainEnabled = to.paperGrainEnabled
             updateActivePageMetadataIfMatches(pageId) { it.copy(paperGrainEnabled = to.paperGrainEnabled) }
             viewModelScope.launch {

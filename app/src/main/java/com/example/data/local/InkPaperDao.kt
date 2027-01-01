@@ -75,6 +75,12 @@ interface InkPaperDao {
     @Query("SELECT id, paperTemplate FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
     suspend fun getPageTemplatesForJournalOnce(journalId: String): List<PageTemplateProjection>
 
+    @Query("SELECT id, paperGrainEnabled FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
+    suspend fun getPageGrainsForJournalOnce(journalId: String): List<PageGrainProjection>
+
+    @Query("SELECT id, contentJson FROM pages WHERE journalId = :journalId ORDER BY pageIndex ASC")
+    suspend fun getPageContentsForJournalOnce(journalId: String): List<PageContentProjection>
+
     @Query("SELECT * FROM pages")
     suspend fun getAllPagesOnce(): List<PageEntity>
 
@@ -198,6 +204,15 @@ interface InkPaperDao {
     @Query("UPDATE pages SET paperGrainEnabled = :enabled, updatedAt = :updatedAt WHERE id = :pageId")
     suspend fun updatePageGrain(pageId: String, enabled: Boolean, updatedAt: Long)
 
+    @Query("UPDATE pages SET paperGrainEnabled = :enabled, updatedAt = :updatedAt WHERE id IN (:pageIds)")
+    suspend fun updatePagesGrainByIds(pageIds: List<String>, enabled: Boolean, updatedAt: Long)
+
+    @Query("UPDATE pages SET paperGrainEnabled = :enabled, updatedAt = :updatedAt WHERE journalId = :journalId")
+    suspend fun updateJournalPagesGrain(journalId: String, enabled: Boolean, updatedAt: Long)
+
+    @Query("UPDATE pages SET contentJson = :contentJson, updatedAt = :updatedAt WHERE id = :pageId")
+    suspend fun updatePageContentJsonOnly(pageId: String, contentJson: String, updatedAt: Long)
+
     @Query("DELETE FROM pages WHERE id = :pageId")
     suspend fun deletePageById(pageId: String)
 
@@ -289,6 +304,11 @@ data class PageNormalizationProjection(
 data class PageTemplateProjection(
     val id: String,
     val paperTemplate: String
+)
+
+data class PageGrainProjection(
+    val id: String,
+    val paperGrainEnabled: Boolean
 )
 
 data class PageTimestampProjection(
