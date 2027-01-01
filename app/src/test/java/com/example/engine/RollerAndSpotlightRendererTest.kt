@@ -240,6 +240,245 @@ class RollerAndSpotlightRendererTest {
     }
 
     @Test
+    fun rollerLiveWetInkSession_allFourPatternsFoldBackSelfIntersection_matchesDryInkWithoutDoubleDarkening() {
+        val w = 256
+        val h = 256
+        val colorArgb = 0xFFC85D3EL
+        // Fold-back self-intersecting stroke: sweeps right across y=0.50, loops back over itself,
+        // then cuts across the center again so both segment joins and self-intersections are exercised.
+        val pts = listOf(
+            StrokePoint(0.18f, 0.50f, 0.6f, 0f, 0f, 100L),
+            StrokePoint(0.38f, 0.50f, 0.6f, 0f, 0f, 120L),
+            StrokePoint(0.62f, 0.50f, 0.6f, 0f, 0f, 140L),
+            StrokePoint(0.82f, 0.50f, 0.6f, 0f, 0f, 160L),
+            StrokePoint(0.82f, 0.54f, 0.6f, 0f, 0f, 180L),
+            StrokePoint(0.62f, 0.50f, 0.6f, 0f, 0f, 200L),
+            StrokePoint(0.38f, 0.50f, 0.6f, 0f, 0f, 220L),
+            StrokePoint(0.22f, 0.50f, 0.6f, 0f, 0f, 240L),
+            StrokePoint(0.50f, 0.30f, 0.6f, 0f, 0f, 260L),
+            StrokePoint(0.50f, 0.70f, 0.6f, 0f, 0f, 280L)
+        )
+
+        for (pattern in RollerPattern.entries) {
+            val stroke = CanvasStroke(
+                id = "roller_foldback_${pattern.id}",
+                tool = BrushTool.ROLLER.name,
+                colorArgb = colorArgb,
+                baseSize = BrushTool.ROLLER.defaultSize,
+                opacity = 1.0f,
+                points = pts,
+                patternId = pattern.id
+            )
+
+            val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                StrokeRenderer.renderStroke(Canvas(dryBmp), stroke, w.toFloat(), h.toFloat())
+
+                val wetCanvas = Canvas(wetBmp)
+                val session = StrokeRenderer.LiveStrokeSession()
+                session.begin(
+                    tool = BrushTool.ROLLER,
+                    colorArgb = colorArgb,
+                    baseSize = BrushTool.ROLLER.defaultSize,
+                    opacity = 1.0f,
+                    isSmartShape = false,
+                    width = w.toFloat(),
+                    height = h.toFloat(),
+                    patternId = pattern.id
+                )
+                val progressive = ArrayList<StrokePoint>(pts.size)
+                for (i in pts.indices) {
+                    progressive.add(pts[i])
+                    session.appendPoints(wetCanvas, progressive, includeTail = (i == pts.lastIndex))
+                }
+
+                var overlapPigmentPixels = 0
+                var maxAlphaDiff = 0
+                var maxOverlapAlphaExcess = 0
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val da = Color.alpha(dryBmp.getPixel(x, y))
+                        val wa = Color.alpha(wetBmp.getPixel(x, y))
+                        val diff = abs(da - wa)
+                        if (diff > maxAlphaDiff) maxAlphaDiff = diff
+                        // Self-intersection core around (0.38..0.62, 0.46..0.54)
+                        if (x in 96..160 && y in 118..138 && da > 20) {
+                            overlapPigmentPixels++
+                            val excess = wa - da
+                            if (excess > maxOverlapAlphaExcess) maxOverlapAlphaExcess = excess
+                        }
+                    }
+                }
+                assertTrue(
+                    "Expected visible pigment in self-intersection zone for $pattern, got $overlapPigmentPixels",
+                    overlapPigmentPixels > 100
+                )
+                assertTrue(
+                    "Wet ink must match dry ink without self-overlap darkening for $pattern (maxAlphaDiff=$maxAlphaDiff)",
+                    maxAlphaDiff <= 4
+                )
+                assertTrue(
+                    "Self-intersection zone must not double-darken for $pattern (maxOverlapAlphaExcess=$maxOverlapAlphaExcess)",
+                    maxOverlapAlphaExcess <= 2
+                )
+            } finally {
+                dryBmp.recycle()
+                wetBmp.recycle()
+            }
+        }
+    }
+
+    @Test
+    fun rollerLiveTailPreview_allFourPatterns_clipsCommittedCoverageAtSeamAndOverlap() {
+        val w = 256
+        val h = 256
+        val colorArgb = 0xFF28A994L
+        // Points 0..4 establish a forward stroke with an unfinalized live tail at p4;
+        // points 5..7 fold back so the live tail overlaps the earlier committed stroke body.
+        val forwardPts = listOf(
+            StrokePoint(0.16f, 0.50f, 0.6f, 0f, 0f, 100L),
+            StrokePoint(0.32f, 0.50f, 0.6f, 0f, 0f, 120L),
+            StrokePoint(0.48f, 0.50f, 0.6f, 0f, 0f, 140L),
+            StrokePoint(0.64f, 0.50f, 0.6f, 0f, 0f, 160L),
+            StrokePoint(0.80f, 0.50f, 0.6f, 0f, 0f, 180L)
+        )
+        val foldBackPts = forwardPts + listOf(
+            StrokePoint(0.76f, 0.52f, 0.6f, 0f, 0f, 200L),
+            StrokePoint(0.58f, 0.50f, 0.6f, 0f, 0f, 220L),
+            StrokePoint(0.38f, 0.50f, 0.6f, 0f, 0f, 240L)
+        )
+
+        for (pattern in RollerPattern.entries) {
+            for ((label, pts) in listOf("seam" to forwardPts, "foldback" to foldBackPts)) {
+                val stroke = CanvasStroke(
+                    id = "roller_tail_${pattern.id}_$label",
+                    tool = BrushTool.ROLLER.name,
+                    colorArgb = colorArgb,
+                    baseSize = BrushTool.ROLLER.defaultSize,
+                    opacity = 1.0f,
+                    points = pts,
+                    patternId = pattern.id
+                )
+
+                val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val liveBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                try {
+                    StrokeRenderer.renderStroke(Canvas(dryBmp), stroke, w.toFloat(), h.toFloat())
+
+                    val wetCanvas = Canvas(wetBmp)
+                    val session = StrokeRenderer.LiveStrokeSession()
+                    session.begin(
+                        tool = BrushTool.ROLLER,
+                        colorArgb = colorArgb,
+                        baseSize = BrushTool.ROLLER.defaultSize,
+                        opacity = 1.0f,
+                        isSmartShape = false,
+                        width = w.toFloat(),
+                        height = h.toFloat(),
+                        patternId = pattern.id
+                    )
+                    val progressive = ArrayList<StrokePoint>(pts.size)
+                    for (pt in pts) {
+                        progressive.add(pt)
+                        // Keep includeTail = false to simulate mid-stroke live frame before ACTION_UP
+                        session.appendPoints(wetCanvas, progressive, includeTail = false)
+                    }
+
+                    // Composite committed wetInkBitmap + live tail preview onto liveBmp
+                    val liveCanvas = Canvas(liveBmp)
+                    liveCanvas.drawBitmap(wetBmp, 0f, 0f, null)
+                    session.drawLiveTailPreview(liveCanvas, progressive, w.toFloat(), h.toFloat())
+
+                    // Verify interior pixels along the stroke & seam/overlap do not double-darken
+                    var interiorSampleCount = 0
+                    var darkenedPixels = 0
+                    var maxAlphaExcess = 0
+                    for (y in 122..134) {
+                        for (x in 52..196) {
+                            val da = Color.alpha(dryBmp.getPixel(x, y))
+                            val la = Color.alpha(liveBmp.getPixel(x, y))
+                            if (da > 20) {
+                                interiorSampleCount++
+                                val excess = la - da
+                                if (excess > maxAlphaExcess) maxAlphaExcess = excess
+                                if (excess > 6) darkenedPixels++
+                            }
+                        }
+                    }
+                    assertTrue(
+                        "Expected interior pigment pixels for $pattern ($label), got $interiorSampleCount",
+                        interiorSampleCount > 100
+                    )
+                    assertTrue(
+                        "Live tail preview must not double-darken $pattern ($label): darkenedPixels=$darkenedPixels/$interiorSampleCount, maxAlphaExcess=$maxAlphaExcess",
+                        darkenedPixels <= (interiorSampleCount * 0.02f).toInt().coerceAtLeast(4) && maxAlphaExcess <= 12
+                    )
+                } finally {
+                    dryBmp.recycle()
+                    wetBmp.recycle()
+                    liveBmp.recycle()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rollerLiveWetInkSession_singleTapDot_matchesDryInkForAllPatterns() {
+        val w = 256
+        val h = 256
+        val colorArgb = 0xFFD63E2FL
+        val singlePt = listOf(StrokePoint(0.50f, 0.50f, 0.5f, 0f, 0f, 100L))
+
+        for (pattern in RollerPattern.entries) {
+            val stroke = CanvasStroke(
+                id = "roller_dot_${pattern.id}",
+                tool = BrushTool.ROLLER.name,
+                colorArgb = colorArgb,
+                baseSize = 64f,
+                opacity = 1.0f,
+                points = singlePt,
+                patternId = pattern.id
+            )
+            val dryBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val wetBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                StrokeRenderer.renderStroke(Canvas(dryBmp), stroke, w.toFloat(), h.toFloat())
+                val session = StrokeRenderer.LiveStrokeSession()
+                session.begin(
+                    tool = BrushTool.ROLLER,
+                    colorArgb = colorArgb,
+                    baseSize = 64f,
+                    opacity = 1.0f,
+                    isSmartShape = false,
+                    width = w.toFloat(),
+                    height = h.toFloat(),
+                    patternId = pattern.id
+                )
+                session.appendPoints(Canvas(wetBmp), singlePt, includeTail = true)
+
+                var nonZero = 0
+                var maxDiff = 0
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val da = Color.alpha(dryBmp.getPixel(x, y))
+                        val wa = Color.alpha(wetBmp.getPixel(x, y))
+                        if (da > 20) nonZero++
+                        val diff = abs(da - wa)
+                        if (diff > maxDiff) maxDiff = diff
+                    }
+                }
+                assertTrue("Expected non-empty single dot for $pattern, got $nonZero", nonZero > 40)
+                assertTrue("Single dot wet ink must match dry ink for $pattern (maxDiff=$maxDiff)", maxDiff <= 2)
+            } finally {
+                dryBmp.recycle()
+                wetBmp.recycle()
+            }
+        }
+    }
+
+    @Test
     fun spotlightOverlay_dimsOutsideBy55PercentAndClearsOpenStrokeAndClosedLoop() {
         val w = 256
         val h = 256

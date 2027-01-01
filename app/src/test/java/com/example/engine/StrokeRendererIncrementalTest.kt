@@ -694,7 +694,7 @@ class StrokeRendererIncrementalTest {
             )
         }
 
-        // 2. Opaque Roller with stable pressure: incremental local draw without full-stroke clear
+        // 2. Roller with stable pressure: bounded local dirty-rect clear + single-pass redraw (never full canvas)
         wetBmp.eraseColor(Color.TRANSPARENT)
         session.begin(
             tool = BrushTool.ROLLER,
@@ -711,10 +711,9 @@ class StrokeRendererIncrementalTest {
             rollerActive.add(pt)
             session.appendPoints(wetCanvas, rollerActive)
         }
-        assertEquals(
-            "Expected zero full-stroke clear pixels for opaque incremental Roller with stable pressure",
-            0L,
-            session.totalDirtyPixelsCleared
+        assertTrue(
+            "Expected Roller dirty pixels cleared (${session.totalDirtyPixelsCleared}) to stay strictly bounded (< 33% of full-canvas clears)",
+            session.totalDirtyPixelsCleared > 0L && session.totalDirtyPixelsCleared < (fullCanvasArea * pointCount) / 3L
         )
         assertTrue(
             "Expected O(P) segments for Roller, got ${session.totalSegmentsProcessed}",
